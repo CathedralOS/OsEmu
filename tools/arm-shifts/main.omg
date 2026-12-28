@@ -1,9 +1,12 @@
 // Emit a position-independent bare A64 guest with a Linux Image header.
-// Each case reloads both inputs, executes one shift and emits Q0 on PL011.
+// Each case reloads Q0 and Q1, executes one operation and emits Q0 on PL011.
 use {omega}/language/core/process/process_exit.omg as exit;
 use {omega}/language/core/authority/process_authority.omg as process;
 use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+use {system}/arguments/arguments.omg as args;
 use {system}/console/console.omg;
+use {system}/console/stderr.omg;
 use {system}/filesystem/filesystem.omg as fs;
 use {osemu_arm_guest}/image.omg;
 
@@ -32,9 +35,35 @@ public machine instruction(
     (word & 0xFFFFFFFFu64) as u32
 }
 
+// Each group of 180 products spans all source widths, both source
+// halves, signed and unsigned operations and five alias arrangements.
+// Finish with ADDP D0,Vn.2D, alternating between V0 and V1.
+public machine product(
+    i: u64
+) -> u32
+    requires i < CASES
+    reaches none
+{
+    let op: u64 = 0x0E208000u64 +% ((i % 3u64) <<% 13u64);
+    let mode: u64 = (((i / 3u64) % 3u64) <<% 22u64) | (((i / 9u64) & 3u64) <<% 29u64);
+    let registers: u64 = match (i / 36u64) % 5u64 {
+        0u64 -> 0u64,
+        1u64 -> 0x10000u64,
+        2u64 -> 0x20u64,
+        3u64 -> 0x10020u64,
+        _ -> 0x20020u64
+    };
+    let word: u64 = match i < 3600u64 {
+        true -> op | mode | registers,
+        false -> 0x5EF1B800u64 | ((i & 1u64) <<% 5u64)
+    };
+    (word & 0xFFFFFFFFu64) as u32
+}
+
 machine rows(
     out: @mutable [u8],
-    i: u64
+    i: u64,
+    products: bool8
 )
     requires out.length == SIZE
     requires i < CASES
@@ -45,17 +74,25 @@ machine rows(
     match at <= STOP - ROW {
         true -> {
             |bytes|::store_u64_le(out, at, 0x9C0000E19C000080u64); // LDR Q0,+16 and LDR Q1,+28
-            |bytes|::store_u32_le(out, at + 8u64, instruction(i));
+            let op: u32 = match products {
+                true -> product(i),
+                false -> instruction(i)
+            };
+            |bytes|::store_u32_le(out, at + 8u64, op);
             |bytes|::store_u32_le(out, at + 12u64, |image|::link(at + 12u64)); // BL to UART
-            |bytes|::store_u64_le(out, at + 16u64, 0xFFFFFFFFFFFFFFFFu64);
-            |bytes|::store_u64_le(out, at + 24u64, 0x807F0100FEFDE010u64);
-            |bytes|::store_u64_le(out, at + 32u64, 0x8000000000000001u64);
-            |bytes|::store_u64_le(out, at + 40u64, 0x7FFFBBC000FF8001u64);
+            let seed: u64 = match products {
+                true -> i,
+                false -> 0u64
+            };
+            |bytes|::store_u64_le(out, at + 16u64, 0xFFFFFFFFFFFFFFFFu64 -% seed);
+            |bytes|::store_u64_le(out, at + 24u64, 0x807F0100FEFDE010u64 +% seed *% 0x3CEF98435841E751u64);
+            |bytes|::store_u64_le(out, at + 32u64, 0x8000000000000001u64 +% seed *% 0x9E3779B97F4A7C15u64);
+            |bytes|::store_u64_le(out, at + 40u64, 0x7FFFBBC000FF8001u64 +% seed);
         },
         false -> {}
     };
     transition i + 1u64 < CASES {
-        true -> rows(out, i + 1u64),
+        true -> rows(out, i + 1u64, products),
         false -> {}
     }
 }
@@ -67,20 +104,51 @@ public machine generate(
     reaches none
 {
     |image|::frame(out, false);
-    rows(out, 0u64);
+    rows(out, 0u64, false);
+}
+
+public machine generate_products(
+    out: @mutable [u8]
+)
+    requires out.length == SIZE
+    reaches none
+{
+    |image|::frame(out, false);
+    // Read an independent third source once. The literal follows the
+    // PL011 routine's RET and precedes the first row.
+    |bytes|::store_u64_le(out, 80u64, 0x1400002B9C000502u64); // LDR Q2,+160 then B 256
+    |bytes|::store_u64_le(out, 240u64, 0x80000000FFFFFFFFu64);
+    |bytes|::store_u64_le(out, 248u64, 0x7FFFFFFF0102FEFFu64);
+    rows(out, 0u64, true);
 }
 
 public machine main()
     blocks?
     terminates?
-    reaches |process|::StandardOutput + |exit|::ProcessExit
+    reaches |process|::ProcessArguments + |process|::StandardOutput + |process|::StandardError + |exit|::ProcessExit
 {
+    mutable flag: [u8; 10];
+    mutable extra: [u8; 1];
+    let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable flag[..]);
+    let end: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2u64, @mutable extra[..]);
+    let products: bool8 = arg in |args|::ArgumentRead::Ok && arg.length == flag.length && |slice|::bytes_equal(@flag[..], "--products") && end in |args|::ArgumentRead::End;
     mutable image: [u8; 184592];
-    generate(@mutable image[..]);
-    let result: |fs|::IoResult = |console|::Console::write_stdout_bytes(@image[..]);
-    let code: i32 = match result in |fs|::IoResult::Ok && result.count == SIZE {
-        true -> 0i32,
-        false -> 1i32
+    let code: i32 = match products || arg in |args|::ArgumentRead::End {
+        true -> {
+            match products {
+                true -> generate_products(@mutable image[..]),
+                false -> generate(@mutable image[..])
+            };
+            let result: |fs|::IoResult = |console|::Console::write_stdout_bytes(@image[..]);
+            match result in |fs|::IoResult::Ok && result.count == SIZE {
+                true -> 0i32,
+                false -> 1i32
+            }
+        },
+        false -> {
+            |stderr|::ErrorConsole::write_line("usage: arm_shifts [--products] >guest.Image");
+            2i32
+        }
     };
     |exit|::ProcessExit::exit_process(code);
 }

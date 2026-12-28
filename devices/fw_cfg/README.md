@@ -20,13 +20,14 @@ programmed I/O.
 | 0003h | RAM size in bytes |
 | 0004h | Headless flag |
 | 0005h, 000Fh | Boot CPU count and APIC ID limit, both 1 |
-| 0019h | Big-endian count and six 64-byte file records |
+| 0019h | Big-endian count and six 64-byte file records, seven with explicit boot order |
 | 0020h | `etc/e820`, two or three packed little-endian address ranges |
 | 0021h | `etc/acpi/tables`, 968 bytes of relocatable ACPI data |
 | 0022h | `etc/table-loader`, fifteen 128-byte linker commands |
 | 0023h | `etc/acpi/rsdp`, 20-byte revision 0 root pointer |
 | 0024h | `etc/smbios/smbios-anchor`, 24-byte SMBIOS 3.0 entry point |
 | 0025h | `etc/smbios/smbios-tables`, 309 or 342 bytes of structures |
+| 0026h | Optional `bootorder` with two paths in priority order |
 
 The first E820 range describes low RAM starting at address zero.
 The second reserves the top 8 MiB below 4 GiB for flash. The optional
@@ -35,6 +36,67 @@ firmware input map. OVMF derives low memory from the contiguous run at
 zero and makes its own reservations for the legacy window and loaded
 images. See the [fw_cfg specification](https://www.qemu.org/docs/master/specs/fw_cfg.html)
 and [OVMF low-memory detection](https://github.com/tianocore/edk2/blob/master/OvmfPkg/Library/PlatformInitLib/MemDetect.c#L163-L186).
+
+## Choose the disk or CD for a cold boot
+
+When both a primary disk and CD are attached, the reset runner accepts
+one of the following options after the controller and before `--net`
+or the run options. Omission preserves the normal firmware policy.
+
+| Option | Initial preference | Preference after a guest reset |
+| --- | --- | --- |
+| `--boot=cd` | CD, disk | CD, disk |
+| `--boot=disk` | Disk, CD | Disk, CD |
+| `--boot=cd-once` | CD, disk | Disk, CD |
+
+Each path names the actual device on the board. The file follows
+[QEMU's boot list encoding](https://github.com/qemu/qemu/blob/master/system/bootdevice.c)
+and [OVMF's OpenFirmware path translation](https://github.com/tianocore/edk2/blob/master/OvmfPkg/Library/QemuBootOrderLib/QemuBootOrderLib.c).
+PIIX uses primary and secondary masters on 00:01.1. AHCI uses ports
+0 and 1 on 00:03.0. When only the primary moves to AHCI or VirtIO,
+the optical path still addresses the PIIX secondary master. OVMF
+translates the paths to EFI boot options and may update private VARS.
+Firmware that ignores this file chooses its own order.
+
+Use `--reboot` to follow a guest reset in the same run. The
+[cold checkpoint](../../machines/cold_checkpoint/) preserves the
+current preference and any in-progress file read. Omit `--boot` on
+`--load`. Restoring a checkpoint does not itself consume the one-time
+preference. OSFC byte 90 stores the policy in the low two bits and
+the device pair in bits 2 and 3. A zero byte preserves the original
+six-file directory. The reader rejects inconsistent paths and media.
+
+To exercise two operating systems, prepare the
+[APIC Alpine CD](#check-the-pci-interrupt-route-under-linux) as
+`build/apic.iso`, and the [Cathedral ESP](../../tools/esp/) without a
+user bundle as `build/cathedral.raw`. Use a fresh VARS template.
+
+```
+omega build --build-dir build/reset apps/reset/build.omg
+FW=/opt/homebrew/share/qemu
+CODE="$FW/edk2-x86_64-code.fd"
+VARS="$FW/edk2-i386-vars.fd"
+build/reset/osemu_reset --ram=512 --cpu=x86-64-v2 --ahci-cd-msi \
+  --boot=cd-once --rtc=2026-12-29 --reboot --steps=7000000000 \
+  $'--dialog=~ # \n/bin/busybox reboot -fn\nRing-3 fault ok' \
+  --cdrom build/apic.iso "$VARS" build/cathedral.raw \
+  < "$CODE" > build/cycle.serial 2> build/cycle.log
+```
+
+On Homebrew QEMU 11.0.2 firmware, OVMF started Boot0001 on SATA port 1.
+Linux entered the initramfs shell and requested a reset at step
+`0x9c2f32bf`. The second firmware pass selected Boot0002 on SATA port
+0 and Cathedral reached `Ring-3 fault ok`. The runner exited zero.
+A separate PIIX DMA run with `--boot=disk` saved at 600,000,000
+steps and resumed with the same CD. It reached the same Cathedral
+marker through the PIIX primary master.
+
+The CD remains available to the next operating system. The GRUB
+binary used in the [Alpine disk installation](../../docs/alpine-disk.md)
+searched for the original ISO label even after OVMF selected the
+hard disk. With the matching CD still mounted it ran the CD's GRUB
+configuration. For an independent disk boot, omit the CD on a fresh
+run or [open the tray](../../tools/change-disc/) on an idle checkpoint.
 
 ## SMBIOS inventory
 

@@ -21,6 +21,8 @@ public data Phase [copy] {
 
 public data Controller [copy] {
     control: u8;
+    features: u8;
+    transfer: u8;
     head: u8;
     count: u8;
     lba: u64;
@@ -63,6 +65,8 @@ machine reset(
     };
     Controller {
         control: control,
+        features: 0u8,
+        transfer: 0u8,
         head: 0xA0u8,
         count: 1u8,
         lba: 1u64,
@@ -127,6 +131,13 @@ machine begin(
             task.status = DATA_READY;
         },
         command == 0xE7u8 -> {
+            task.phase = Phase::Idle;
+            task.status = READY;
+        },
+        // SET FEATURES, set transfer mode. PIO timings are synchronous
+        // at the port boundary. Reject unadvertised DMA modes.
+        command == 0xEFu8 && task.features == 3u8 && (task.count <= 1u8 || (task.count >= 8u8 && task.count <= 12u8)) -> {
+            task.transfer = task.count;
             task.phase = Phase::Idle;
             task.status = READY;
         },
@@ -285,6 +296,9 @@ machine register_write(
             task.lba = (task.lba & 0x00FF_FFFFu64) | ((byte & 15u64) <<% 24u64);
         },
         (task.head & 0x10u8) != 0u8 -> {},
+        port == 0x171u16 -> {
+            task.features = value;
+        },
         port == 0x172u16 -> {
             task.count = value;
         },

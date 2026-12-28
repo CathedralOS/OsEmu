@@ -1,0 +1,141 @@
+use stream.omg;
+use {osemu_ata}/ata.omg;
+use {osemu_ata}/sparse.omg;
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+use {silicon_core}/binary_codec.omg as codec;
+
+public trait AtaStreamTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine empty_image()
+    satisfies AtaStreamTests::run
+{
+    mutable backing: [u8; 65540];
+    mutable image: [u8; 2048];
+    mutable d: |ata|::Drive = |ata|::attach(@mutable backing[..]);
+    check(|stream|::measure(@d) == 0u64);
+    check(|ata|::blank(@mutable d, 128u64));
+    check(|stream|::measure(@d) == 2048u64);
+    check(|stream|::save(@d, @mutable image[..]) in |stream|::Status::Ok);
+    check(|stream|::inspect(@image[..]).status in |stream|::Status::Ok);
+    check(|stream|::restore(@mutable d, @image[..], 128u64) in |stream|::Status::Ok);
+}
+
+// Two logical pages, with only the first sector of the second page usable.
+// Allocate the higher page first to distinguish physical and wire order.
+machine canonical_roundtrip()
+    satisfies AtaStreamTests::run
+{
+    mutable backing: [u8; 131080];
+    mutable image: [u8; 133632];
+    mutable second: [u8; 133632];
+    mutable sector: [u8; 512];
+    mutable d: |ata|::Drive = |ata|::attach(@mutable backing[..]);
+    check(|ata|::blank(@mutable d, 129u64));
+    sector[0] = 0x45u8;
+    sector[511] = 0x89u8;
+    check(|sparse|::write(d.media, @mutable d.layout, 128u64, @sector[..]));
+    sector[0] = 0xffu8;
+    check(|sparse|::write(d.media, @mutable d.layout, 0u64, @sector[..]));
+    check(|stream|::measure(@d) == 133632u64);
+    check(|stream|::save(@d, @mutable image[0..133631]) in |stream|::Status::Size);
+    check(|stream|::save(@d, @mutable image[..]) in |stream|::Status::Ok);
+    check(|b|::load_u64_le(@image[..], 2048u64) == 0u64 && |b|::load_u64_le(@image[..], 67592u64) == 1u64);
+    check(image[2056] == 0xffu8 && image[67600] == 0x45u8);
+    check(|ata|::blank(@mutable d, 129u64));
+    check(|stream|::restore(@mutable d, @image[..], 129u64) in |stream|::Status::Ok);
+    check(d.layout.allocated == 2u64 && d.layout.capacity == 2u64);
+    check(|sparse|::read(@d.media[..], d.layout, 128u64, @mutable sector[..]));
+    check(sector[0] == 0x45u8 && sector[511] == 0x89u8);
+    check(|stream|::save(@d, @mutable second[..]) in |stream|::Status::Ok);
+    check(|slice|::bytes_equal(@image[..], @second[..]));
+}
+
+machine bad_stream()
+    satisfies AtaStreamTests::run
+{
+    mutable backing: [u8; 131080];
+    mutable image: [u8; 133632];
+    mutable sector: [u8; 512];
+    mutable d: |ata|::Drive = |ata|::attach(@mutable backing[..]);
+    check(|ata|::blank(@mutable d, 129u64));
+    check(|sparse|::write(d.media, @mutable d.layout, 0u64, @sector[..]));
+    sector[511] = 0x77u8;
+    check(|sparse|::write(d.media, @mutable d.layout, 128u64, @sector[..]));
+    check(|stream|::save(@d, @mutable image[..]) in |stream|::Status::Ok);
+    check(|stream|::restore(@mutable d, @image[..], 130u64) in |stream|::Status::Geometry);
+    check(|stream|::inspect(@image[..133631]).status in |stream|::Status::Size);
+    image[9] = 0u8;
+    check(|stream|::inspect(@image[..]).status in |stream|::Status::Header);
+    image[9] = 83u8;
+    image[23] = 1u8;
+    check(|stream|::inspect(@image[..]).status in |stream|::Status::Capacity);
+    image[23] = 0u8;
+    image[32] = 1u8;
+    check(|stream|::inspect(@image[..]).status in |stream|::Status::Padding);
+    image[32] = 0u8;
+    image[133631] = 1u8;
+    check(|stream|::inspect(@image[..]).status in |stream|::Status::Padding);
+    image[133631] = 0u8;
+    image[2056] = 1u8;
+    check(|stream|::restore(@mutable d, @image[..], 129u64) in |stream|::Status::Checksum);
+    // Re-seal bad records to test the structural checks independently.
+    image[67592] = 0u8;
+    seal(@mutable image[..]);
+    check(|stream|::restore(@mutable d, @image[..], 129u64) in |stream|::Status::Page);
+    image[67592] = 2u8;
+    seal(@mutable image[..]);
+    check(|stream|::inspect(@image[..]).status in |stream|::Status::Page);
+    image[67592] = 1u8;
+    image[68112] = 0x99u8;
+    seal(@mutable image[..]);
+    check(|stream|::restore(@mutable d, @image[..], 129u64) in |stream|::Status::Padding);
+    check(|sparse|::read(@d.media[..], d.layout, 0u64, @mutable sector[..]) && sector[0] == 0u8);
+    check(|sparse|::read(@d.media[..], d.layout, 128u64, @mutable sector[..]) && sector[511] == 0x77u8);
+    check(d.layout.allocated == 2u64);
+
+    machine seal(
+        image: @mutable [u8]
+    )
+        requires image.length >= 8u64
+        reaches none
+    {
+        let checksum: u64 = |codec|::fnv1a_hash_bytes(@image[8..]);
+        |b|::store_u64_le(image, 0u64, checksum);
+    }
+}
+
+machine short_arena()
+    satisfies AtaStreamTests::run
+{
+    mutable backing: [u8; 131080];
+    mutable short: [u8; 65544];
+    mutable image: [u8; 2048];
+    mutable d: |ata|::Drive = |ata|::attach(@mutable backing[..]);
+    check(|ata|::blank(@mutable d, 256u64));
+    check(|stream|::save(@d, @mutable image[..]) in |stream|::Status::Ok);
+    mutable small: |ata|::Drive = |ata|::attach(@mutable short[..]);
+    check(|ata|::blank(@mutable small, 256u64));
+    check(|stream|::restore(@mutable small, @image[..], 256u64) in |stream|::Status::Capacity);
+    check(small.layout.capacity == 1u64 && small.layout.allocated == 0u64);
+}

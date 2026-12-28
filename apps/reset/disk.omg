@@ -1,0 +1,69 @@
+// Sparse OSAD files are opt-in and separate from raw primary images.
+// Export only the primary's committed sectors, never guest RAM or VARS.
+use {osemu_ata}/ata.omg;
+use {osemu_ide}/ide.omg;
+use {osemu_ata_stream}/stream.omg;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {system}/virtual_memory/pages.omg;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg;
+use {system}/filesystem/filesystem.omg as fs;
+
+public data Profile<'a> {
+    sectors: u64;
+    source: @'a [u8];
+    output: bool8;
+}
+
+public machine prepare<'a, 'd>(
+    controller: @mutable |ide|::Controller<'d>,
+    profile: @Profile<'a>
+) -> |stream|::Status
+    reaches none
+{
+    let result: |stream|::Status = match {
+        profile.sectors == 0u64 -> |stream|::Status::Ok,
+        profile.source.length != 0u64 -> |stream|::restore(@mutable controller.drive, profile.source, profile.sectors),
+        |ide|::blank_primary(controller, profile.sectors) -> |stream|::Status::Ok,
+        _ -> |stream|::Status::Capacity
+    };
+    result
+}
+
+public machine emit<'d>(
+    drive: @|ata|::Drive<'d>,
+    status: i32
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+{
+    let n: u64 = |stream|::measure(drive);
+    let ok: bool8 = match n != 0u64 {
+        true ->
+            match |pages|::allocate_bytes(n) {
+                |pages|::ZeroedAllocation::<u8>::Failed -> false,
+                |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
+                    mutable buffer: |pages|::PageBuffer<u8> = move storage;
+                    let bytes: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buffer);
+                    let written: bool8 = match n <= bytes.length && |stream|::save(drive, @mutable bytes[..n]) in |stream|::Status::Ok {
+                        true -> {
+                            let io: |fs|::IoResult = |console|::Console::write_stdout_bytes(@bytes[..n]);
+                            io in |fs|::IoResult::Ok && io.count == n
+                        },
+                        false -> false
+                    };
+                    |pages|::release_plain::<u8>(move buffer);
+                    written
+                }
+            },
+        false -> false
+    };
+    let result: i32 = match ok {
+        true -> status,
+        false -> {
+            |stderr|::ErrorConsole::write_line("cannot emit complete sparse ATA disk");
+            2i32
+        }
+    };
+    result
+}

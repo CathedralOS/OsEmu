@@ -1,0 +1,292 @@
+// OSAD v1 stores committed disk contents, including zero-filled allocated
+// pages. No task-file registers, in-progress PIO words or host resources.
+use {osemu_ata}/ata.omg;
+use {osemu_ata}/sparse.omg;
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+use {silicon_core}/binary_codec.omg as codec;
+
+public const HEADER: u64 = 2048u64;
+public const RECORD: u64 = 8u64 + |sparse|::PAGE;
+public const MAX_SLOTS: u64 = 2047u64;
+const MAGIC: u64 = 0x0800_0001_4441_534fu64;
+
+public data Status [copy] {
+    case Ok;
+    case Header;
+    case Size;
+    case Geometry;
+    case Capacity;
+    case Page;
+    case Padding;
+    case Checksum;
+}
+
+public data Info [copy] {
+    status: Status;
+    sectors: u64;
+    capacity: u64;
+    allocated: u64;
+    required: u64;
+}
+
+public machine message(
+    status: Status
+) -> @[u8]
+    reaches none
+{
+    transition status {
+        Status::Ok -> "ok",
+        Status::Header -> "expected OSAD version 1 sparse disk",
+        Status::Size -> "wrong sparse disk stream length",
+        Status::Geometry -> "invalid sparse ATA geometry",
+        Status::Capacity -> "insufficient or invalid sparse ATA capacity",
+        Status::Page -> "invalid or out-of-order sparse ATA page",
+        Status::Padding -> "nonzero sparse ATA padding",
+        Status::Checksum -> "sparse disk checksum mismatch"
+    }
+}
+
+machine padded(
+    count: u64
+) -> u64
+    reaches none
+{
+    (HEADER +% count *% RECORD +% 511u64) & 0xffff_ffff_ffff_fe00u64
+}
+
+machine zeros(
+    data: @[u8],
+    at: u64
+) -> bool8
+    requires at <= data.length
+    terminates by data.length - at
+    reaches none
+{
+    transition {
+        at == data.length -> true,
+        data[at] != 0u8 -> false,
+        _ -> zeros(data, at + 1u64)
+    }
+}
+
+machine page_number(
+    src: @[u8],
+    offset: u64
+) -> u64
+    reaches none
+{
+    mutable word: [u8; 8];
+    let ok: bool8 = |slice|::copy_bytes_range(src, @mutable word[..], offset, 0u64, 8u64);
+    transition ok {
+        true -> |b|::load_u64_le(@word[..], 0u64),
+        false -> 0xffff_ffff_ffff_ffffu64
+    }
+}
+
+machine records(
+    src: @[u8],
+    sectors: u64,
+    offset: u64,
+    left: u64,
+    minimum: u64
+) -> Status
+    terminates by left
+    reaches none
+{
+    let page: u64 = page_number(src, offset);
+    let pages: u64 = |sparse|::pages(sectors);
+    let end: u64 = offset +% RECORD;
+    let remainder: u64 = sectors & 127u64;
+    let tail: u64 = offset +% 8u64 +% remainder *% 512u64;
+    let zero: bool8 = remainder == 0u64 || page +% 1u64 != pages || (tail <= end && end <= src.length && zeros(@src[tail..end], 0u64));
+    transition {
+        left == 0u64 -> Status::Ok,
+        page < minimum || page >= pages || end <= offset || end > src.length -> Status::Page,
+        !zero -> Status::Padding,
+        _ -> records(src, sectors, end, left - 1u64, page +% 1u64)
+    }
+}
+
+// Validate the complete stream before touching the destination disk.
+public machine inspect(
+    input: @[u8]
+) -> Info
+    reaches none
+{
+    transition input.length >= HEADER {
+        true -> parse(input),
+        false -> Info { status: Status::Size, .. }
+    }
+
+    machine parse(
+        src: @[u8]
+    ) -> Info
+        requires src.length >= HEADER
+        reaches none
+    {
+        let sectors: u64 = |b|::load_u32_le(src, 16u64) as u64;
+        let capacity: u64 = |b|::load_u32_le(src, 20u64) as u64;
+        let allocated: u64 = |b|::load_u32_le(src, 24u64) as u64;
+        let required: u64 = |sparse|::required(sectors, capacity);
+        let end: u64 = HEADER +% allocated *% RECORD;
+        let status: Status = match {
+            |b|::load_u64_le(src, 8u64) != MAGIC || |b|::load_u32_le(src, 28u64) != 65536u32 -> Status::Header,
+            |sparse|::pages(sectors) == 0u64 -> Status::Geometry,
+            required == 0u64 || capacity > MAX_SLOTS || allocated > capacity -> Status::Capacity,
+            src.length != padded(allocated) || end > src.length -> Status::Size,
+            !zeros(@src[32..HEADER], 0u64) || !zeros(src, end) -> Status::Padding,
+            |b|::load_u64_le(src, 0u64) != |codec|::fnv1a_hash_bytes(@src[8u64..src.length]) -> Status::Checksum,
+            _ -> records(src, sectors, HEADER, allocated, 0u64)
+        };
+        Info {
+            status: status,
+            sectors: sectors,
+            capacity: capacity,
+            allocated: allocated,
+            required: required
+        }
+    }
+}
+
+public machine measure<'d>(
+    drive: @|ata|::Drive<'d>
+) -> u64
+    reaches none
+{
+    let d: |sparse|::Layout = drive.layout;
+    let required: u64 = |sparse|::required(d.sectors, d.capacity);
+    let table: u64 = |sparse|::pages(d.sectors) *% 4u64;
+    transition d.mode in |sparse|::Mode::Sparse && required != 0u64 && required <= drive.media.length && d.capacity <= MAX_SLOTS && d.allocated <= d.capacity
+            && table == d.table {
+        true -> padded(d.allocated),
+        false -> 0u64
+    }
+}
+
+public machine save<'d>(
+    drive: @|ata|::Drive<'d>,
+    out: @mutable [u8]
+) -> Status
+    reaches none
+{
+    let size: u64 = measure(drive);
+    let d: |sparse|::Layout = drive.layout;
+    let end: u64 = HEADER +% d.allocated *% RECORD;
+    let result: Status = match {
+        size == 0u64 -> Status::Geometry,
+        size != out.length || end > out.length || out.length < HEADER -> Status::Size,
+        _ -> {
+            |slice|::fill_bytes(@mutable out[..HEADER], 0u8);
+            |slice|::fill_bytes(@mutable out[end..], 0u8);
+            |b|::store_u64_le(out, 8u64, MAGIC);
+            |b|::store_u32_le(out, 16u64, (d.sectors & 0x0fff_ffffu64) as u32);
+            |b|::store_u32_le(out, 20u64, (d.capacity & 2047u64) as u32);
+            |b|::store_u32_le(out, 24u64, (d.allocated & 2047u64) as u32);
+            |b|::store_u32_le(out, 28u64, 65536u32);
+            mutable seen: [u8; 2048];
+            |slice|::fill_bytes(@mutable seen[..], 0u8);
+            let emitted: bool8 = encode(drive.media, d, out, @mutable seen, 0u64, d.table >> 2u64, 0u64);
+            match emitted {
+                true -> {
+                    let hash: u64 = |codec|::fnv1a_hash_bytes(@out[8u64..out.length]);
+                    |b|::store_u64_le(out, 0u64, hash);
+                    Status::Ok
+                },
+                false -> Status::Page
+            }
+        }
+    };
+    result
+}
+
+machine encode(
+    src: @[u8],
+    d: |sparse|::Layout,
+    out: @mutable [u8],
+    seen: @mutable [u8; 2048],
+    page: u64,
+    left: u64,
+    count: u64
+) -> bool8
+    terminates by left
+    reaches none
+{
+    let slot: u64 = |sparse|::slot(src, d, page);
+    let offset: u64 = HEADER +% count *% RECORD;
+    let at: u64 = d.table +% (slot -% 1u64) *% |sparse|::PAGE;
+    mutable number: [u8; 8];
+    |b|::store_u64_le(@mutable number[..], 0u64, page);
+    let stored: bool8 = match {
+        left == 0u64 || slot == 0u64 -> true,
+        slot >= 2048u64 || seen[slot] != 0u8 || count >= d.allocated -> false,
+        _ -> {
+            seen[slot] = 1u8;
+            |slice|::copy_bytes_range(@number[..], out, 0u64, offset, 8u64) && |slice|::copy_bytes_range(src, out, at, offset +% 8u64, |sparse|::PAGE)
+        }
+    };
+    transition {
+        !stored -> false,
+        left == 0u64 -> count == d.allocated,
+        slot == 0u64 -> encode(src, d, out, seen, page +% 1u64, left - 1u64, count),
+        _ -> encode(src, d, out, seen, page +% 1u64, left - 1u64, count +% 1u64)
+    }
+}
+
+public machine restore<'d>(
+    drive: @mutable |ata|::Drive<'d>,
+    src: @[u8],
+    sectors: u64
+) -> Status
+    reaches none
+{
+    let info: Info = inspect(src);
+    let status: Status = match {
+        !(info.status in Status::Ok) -> info.status,
+        sectors != info.sectors -> Status::Geometry,
+        drive.media.length < info.required -> Status::Capacity,
+        !|ata|::blank(drive, sectors) -> Status::Capacity,
+        _ -> {
+            let table: u64 = drive.layout.table;
+            let copied: bool8 = decode(src, drive.media, table, HEADER, info.allocated, 1u64);
+            match copied {
+                true -> {
+                    drive.layout.capacity = info.capacity;
+                    drive.layout.allocated = info.allocated;
+                    Status::Ok
+                },
+                false -> Status::Page
+            }
+        }
+    };
+    status
+}
+
+machine decode(
+    src: @[u8],
+    out: @mutable [u8],
+    table: u64,
+    offset: u64,
+    left: u64,
+    slot: u64
+) -> bool8
+    terminates by left
+    reaches none
+{
+    let page: u64 = page_number(src, offset);
+    mutable number: [u8; 4];
+    |b|::store_u32_le(@mutable number[..], 0u64, (slot & 2047u64) as u32);
+    let at: u64 = table +% (slot -% 1u64) *% |sparse|::PAGE;
+    let ok: bool8 = left == 0u64 || (|slice|::copy_bytes_range(src, out, offset +% 8u64, at, |sparse|::PAGE) && |slice|::copy_bytes_range(
+        @number[..],
+        out,
+        0u64,
+        page *% 4u64,
+        4u64
+    ));
+    transition {
+        left == 0u64 -> true,
+        !ok -> false,
+        _ -> decode(src, out, table, offset +% RECORD, left - 1u64, slot +% 1u64)
+    }
+}

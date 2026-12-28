@@ -54,6 +54,12 @@ for the reference byte-count behavior.
   The full block range must fit before the first data phase. A zero block
   count produces no data.
 - READ TOC formats 0 and 1, LBA and MSF addresses, track 1 and lead-out.
+- READ DISC INFORMATION and READ TRACK INFORMATION describe a
+  finalized session with one Mode 1 data track. A guest can query a
+  short length first, then read the last recorded LBA using the track
+  number, session number or an LBA on the disc.
+  [Linux response layouts](https://github.com/torvalds/linux/blob/master/include/uapi/linux/cdrom.h#L784-L867)
+  and [last recorded address lookup](https://github.com/torvalds/linux/blob/master/drivers/cdrom/cdrom.c#L2674-L2707).
 - MODE SENSE(6/10) capabilities page 2Ah used by the
   [Linux optical driver](https://github.com/torvalds/linux/blob/master/drivers/scsi/sr.c#L761-L811),
   a minimal GET CONFIGURATION profile list, and polled media events.
@@ -65,7 +71,8 @@ Packet failures report CHECK CONDITION, the sense key in the error high
 nibble and details through REQUEST SENSE. These include no medium,
 invalid fields, unsupported commands, out-of-range blocks and write
 protection. Successful REQUEST SENSE completion clears the saved sense.
-No guest write can modify the image. The profile omits DMA, overlapping
+No guest write can modify the image. The [SATA optical port](../ahci/#optical-port)
+uses the same packet replies with DMA. The IDE profile omits DMA, overlapping
 commands, audio, raw sector headers, subchannels, multi-track media,
 drive latency and replacing the image while attached.
 

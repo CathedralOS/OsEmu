@@ -153,6 +153,53 @@ machine capacity(
     r
 }
 
+// Standard disc information for a finalized, non-erasable single session.
+machine disc_info(
+    c: @[u8; 12]
+) -> Reply
+    reaches none
+{
+    mutable r: Reply = Reply { length: min(34u64, word(c[7], c[8])), .. };
+    r.bytes[1] = 32u8;
+    r.bytes[2] = 14u8;
+    r.bytes[3] = 1u8;
+    r.bytes[4] = 1u8;
+    r.bytes[5] = 1u8;
+    r.bytes[6] = 1u8;
+    // No writable lead-in or lead-out.
+    store(@mutable r, 16u64, 0xFFFF_FFFFu64);
+    store(@mutable r, 20u64, 0xFFFF_FFFFu64);
+    transition (c[1] | c[2] | c[3] | c[4] | c[5] | c[6]) == 0u8 {
+        true -> r,
+        false -> error(5u8, 0x24u8)
+    }
+}
+
+machine track_info(
+    c: @[u8; 12],
+    blocks: u64
+) -> Reply
+    reaches none
+{
+    let address: u64 = be32(c[2], c[3], c[4], c[5]);
+    mutable r: Reply = Reply { length: min(32u64, word(c[7], c[8])), .. };
+    r.bytes[1] = 30u8;
+    r.bytes[2] = 1u8;
+    r.bytes[3] = 1u8;
+    r.bytes[5] = 4u8;
+    r.bytes[6] = 1u8;
+    r.bytes[7] = 2u8;
+    // Track starts at LBA 0. Only the last recorded address is valid.
+    store(@mutable r, 24u64, min(blocks, 0xFFFF_FFFFu64));
+    store(@mutable r, 28u64, blocks -% 1u64);
+    transition {
+        c[1] > 2u8 || c[6] != 0u8 -> error(5u8, 0x24u8),
+        c[1] == 0u8 && address >= blocks -> error(5u8, 0x21u8),
+        c[1] != 0u8 && address != 1u64 -> error(5u8, 0x24u8),
+        _ -> r
+    }
+}
+
 machine read_blocks(
     c: @[u8; 12],
     blocks: u64
@@ -389,7 +436,7 @@ public machine execute(
         },
         op == 0x1Eu8 -> error(5u8, 0x24u8),
         op == 0x2Au8 || op == 0xAAu8 -> error(7u8, 0x27u8),
-        op != 0u8 && op != 0x25u8 && op != 0x28u8 && op != 0xA8u8 && op != 0xBEu8 && op != 0x43u8 -> error(5u8, 0x20u8),
+        op != 0u8 && op != 0x25u8 && op != 0x28u8 && op != 0xA8u8 && op != 0xBEu8 && op != 0x43u8 && op != 0x51u8 && op != 0x52u8 -> error(5u8, 0x20u8),
         m.attention -> {
             m.attention = false;
             error(6u8, 0x28u8)
@@ -399,6 +446,8 @@ public machine execute(
         op == 0x25u8 && (c[2] | c[3] | c[4] | c[5] | c[8]) != 0u8 -> error(5u8, 0x24u8),
         op == 0x25u8 -> capacity(blocks),
         op == 0x43u8 -> toc(c, blocks),
+        op == 0x51u8 -> disc_info(c),
+        op == 0x52u8 -> track_info(c, blocks),
         _ -> read_blocks(c, blocks)
     };
     result

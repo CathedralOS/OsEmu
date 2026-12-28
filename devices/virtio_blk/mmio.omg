@@ -4,6 +4,8 @@
 use media.omg;
 use queue.omg;
 use ring.omg;
+use sparse_io.omg;
+use {osemu_ata}/sparse.omg;
 use virtio_blk.omg as blk;
 
 public data State [copy] {
@@ -20,7 +22,7 @@ public data State [copy] {
 
 public data Socket<'a> {
     case Empty;
-    case Disk(image: |media|::Image<'a>);
+    case Disk(image: |media|::Image<'a>, layout: |sparse|::Layout);
 }
 
 public machine attach<'a>(
@@ -32,7 +34,26 @@ public machine attach<'a>(
     let valid: bool8 = |media|::valid(storage.length);
     transition valid {
         true -> Socket::Disk {
-                image: |media|::Image { storage: storage, read_only: read_only }
+                image: |media|::Image { storage: storage, read_only: read_only, .. },
+                layout: |sparse|::Layout { mode: |sparse|::Mode::Raw, .. }
+            },
+        false -> Socket::Empty
+    }
+}
+
+// A second disk has its own GET_ID. The caller initializes the arena
+// with sparse.create or restores a validated sparse disk stream.
+public machine attach_target<'a>(
+    storage: @'a mutable [u8],
+    layout: |sparse|::Layout
+) -> Socket<'a>
+    reaches none
+{
+    let sectors: u64 = |sparse_io|::sectors(storage.length, layout);
+    transition layout.mode in |sparse|::Mode::Sparse && sectors > 0u64 {
+        true -> Socket::Disk {
+                image: |media|::Image { storage: storage, read_only: false, secondary: true },
+                layout: layout
             },
         false -> Socket::Empty
     }
@@ -92,7 +113,7 @@ public machine read<'a>(
 {
     let present: bool8 = socket in Socket::Disk;
     let sectors: u64 = match socket in Socket::Disk {
-        true -> socket.image.storage.length >> 9u64,
+        true -> |sparse_io|::sectors(socket.image.storage.length, socket.layout),
         false -> 0u64
     };
     let features: u32 = match socket in Socket::Disk {
@@ -196,8 +217,14 @@ public machine write_profile<'a>(
                 _ -> |queue|::fail(@mutable c.ring)
             };
         },
-        offset == 0x50u64 && value == 0u32 && ready && socket in Socket::Disk ->
-            |queue|::notify_profile(@mutable c.ring, ram, origin, @mutable socket.image, (c.features & 512u32) != 0u32, firmware && (c.features & 2u32) == 0u32),
+        offset == 0x50u64 && value == 0u32 && ready && socket in Socket::Disk -> {
+            let limit: u64 = match firmware && (socket.image.read_only || socket.image.secondary) {
+                true -> |ring|::FIRMWARE_MAX_BYTES,
+                false -> 0u64
+            };
+            let banks: |ring|::Banks = |ring|::Banks { origin: origin, .. };
+            |queue|::notify_limit(@mutable c.ring, ram, banks, @mutable socket.image, @mutable socket.layout, c.features, limit);
+        },
         offset == 0x50u64 -> {},
         offset == 0x64u64 -> {
             c.ring.isr = c.ring.isr & (((value & 255u32) as u8) ^ 255u8);

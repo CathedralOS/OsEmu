@@ -192,6 +192,20 @@ bounded PCI firmware profile, OVMF started `UEFI Misc Device` at
 `PciRoot(0x0)/Pci(0x3,0x0)`. Cathedral reached `Ring-3 fault ok`
 and exited through debug port F4h.
 
+## Sparse MMIO target
+
+Use `mmio::attach_target(arena, layout)` for a second writable block
+device. Initialize the arena with `sparse::create` or restore a checked
+OSAD stream. The reported capacity is the logical sector count. The
+arena must be exactly `sparse::required(layout.sectors, layout.capacity)`
+bytes. An invalid layout produces an empty socket.
+
+The second disk has its own queue and returns `OSEMU-VIRTIO-BLK-002`
+to GET_ID. Status reset preserves allocated pages. A write that cannot
+fit returns an I/O error before changing the addressed sectors. The
+firmware profile applies its larger read limit to this device as well.
+Use `mmio::attach` for the original flat image and serial number.
+
 ## Scope and checks
 
 This profile omits modern PCI capabilities, MSI-X, indirect or packed

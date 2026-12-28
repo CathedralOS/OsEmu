@@ -23,7 +23,7 @@ programmed I/O.
 | 0019h | Big-endian count and six 64-byte file records |
 | 0020h | `etc/e820`, two or three packed little-endian address ranges |
 | 0021h | `etc/acpi/tables`, 968 bytes of relocatable ACPI data |
-| 0022h | `etc/table-loader`, fourteen 128-byte linker commands |
+| 0022h | `etc/table-loader`, fifteen 128-byte linker commands |
 | 0023h | `etc/acpi/rsdp`, 20-byte revision 0 root pointer |
 | 0024h | `etc/smbios/smbios-anchor`, 24-byte SMBIOS 3.0 entry point |
 | 0025h | `etc/smbios/smbios-tables`, 309 or 342 bytes of structures |
@@ -125,7 +125,8 @@ instructions. These measurements are specific to the test host.
 ## Cold firmware ACPI
 
 The profile matches the single-processor cold PC. The i440FX
-tables use 32-bit physical pointers. Each pointer starts as an offset in
+tables use 32-bit physical pointers plus the revision 3 FADT's 64-bit
+X_DSDT. Each pointer starts as an offset in
 `etc/acpi/tables`. Firmware allocates that file on a 64-byte boundary below
 4 GiB and the root pointer on a 16-byte boundary in the F segment. The
 linker adds the table base to each pointer, then sets the checksums. A raw
@@ -137,11 +138,20 @@ OVMF discovers tables from the pointer targets and builds its own root tables.
 | Offset | Structure | Guest-visible contents |
 | --- | --- | --- |
 | 000h | FACS | 64-byte control structure without a checksum |
-| 0C0h | FADT (`FACP`) | SCI 9, PM1 events at B000h, control at B004h, 24-bit timer at B008h |
+| 040h | FADT (`FACP`) | SCI 9, PM1 events at B000h, control at B004h, 24-bit timer at B008h and reset at CF9h |
 | 140h | MADT (`APIC`) | Local APIC 0 at FEE00000h, I/O APIC 0 at FEC00000h, legacy PIC pair |
 | 1A0h | RSDT | Pointers to FADT, MADT and HPET |
 | 1D0h | DSDT | Processor 0, PCI bus 0, PCI root windows, ISA bridge, slot 3 INTA, PIIX4 PM at 00:01.3 and root `_S5` |
 | 390h | HPET | Timer block 0 at FED00000h with a minimum periodic interval of 128 ticks |
+
+The [FADT](https://uefi.org/specs/ACPI/6.5/05_ACPI_Software_Programming_Model.html#fixed-acpi-description-table-fadt)
+supplies both legacy and extended power register addresses, advertises
+the i8042 and reports the RTC century at CMOS index 32h. The reset
+register takes byte 06h. On an OVMF boot Alpine installed a 244-byte
+revision 3 FACP. Its sysfs dump showed both DSDT fields pointing to
+0x1fb7c000, the CF9h byte register and the matching PM I/O addresses.
+After OSFC restore, BusyBox `reboot -fn` produced a machine reset
+event. This check did not identify which Linux reset method fired.
 
 The [HPET table](https://github.com/tianocore/edk2/blob/master/MdePkg/Include/IndustryStandard/HighPrecisionEventTimerTable.h)
 uses the [timer device](../hpet/)'s block ID and base address. Alpine

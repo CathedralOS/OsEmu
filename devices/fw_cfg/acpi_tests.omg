@@ -126,11 +126,25 @@ machine relocate(
 {
     mutable cmd: [u8; 128];
     command(d, @mutable cmd[..], 2u32, root);
-    expect(|slice|::bytes_equal(@cmd[60u64..75u64], "etc/acpi/tables") && cmd[75] == 0u8 && cmd[120] == 4u8);
+    expect(|slice|::bytes_equal(@cmd[60u64..75u64], "etc/acpi/tables") && cmd[75] == 0u8);
     let offset: u64 = |bytes|::load_u32_le(@cmd[..], 116u64) as u64;
-    transition offset + 4u64 <= dst.length {
-        true -> patch(dst, base, offset),
-        false -> expect(false)
+    transition {
+        offset == 204u64 && cmd[120] == 8u8 && offset + 8u64 <= dst.length -> patch64(dst, base, offset),
+        offset != 204u64 && cmd[120] == 4u8 && offset + 4u64 <= dst.length -> patch(dst, base, offset),
+        _ -> expect(false)
+    }
+
+    machine patch64(
+        dst: @mutable [u8],
+        base: u32,
+        offset: u64
+    )
+        requires embed(offset) + 8 <= embed(dst.length)
+        crashes? Trap
+    {
+        let target: u64 = |bytes|::load_u64_le(dst, offset);
+        expect(target == 464u64);
+        |bytes|::store_u64_le(dst, offset, (base as u64) +% target);
     }
 
     machine patch(
@@ -208,6 +222,7 @@ machine load(
     relocate(@mutable d, false, @mutable image.tables[..], base);
     relocate(@mutable d, false, @mutable image.tables[..], base);
     relocate(@mutable d, false, @mutable image.tables[..], base);
+    relocate(@mutable d, false, @mutable image.tables[..], base);
     relocate(@mutable d, true, @mutable image.rsdp[..], base);
     checksum(@mutable d, false, @mutable image.tables[..]);
     checksum(@mutable d, false, @mutable image.tables[..]);
@@ -215,7 +230,7 @@ machine load(
     checksum(@mutable d, false, @mutable image.tables[..]);
     checksum(@mutable d, false, @mutable image.tables[..]);
     checksum(@mutable d, true, @mutable image.rsdp[..]);
-    eof(@mutable d, 1792u64)
+    eof(@mutable d, 1920u64)
 }
 
 machine table(
@@ -227,7 +242,11 @@ machine table(
 {
     expect(|slice|::bytes_equal(@data[0u64..4u64], signature));
     expect(|bytes|::load_u32_le(data, 4u64) as u64 == data.length);
-    expect(data[8] == 1u8 && sum(data, data.length, 0u8) == 0u8);
+    let revision: u8 = match |slice|::bytes_equal(signature, "FACP") {
+        true -> 3u8,
+        false -> 1u8
+    };
+    expect(data[8] == revision && sum(data, data.length, 0u8) == 0u8);
     expect(|slice|::bytes_equal(@data[10u64..24u64], "OSEMU OSEMU440"));
 }
 
@@ -241,7 +260,7 @@ machine test_link_at_top_of_256_mib()
     expect(image.rsdp[15] == 0u8 && sum(@image.rsdp[..], 20u64, 0u8) == 0u8);
     expect(|bytes|::load_u32_le(@image.rsdp[..], 16u64) == 0x0FFF_F1A0u32);
     table(@image.tables[416u64..464u64], "RSDT");
-    expect(|bytes|::load_u32_le(@image.tables[..], 452u64) == 0x0FFF_F0C0u32);
+    expect(|bytes|::load_u32_le(@image.tables[..], 452u64) == 0x0FFF_F040u32);
     expect(|bytes|::load_u32_le(@image.tables[..], 456u64) == 0x0FFF_F140u32);
     expect(|bytes|::load_u32_le(@image.tables[..], 460u64) == 0x0FFF_F390u32);
     table(@image.tables[912u64..968u64], "HPET");
@@ -249,9 +268,10 @@ machine test_link_at_top_of_256_mib()
     expect(|bytes|::load_u32_le(@image.tables[..], 952u64) == 0u32);
     expect(|bytes|::load_u64_le(@image.tables[..], 956u64) == 0xfed00000u64);
     expect(|bytes|::load_u32_le(@image.tables[..], 964u64) == 0x8000u32);
-    table(@image.tables[192u64..308u64], "FACP");
-    expect(|bytes|::load_u32_le(@image.tables[..], 228u64) == 0x0FFF_F000u32);
-    expect(|bytes|::load_u32_le(@image.tables[..], 232u64) == 0x0FFF_F1D0u32);
+    table(@image.tables[64u64..308u64], "FACP");
+    expect(|bytes|::load_u32_le(@image.tables[..], 100u64) == 0x0FFF_F000u32);
+    expect(|bytes|::load_u32_le(@image.tables[..], 104u64) == 0x0FFF_F1D0u32);
+    expect(|bytes|::load_u64_le(@image.tables[..], 204u64) == 0x0FFF_F1D0u64);
     expect(|slice|::bytes_equal(@image.tables[0u64..4u64], "FACS"));
     expect(|bytes|::load_u32_le(@image.tables[..], 4u64) == 64u32);
     table(@image.tables[464u64..899u64], "DSDT");
@@ -266,14 +286,20 @@ machine test_power_management_and_aml()
 {
     mutable image: Image = Image { .. };
     load(@mutable image, 0x0420_0000u32);
-    table(@image.tables[192u64..308u64], "FACP");
-    expect(|bytes|::load_u32_le(@image.tables[..], 228u64) == 0x0420_0000u32);
-    expect(image.tables[238] == 9u8 && image.tables[239] == 0u8);
-    expect(|bytes|::load_u32_le(@image.tables[..], 248u64) == 0xB000u32);
-    expect(|bytes|::load_u32_le(@image.tables[..], 256u64) == 0xB004u32);
-    expect(|bytes|::load_u32_le(@image.tables[..], 268u64) == 0xB008u32);
-    expect(|bytes|::load_u32_le(@image.tables[..], 280u64) == 0x0400_0204u32);
-    expect((|bytes|::load_u32_le(@image.tables[..], 304u64) & 0x100u32) == 0u32);
+    let f: @[u8] = @image.tables[64u64..308u64];
+    table(f, "FACP");
+    expect(|bytes|::load_u32_le(f, 36u64) == 0x0420_0000u32);
+    expect(f[46] == 9u8 && f[47] == 0u8);
+    expect(|bytes|::load_u32_le(f, 56u64) == 0xB000u32);
+    expect(|bytes|::load_u32_le(f, 64u64) == 0xB004u32);
+    expect(|bytes|::load_u32_le(f, 76u64) == 0xB008u32);
+    expect(|bytes|::load_u32_le(f, 88u64) == 0x0400_0204u32);
+    expect(|bytes|::load_u32_le(f, 108u64) == 0x332u32 && |bytes|::load_u32_le(f, 112u64) == 0x425u32);
+    expect(|bytes|::load_u32_le(f, 116u64) == 0x801u32 && |bytes|::load_u64_le(f, 120u64) == 0xCF9u64 && f[128] == 6u8);
+    expect(|bytes|::load_u64_le(f, 140u64) == 0x0420_01d0u64);
+    expect(|bytes|::load_u32_le(f, 148u64) == 0x2001u32 && |bytes|::load_u64_le(f, 152u64) == 0xB000u64);
+    expect(|bytes|::load_u32_le(f, 172u64) == 0x1001u32 && |bytes|::load_u64_le(f, 176u64) == 0xB004u64);
+    expect(|bytes|::load_u32_le(f, 208u64) == 0x2001u32 && |bytes|::load_u64_le(f, 212u64) == 0xB008u64);
     inspect_aml(@image.tables[500..887]);
     expect(image.tables[887] == 8u8 && |slice|::bytes_equal(@image.tables[888..892], "_S5_"));
     expect(image.tables[892] == 0x12u8 && image.tables[893] == 6u8 && image.tables[894] == 4u8);

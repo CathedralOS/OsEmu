@@ -1,4 +1,4 @@
-// ACPI 1.0-compatible i440FX/PIIX4 description. Pointer fields contain
+// i440FX/PIIX4 description with a revision 3 FADT. Pointer fields contain
 // offsets into etc/acpi/tables until firmware runs etc/table-loader.
 // Each item is an immutable byte stream. Reading it needs no guest RAM,
 // host allocator or per-machine copy of the firmware data.
@@ -7,8 +7,8 @@ use {osemu_hpet}/hpet.omg;
 public const FACS: u64 = 0u64;
 public const DSDT: u64 = 464u64;
 public const DSDT_SIZE: u64 = 36u64 + 81u64 + 112u64 + 20u64 + 174u64 + 12u64;
-public const FADT: u64 = 192u64;
-public const FADT_SIZE: u64 = 116u64;
+public const FADT: u64 = 64u64;
+public const FADT_SIZE: u64 = 244u64;
 public const MADT: u64 = 320u64;
 public const MADT_SIZE: u64 = 44u64 + 8u64 + 12u64 + 10u64 + 10u64;
 public const RSDT: u64 = 416u64;
@@ -296,6 +296,21 @@ machine dsdt(
     }
 }
 
+machine io_register(
+    port: u64,
+    bits: u8,
+    at: u64
+) -> u8
+    reaches none
+{
+    transition {
+        at == 0u64 -> 1u8,
+        at == 1u64 -> bits,
+        at >= 4u64 -> little(port, at -% 4u64),
+        _ -> 0u8
+    }
+}
+
 machine fadt(
     at: u64
 ) -> u8
@@ -304,6 +319,7 @@ machine fadt(
     // OVMF programs the PIIX4 PMBA at 0xb000. No SMM command port,
     // hardware sleep states, GPE blocks or extended-width timer.
     transition {
+        at == 8u64 -> 3u8,
         at < 36u64 -> header("FACP", FADT_SIZE, at),
         at < 40u64 -> little(FACS, at -% 36u64),
         at < 44u64 -> little(DSDT, at -% 40u64),
@@ -315,8 +331,18 @@ machine fadt(
         at == 89u64 -> 2u8,
         // C2/C3 latencies above the ACPI thresholds disable both.
         at >= 96u64 && at < 100u64 -> 255u8,
-        // WBINVD, C1 and no fixed-feature sleep button.
+        // Century index, legacy devices and 8042 boot architecture.
+        at == 108u64 -> 0x32u8,
+        at == 109u64 -> 3u8,
+        // WBINVD, C1, no fixed-feature sleep button and RESET_REG_SUP.
         at == 112u64 -> 0x25u8,
+        at == 113u64 -> 4u8,
+        at >= 116u64 && at < 128u64 -> io_register(0xcf9u64, 8u8, at -% 116u64),
+        at == 128u64 -> 6u8,
+        at >= 140u64 && at < 148u64 -> little(DSDT, at -% 140u64),
+        at >= 148u64 && at < 160u64 -> io_register(0xb000u64, 32u8, at -% 148u64),
+        at >= 172u64 && at < 184u64 -> io_register(0xb004u64, 16u8, at -% 172u64),
+        at >= 208u64 && at < 220u64 -> io_register(0xb008u64, 32u8, at -% 208u64),
         _ -> 0u8
     }
 }

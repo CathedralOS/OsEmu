@@ -10,13 +10,21 @@ use {osemu_core}/memory.omg as mem;
 use {osemu_pc}/pc.omg;
 use {osemu_diagnostics}/stop.omg as diag;
 use {silicon_x86}/cpu.omg;
+use {osemu_serial}/shell.omg;
+use {system}/arguments/arguments.omg as args;
+use {omega}/language/core/collections/slice.omg;
 
 public machine main()
     blocks?
     terminates?
     reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |exit|::ProcessExit
 {
-    let code: i32 = blocks? |input|::run::<Linux>();
+    mutable flag: [u8; 4096];
+    let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable flag[..]);
+    let code: i32 = match arg in |args|::ArgumentRead::Ok && arg.length >= 8u64 && arg.length <= 4096u64 && |slice|::bytes_equal(@flag[0..8], "--shell=") {
+        true -> blocks? |input|::configured::<Linux>(false, 2u64, @flag[0..arg.length]),
+        false -> blocks? |input|::run::<Linux>()
+    };
     |exit|::ProcessExit::exit_process(code);
 }
 
@@ -32,20 +40,21 @@ Linux satisfies |input|::Guest {
         primary: @[u8],
         secondary: @mutable [u8],
         ram: @mutable [u8],
-        media: @mutable [u8]
+        media: @mutable [u8],
+        options: @[u8]
     ) -> i32
         reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
     {
-        let image: |linux|::Image = |linux|::load_with_ram(
-            primary,
-            "console=ttyS0 earlyprintk=serial,ttyS0,115200 nokaslr noapic nosmp",
-            secondary,
-            ram,
-            |linux|::MAX_RAM_SIZE
-        );
-        transition image.status == |linux|::Status::Ready {
-            true -> enter(image, ram),
-            false -> reject(image.status)
+        let cmdline: @[u8] = match options.length > 0u64 {
+            true -> "console=ttyS0 earlyprintk=serial,ttyS0,115200 nokaslr noapic nosmp rdinit=/bin/sh",
+            false -> "console=ttyS0 earlyprintk=serial,ttyS0,115200 nokaslr noapic nosmp"
+        };
+        let image: |linux|::Image = |linux|::load_with_ram(primary, cmdline, secondary, ram, |linux|::MAX_RAM_SIZE);
+        transition {
+            image.status != |linux|::Status::Ready -> reject(image.status),
+            options.length == 0u64 -> enter(image, ram, ""),
+            options.length > 8u64 && secondary.length != 0u64 -> enter(image, ram, @options[8u64..options.length]),
+            _ -> 2i32
         }
     }
 }
@@ -61,7 +70,8 @@ machine reject(
 
 machine enter(
     image: |linux|::Image,
-    ram: @mutable [u8]
+    ram: @mutable [u8],
+    command: @[u8]
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError
 {
@@ -78,18 +88,21 @@ machine enter(
     board.processor.gpr[6u64] = |linux|::ZERO_PAGE;
     board.processor.deliver_gates = true;
     |cpu|::set_tlb(@mutable board.processor, true);
+    board.processor.code_cache.enabled = true;
     mutable memory: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: ram };
     |stderr|::ErrorConsole::write("linux entry=");
     |diag|::number(image.entry);
     |stderr|::ErrorConsole::write(" initrd=");
     |diag|::number(image.initrd_base);
     |stderr|::ErrorConsole::write_line("");
-    execute(@mutable board, @mutable memory, 10000000000u64)
+    mutable console: |shell|::Session = |shell|::Session { command: command, .. };
+    execute(@mutable board, @mutable memory, @mutable console, 10000000000u64)
 }
 
-machine execute<'a>(
+machine execute<'a, 's>(
     board: @mutable |pc|::Pc,
     ram: @mutable |mem|::Ram<'a>,
+    console: @mutable |shell|::Session<'s>,
     left: u64
 ) -> i32
     terminates by left
@@ -103,14 +116,22 @@ machine execute<'a>(
         }
     };
     match event {
-        |pc|::Event::Transmit { byte } -> |console|::Console::write_byte(byte as i32),
+        |pc|::Event::Transmit { byte } -> {
+            |console|::Console::write_byte(byte as i32);
+            |shell|::observe(console, byte);
+        },
         _ -> {}
+    };
+    match console.active {
+        true -> |shell|::feed(console, @mutable board.devices),
+        false -> {}
     };
     let wake: bool8 = event in |pc|::Event::Stop && event.reason in |cpu|::Exit::Halted && |pc|::wake_on_irq(board);
     transition {
         event in |pc|::Event::Reset -> |diag|::reset(),
         event in |pc|::Event::Stop && !wake -> |diag|::stopped(event.reason, @board.processor, board.processor.rip),
-        left > 0u64 -> execute(board, ram, left - 1u64),
+        console.done -> 0i32,
+        left > 0u64 -> execute(board, ram, console, left - 1u64),
         _ -> 1i32
     }
 }

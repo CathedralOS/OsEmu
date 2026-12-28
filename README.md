@@ -11,7 +11,7 @@ desktop and distribution boots remain in development.
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `1b90a38` or newer for the x86-64 interpreter and 64-bit bus.
+directories. Use Silicon `239bafa` or newer for the x86-64 interpreter and 64-bit bus.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```
@@ -169,6 +169,7 @@ omega build --compare-tests firmware/uefi/build.omg
 omega build --build-dir build/efi apps/efi/build.omg
 build/efi/osemu_efi < BOOTX64.EFI > build/guest.serial 2> build/guest.log
 build/efi/osemu_efi BUNDLE.BIN < BOOTX64.EFI
+build/efi/osemu_efi --frame=4000000000 BUNDLE.BIN data.raw < BOOTX64.EFI > build/guest.ppm 2> build/guest.log
 ```
 
 The native [EFI runner](apps/efi/boot.omg) takes up to 64 MiB of PE32+
@@ -176,8 +177,9 @@ input. It loads the image at 4 MiB in a 256 MiB PC, installs identity
 translations and enters the relocated image with the x64 EFI calling
 convention. [Synthetic firmware](firmware/uefi/) provides a console, loaded
 image, graphics output, pool, memory map and ExitBootServices. The runner
-advances the clocks to the next eligible interrupt on HLT. Active instructions
-consume no PIT clocks. The CPU executes the guest's own page table code.
+advances the clocks to the next eligible interrupt on HLT. With a supplied
+bundle it also advances the PIT every 64 execution attempts so spinning
+tasks can be preempted. The CPU executes the guest's own page table code.
 This path skips reset, firmware initialization and disk discovery.
 
 The optional argument mounts one read-only file at
@@ -185,13 +187,24 @@ The optional argument mounts one read-only file at
 reads the host file before starting the CPU. Guest path requests never
 open host files. Without the argument the filesystem protocol is absent.
 See [Cathedral boot checks](docs/cathedral.md) to reproduce the kernel build.
+An optional second path attaches a private in-memory copy of a raw
+[secondary ATA disk](devices/ata/) with at least four 512-byte sectors
+and at most 128 MiB.
 
-Guest text and COM1 go to stdout. Callback statuses and CPU stops go to
+Use `--frame=STEPS` to select a positive budget up to ten billion steps
+and capture the GOP framebuffer when execution stops. Standard output
+contains one binary P6 image at 1024×768. Serial output and diagnostics
+go to stderr. Inspect the exit code and log even when an image was written.
+The Cathedral compositor lab produced a byte-identical frame in OsEmu
+and QEMU. Both runs reported `Returned(4)` after the first two display
+checks. The full compositor test remains open.
+
+By default, guest text and COM1 go to stdout. Callback statuses and CPU stops go to
 stderr. Exit 0 means EFI success, a Cathedral kernel success signal or a
 halt with no available wakeup. A kernel failure signal returns 1. Always
 verify the serial milestones separately, since a guest can halt on failure.
 Exit 1 includes unsupported operations, guest errors and exhaustion of the
-250 million step budget. Exit 2 indicates a host input or image error.
+default two-billion-step budget. Exit 2 indicates a host input or image error.
 
 The archived October 24 Cathedral boot-harness application with SHA-256
 `4cb77c41fc8ac764d14eb181a77f9b1f2796a3f091743d3491624599cd8d4283`
@@ -218,6 +231,7 @@ omega build --compare-tests firmware/linux/build.omg
 omega build --build-dir build/linux-app apps/linux/build.omg
 build/linux-app/osemu_linux < vmlinuz-virt
 build/linux-app/osemu_linux initramfs-virt < vmlinuz-virt
+build/linux-app/osemu_linux '--shell=/bin/busybox uname -a' initramfs-virt < vmlinuz-virt
 build/linux-app/osemu_linux amd64/initrd < amd64/linux
 ```
 
@@ -232,16 +246,23 @@ loader also supports 256 MiB through 1 GiB in 2 MiB increments. Linux
 and the reset runner advance the PIT once per 64 active steps.
 This is a deterministic rate for polling and clock calibration.
 
+The optional `--shell=COMMAND` mode adds `rdinit=/bin/sh` to the guest
+command line. It waits for the Alpine BusyBox prompt `~ # `, sends one
+line via the emulated COM1 receive FIFO, and stops on the next matching
+prompt. A prompt match does not verify the command's exit status. The
+normal netboot path leaves the init program and serial input alone.
+
 The [Alpine 3.22.2 netboot pair](https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/x86_64/netboot-3.22.2/)
 entered at `0x1000200`, decompressed Linux `6.12.51-0-virt`, enabled its
 `ttyS0` console and calibrated the TSC at 76.361 MHz via the PIT. Linux
 reports the custom CPU vendor as unknown and uses generic initialization.
 With 1 GiB it passed the switch to the TSC clocksource and reported
 `Freeing initrd memory: 8928K` at 10.64 seconds of guest time. Silicon
-`5d35a49` then reached a userspace instruction at `CS=0x33`, `SS=0x2b`.
+`531484a` reached Alpine Init 3.12.0-r0, loaded loop and squashfs, and
+started mounting boot media.
 The [Ubuntu 24.04.4 netboot archive](https://releases.ubuntu.com/noble/ubuntu-24.04.4-netboot-amd64.tar.gz)
 provides the amd64 pair in the last command. With 256 MiB and the
 original two-billion-step limit, its `6.17.0-14-generic` kernel reached
 PCI discovery, AppArmor and IPv4 initialization. With 1 GiB the same
-kernel reached 8250 serial driver initialization at 12.02 seconds.
-Neither image has reached an interactive shell yet.
+kernel freed 77220 KiB of initrd memory at 25.13 seconds and reached
+userspace at `CS=0x33`, `SS=0x2b`. Neither normal netboot has completed.

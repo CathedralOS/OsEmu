@@ -1,0 +1,86 @@
+use {osemu_devices}/ports.omg;
+use shell.omg;
+
+public trait SerialTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine prompt<'s>(
+    session: @mutable |shell|::Session<'s>
+)
+    reaches none
+{
+    |shell|::observe(session, 126u8);
+    |shell|::observe(session, 32u8);
+    |shell|::observe(session, 35u8);
+    |shell|::observe(session, 32u8);
+}
+
+machine test_wait_for_complete_prompt()
+    satisfies SerialTests::run
+{
+    mutable session: |shell|::Session = |shell|::Session { command: "x", .. };
+    mutable pc: |ports|::Devices = |ports|::reset();
+    |shell|::observe(@mutable session, 65u8);
+    prompt(@mutable session);
+    |shell|::feed(@mutable session, @mutable pc);
+    check(!session.active && session.cursor == 0u64 && pc.com1.count == 0u64);
+    |shell|::observe(@mutable session, 10u8);
+    prompt(@mutable session);
+    check(session.active && !session.submitted && !session.done);
+    |shell|::feed(@mutable session, @mutable pc);
+    |shell|::feed(@mutable session, @mutable pc);
+    check(session.cursor == 1u64 && !pc.com1.overrun);
+    check(|ports|::read(@mutable pc, 0x3F8u16).value == 120u8);
+    |shell|::feed(@mutable session, @mutable pc);
+    check(|ports|::read(@mutable pc, 0x3F8u16).value == 13u8);
+    check(session.submitted && !session.active && !session.done);
+    |shell|::observe(@mutable session, 10u8);
+    prompt(@mutable session);
+    |shell|::feed(@mutable session, @mutable pc);
+    check(session.done && pc.com1.count == 0u64);
+}
+
+machine test_fifo_backpressure()
+    satisfies SerialTests::run
+{
+    mutable session: |shell|::Session = |shell|::Session { command: "0123456789abcdefghi", .. };
+    mutable pc: |ports|::Devices = |ports|::reset();
+    _ = |ports|::write(@mutable pc, 0x3FAu16, 0xC1u8);
+    prompt(@mutable session);
+    |shell|::feed(@mutable session, @mutable pc);
+    check(pc.com1.count == 16u64 && session.cursor == 16u64 && session.active);
+    check(|ports|::read(@mutable pc, 0x3F8u16).value == 48u8);
+    |shell|::feed(@mutable session, @mutable pc);
+    check(pc.com1.count == 15u64 && session.cursor == 16u64 && !pc.com1.overrun);
+    _ = |ports|::write(@mutable pc, 0x3FAu16, 0xC3u8);
+    |shell|::feed(@mutable session, @mutable pc);
+    check(pc.com1.count == 4u64 && session.submitted && !session.active);
+    check(|ports|::read(@mutable pc, 0x3F8u16).value == 103u8);
+}
+
+machine test_empty_command_is_passive()
+    satisfies SerialTests::run
+{
+    mutable session: |shell|::Session = |shell|::Session { command: "", .. };
+    prompt(@mutable session);
+    check(!session.active && !session.submitted && !session.done);
+}

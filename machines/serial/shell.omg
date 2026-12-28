@@ -1,0 +1,74 @@
+// A single line over the emulated UART. No guest RAM or instruction
+// addresses participate in prompt matching or command delivery.
+use {osemu_devices}/ports.omg;
+
+public data Session<'s> {
+    command: @'s [u8];
+    cursor: u64;
+    recent: u64;
+    active: bool8;
+    submitted: bool8;
+    done: bool8;
+}
+
+public machine observe<'s>(
+    session: @mutable Session<'s>,
+    byte: u8
+)
+    reaches none
+{
+    session.recent = ((session.recent <<% 8u64) | (byte as u64)) & 0xFFFFFFFFFFu64;
+    let prompt: bool8 = session.recent == 0x0A7E202320u64 || session.recent == 0x7E202320u64;
+    match session.command.length != 0u64 && prompt {
+        true -> {
+            session.done = session.submitted;
+            session.active = !session.submitted;
+        },
+        false -> {}
+    };
+}
+
+public machine feed<'s>(
+    session: @mutable Session<'s>,
+    devices: @mutable |ports|::Devices
+)
+    reaches none
+{
+    let count: u64 = match (devices.com1.fcr & 1u8) != 0u8 {
+        true -> 16u64,
+        false -> 1u64
+    };
+    transition session.active && devices.com1.count == 0u64 {
+        true -> send(session, devices, count),
+        false -> {}
+    }
+
+    machine send<'a>(
+        session: @mutable Session<'a>,
+        devices: @mutable |ports|::Devices,
+        room: u64
+    )
+        terminates by room
+        reaches none
+    {
+        let pos: u64 = session.cursor;
+        let end: bool8 = pos >= session.command.length;
+        let byte: u8 = match pos < session.command.length {
+            true -> session.command[pos],
+            false -> 13u8
+        };
+        let accepted: bool8 = |ports|::receive(devices, byte);
+        match accepted {
+            true -> {
+                session.active = !end;
+                session.submitted = end;
+                session.cursor = pos +% 1u64;
+            },
+            false -> {}
+        };
+        transition accepted && !end && room > 1u64 {
+            true -> send(session, devices, room - 1u64),
+            false -> {}
+        }
+    }
+}

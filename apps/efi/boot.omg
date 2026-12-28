@@ -8,6 +8,8 @@ use {osemu_uefi}/tables.omg;
 use {osemu_uefi}/services.omg;
 use {osemu_core}/memory.omg as mem;
 use {osemu_pc}/pc.omg;
+use {osemu_pc}/storage.omg;
+use {osemu_ata}/ata.omg;
 use {osemu_pc}/cathedral.omg;
 use {silicon_x86}/cpu.omg;
 
@@ -15,30 +17,47 @@ public const RAM_SIZE: u64 = 0x10000000u64;
 const BASE: u64 = 0x400000u64;
 const STACK: u64 = 0x3FFFD8u64;
 
+data Session<'d> {
+    drive: |ata|::Drive<'d>;
+    capture: bool8;
+    timed: bool8;
+    limit: u64;
+}
+
 public machine start(
     file: @[u8],
     bundle: @[u8],
-    backing: @mutable [u8]
+    backing: @mutable [u8],
+    media: @mutable [u8],
+    limit: u64,
+    capture: bool8
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError
 {
+    mutable session: Session = Session {
+        drive: |ata|::attach(media),
+        capture: capture,
+        timed: bundle.length != 0u64,
+        limit: limit
+    };
     transition backing.length >= RAM_SIZE {
-        true -> load(file, bundle, @mutable backing[0u64..RAM_SIZE]),
+        true -> load(file, bundle, @mutable backing[0u64..RAM_SIZE], @mutable session),
         false -> 2i32
     }
 }
 
-machine load(
+machine load<'d>(
     file: @[u8],
     bundle: @[u8],
-    ram: @mutable [u8]
+    ram: @mutable [u8],
+    session: @mutable Session<'d>
 ) -> i32
     requires ram.length == RAM_SIZE
     reaches |process|::StandardOutput + |process|::StandardError
 {
     let image: |pe|::Image = |pe|::load(file, BASE, @mutable ram[BASE..0xFD00000u64]);
     transition image.status == |pe|::Status::Ready {
-        true -> enter(image, bundle, ram),
+        true -> enter(image, bundle, ram, session),
         false -> rejected(image.status)
     }
 }
@@ -69,10 +88,11 @@ machine rejected(
     2i32
 }
 
-machine enter(
+machine enter<'d>(
     image: |pe|::Image,
     bundle: @[u8],
-    ram: @mutable [u8]
+    ram: @mutable [u8],
+    session: @mutable Session<'d>
 ) -> i32
     requires ram.length == RAM_SIZE
     reaches |process|::StandardOutput + |process|::StandardError
@@ -96,6 +116,8 @@ machine enter(
     board.processor.ds = 16u16;
     board.processor.es = 16u16;
     board.processor.deliver_gates = true;
+    |cpu|::set_tlb(@mutable board.processor, true);
+    board.processor.code_cache.enabled = true;
     board.processor.gpr[1u64] = |tables|::IMAGE_HANDLE;
     board.processor.gpr[2u64] = |tables|::SYSTEM_TABLE;
     board.processor.gpr[4u64] = STACK;
@@ -107,8 +129,9 @@ machine enter(
     let ok: bool8 = |tables|::install(ram, BASE, image.image_size);
     mutable firmware: |services|::State = |services|::start();
     mutable memory: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: ram };
+    let limit: u64 = session.limit;
     transition ok {
-        true -> execute(@mutable board, @mutable memory, @mutable firmware, bundle, 250000000u64),
+        true -> execute(@mutable board, @mutable memory, @mutable firmware, bundle, session, limit),
         false -> 2i32
     }
 }
@@ -139,11 +162,12 @@ machine map_pages(
     }
 }
 
-machine execute<'a>(
+machine execute<'a, 'd>(
     board: @mutable |pc|::Pc,
     ram: @mutable |mem|::Ram<'a>,
     firmware: @mutable |services|::State,
     bundle: @[u8],
+    session: @mutable Session<'d>,
     left: u64
 ) -> i32
     terminates by left
@@ -153,8 +177,8 @@ machine execute<'a>(
     transition {
         rip == 0x2FF000u64 && !firmware.exited -> returned(board.processor.gpr[0], board.processor.retired),
         left == 0u64 -> |diag|::report(|cpu|::Exit::Budget, rip, board.processor.retired),
-        rip >= |tables|::FIRST_STUB && rip < |tables|::END_STUB && (rip & 15u64) == 0u64 -> service(board, ram, firmware, bundle, left),
-        _ -> issue(board, ram, firmware, bundle, left)
+        rip >= |tables|::FIRST_STUB && rip < |tables|::END_STUB && (rip & 15u64) == 0u64 -> service(board, ram, firmware, bundle, session, left),
+        _ -> issue(board, ram, firmware, bundle, session, left)
     }
 
     machine returned(
@@ -174,11 +198,12 @@ machine execute<'a>(
         }
     }
 
-    machine service<'m>(
+    machine service<'m, 's>(
         board: @mutable |pc|::Pc,
         ram: @mutable |mem|::Ram<'m>,
         firmware: @mutable |services|::State,
         bundle: @[u8],
+        session: @mutable Session<'s>,
         left: u64
     ) -> i32
         requires left > 0u64
@@ -203,22 +228,23 @@ machine execute<'a>(
         |diag|::number(call.status);
         |stderr|::ErrorConsole::write_line("");
         match call.outcome == |services|::Outcome::Console {
-            true -> text_output(@ram.data_bytes[..], call.string, call.units),
+            true -> text_output(@ram.data_bytes[..], call.string, call.units, session.capture),
             false -> {}
         };
         transition call.outcome {
             |services|::Outcome::AfterExit -> 1i32,
             |services|::Outcome::Unsupported -> 1i32,
             |services|::Outcome::Malformed -> 1i32,
-            _ -> resume(board, ram, firmware, bundle, left, call.status)
+            _ -> resume(board, ram, firmware, bundle, session, left, call.status)
         }
     }
 
-    machine resume<'m>(
+    machine resume<'m, 's>(
         board: @mutable |pc|::Pc,
         ram: @mutable |mem|::Ram<'m>,
         firmware: @mutable |services|::State,
         bundle: @[u8],
+        session: @mutable Session<'s>,
         left: u64,
         status: u64
     ) -> i32
@@ -229,31 +255,36 @@ machine execute<'a>(
         board.processor.gpr[0] = status;
         // Skip the registered UD2 sentinel. Execute RET through guest memory.
         board.processor.rip = board.processor.rip +% 2u64;
-        execute(board, ram, firmware, bundle, left - 1u64)
+        execute(board, ram, firmware, bundle, session, left - 1u64)
     }
 
-    machine issue<'m>(
+    machine issue<'m, 's>(
         board: @mutable |pc|::Pc,
         ram: @mutable |mem|::Ram<'m>,
         firmware: @mutable |services|::State,
         bundle: @[u8],
+        session: @mutable Session<'s>,
         left: u64
     ) -> i32
         requires left > 0u64
         terminates by left
         reaches |process|::StandardOutput + |process|::StandardError
     {
-        let event: |pc|::Event = |pc|::step(board, ram);
+        match session.timed {
+            true -> |pc|::active_step(board),
+            false -> {}
+        };
+        let event: |pc|::Event = |storage|::step_with_disk(board, ram, @mutable session.drive);
         match event {
-            |pc|::Event::Transmit { byte } -> |console|::Console::write_byte(byte as i32),
+            |pc|::Event::Transmit { byte } -> output(byte, session.capture),
             _ -> {}
         };
         let wake: bool8 = event in |pc|::Event::Stop && event.reason in |cpu|::Exit::Halted && |pc|::wake_on_irq(board);
         transition {
             event in |pc|::Event::Reset -> |diag|::reset(),
-            wake -> execute(board, ram, firmware, bundle, left - 1u64),
+            wake -> execute(board, ram, firmware, bundle, session, left - 1u64),
             event in |pc|::Event::Stop -> stopped(board, event.reason, firmware.exited),
-            _ -> execute(board, ram, firmware, bundle, left - 1u64)
+            _ -> execute(board, ram, firmware, bundle, session, left - 1u64)
         }
     }
 }
@@ -291,34 +322,48 @@ machine stopped(
     }
 }
 
+machine output(
+    byte: u8,
+    capture: bool8
+)
+    reaches |process|::StandardOutput + |process|::StandardError
+{
+    transition capture {
+        true -> |stderr|::ErrorConsole::write_byte(byte as i32),
+        false -> |console|::Console::write_byte(byte as i32)
+    }
+}
+
 machine text_output(
     ram: @[u8],
     offset: u64,
-    remaining: u64
+    remaining: u64,
+    capture: bool8
 )
     terminates by remaining
-    reaches |process|::StandardOutput
+    reaches |process|::StandardOutput + |process|::StandardError
 {
     transition remaining > 0u64 && offset < ram.length && offset + 1u64 < ram.length {
-        true -> unit(ram, offset, remaining),
+        true -> unit(ram, offset, remaining, capture),
         false -> {}
     }
 
     machine unit(
         ram: @[u8],
         offset: u64,
-        remaining: u64
+        remaining: u64,
+        capture: bool8
     )
         requires remaining > 0u64 && offset < ram.length && offset + 1u64 < ram.length
         terminates by remaining
-        reaches |process|::StandardOutput
+        reaches |process|::StandardOutput + |process|::StandardError
     {
         let value: u8 = ram[offset];
-        let output: u8 = match ram[offset + 1u64] == 0u8 && value < 128u8 {
+        let byte: u8 = match ram[offset + 1u64] == 0u8 && value < 128u8 {
             true -> value,
             false -> 63u8
         };
-        |console|::Console::write_byte(output as i32);
-        text_output(ram, offset + 2u64, remaining - 1u64)
+        output(byte, capture);
+        text_output(ram, offset + 2u64, remaining - 1u64, capture)
     }
 }

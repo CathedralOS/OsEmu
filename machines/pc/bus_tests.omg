@@ -200,6 +200,81 @@ machine fixture<'f>(
     }
 }
 
+data LowPages {
+    ram: [u8; 1056768];
+}
+
+machine test_low_window_bar_remap()
+    satisfies BusTests::run
+{
+    mutable low: LowPages = LowPages { .. };
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    system.memory.ram = |mem|::Ram { base: 0u64, data_bytes: @mutable low.ram[..] };
+    mutable board: |pc|::Pc = |pc|::power_on();
+    // Identity-map a gigabyte. Warm MOV eax,[rsi] and JMP back, with
+    // instruction and data pages just above the legacy apertures.
+    write_mmio(@mutable system, 0u64, 0x1003u64);
+    write_mmio(@mutable system, 0x1000u64, 0x83u64);
+    write_mmio(@mutable system, 0x100000u64, 0xFCEB068Bu64);
+    write_mmio(@mutable system, 0x101000u64, 0xABCDu64);
+    board.processor.rip = 0x100000u64;
+    board.processor.gpr[6] = 0x101000u64;
+    board.processor.paged = true;
+    board.processor.code_cache.enabled = true;
+    |cpu|::set_tlb(@mutable board.processor, true);
+    let warm: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 4u64);
+    expect(warm.steps == 4u64 && board.processor.gpr[0] == 0xABCDu64);
+    // A moved register BAR first hides data and then instruction bytes.
+    send(@mutable board, @mutable system, 0xCF8u16, 4u8, 0x80001018u32);
+    send(@mutable board, @mutable system, 0xCFCu16, 4u8, 0x101000u32);
+    send(@mutable board, @mutable system, 0xCF8u16, 4u8, 0x80001004u32);
+    send(@mutable board, @mutable system, 0xCFCu16, 2u8, 2u32);
+    let registers: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 2u64);
+    expect(registers.steps == 2u64 && board.processor.gpr[0] == 0u64 && board.processor.code_cache.ram_end == 0x101000u64);
+    send(@mutable board, @mutable system, 0xCF8u16, 4u8, 0x80001018u32);
+    send(@mutable board, @mutable system, 0xCFCu16, 4u8, 0x100000u32);
+    let blocked: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 2u64);
+    expect(blocked.steps == 1u64 && blocked.event in |pc|::Event::Stop && blocked.event.reason in |cpu|::Exit::BusFault);
+    expect(board.processor.rip == 0x100000u64 && board.processor.retired == 6u64);
+    send(@mutable board, @mutable system, 0xCFCu16, 4u8, 0xE0000000u32);
+    let resumed: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 2u64);
+    expect(resumed.steps == 2u64 && board.processor.gpr[0] == 0xABCDu64 && board.processor.retired == 8u64);
+}
+
+machine test_cached_high_code_revocation()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    storage.rom[0] = 0x31u8;
+    storage.rom[1] = 0xC0u8;
+    storage.rom[2] = 0xEBu8;
+    storage.rom[3] = 0xFCu8;
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    write_mmio(@mutable system, 0u64, 3u64);
+    write_mmio(@mutable system, 24u64, 3u64);
+    write_mmio(@mutable system, 4088u64, 0xFFE00083u64);
+    board.processor.rip = 0xFFFFF000u64;
+    board.processor.paged = true;
+    board.processor.code_cache.enabled = true;
+    |cpu|::set_tlb(@mutable board.processor, true);
+    let warm: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 4u64);
+    expect(warm.steps == 4u64 && board.processor.rip == 0xFFFFF000u64 && board.processor.retired == 4u64);
+    // Retain the translation and decoded loop across both changes.
+    // Neither can authorize a fetch from revoked flash backing.
+    system.video.command = 2u32;
+    system.video.mmio = 0xFFFFF000u64;
+    let covered: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 4u64);
+    expect(covered.steps == 1u64 && covered.event in |pc|::Event::Stop && covered.event.reason in |cpu|::Exit::BusFault);
+    system.video.command = 0u32;
+    send(@mutable board, @mutable system, 0x92u16, 1u8, 0u32);
+    send(@mutable board, @mutable system, 0x64u16, 1u8, 0xDDu32);
+    let masked: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 4u64);
+    expect(masked.steps == 1u64 && masked.event in |pc|::Event::Stop && masked.event.reason in |cpu|::Exit::BusFault);
+    expect(board.processor.rip == 0xFFFFF000u64 && board.processor.retired == 4u64);
+}
+
 machine test_high_code_window()
     satisfies BusTests::run
 {

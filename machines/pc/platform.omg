@@ -314,6 +314,44 @@ machine advance_timer<'m>(
     true
 }
 
+// Only used inside an active slice after advance has clipped the RAM
+// range to low memory and the first live VGA BAR. The CPU validates
+// the entire translated qword against that range on every access.
+// A20 or PCI configuration changes require port exits, ending the slice.
+LowRam<'m> satisfies |cpu|::CodeMemory<System<'m>> {
+    machine peek(
+        board: @System<'m>,
+        address: u64,
+        value: @mutable u64
+    ) -> bool8
+        reaches none
+    {
+        transition {
+            address >= 0x100000u64 && address <= |physical|::LOW_END - 8u64 && !board.memory.mask_a20 && board.memory.ram.base == 0u64 ->
+                |pc|::fetch_word(@board.memory.ram.data_bytes[..], address, value),
+            _ -> false
+        }
+    }
+}
+
+// An active high window has already validated CODE and excluded
+// overlapping VGA BARs. It is never used for data or VARS accesses.
+HighCode<'m> satisfies |cpu|::CodeMemory<System<'m>> {
+    machine peek(
+        board: @System<'m>,
+        address: u64,
+        value: @mutable u64
+    ) -> bool8
+        reaches none
+    {
+        let base: u64 = TOP -% board.memory.rom.code.length;
+        transition {
+            address >= base && address < TOP && !board.memory.mask_a20 -> |pc|::fetch_word(board.memory.rom.code, address -% base, value),
+            _ -> false
+        }
+    }
+}
+
 Code<'m> satisfies |cpu|::CodeMemory<System<'m>> {
     machine peek(
         board: @System<'m>,
@@ -580,8 +618,8 @@ machine issue<'m>(
         // view. CODE flash, packed high RAM and PCI apertures stay
         // on the bus for every data transaction.
         board.processor.code_cache.ram_start == 0x100000u64 && board.processor.code_cache.ram_end <= |physical|::LOW_END -> |cpu|::run_ram_window::<System<'m>,
-        SystemBus::<'m>, Code::<'m>, Clock::<'m>>(@mutable board.processor, system, budget - done), _ -> |cpu|::run_window::<System<'m>,
-        SystemBus::<'m>, Code::<'m>, Clock::<'m>>(@mutable board.processor, system, budget - done)
+        SystemBus::<'m>, LowRam::<'m>, Clock::<'m>>(@mutable board.processor, system, budget - done), _ -> |cpu|::run_window::<System<'m>,
+        SystemBus::<'m>, HighCode::<'m>, Clock::<'m>>(@mutable board.processor, system, budget - done)
     };
     let reason: |cpu|::Exit = window.reason;
     let steps: u64 = done + window.steps;

@@ -41,6 +41,10 @@ omega build --compare-tests devices/nvme/build.omg
   destination checks as MSI when its `present` field is true. Invalid
   encodings never write to guest RAM. Disabling bus mastering defers
   delivery. INTMS and INTMC writes have no effect while MSI-X is enabled.
+- Get Features 09h returns the selected vector index and its coalescing
+  disable bit. Set Features 09h checks association with an existing
+  I/O completion queue. Controller reset clears the settings. This
+  implementation keeps the global delay and threshold at zero.
 
 ## Scope
 
@@ -93,6 +97,9 @@ hints. Only the deallocate attribute changes data. The shared
 [media compactor](../ata/trim.omg) merges overlapping or adjacent
 ranges, releases fully covered sparse pages and clears partial pages.
 Deallocated sectors read as zeroes. Raw disks retain their size.
+Counts over the advertised descriptor or range limits return Command
+Size Limit Exceeded, as defined for [Dataset Management](https://nvmexpress.org/wp-content/uploads/NVM-Express-NVM-Command-Set-Specification-Revision-1.2-2025.08.01-Ratified.pdf#page=47).
+An invalid attribute bit or zero-length range returns Invalid Field.
 
 Write Zeroes accepts 1 to 256 sectors without a DMA buffer. When DEAC
 is set it can release pages as above. Otherwise the controller checks

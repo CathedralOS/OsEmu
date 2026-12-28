@@ -88,6 +88,38 @@ machine prp_chain()
     check(p.start[1] == 0x5000u64 && p.start[2] == 0x3000u64);
 }
 
+machine interrupt_vector_configuration()
+    satisfies NvmeTests::run
+{
+    mutable ram: [u8; 65536];
+    mutable media: [u8; 8192];
+    mutable disk: |ata|::Drive = |ata|::attach(@mutable media[..]);
+    mutable d: |s|::Device = |n|::reset_msix();
+    mutable saved: [u8; 360];
+    start(@mutable d, @mutable disk, @mutable ram[..]);
+    check(|n|::config_write(@mutable d, 0x52u8, 2u8, 0x8000u32));
+    // Reject setting a vector before the CQ exists, then associate index 2.
+    entry(@mutable ram[..], 0x1000u64, 0x10009u32, 0u32, 0u64, 9u32, 0x10002u32, 0u32);
+    entry(@mutable ram[..], 0x1040u64, 0x20005u32, 0u32, 0x3000u64, 0x10001u32, 0x20003u32, 0u32);
+    entry(@mutable ram[..], 0x1080u64, 0x30009u32, 0u32, 0u64, 9u32, 0x10002u32, 0u32);
+    wr(@mutable d, @mutable disk, @mutable ram[..], 4096u32, 3u32);
+    check(d.errors == 1u64 && d.error_cid == 1u32 && d.error_code == |s|::INVALID_FIELD && d.coalescing_disabled == 4u32);
+    check(|checkpoint|::save::<mapping>(@mutable saved[..], @d, 65536u64, 32768u64));
+    saved[116] = 8u8;
+    check(!|checkpoint|::restore::<mapping>(@mutable d, @saved[..], 65536u64, 32768u64));
+    saved[116] = 4u8;
+    check(|checkpoint|::restore::<mapping>(@mutable d, @saved[..], 65536u64, 32768u64));
+    wr(@mutable d, @mutable disk, @mutable ram[..], 4100u32, 3u32);
+    entry(@mutable ram[..], 0x10c0u64, 0x4000au32, 0u32, 0u64, 9u32, 2u32, 0u32);
+    entry(@mutable ram[..], 0x1000u64, 0x5000au32, 0u32, 0u64, 9u32, 3u32, 0u32);
+    entry(@mutable ram[..], 0x1040u64, 0x6000au32, 0u32, 0u64, 9u32, 1u32, 0u32);
+    wr(@mutable d, @mutable disk, @mutable ram[..], 4096u32, 2u32);
+    check(d.errors == 2u64 && d.error_cid == 5u32 && d.error_code == |s|::INVALID_FIELD);
+    check(|b|::load_u32_le(@ram[..], 0x2030u64) == 0x10002u32 && |b|::load_u32_le(@ram[..], 0x2010u64) == 1u32);
+    wr(@mutable d, @mutable disk, @mutable ram[..], 20u32, 0u32);
+    check(d.coalescing_disabled == 0u32);
+}
+
 machine command_effects_and_log_offsets()
     satisfies NvmeTests::run
 {
@@ -274,7 +306,7 @@ machine range_limits_and_sparse_union()
         dw11: 4u32,
         ..
     };
-    check(code(@mutable d, @mutable disk, @mutable ram[..], c) == |s|::INVALID_FIELD);
+    check(code(@mutable d, @mutable disk, @mutable ram[..], c) == 0x4183u32);
     c.dw10 = 63u32;
     check(code(@mutable d, @mutable disk, @mutable ram[..], c) == |s|::TRANSFER);
     c.prp1 = 0x5000u64;
@@ -289,7 +321,7 @@ machine range_limits_and_sparse_union()
     put(@mutable ram[..], 0x5004u64, 0u32);
     check(code(@mutable d, @mutable disk, @mutable ram[..], c) == |s|::INVALID_FIELD);
     put(@mutable ram[..], 0x5004u64, 32769u32);
-    check(code(@mutable d, @mutable disk, @mutable ram[..], c) == |s|::INVALID_FIELD && disk.layout.allocated == 1u64);
+    check(code(@mutable d, @mutable disk, @mutable ram[..], c) == 0x4183u32 && disk.layout.allocated == 1u64);
     put(@mutable ram[..], 0x5004u64, 2u32);
     check(code(@mutable d, @mutable disk, @mutable ram[..], c) == 0u32 && disk.layout.allocated == 0u64);
 

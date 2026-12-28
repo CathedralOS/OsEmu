@@ -79,6 +79,11 @@ machine features(
     let set: bool8 = c.op == 9u32;
     let nr: u32 = c.dw11 & 65535u32;
     let nc: u32 = c.dw11 >> 16u32;
+    let vector_limit: u32 = match d.msix.present {
+        true -> |msix|::COUNT,
+        false -> 1u32
+    };
+    let associated: bool8 = (d.first.entries != 0u32 && d.first.vector == nr) || (d.second.entries != 0u32 && d.second.vector == nr);
     mutable value: u32 = 0u32;
     let code: u32 = match {
         (c.dw10 & 0x8000_0000u32) != 0u32 -> 0x410du32,
@@ -113,7 +118,25 @@ machine features(
             value = 343u32;
             0u32
         },
-        (fid == 1u32 || fid == 2u32 || fid == 5u32 || fid == 8u32 || fid == 9u32) && (!set || c.dw11 == 0u32) -> 0u32,
+        fid == 9u32 && (nr >= vector_limit || (set && (!associated || nc > 1u32))) -> |s|::INVALID_FIELD,
+        // This controller issues an edge after each doorbell batch. The
+        // global aggregation threshold and delay remain at their defaults.
+        fid == 9u32 -> {
+            let bit: u32 = 1u32 <<% nr;
+            match {
+                !set -> {
+                    value = nr | (((d.coalescing_disabled >>% nr) & 1u32) <<% 16u32);
+                },
+                nc == 1u32 -> {
+                    d.coalescing_disabled = d.coalescing_disabled | bit;
+                },
+                _ -> {
+                    d.coalescing_disabled = d.coalescing_disabled & (bit ^ 0xffffffffu32);
+                }
+            };
+            0u32
+        },
+        (fid == 1u32 || fid == 2u32 || fid == 5u32 || fid == 8u32) && (!set || c.dw11 == 0u32) -> 0u32,
         _ -> |s|::INVALID_FIELD
     };
     |s|::Result { status: code, value: value, .. }

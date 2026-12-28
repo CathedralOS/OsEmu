@@ -137,7 +137,7 @@ machine encode(
     |b|::store_u32_le(out, 104u64, d.error_ns);
     |b|::store_u32_le(out, 108u64, d.error_dw10);
     |b|::store_u32_le(out, 112u64, d.error_dw11);
-    |b|::store_u32_le(out, 116u64, 0u32);
+    |b|::store_u32_le(out, 116u64, d.coalescing_disabled);
     |b|::store_u64_le(out, 120u64, d.issued);
     |b|::store_u64_le(out, 128u64, d.errors);
     |b|::store_u64_le(out, 136u64, d.read_bytes);
@@ -202,6 +202,7 @@ machine decode(
         acq: |b|::load_u64_le(src, 56u64),
         granted: |b|::load_u32_le(src, 64u64),
         events: |b|::load_u32_le(src, 68u64),
+        coalescing_disabled: |b|::load_u32_le(src, 116u64),
         async_cid: |b|::load_u32_le(src, 72u64),
         last_qid: |b|::load_u32_le(src, 76u64),
         last_op: |b|::load_u32_le(src, 80u64),
@@ -330,7 +331,12 @@ public machine valid<const Map: |prp|::Translate>(
                 || ((d.cc & 0x00ff_3ff1u32) == 0x0046_0001u32 && (d.csts & 1u32) != 0u32)) && |prp|::location::<Map>(size, d.asq, r.admin_sq.bytes) == d.admin.sq
                 && |prp|::location::<Map>(size, d.acq, r.admin_cq.bytes) == d.admin.cq
     };
-    config && queues && stats && active && d.admin.vector == 0u32 && vectors
+    let settings: bool8 = match {
+        d.admin.depth == 0u32 -> d.coalescing_disabled == 0u32,
+        d.msix.present -> d.coalescing_disabled < 8u32,
+        _ -> d.coalescing_disabled <= 1u32
+    };
+    config && queues && stats && active && d.admin.vector == 0u32 && vectors && settings
 
     machine empty(
         e: |msix|::Entry

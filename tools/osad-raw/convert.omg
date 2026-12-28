@@ -7,6 +7,7 @@ use {osemu_ata_stream}/stream.omg;
 use {osemu_ata_stream}/paged.omg;
 use format.omg as raw;
 use files.omg;
+use qcow.omg;
 
 public data Work {
     source: |fs|::File;
@@ -19,6 +20,8 @@ public data Work {
     tail: [u8; 512];
     cursor: |paged|::Cursor;
     digest: |raw|::Digest;
+    cow: |qcow|::Layout;
+    groups: |qcow|::Groups;
 }
 
 // Each pass checks the OSAD stream against the same sealed header.
@@ -45,7 +48,24 @@ machine expand(
             match {
                 !ok -> |stream|::Status::Size,
                 !|paged|::verify_record(@mutable w.cursor, @w.record[..]) -> w.cursor.status,
-                !w.emit -> |stream|::Status::Ok,
+                !w.emit -> {
+                    _ = |qcow|::visit(@mutable w.groups, w.cursor.minimum -% 1u64);
+                    |stream|::Status::Ok
+                },
+                w.cow.valid -> {
+                    let stored: bool8 = blocks? |qcow|::page(
+                        w.dest,
+                        w.cow,
+                        @mutable w.groups,
+                        w.cursor.minimum -% 1u64,
+                        w.cursor.loaded -% 1u64,
+                        @w.record[8..]
+                    );
+                    match stored {
+                        true -> |stream|::Status::Ok,
+                        false -> |stream|::Status::Size
+                    }
+                },
                 _ -> {
                     let page: u64 = w.cursor.minimum -% 1u64;
                     let n: u64 = |raw|::amount(w.cursor.layout.sectors <<% 9u64, page);
@@ -95,6 +115,8 @@ public machine inspect(
     reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite
 {
     w.emit = false;
+    w.groups = |qcow|::Groups { .. };
+    w.cow = |qcow|::Layout { .. };
     let result: |stream|::Status = match options.to_raw {
         true -> {
             let ok: bool8 = w.size >= 2048u64 && blocks? |files|::read(w.source, @mutable w.header[..], 0u64);
@@ -116,7 +138,17 @@ public machine inspect(
             }
         }
     };
-    result
+    let status: |stream|::Status = match result in |stream|::Status::Ok && options.qcow {
+        true -> {
+            w.cow = |qcow|::layout(w.cursor.layout.sectors, w.cursor.records, w.groups.count);
+            match w.cow.valid {
+                true -> result,
+                false -> |stream|::Status::Geometry
+            }
+        },
+        false -> result
+    };
+    status
 }
 
 machine raw_file(
@@ -126,11 +158,16 @@ machine raw_file(
     reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation
 {
     let d: |sparse|::Layout = w.cursor.layout;
+    w.groups = |qcow|::Groups { .. };
     let same: bool8 = blocks? |files|::read(w.source, @mutable w.record[..2048], 0u64) && |slice|::bytes_equal(@w.record[..2048], @w.header[..]);
     w.cursor = |paged|::begin(@w.header[..], w.size, d.sectors, d.capacity, false);
     let ok: bool8 = same && w.cursor.status in |stream|::Status::Ok && blocks? expand(w, d.allocated) in |stream|::Status::Ok;
     let bytes: u64 = d.sectors <<% 9u64;
-    ok && bytes < 0x200_0000_0000u64 && blocks? |fs|::Filesystem::set_len(w.dest, bytes as i64) in |fs|::UnitResult::Ok
+    let done: bool8 = match w.cow.valid {
+        true -> ok && w.groups.count == w.cow.tables && blocks? |qcow|::finish(w.dest, w.cow, @mutable w.record[..65536]),
+        false -> ok && bytes < 0x200_0000_0000u64 && blocks? |fs|::Filesystem::set_len(w.dest, bytes as i64) in |fs|::UnitResult::Ok
+    };
+    done
 }
 
 machine archive(
@@ -166,9 +203,10 @@ public machine emit(
     reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemMetadataQuery
 {
     w.emit = true;
-    let expected: u64 = match options.to_raw {
-        true -> w.cursor.layout.sectors <<% 9u64,
-        false -> |stream|::padded(w.digest.count)
+    let expected: u64 = match {
+        options.qcow -> w.cow.clusters <<% 16u64,
+        options.to_raw -> w.cursor.layout.sectors <<% 9u64,
+        _ -> |stream|::padded(w.digest.count)
     };
     let complete: bool8 = match options.to_raw {
         true -> blocks? raw_file(w),

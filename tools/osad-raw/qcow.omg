@@ -1,0 +1,231 @@
+// Standalone QCOW2 v3 with 64 KiB clusters, standard L2 entries and
+// 16-bit refcounts. An OSAD page is exactly one guest cluster.
+use {omega}/language/core/authority/filesystem_authority.omg as access;
+use {omega}/language/core/collections/slice.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {silicon_core}/binary_codec.omg as codec;
+use {osemu_ata}/sparse.omg;
+use {osemu_ata_stream}/stream.omg;
+use files.omg;
+
+public const CLUSTER: u64 = 65536u64;
+public const COPIED: u64 = 0x8000000000000000u64;
+public data Layout [copy] {
+    valid: bool8;
+    sectors: u64;
+    l1: u64;
+    blocks: u64;
+    tables: u64;
+    first_data: u64;
+    clusters: u64;
+}
+
+public data Groups [copy] {
+    next: u64;
+    count: u64;
+}
+
+// OSAD records arrive in strictly increasing guest page order.
+public machine visit(
+    g: @mutable Groups,
+    page: u64
+) -> bool8
+    reaches none
+{
+    let index: u64 = page >> 13u64;
+    let fresh: bool8 = index >= g.next;
+    match fresh {
+        true -> {
+            g.count = g.count +% 1u64;
+            g.next = index +% 1u64;
+        },
+        false -> {}
+    };
+    fresh
+}
+
+public machine layout(
+    sectors: u64,
+    pages: u64,
+    tables: u64
+) -> Layout
+    reaches none
+{
+    // Host clusters 0, 1, 2 hold the header, refcount table and L1.
+    // Each refcount block accounts for itself and 32767 other clusters.
+    let entries: u64 = (sectors +% 1048575u64) >> 20u64;
+    let content: u64 = 3u64 +% tables +% pages;
+    let blocks: u64 = (content +% 32766u64) / 32767u64;
+    let limit: u64 = |sparse|::pages(sectors);
+    let ok: bool8 = limit > 0u64 && pages <= limit && pages <= |stream|::MAX_PAGED_SLOTS && tables <= entries && tables <= pages && pages <= tables *% 8192u64;
+    transition ok {
+        true ->
+            Layout {
+                valid: true,
+                sectors: sectors,
+                l1: entries,
+                blocks: blocks,
+                tables: tables,
+                first_data: 3u64 +% blocks +% tables,
+                clusters: content +% blocks
+            },
+        false -> Layout { .. }
+    }
+}
+
+machine word(
+    out: @mutable [u8],
+    at: u64,
+    n: u32
+)
+    reaches none
+{
+    mutable cursor: |codec|::BinaryCursor = |codec|::BinaryCursor { offset: at, .. };
+    |codec|::write_u32_be(@mutable cursor, out, n);
+}
+
+machine pointer(
+    out: @mutable [u8],
+    value: u64
+)
+    reaches none
+{
+    word(out, 0u64, (value >> 32u64) as u32);
+    word(out, 4u64, (value & 0xffffffffu64) as u32);
+}
+
+public machine header(
+    d: Layout,
+    out: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match d.valid && d.l1 <= 4096u64 && out.length >= 112u64 {
+        true -> {
+            |slice|::fill_bytes(out, 0u8);
+            word(out, 0u64, 0x514649fbu32);
+            word(out, 4u64, 3u32);
+            word(out, 20u64, 16u32);
+            pointer(@mutable out[24..32], d.sectors <<% 9u64);
+            word(out, 36u64, d.l1 as u32);
+            pointer(@mutable out[40..48], 2u64 * CLUSTER);
+            pointer(@mutable out[48..56], CLUSTER);
+            word(out, 56u64, 1u32);
+            word(out, 96u64, 4u32);
+            word(out, 100u64, 104u32);
+            true
+        },
+        false -> false
+    };
+    ok
+}
+
+machine entry(
+    file: |fs|::File,
+    offset: u64,
+    value: u64
+) -> bool8
+    blocks?
+    reaches |access|::FilesystemContentWrite
+{
+    mutable bytes: [u8; 8];
+    pointer(@mutable bytes[..], value);
+    blocks? |files|::write(file, @bytes[..], offset)
+}
+
+public machine page(
+    file: |fs|::File,
+    d: Layout,
+    groups: @mutable Groups,
+    guest: u64,
+    index: u64,
+    data: @[u8]
+) -> bool8
+    blocks?
+    reaches |access|::FilesystemContentWrite
+{
+    let fresh: bool8 = visit(groups, guest);
+    let l1: u64 = guest >> 13u64;
+    let l2: u64 = (2u64 +% d.blocks +% groups.count) <<% 16u64;
+    let at: u64 = (d.first_data +% index) <<% 16u64;
+    d.valid && data.length == CLUSTER && groups.count <= d.tables && l1 < d.l1 && index < d.clusters -% d.first_data && (!fresh || blocks? entry(
+        file,
+        2u64 * CLUSTER +% l1 *% 8u64,
+        COPIED | l2
+    )) && blocks? entry(file, l2 +% (guest & 8191u64) *% 8u64, COPIED | at) && blocks? |files|::write(file, data, at)
+}
+
+public machine refcounts(
+    out: @mutable [u8],
+    used: u64
+) -> bool8
+    reaches none
+{
+    |slice|::fill_bytes(out, 0u8);
+    transition used <= out.length / 2u64 {
+        true -> fill(out, used),
+        false -> false
+    }
+
+    machine fill(
+        out: @mutable [u8],
+        left: u64
+    ) -> bool8
+        requires left <= out.length / 2u64
+        terminates by left
+        reaches none
+    {
+        let at: u64 = left *% 2u64 -% 1u64;
+        match at < out.length {
+            true -> {
+                out[at] = 1u8;
+            },
+            false -> {}
+        };
+        transition {
+            left == 0u64 -> true,
+            _ -> fill(out, left - 1u64)
+        }
+    }
+}
+
+// New file. Gaps in the metadata read as zero. Write the header last.
+public machine finish(
+    file: |fs|::File,
+    d: Layout,
+    scratch: @mutable [u8]
+) -> bool8
+    blocks?
+    reaches |access|::FilesystemContentWrite
+{
+    d.valid && scratch.length == CLUSTER && blocks? refs(file, d, scratch, d.blocks) && header(d, scratch) && blocks? |files|::write(file, @scratch[..], 0u64)
+
+    machine refs(
+        file: |fs|::File,
+        d: Layout,
+        scratch: @mutable [u8],
+        left: u64
+    ) -> bool8
+        blocks?
+        terminates by left
+        reaches |access|::FilesystemContentWrite
+    {
+        let index: u64 = left -% 1u64;
+        let remaining: u64 = d.clusters -% index *% 32768u64;
+        let used: u64 = match remaining < 32768u64 {
+            true -> remaining,
+            false -> 32768u64
+        };
+        let at: u64 = (3u64 +% index) <<% 16u64;
+        let ok: bool8 = left > 0u64 && refcounts(scratch, used) && blocks? entry(file, CLUSTER +% index *% 8u64, at) && blocks? |files|::write(
+            file,
+            @scratch[..],
+            at
+        );
+        transition {
+            left == 0u64 -> true,
+            !ok -> false,
+            _ -> blocks? refs(file, d, scratch, left - 1u64)
+        }
+    }
+}

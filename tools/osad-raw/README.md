@@ -1,4 +1,4 @@
-# Convert OSAD and raw disks
+# Convert OSAD, raw and QCOW2 disks
 
 Use this Omega utility to move a [sparse primary disk](../../devices/ata_stream/)
 between OsEmu and tools that expect a raw image. Use a new destination
@@ -17,6 +17,40 @@ including the marker on the final sector. This test ran on macOS with
 the native arm64 compiler. The raw file occupied 64 KiB on disk. A blank
 64 GiB image used no data blocks. Both files had the correct logical
 length, 68,719,476,736 bytes.
+
+## Export to QEMU
+
+Write a standalone [QCOW2 v3 disk](https://www.qemu.org/docs/master/interop/qcow2.html)
+directly from OSAD. There is no backing file. To check against an
+independent raw export of the same disk, run these commands.
+
+```
+build/osad/osad_raw --to-qcow2 build/sata.osad build/sata.qcow2
+qemu-img check -f qcow2 build/sata.qcow2
+qemu-img compare -f raw -F qcow2 build/sata.raw build/sata.qcow2
+```
+
+Each allocated OSAD page maps to a single 64 KiB data cluster. The
+first pass checks the OSAD stream and counts L2 tables. The second
+pass writes data, cluster pointers, 16-bit reference counts and the
+header. Metadata uses a single L1 cluster, a single refcount table
+cluster and one L2 cluster per occupied 512 MiB region. An empty
+disk uses four clusters in total. The output preserves the logical
+sector count including a partially used final cluster.
+
+QEMU 11.0.2 checked the blank disk, a 64 GiB disk with a marker in
+the final sector and a 537,002,496-byte fixture crossing an L2
+boundary. The last two matched their raw files. A truncated source
+and an existing destination returned status 2.
+
+To reproduce an installed guest boot, use
+[`installed8.osad`](../../docs/arm64-disk.md) and replace the raw
+conversion with `raw/osad_raw --to-qcow2 installed8.osad installed8.qcow2`.
+In the QEMU command change the disk argument to
+`if=none,file=installed8.qcow2,snapshot=on,format=qcow2,id=disk`.
+The tested 8 GiB installation occupied 2,147 data clusters and
+booted to `ARMSETUP login:`. The last 1,449 serial bytes matched the
+OsEmu boot of the original OSAD.
 
 ## Disk contents and capacity
 

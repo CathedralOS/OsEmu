@@ -1,4 +1,5 @@
 use format.omg as raw;
+use qcow.omg;
 use gpt.omg;
 use fat.omg;
 use {osemu_uefi}/tables.omg as checksum;
@@ -33,6 +34,8 @@ machine check(
 machine modes()
     satisfies RawTests::run
 {
+    check(|raw|::parse("--to-qcow2").qcow && |raw|::parse("--to-qcow2").to_raw);
+    check(!|raw|::parse("--to-qcow2=1").valid);
     check(|raw|::parse("--to-raw").to_raw && |raw|::parse("--from-raw").slots == 2047u64);
     check(|raw|::parse("--from-raw=1").slots == 16u64 && |raw|::parse("--from-raw=65536").slots == 1048576u64);
     check(!|raw|::parse("--from-raw=0").valid && !|raw|::parse("--from-raw=65537").valid);
@@ -46,6 +49,42 @@ machine modes()
     check(a.valid && a.probe && a.to_raw && a.arm64 && !a.alpine);
     check(b.valid && b.probe && b.to_raw && b.arm64 && b.alpine);
     check(!|raw|::parse("--check-alpine").arm64 && !|raw|::parse("--check-uefi-arm").valid);
+}
+
+machine qcow_layout()
+    satisfies RawTests::run
+{
+    mutable groups: |qcow|::Groups;
+    check(|qcow|::visit(@mutable groups, 0u64));
+    check(!|qcow|::visit(@mutable groups, 8191u64));
+    check(|qcow|::visit(@mutable groups, 8192u64));
+    check(|qcow|::visit(@mutable groups, 33554431u64));
+    check(groups.count == 3u64);
+    let empty: |qcow|::Layout = |qcow|::layout(4u64, 0u64, 0u64);
+    check(empty.valid && empty.l1 == 1u64 && empty.clusters == 4u64 && empty.blocks == 1u64);
+    let exact: |qcow|::Layout = |qcow|::layout(4194304u64, 32760u64, 4u64);
+    let more: |qcow|::Layout = |qcow|::layout(4194304u64, 32761u64, 4u64);
+    check(exact.valid && exact.blocks == 1u64 && exact.clusters == 32768u64);
+    check(more.valid && more.blocks == 2u64 && more.clusters == 32770u64);
+    let large: |qcow|::Layout = |qcow|::layout(4294967295u64, 1048576u64, 4096u64);
+    check(large.valid && large.l1 == 4096u64 && large.blocks == 33u64 && large.first_data == 4132u64);
+    check(!|qcow|::layout(3u64, 0u64, 0u64).valid && !|qcow|::layout(129u64, 3u64, 1u64).valid);
+    check(!|qcow|::layout(4194304u64, 8193u64, 1u64).valid && !|qcow|::layout(4194304u64, 1u64, 2u64).valid);
+}
+
+machine qcow_header()
+    satisfies RawTests::run
+{
+    mutable buf: [u8; 112];
+    let disk: |qcow|::Layout = |qcow|::layout(1048577u64, 2u64, 2u64);
+    check(!|qcow|::header(disk, @mutable buf[..111]));
+    check(|qcow|::header(disk, @mutable buf[..]));
+    check(|b|::load_u32_le(@buf[..], 0u64) == 0xfb494651u32 && buf[7] == 3u8 && buf[23] == 16u8);
+    check(buf[28] == 32u8 && buf[30] == 2u8 && buf[39] == 2u8 && buf[45] == 2u8 && buf[53] == 1u8);
+    check(buf[59] == 1u8 && buf[99] == 4u8 && buf[103] == 104u8 && |b|::load_u64_le(@buf[..], 104u64) == 0u64);
+    check(|qcow|::refcounts(@mutable buf[..], 3u64));
+    check(|b|::load_u64_le(@buf[..], 0u64) == 0x0000010001000100u64 && |stream|::zeros(@buf[..], 6u64));
+    check(!|qcow|::refcounts(@mutable buf[..], 57u64));
 }
 
 machine table_header()

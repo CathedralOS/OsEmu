@@ -7,9 +7,11 @@ smoke run](docs/cathedral.md) passes 27 milestones through Ring-3 fault
 containment with both synthetic UEFI and a reset-vector boot through
 OVMF from a GPT disk. A [separately linked Cathedral user
 program](docs/bundle.md) also runs and returns zero. The full Cathedral
-desktop reaches its user picker on the synthetic UEFI path. Its 1024×768
-frame matched QEMU byte for byte. The direct Linux loader has also
-reached interactive shells in Alpine and Ubuntu.
+desktop reaches its user picker through [OVMF](docs/bundle.md#cold-boot-the-desktop)
+and synthetic UEFI. Both 1024×768 frames matched QEMU byte for byte.
+Alpine runs shell commands from a [serial boot disc](docs/reset-frame.md#boot-the-alpine-initramfs-on-the-serial-console).
+Direct Linux boots also reached shells with Alpine and Ubuntu Base on
+VirtIO root disks.
 
 ## Develop
 
@@ -199,7 +201,10 @@ Both images stay unchanged on the host. The optional leading
 `--frame=STEPS` puts the visible VBE frame on stdout as a PPM and moves
 serial data to stderr. The run returns 1 when it reaches its step limit.
 See the [frame capture lab](docs/reset-frame.md) for scheduled input,
-GRUB menu comparisons and a private serial-console ISO.
+GRUB menu comparisons and a private serial-console ISO. With that ISO,
+use `--shell=COMMAND` in place of `--frame=STEPS` to inject a command
+at the shell prompt and stop when the prompt returns.
+
 The [ESP generator](tools/esp/) creates a 64 MiB GPT disk from an EFI
 binary and an optional Cathedral bundle. The generated disk with the
 archived kernel alone passed all 27 checks in QEMU with OVMF on the
@@ -456,13 +461,14 @@ and `ROOT-42`. The latter run uses `init=/bin/sh` on the mounted root.
 Use the [24.04.4 SquashFS disk](tools/rootfs/#ubuntu-base-24044)
 and the matching amd64 netboot pair. The first two commands exercise
 the initramfs and then Ubuntu's Bash inside the mounted filesystem.
-The last requests a separate boot with that filesystem mounted as
-the guest root, using `init=/bin/sh` as the first process after handoff.
+The second pair boots and restores that filesystem as the guest root,
+using `init=/bin/sh` as the first process after handoff.
 
 ```
 build/linux-app/osemu_linux '--save-virtio-shell=mkdir -p /mnt /proc /sys; mount -t proc proc /proc; mount -t sysfs sysfs /sys; mount -t devtmpfs devtmpfs /dev; cat /proc/partitions; mount -t squashfs -o ro /dev/vda /mnt && cat /mnt/etc/os-release' build/ubuntu/amd64/initrd build/ubuntu-base/ubuntu.squashfs < build/ubuntu/amd64/linux > build/ubuntu.osvb
 build/linux-app/osemu_linux "--load-virtio-shell=busybox chroot /mnt /bin/bash --noprofile --norc -c 'uname -r; cat /etc/lsb-release; ls -li /usr/bin/perl /usr/bin/perl5.38.2; echo UBUNTU-\$((6*7))'" < build/ubuntu.osvb
 build/linux-app/osemu_linux '--save-local-shell=cat /etc/os-release; readlink /proc/1/exe; grep " / " /proc/mounts; ls -li /usr/bin/perl /usr/bin/perl5.38.2; echo LOCAL-$((5*7))' build/ubuntu/amd64/initrd build/ubuntu-base/ubuntu.squashfs < build/ubuntu/amd64/linux > build/local.osvb
+build/linux-app/osemu_linux "--load-virtio-shell=uname -r; readlink /proc/1/exe; dpkg-query -W bash; /usr/bin/perl -e 'print 6*7, chr(10)'" < build/local.osvb
 ```
 
 The mounted disk snapshot at step `0xeee6e98d` occupied `0x15d18a00`
@@ -471,3 +477,9 @@ bytes. A fresh process restored it and ran Bash, reporting kernel
 and `UBUNTU-42`. The Ubuntu installer initrd can report missing Casper
 overlay files on a local boot. The Base archive supplies a minimal
 userspace, without those installer layers.
+
+The local boot reported `/usr/bin/dash` as PID 1, `/dev/vda` mounted
+read-only as `/` with SquashFS, and `LOCAL-35`. The checkpoint was
+`0x15dbaf10` bytes at step `0x1996e81e7`. After restore, `dpkg-query`
+reported Bash `5.2.21-2ubuntu4` and Perl printed `42`. This checks shell
+handoff and userspace binaries. It skips the installer and systemd.

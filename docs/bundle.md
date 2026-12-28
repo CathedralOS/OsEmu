@@ -244,6 +244,50 @@ can report readiness in a different order. Both runs reported
 | Fresh `guest.raw` | 33,562,624 | `c66be1c468a8efc4069a0fef2849effe5b4fcd8c8c272141c3b488960bbd4687` |
 | Picker PPM | 2,359,312 | `1e75c03920e88b805f8992e05aea713b51780419c6798070529e44bf5e736370` |
 
+## Cold boot the desktop
+
+Use the [reset and ESP tools](../README.md) with the archived
+[kernel smoke image](cathedral.md#build-the-guest) and the stock
+bundle and disk above. For this run the kernel SHA-256 was
+`3fa8512206ad3f94ab21b44f97d477fe1db127e25a470136b4866f23a093ef98`.
+Set `CODE` and `VARS` to the OVMF files in the
+[reset lab](reset-frame.md).
+
+```
+build/esp/osemu_esp "$STOCK/esp/EFI/CATHEDRAL/BUNDLE.BIN" \
+  < build/guest/out/omega-program.exe > "$OUT/desktop.raw"
+build/reset/osemu_reset --frame=6000000000 --secondary "$STOCK/guest.raw" \
+  "$VARS" "$OUT/desktop.raw" < "$CODE" > "$OUT/cold.ppm" 2> "$OUT/cold.log"
+"$BIN/runner/omega-program" --check-ppm "$OUT/cold.ppm" \
+  "$CATHEDRAL/source/platform/libraries/bitmap-font/font.hex" "$OUT/cold.png" \
+  'text:464,412,ffffff,NEW USER'
+```
+
+For a reference with the same two disks and firmware, start QEMU as
+follows. At the monitor, run `screendump reference.ppm` after the serial
+log reports `Cathedral desktop: ready; choose a user`, then `quit`.
+
+```
+cp "$VARS" "$OUT/desktop-vars.fd"
+qemu-system-x86_64 -machine pc -cpu Haswell -accel tcg -smp 1 -m 256M \
+  -display none -serial file:"$OUT/cold-ref.serial" -monitor stdio -no-reboot -net none \
+  -device isa-debug-exit,iobase=0xf4,iosize=4 \
+  -drive if=pflash,format=raw,readonly=on,file="$CODE" \
+  -drive if=pflash,format=raw,file="$OUT/desktop-vars.fd" \
+  -drive if=none,id=esp,format=raw,snapshot=on,file="$OUT/desktop.raw" \
+  -device ide-hd,drive=esp,bus=ide.0,unit=0,serial=CATHEDRAL-LAB-DATA \
+  -drive if=none,id=volume,format=raw,snapshot=on,file="$STOCK/guest.raw" \
+  -device ide-hd,drive=volume,bus=ide.1,unit=0,serial=CATHEDRAL-LAB-DATA
+cmp reference.ppm "$OUT/cold.ppm"
+```
+
+The generated primary disk SHA-256 was
+`f5d4e35f04f6db535150fd5ef6bbf4b4ccabef4365ce7ab5fa34392c01a90034`.
+OsEmu reached the picker, then stopped at the requested budget with
+status 1 and `0x15f1f3377` retired instructions. All 27 lines beginning
+with `Cathedral` matched QEMU after sorting. The checker read NEW USER
+and the entire PPM matched both QEMU and the synthetic frame above.
+
 ## Sign in and run Colors
 
 Start with the fresh stock disk and bundle above. For these input

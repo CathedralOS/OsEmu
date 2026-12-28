@@ -114,8 +114,8 @@ machine ordinary<'m>(
         || ((system.video.framebuffer == 0u64 || end <= system.video.framebuffer) && (system.video.mmio == 0u64 || end <= system.video.mmio)))
 }
 
-// Reset execution may also fetch from conventional RAM. Exclude all
-// ISA apertures and check the live VGA BARs before borrowing any bytes.
+// Reset execution may also fetch from conventional RAM or the immutable
+// top ROM. Exclude ISA and VARS and check live VGA BARs before peeking.
 public machine bootstrap_word<'m>(
     system: @System<'m>,
     address: u64,
@@ -125,9 +125,12 @@ public machine bootstrap_word<'m>(
 {
     let low: bool8 = address <= 0xA0000u64 - 8u64 && !|vga|::claims(@system.video, address, 8u8);
     let safe: bool8 = system.memory.ram.base == 0u64 && (low || ordinary(system, address));
-    transition safe {
-        true -> |pc|::fetch_word(@system.memory.ram.data_bytes[..], address, value),
-        false -> false
+    let offset: u64 = address -% (TOP -% system.memory.rom.code.length);
+    let flash_code: bool8 = address >= TOP - |flash|::MAX_SIZE && address < TOP && address >= code_base(system);
+    transition {
+        safe -> |pc|::fetch_word(@system.memory.ram.data_bytes[..], address, value),
+        flash_code -> |pc|::fetch_word(system.memory.rom.code, offset, value),
+        _ -> false
     }
 }
 
@@ -633,7 +636,7 @@ FlashData<'m> satisfies |cpu|::CodeMemory<System<'m>> {
     }
 }
 
-Code<'m> satisfies |cpu|::CodeMemory<System<'m>> {
+public Code<'m> satisfies |cpu|::CodeMemory<System<'m>> {
     machine peek(
         board: @System<'m>,
         address: u64,

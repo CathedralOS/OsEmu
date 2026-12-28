@@ -16,6 +16,16 @@ public machine supported(
     size != 0u64 && size <= 0x100000000u64 && size % PAGE == 0u64
 }
 
+// The cold PC can place up to 16 GiB in one packed bank. Keep the
+// smaller public entry points for existing checkpoint profiles.
+public machine large_bank(
+    size: u64
+) -> bool8
+    reaches none
+{
+    size != 0u64 && size <= 0x400000000u64 && size % PAGE == 0u64
+}
+
 machine present(
     page: @[u8],
     at: u64
@@ -50,7 +60,18 @@ public machine measure(
 ) -> u64
     reaches none
 {
-    let ok: bool8 = supported(ram.length);
+    transition ram.length <= 0x100000000u64 {
+        true -> measure_bank(ram),
+        false -> INVALID
+    }
+}
+
+public machine measure_bank(
+    ram: @[u8]
+) -> u64
+    reaches none
+{
+    let ok: bool8 = large_bank(ram.length);
     transition ok {
         true -> count(ram, 0u64, 0u64),
         false -> INVALID
@@ -86,7 +107,19 @@ public machine save(
 ) -> bool8
     reaches none
 {
-    let size: u64 = measure(ram);
+    transition ram.length <= 0x100000000u64 {
+        true -> save_bank(ram, output),
+        false -> false
+    }
+}
+
+public machine save_bank(
+    ram: @[u8],
+    output: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let size: u64 = measure_bank(ram);
     transition size != INVALID && size == output.length {
         true -> encode(ram, output, 0u64, 0u64),
         false -> false
@@ -135,7 +168,19 @@ public machine validate(
 ) -> bool8
     reaches none
 {
-    let ok: bool8 = supported(size);
+    transition size <= 0x100000000u64 {
+        true -> validate_bank(size, input),
+        false -> false
+    }
+}
+
+public machine validate_bank(
+    size: u64,
+    input: @[u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = large_bank(size);
     transition ok && input.length % RECORD == 0u64 && input.length / RECORD <= size / PAGE {
         true -> check(size, input, 0u64, 0u64),
         false -> false
@@ -170,8 +215,22 @@ public machine restore(
 ) -> bool8
     reaches none
 {
-    let ok: bool8 = validate(ram.length, input);
-    match ok {
+    transition ram.length <= 0x100000000u64 {
+        true -> restore_bank(ram, input, false),
+        false -> false
+    }
+}
+
+// Only a fresh zeroed allocation may skip clearing omitted pages.
+public machine restore_bank(
+    ram: @mutable [u8],
+    input: @[u8],
+    zeroed: bool8
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = validate_bank(ram.length, input);
+    match ok && !zeroed {
         true -> |slice|::fill_bytes(ram, 0u8),
         false -> {}
     };

@@ -1,6 +1,8 @@
 use {silicon_core}/bus.omg;
 use {silicon_core}/fault.omg;
 use memory.omg as mem;
+use pages.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
 
 public trait MemoryTests {
     machine run()
@@ -22,6 +24,26 @@ machine expect(
     {
         crash Trap;
     }
+}
+
+machine large_checkpoint_pages()
+    satisfies MemoryTests::run
+{
+    mutable record: [u8; 4104];
+    |bytes|::store_u64_le(@mutable record[..], 0u64, 0x3fffff000u64);
+    record[4103] = 42u8;
+    expect(|pages|::validate_bank(0x400000000u64, @record[..]));
+    expect(!|pages|::validate(0x400000000u64, @record[..]));
+    expect(!|pages|::validate_bank(0x400001000u64, @record[..]));
+    expect(!|pages|::validate_bank(0x3fffff000u64, @record[..]));
+    expect(!|pages|::validate_bank(0x3ffffffffu64, @record[..]));
+    mutable ram: [u8; 8192];
+    ram[1] = 7u8;
+    expect(!|pages|::restore_bank(@mutable ram[..], @record[..], false) && ram[1] == 7u8);
+    |bytes|::store_u64_le(@mutable record[..], 0u64, 4096u64);
+    expect(|pages|::restore_bank(@mutable ram[..], @record[..], false) && ram[1] == 0u8 && ram[8191] == 42u8);
+    ram[8191] = 0u8;
+    expect(|pages|::restore_bank(@mutable ram[..], @record[..], true) && ram[1] == 0u8 && ram[8191] == 42u8);
 }
 
 machine at(

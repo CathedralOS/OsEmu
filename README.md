@@ -305,6 +305,8 @@ omega build --build-dir build/linux-app apps/linux/build.omg
 build/linux-app/osemu_linux < vmlinuz-virt
 build/linux-app/osemu_linux initramfs-virt < vmlinuz-virt
 build/linux-app/osemu_linux '--shell=/bin/busybox uname -a' initramfs-virt < vmlinuz-virt
+build/linux-app/osemu_linux --save-shell initramfs-virt < vmlinuz-virt > build/shell.oscp
+build/linux-app/osemu_linux '--load-shell=echo OSEMU-$((11*11)); /bin/busybox uname -a' < build/shell.oscp
 build/linux-app/osemu_linux amd64/initrd < amd64/linux
 ```
 
@@ -325,10 +327,19 @@ line via the emulated COM1 receive FIFO, and stops on the next matching
 prompt. A prompt match does not verify the command's exit status. The
 normal netboot path leaves the init program and serial input alone.
 
+`--save-shell` stops at the first root prompt before sending input. Serial
+output goes to stderr and the binary [checkpoint](machines/checkpoint/)
+goes to stdout. Use `--load-shell=COMMAND` to branch repeatedly from that
+point without reloading a kernel or initrd. Keep snapshots private like
+guest RAM. The Alpine run saved 106,813,504 bytes at step `0x5f80d1b6`.
+Two fresh processes resumed that checkpoint, printed `OSEMU-121` and
+the kernel version, and returned identical serial streams. The Linux
+runner selects Silicon's Intel-compatible vendor string so glibc takes
+its CPU feature discovery path. The feature bits remain unchanged.
+
 The [Alpine 3.22.2 netboot pair](https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/x86_64/netboot-3.22.2/)
 entered at `0x1000200`, decompressed Linux `6.12.51-0-virt`, enabled its
-`ttyS0` console and calibrated the TSC at 76.361 MHz via the PIT. Linux
-reports the custom CPU vendor as unknown and uses generic initialization.
+`ttyS0` console and calibrated the TSC at 76.361 MHz via the PIT.
 With 1 GiB it passed the switch to the TSC clocksource and reported
 `Freeing initrd memory: 8928K` at 10.64 seconds of guest time. Silicon
 `531484a` reached Alpine Init 3.12.0-r0, loaded loop and squashfs, and

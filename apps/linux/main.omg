@@ -13,6 +13,12 @@ use {silicon_x86}/cpu.omg;
 use {osemu_serial}/shell.omg;
 use {system}/arguments/arguments.omg as args;
 use {omega}/language/core/collections/slice.omg;
+use {osemu_checkpoint}/checkpoint.omg as snap;
+use {osemu_checkpoint}/pages.omg as sparse;
+use capture.omg;
+
+const BUDGET: u64 = 10000000000u64;
+const MAX_IMAGE: u64 = |snap|::FIXED + (|linux|::MAX_RAM_SIZE / |sparse|::PAGE) * |sparse|::RECORD;
 
 public machine main()
     blocks?
@@ -21,9 +27,17 @@ public machine main()
 {
     mutable flag: [u8; 4096];
     let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable flag[..]);
-    let code: i32 = match arg in |args|::ArgumentRead::Ok && arg.length >= 8u64 && arg.length <= 4096u64 && |slice|::bytes_equal(@flag[0..8], "--shell=") {
-        true -> blocks? |input|::configured::<Linux>(false, 2u64, @flag[0..arg.length]),
-        false -> blocks? |input|::run::<Linux>()
+    mutable extra: [u8; 1];
+    let second: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2u64, @mutable extra[..]);
+    let code: i32 = match {
+        arg in |args|::ArgumentRead::Ok && arg.length >= 13u64 && arg.length <= 4096u64 && |slice|::bytes_equal(@flag[0..13], "--load-shell=") ->
+            match arg.length > 13u64 && second in |args|::ArgumentRead::End {
+                true -> blocks? |input|::checkpoint::<Resume>(@flag[13..arg.length], MAX_IMAGE),
+                false -> reject_load()
+            },
+        arg in |args|::ArgumentRead::Ok && arg.length >= 8u64 && arg.length <= 4096u64 && (|slice|::bytes_equal(@flag[0..8], "--shell=") || |slice|::bytes_equal(@flag[0..arg.length], "--save-shell")) ->
+            blocks? |input|::configured::<Linux>(false, 2u64, @flag[0..arg.length]),
+        _ -> blocks? |input|::run::<Linux>()
     };
     |exit|::ProcessExit::exit_process(code);
 }
@@ -50,11 +64,73 @@ Linux satisfies |input|::Guest {
             false -> "console=ttyS0 earlyprintk=serial,ttyS0,115200 nokaslr noapic nosmp"
         };
         let image: |linux|::Image = |linux|::load_with_ram(primary, cmdline, secondary, ram, |linux|::MAX_RAM_SIZE);
+        let save: bool8 = |slice|::bytes_equal(options, "--save-shell");
         transition {
             image.status != |linux|::Status::Ready -> reject(image.status),
-            options.length == 0u64 -> enter(image, ram, ""),
-            options.length > 8u64 && secondary.length != 0u64 -> enter(image, ram, @options[8u64..options.length]),
+            options.length == 0u64 -> enter(image, ram, "", false),
+            save && secondary.length != 0u64 -> enter(image, ram, options, true),
+            options.length > 8u64 && secondary.length != 0u64 -> enter(image, ram, @options[8u64..options.length], false),
             _ -> bad_command()
+        }
+    }
+}
+
+machine reject_load(
+) -> i32
+    reaches |process|::StandardError
+{
+    |stderr|::ErrorConsole::write_line("expected --load-shell=COMMAND and a compatible Linux shell checkpoint on stdin");
+    2i32
+}
+
+machine create(
+    entry: u64,
+    size: u64
+) -> |pc|::Pc
+    reaches none
+{
+    mutable board: |pc|::Pc = |pc|::direct_linux(entry, size >> 20u64);
+    // Let guest runtime libraries discover the implemented CPUID leaves.
+    board.processor.intel_vendor = true;
+    |cpu|::set_tlb(@mutable board.processor, true);
+    board.processor.code_cache.enabled = true;
+    board.processor.code_cache.ram_end = size;
+    board
+}
+
+Resume satisfies |input|::Guest {
+    machine ram_size(
+    ) -> u64
+        reaches none
+    {
+        |linux|::MAX_RAM_SIZE
+    }
+
+    machine start(
+        primary: @[u8],
+        secondary: @mutable [u8],
+        ram: @mutable [u8],
+        media: @mutable [u8],
+        options: @[u8]
+    ) -> i32
+        reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+    {
+        mutable board: |pc|::Pc = create(0u64, ram.length);
+        mutable memory: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: ram };
+        let result: |snap|::Result = |snap|::restore(@mutable board, @mutable memory, primary);
+        mutable console: |shell|::Session = |shell|::Session { command: options, active: true, .. };
+        match result.status in |snap|::Status::Ok {
+            true -> {
+                |stderr|::ErrorConsole::write("resuming shell at step ");
+                |diag|::number(result.step);
+                |stderr|::ErrorConsole::write_line("");
+                |shell|::feed(@mutable console, @mutable board.devices);
+            },
+            false -> {}
+        };
+        transition result.status in |snap|::Status::Ok {
+            true -> execute(@mutable board, @mutable memory, @mutable console, BUDGET, false),
+            false -> reject_load()
         }
     }
 }
@@ -79,11 +155,12 @@ machine reject(
 machine enter(
     image: |linux|::Image,
     ram: @mutable [u8],
-    command: @[u8]
+    command: @[u8],
+    save: bool8
 ) -> i32
-    reaches |process|::StandardOutput + |process|::StandardError
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
-    mutable board: |pc|::Pc = |pc|::direct_linux(image.entry, ram.length >> 20u64);
+    mutable board: |pc|::Pc = create(image.entry, ram.length);
     board.processor.paged = true;
     board.processor.cr3 = |linux|::CR3;
     board.processor.tables.gdt_base = |linux|::GDT;
@@ -95,9 +172,6 @@ machine enter(
     board.processor.gpr[4u64] = |linux|::STACK;
     board.processor.gpr[6u64] = |linux|::ZERO_PAGE;
     board.processor.deliver_gates = true;
-    |cpu|::set_tlb(@mutable board.processor, true);
-    board.processor.code_cache.enabled = true;
-    board.processor.code_cache.ram_end = ram.length;
     mutable memory: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: ram };
     |stderr|::ErrorConsole::write("linux entry=");
     |diag|::number(image.entry);
@@ -105,17 +179,19 @@ machine enter(
     |diag|::number(image.initrd_base);
     |stderr|::ErrorConsole::write_line("");
     mutable console: |shell|::Session = |shell|::Session { command: command, .. };
-    execute(@mutable board, @mutable memory, @mutable console, 10000000000u64)
+    execute(@mutable board, @mutable memory, @mutable console, BUDGET, save)
 }
 
 machine execute<'a, 's>(
     board: @mutable |pc|::Pc,
     ram: @mutable |mem|::Ram<'a>,
     console: @mutable |shell|::Session<'s>,
-    left: u64
+    left: u64,
+    save: bool8
 ) -> i32
+    requires left <= BUDGET
     terminates by left
-    reaches |process|::StandardOutput + |process|::StandardError
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
     let event: |pc|::Event = match left == 0u64 {
         true -> |pc|::Event::Stop { reason: |cpu|::Exit::Budget },
@@ -126,12 +202,15 @@ machine execute<'a, 's>(
     };
     match event {
         |pc|::Event::Transmit { byte } -> {
-            |console|::Console::write_byte(byte as i32);
+            match save {
+                true -> |stderr|::ErrorConsole::write_byte(byte as i32),
+                false -> |console|::Console::write_byte(byte as i32)
+            };
             |shell|::observe(console, byte);
         },
         _ -> {}
     };
-    match console.active {
+    match console.active && !save {
         true -> |shell|::feed(console, @mutable board.devices),
         false -> {}
     };
@@ -140,7 +219,8 @@ machine execute<'a, 's>(
         event in |pc|::Event::Reset -> |diag|::reset(),
         event in |pc|::Event::Stop && !wake -> |diag|::stopped(event.reason, @board.processor, board.processor.rip),
         console.done -> 0i32,
-        left > 0u64 -> execute(board, ram, console, left - 1u64),
+        save && console.active && left > 0u64 -> |capture|::emit(board, ram, BUDGET - (left - 1u64)),
+        left > 0u64 -> execute(board, ram, console, left - 1u64, save),
         _ -> 1i32
     }
 }

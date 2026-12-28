@@ -194,7 +194,53 @@ machine primary<const Engine: Guest>(
         |pages|::ZeroedAllocation::<u8>::Failed -> fail("cannot allocate input storage"),
         |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
             mutable buffer: |pages|::PageBuffer<u8> = move storage;
-            let result: i32 = blocks? ingest::<Engine>(|pages|::as_mut_slice::<u8>(@mutable buffer), secondary, media, options, 0u64);
+            let result: i32 = blocks? ingest::<Engine>(|pages|::as_mut_slice::<u8>(@mutable buffer), secondary, media, options, 0u64, LIMIT);
+            |pages|::release_plain::<u8>(move buffer);
+            result
+        }
+    };
+    code
+}
+
+// Checkpoints can be much larger than kernel images. Keep the ordinary
+// primary and secondary image limits independent of this explicit mode.
+public machine checkpoint<const Engine: Guest>(
+    options: @[u8],
+    limit: u64
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+{
+    transition limit > 0u64 && limit <= 0x200000000u64 {
+        true -> blocks? read_checkpoint::<Engine>(options, limit, limit + 4096u64),
+        false -> fail("invalid checkpoint capacity")
+    }
+}
+
+machine read_checkpoint<const Engine: Guest>(
+    options: @[u8],
+    limit: u64,
+    capacity: u64
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+{
+    mutable secondary: [u8; 1];
+    mutable media: [u8; 1];
+    let code: i32 = match |pages|::allocate_bytes(capacity) {
+        |pages|::ZeroedAllocation::<u8>::Failed -> fail("cannot allocate checkpoint storage"),
+        |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
+            mutable buffer: |pages|::PageBuffer<u8> = move storage;
+            let result: i32 = blocks? ingest::<Engine>(
+                |pages|::as_mut_slice::<u8>(@mutable buffer),
+                @mutable secondary[0..0],
+                @mutable media[0..0],
+                options,
+                0u64,
+                limit
+            );
             |pages|::release_plain::<u8>(move buffer);
             result
         }
@@ -207,7 +253,8 @@ machine ingest<const Engine: Guest>(
     secondary: @mutable [u8],
     media: @mutable [u8],
     options: @[u8],
-    offset: u64
+    offset: u64,
+    limit: u64
 ) -> i32
     requires offset <= input.length
     blocks?
@@ -217,7 +264,7 @@ machine ingest<const Engine: Guest>(
     let io: |fs|::IoResult = blocks? |console|::Console::read_stdin_bytes(@mutable input[offset..input.length]);
     transition {
         io in |fs|::IoResult::Error -> fail("failed to read image on stdin"),
-        io in |fs|::IoResult::Ok && io.count <= input.length - offset -> blocks? advance(input, secondary, media, options, offset, io.count),
+        io in |fs|::IoResult::Ok && io.count <= input.length - offset -> blocks? advance(input, secondary, media, options, offset, io.count, limit),
         _ -> fail("invalid stdin byte count")
     }
 
@@ -227,7 +274,8 @@ machine ingest<const Engine: Guest>(
         media: @mutable [u8],
         options: @[u8],
         offset: u64,
-        count: u64
+        count: u64,
+        limit: u64
     ) -> i32
         requires offset <= input.length && count <= input.length - offset
         blocks?
@@ -235,10 +283,11 @@ machine ingest<const Engine: Guest>(
         reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
     {
         transition {
-            offset + count > LIMIT -> fail("input exceeds 64 MiB"),
+            offset + count > limit && limit == LIMIT -> fail("input exceeds 64 MiB"),
+            offset + count > limit -> fail("input exceeds checkpoint capacity"),
             count == 0u64 && offset == 0u64 -> fail("provide an image on stdin"),
             count == 0u64 -> allocate::<Engine>(@input[0u64..offset], secondary, media, options),
-            _ -> blocks? ingest::<Engine>(input, secondary, media, options, offset + count)
+            _ -> blocks? ingest::<Engine>(input, secondary, media, options, offset + count, limit)
         }
     }
 }

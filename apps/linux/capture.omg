@@ -1,0 +1,57 @@
+use {omega}/language/core/authority/process_authority.omg as process;
+use {osemu_checkpoint}/checkpoint.omg as snap;
+use {osemu_core}/memory.omg as mem;
+use {osemu_pc}/pc.omg;
+use {osemu_diagnostics}/stop.omg as diag;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg;
+use {system}/filesystem/filesystem.omg as fs;
+
+public machine emit<'a>(
+    board: @|pc|::Pc,
+    ram: @|mem|::Ram<'a>,
+    step: u64
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+{
+    let size: u64 = |snap|::measure(ram);
+    |stderr|::ErrorConsole::write("saving shell at step ");
+    |diag|::number(step);
+    |stderr|::ErrorConsole::write(" bytes=");
+    |diag|::number(size);
+    |stderr|::ErrorConsole::write_line("");
+    let ok: bool8 = match |pages|::allocate_bytes(size) {
+        |pages|::ZeroedAllocation::<u8>::Failed -> false,
+        |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
+            mutable buffer: |pages|::PageBuffer<u8> = move storage;
+            let out: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buffer);
+            let sent: bool8 = size > 0u64 && size <= out.length && |snap|::save(board, ram, step, @mutable out[0..size]) in |snap|::Status::Ok
+                && send(@out[0..size]);
+            |pages|::release_plain::<u8>(move buffer);
+            sent
+        }
+    };
+    transition ok {
+        true -> 0i32,
+        false -> failed()
+    }
+
+    machine send(
+        image: @[u8]
+    ) -> bool8
+        reaches |process|::StandardOutput
+    {
+        let io: |fs|::IoResult = |console|::Console::write_stdout_bytes(image);
+        io in |fs|::IoResult::Ok && io.count == image.length
+    }
+
+    machine failed(
+    ) -> i32
+        reaches |process|::StandardError
+    {
+        |stderr|::ErrorConsole::write_line("cannot save shell checkpoint");
+        1i32
+    }
+}

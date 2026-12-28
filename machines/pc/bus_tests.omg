@@ -391,6 +391,40 @@ machine test_low_window_bar_remap()
     expect(resumed.steps == 2u64 && board.processor.gpr[0] == 0xABCDu64 && board.processor.retired == 8u64);
 }
 
+machine test_warm_ram_mapping_changes()
+    satisfies BusTests::run
+{
+    mutable low: LowPages = LowPages { .. };
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    system.memory.ram = |mem|::Ram { base: 0u64, data_bytes: @mutable low.ram[..] };
+    mutable board: |pc|::Pc = |pc|::power_on();
+    write_mmio(@mutable system, 0u64, 0x2003u64);
+    write_mmio(@mutable system, 0x2000u64, 0x83u64);
+    // MOV eax,7 / JMP back in ordinary RAM. Both remaps should run
+    // MOV eax,9 instead, even with the old translation and decode.
+    write_mmio(@mutable system, 0x101000u64, 0x7B8u64);
+    write_mmio(@mutable system, 0x101004u64, 0xF9EB00u64);
+    write_mmio(@mutable system, 0x1000u64, 0x9B8u64);
+    write_mmio(@mutable system, 0x1004u64, 0xF9EB00u64);
+    board.processor.rip = 0x101000u64;
+    board.processor.paged = true;
+    board.processor.code_cache.enabled = true;
+    |cpu|::set_tlb(@mutable board.processor, true);
+    let warm: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 4u64);
+    expect(warm.steps == 4u64 && board.processor.rip == 0x101000u64 && board.processor.gpr[0] == 7u64);
+    send(@mutable board, @mutable system, 0x92u16, 1u8, 0u32);
+    send(@mutable board, @mutable system, 0x64u16, 1u8, 0xDDu32);
+    let masked: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 2u64);
+    expect(masked.steps == 2u64 && board.processor.gpr[0] == 9u64 && board.processor.code_cache.ram_end == 0u64);
+    send(@mutable board, @mutable system, 0x92u16, 1u8, 2u32);
+    let open: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 2u64);
+    expect(open.steps == 2u64 && board.processor.gpr[0] == 7u64 && board.processor.code_cache.ram_end == 0x102000u64);
+    system.memory.ram.base = 0x100000u64;
+    let moved: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 2u64);
+    expect(moved.steps == 2u64 && board.processor.gpr[0] == 9u64 && board.processor.code_cache.ram_end == 0u64);
+}
+
 machine test_low_store_bar_remap()
     satisfies BusTests::run
 {

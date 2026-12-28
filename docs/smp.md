@@ -65,7 +65,10 @@ processor. INIT and SIPI can restart the application processor.
 
 Save after both processors have entered long mode. The reset and native
 desktop runners automatically restore the CPU count. Omit `--smp=2` on
-resume. Both runners refuse `--reboot` on two-core machines.
+resume. Use `--reboot --smp=2` for a cold run that follows guest resets
+or `--load --reboot` on the reset runner when restoring. A chipset reset
+returns control to the bootstrap processor. AP1 waits for another
+startup IPI. See the [warm reset and replay test](../tools/smoke-rom/#repeat-the-ipi-exchange-across-a-warm-reset).
 
 Use Silicon `b9d3533` and the [Alpine APIC image](../devices/fw_cfg/#verify-both-cores-under-alpine-linux)
 with the runner and firmware above. All saves send binary data to stdout.
@@ -94,6 +97,27 @@ cmp build/control.osfc build/desktop.osfc
 All three final images were byte-identical on macOS arm64, 151,372,392
 bytes with SHA-256 `7a6e1dc26b0317fabedf17dce37cd33b0bc965ca92733ce7cda5156b5019b8bd`.
 Linux printed `0-1`, `SMP-42` and a second prompt.
+
+## Reboot Alpine on two CPUs
+
+Resume the same `next.osfc`. At the first shell the guest requests a
+reset. The runner waits for a new shell before it saves.
+
+```
+"$RUN" --ram=512 --load --reboot --progress --steps=6000000000 \
+  '--save-shell=/bin/busybox reboot -fn' --cdrom build/apic.iso \
+  <build/next.osfc >build/rebooted.osfc 2>build/linux.log
+"$RUN" --ram=512 --load --steps=300000000 \
+  '--shell=b=/bin/busybox; $b mount -t sysfs sysfs /sys; $b cat /sys/devices/system/cpu/online; echo AGAIN-$((6*7))' \
+  --cdrom build/apic.iso <build/rebooted.osfc
+```
+
+The guest reset at step `0x9da2ad39`. OVMF found both CPUs again.
+Linux issued a new startup IPI to 99000h and brought both CPUs online.
+The second shell checkpoint at `0x13ae22f29` resumed to print `0-1`
+and `AGAIN-42`.
+
+## Pause with both CPUs halted
 
 The [timer ROM](../tools/smoke-rom/) exercises a different boundary.
 With `--ipi-tick`, step 30,000 falls during dual HLT, after `0A`.

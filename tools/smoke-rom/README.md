@@ -63,3 +63,48 @@ On this ROM `--smp=2 --steps=30000` stopped inside the idle interval,
 printing only `0A` with status 1. At 47,317 steps OsEmu finished with
 `0ATB`, 79 AP1 steps and status 0. Both QEMU TCG threading modes
 produced `0ATB` and status 33.
+
+## Repeat the IPI exchange across a warm reset
+
+Generate `--ipi-reset` and run QEMU with reboot enabled. Leave out
+`-no-reboot` so that the firmware can run twice.
+
+```
+omega run --target windows_x86_64 tools/smoke-rom/build.omg -- --ipi-reset > build/ipi-reset.rom
+build/reset/osemu_reset --reboot --smp=2 --steps=60000 <build/ipi-reset.rom
+qemu-system-x86_64 -machine pc -accel tcg -cpu max -smp 2 -m 256M \
+  -nodefaults -monitor none -display none -serial stdio -bios build/ipi-reset.rom \
+  -device isa-debug-exit,iobase=0xf4,iosize=4
+```
+
+After a successful exchange the bootstrap processor writes `IPI1` to
+RAM at 1 MiB and requests a system reset by writing 06h to port CF9h.
+The reset bootstrap clears the low-memory mailbox. Both processors
+must repeat the exchange. Only a second completion with exactly the
+saved marker replaces it with `IPI2` and exits successfully.
+
+QEMU 11.0.2 emitted `0AB0AB` and returned 33 with both default and
+single-threaded TCG. Without following resets, OsEmu emitted `0AB`
+and reported a guest reset at step 14,537. With `--reboot`, OsEmu emitted
+`0AB0AB` and returned 0 at step 29,075, including 118 AP1 steps.
+
+To compare four paths across that reset, save two steps before the
+request. Capture a second checkpoint three steps before debug exit.
+Use an unused filename for the desktop journal.
+
+```
+RUN=build/reset/osemu_reset
+DESK=build/desktop/osemu_desktop
+"$RUN" --smp=2 --save-at=14535 <build/ipi-reset.rom >build/before.osfc
+"$RUN" --load --reboot --save-at=14537 <build/before.osfc >build/after.osfc
+"$RUN" --reboot --smp=2 --save-at=29072 <build/ipi-reset.rom >build/reference.osfc
+"$DESK" --hidden --reboot --steps=14537 --save --record=build/reset.osin \
+  build/before.osfc >build/gui.osfc
+"$DESK" --hidden --save --replay=build/reset.osin build/before.osfc >build/replayed.osfc
+cmp build/after.osfc build/reference.osfc
+cmp build/gui.osfc build/reference.osfc
+cmp build/replayed.osfc build/reference.osfc
+```
+
+All four paths produced the same bytes. This journal captures the
+reboot policy and expected final checksum without any external input.

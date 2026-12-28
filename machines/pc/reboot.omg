@@ -13,6 +13,7 @@ use {osemu_vga}/vga.omg;
 use {osemu_hpet}/hpet.omg;
 use {osemu_ioapic}/ioapic.omg;
 use {osemu_lapic}/lapic.omg;
+use {osemu_lapic}/cluster.omg;
 use {silicon_x86}/cpu.omg;
 
 public machine restart<'m>(
@@ -24,11 +25,16 @@ public machine restart<'m>(
     reaches none
 {
     mutable next: |pc|::Pc = |pc|::power_on_with_ram(mib);
-    let ok: bool8 = !system.cores.dual && |cpu|::set_x86_64_v2(@mutable next.processor, board.processor.x86_64_v2);
+    let dual: bool8 = system.cores.dual;
+    let ok: bool8 = board.config.dual == dual && board.processor.dual_core == dual && board.processor.apic_id == 0u8 && (!dual || |cpu|::set_dual(
+        @mutable next.processor,
+        0u8
+    )) && |cpu|::set_x86_64_v2(@mutable next.processor, board.processor.x86_64_v2);
     let msi: bool8 = system.sata.msi.present;
     let open: bool8 = system.optical.optical.medium.tray_open;
     match ok {
         true -> {
+            next.config.dual = dual;
             next.config.boot = |order|::restart(board.config.boot);
             next.devices.clock = board.devices.clock;
             next.devices.clock.selector = 0u8;
@@ -58,6 +64,13 @@ public machine restart<'m>(
             system.video = |vga|::reset(system.vram.length);
             system.local = |lapic|::reset();
             system.io = |ioapic|::reset();
+            match dual {
+                true -> {
+                    system.cores = |cluster|::create();
+                    system.io.id = 0x02000000u32;
+                },
+                false -> {}
+            };
             system.timer = |hpet|::Hpet { .. };
             system.pit_edge = false;
             system.pit_group = 0u8;

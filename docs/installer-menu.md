@@ -102,6 +102,6 @@ from `0x47ed2a` to `0x145f030` bytes with zero AHCI errors.
 Use `--reboot` to follow a guest reset. With `--boot=cd-once` the disk
 then takes priority and the ISO stays attached. Size the disk write
 budget for the installer, accounting for host memory and the
-[8 GiB checkpoint limit](../machines/cold_checkpoint/). This PC has
-one virtual CPU and no TPM. Windows media, installation and boot
-requirements remain unverified here.
+[8 GiB checkpoint limit](../machines/cold_checkpoint/). The PC defaults
+to one processor. Add [`--smp=2`](smp.md) after `--reboot` for two.
+The machine has no TPM. Windows installation and boot remain unverified.

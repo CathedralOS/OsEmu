@@ -52,7 +52,7 @@ A stop before the requested step or before long mode returns status 2.
 
 ### Observe a long boot
 
-Place `--progress` after `--load`, the optional date and `--reboot`,
+Place `--progress` after the load, date, reboot or CPU count options,
 before `--steps` or a capture action. The default interval is 100
 million attempts. Use `--progress=N` for a power of ten from one
 million through ten billion. The example below emits five reports.

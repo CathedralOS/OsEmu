@@ -57,6 +57,32 @@ public machine start<'m>(
     ok
 }
 
+// A chipset reset always returns ownership to the BSP, even if AP1
+// requested it. Keep the timeline and cumulative AP work across boots.
+public machine restart<'m>(
+    pair: @mutable State,
+    bsp: @mutable |reset|::State,
+    board: @mutable |pc|::Pc,
+    memory: @mutable |cold|::System<'m>,
+    step: u64
+) -> bool8
+    reaches |process|::StandardError
+{
+    let second: bool8 = memory.cores.dual;
+    let work: u64 = pair.steps;
+    let ok: bool8 = |boot|::restart(bsp, board, memory, step) && (!second || start(pair, bsp, board, memory));
+    match ok && second {
+        true -> {
+            pair.clock = step;
+            pair.steps = work;
+            sync(bsp, board, step);
+            sync(@mutable pair.boot, @mutable pair.ap, step);
+        },
+        false -> {}
+    };
+    ok
+}
+
 // Keep CPU and decode storage stationary. Publish only the shared I/O
 // state when the AP owns a slice, including the fractional PIT phase.
 machine share(

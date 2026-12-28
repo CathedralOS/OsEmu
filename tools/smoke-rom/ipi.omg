@@ -72,7 +72,8 @@ machine handler(
 
 public machine install(
     rom: @mutable [u8],
-    timer: bool8
+    timer: bool8,
+    reboot: bool8
 )
     requires rom.length == 65536u64
     reaches none
@@ -140,7 +141,7 @@ public machine install(
         0xC7, 0x86, 0x10, 3, 0, 0, 0, 0, 0, 0, 0xC7, 0x86, 0, 3, 0, 0, 0x42, 0x40, 0, 0, 0xF4, 0xEB, 0xFD
     ];
     _ = |slice|::copy_bytes_range(@reply[..], rom, 0u64, response, reply.length);
-    let bsp: [u8; 43] = [
+    let bsp: [u8; 38] = [
         // The SIPI left ICR high set to physical destination 1.
         0xC7,
         0x86,
@@ -180,14 +181,78 @@ public machine install(
         0xF4,
         0xB0,
         0x42,
-        0xEE,
-        0xB0,
-        0x10,
-        0xE6,
-        0xF4,
-        0xF4
+        0xEE
     ];
     _ = |slice|::copy_bytes_range(@bsp[..], rom, 0u64, |dual|::BSP_COMPLETE, bsp.length);
+    let finish: u64 = |dual|::BSP_COMPLETE + bsp.length;
+    let success: [u8; 5] = [0xB0, 0x10, 0xE6, 0xF4, 0xF4];
+    let exit: u64 = match reboot {
+        true -> warm_reset(rom, finish),
+        false -> finish
+    };
+    _ = |slice|::copy_bytes_range(@success[..], rom, 0u64, exit, success.length);
+}
+
+machine warm_reset(
+    rom: @mutable [u8],
+    cursor: u64
+) -> u64
+    requires rom.length == 65536u64
+    reaches none
+{
+    let marker: [u8; 44] = [
+        // The reset bootstrap overwrites low memory, including both
+        // completion bytes. Only the marker at 1 MiB survives the copy.
+        0xBF,
+        0,
+        0,
+        0x10,
+        0,
+        0x8B,
+        7,
+        0x85,
+        0xC0,
+        0x75,
+        15,
+        // First completion writes "IPI1" then requests a PIIX reset.
+        0xC7,
+        7,
+        0x49,
+        0x50,
+        0x49,
+        0x31,
+        0xBA,
+        0xF9,
+        0x0C,
+        0,
+        0,
+        0xB0,
+        6,
+        0xEE,
+        0xF4,
+        // Second completion requires exactly "IPI1". Mark the test
+        // consumed so another unexpected reset fails the check.
+        0x3D,
+        0x49,
+        0x50,
+        0x49,
+        0x31,
+        0x74,
+        5,
+        0xB0,
+        0x11,
+        0xE6,
+        0xF4,
+        0xF4,
+        0xC7,
+        7,
+        0x49,
+        0x50,
+        0x49,
+        0x32
+    ];
+    _ = |slice|::copy_bytes_range(@marker[..], rom, 0u64, cursor, marker.length);
+    cursor +% marker.length
 }
 
 machine wait_for_tick(

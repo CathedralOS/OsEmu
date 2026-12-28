@@ -1,4 +1,7 @@
 use catalog.omg;
+use window.omg;
+use {silicon_arm64}/cpu.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
 use {omega}/language/core/collections/slice.omg;
 use {osemu_virt}/snapshot.omg;
 use {osemu_virt}/nor.omg;
@@ -30,12 +33,74 @@ machine options()
     satisfies CliTests::run
 {
     check(|catalog|::part("--info") in |catalog|::Part::Info);
+    check(|catalog|::part("--pc") in |catalog|::Part::Pc);
     check(|catalog|::part("--vars") in |catalog|::Part::Vars);
     check(|catalog|::part("--disk") in |catalog|::Part::Disk);
     check(|catalog|::part("--verify-target=t") in |catalog|::Part::Verify);
     check(|catalog|::part("--verify-target=") in |catalog|::Part::Invalid);
     check(|catalog|::part("--disk=foo") in |catalog|::Part::Invalid);
     check(|catalog|::part("") in |catalog|::Part::Invalid);
+}
+
+machine sparse_words()
+    satisfies CliTests::run
+{
+    mutable records: [u8; 8208];
+    |bytes|::store_u64_le(@mutable records[..], 0u64, 4096u64);
+    |bytes|::store_u32_le(@mutable records[..], 8u64, 0x2EA380C2u32);
+    |bytes|::store_u64_le(@mutable records[..], 4104u64, 12288u64);
+    |bytes|::store_u32_le(@mutable records[..], 8204u64, 0x6EE0B863u32);
+    let c: |cpu|::Cpu = |cpu|::create(0x40001000u64);
+    let first: |window|::Instruction = |window|::fetch(@c, @records[..], 0x4000u64, c.pc);
+    let last: |window|::Instruction = |window|::fetch(@c, @records[..], 0x4000u64, 0x40003FFCu64);
+    let hole: |window|::Instruction = |window|::fetch(@c, @records[..], 0x4000u64, 0x40002124u64);
+    check(first in |window|::Instruction::Ram && first.word == 0x2EA380C2u32 && !first.cached);
+    check(last in |window|::Instruction::Ram && last.word == 0x6EE0B863u32);
+    check(hole in |window|::Instruction::Ram && hole.word == 0u32);
+    check(|window|::fetch(@c, @records[..], 0x4000u64, 0x40004000u64) in |window|::Instruction::External);
+    check(|window|::fetch(@c, @records[..], 0x4000u64, 0x09000000u64) in |window|::Instruction::External);
+    check(|window|::fetch(@c, @records[..], 0x4000u64, 0x40001002u64) in |window|::Instruction::Alignment);
+}
+
+machine translation()
+    satisfies CliTests::run
+{
+    mutable records: [u8; 24624];
+    // VA pages 0 and 1 map to nonconsecutive frames in reverse order.
+    |bytes|::store_u64_le(@mutable records[..], 0u64, 0x1000u64);
+    |bytes|::store_u64_le(@mutable records[..], 8u64, 0x40002003u64);
+    |bytes|::store_u64_le(@mutable records[..], 4104u64, 0x2000u64);
+    |bytes|::store_u64_le(@mutable records[..], 4112u64, 0x40003003u64);
+    |bytes|::store_u64_le(@mutable records[..], 8208u64, 0x3000u64);
+    |bytes|::store_u64_le(@mutable records[..], 8216u64, 0x40004003u64);
+    |bytes|::store_u64_le(@mutable records[..], 12312u64, 0x4000u64);
+    |bytes|::store_u64_le(@mutable records[..], 12320u64, 0x40007403u64);
+    |bytes|::store_u64_le(@mutable records[..], 12328u64, 0x40005403u64);
+    |bytes|::store_u64_le(@mutable records[..], 16416u64, 0x5000u64);
+    |bytes|::store_u32_le(@mutable records[..], 16424u64, 0xD503201Fu32);
+    |bytes|::store_u64_le(@mutable records[..], 20520u64, 0x7000u64);
+    |bytes|::store_u32_le(@mutable records[..], 24620u64, 0x91000400u32);
+    mutable c: |cpu|::Cpu = |cpu|::create(0xFFCu64);
+    c.sys.sctlr = 1u64;
+    c.sys.tcr = 0x0000000280100010u64;
+    c.sys.ttbr0 = 0x40001000u64;
+    c.cache.enabled = true;
+    let a: |window|::Instruction = |window|::fetch(@c, @records[..], 0x8000u64, c.pc);
+    let b: |window|::Instruction = |window|::fetch(@c, @records[..], 0x8000u64, 0x1000u64);
+    check(a in |window|::Instruction::Ram && a.physical == 0x40007FFCu64 && a.word == 0x91000400u32 && !a.cached);
+    check(b in |window|::Instruction::Ram && b.physical == 0x40005000u64 && b.word == 0xD503201Fu32 && !b.cached);
+    check(c.cache.valid == 0u64 && c.cycles == 0u64);
+    check(|window|::fetch(@c, @records[..], 0x8000u64, 0x2000u64) in |window|::Instruction::Abort);
+    // A still-live EL1 fetch translation takes precedence over a newer PTE.
+    c.cache.valid = 0x10000u64;
+    c.cache.entries[16].tag = 1u64;
+    c.cache.entries[16].frame = 0x40005000u64;
+    let cached: |window|::Instruction = |window|::fetch(@c, @records[..], 0x8000u64, 0u64);
+    check(cached in |window|::Instruction::Ram && cached.cached && cached.word == 0xD503201Fu32);
+    c.user = true;
+    let denied: |window|::Instruction = |window|::fetch(@c, @records[..], 0x8000u64, 0u64);
+    check(denied in |window|::Instruction::Abort && denied.esr == 0x8200000Fu64);
+    check(c.cache.valid == 0x10000u64 && c.sys.esr == 0u64 && c.pc == 0xFFCu64);
 }
 
 machine extractable()

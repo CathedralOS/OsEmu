@@ -13,6 +13,8 @@ use {osemu_ata_stream}/stream.omg;
 use {osemu_virt}/snapshot.omg;
 use {osemu_virt}/state.omg as devices;
 use catalog.omg;
+use window.omg;
+use {silicon_arm64}/cpu.omg;
 
 machine fail(
     message: @[u8]
@@ -124,6 +126,53 @@ machine verify(
     code
 }
 
+machine hex(
+    value: u64,
+    narrow: bool8
+) -> bool8
+    reaches |process|::StandardOutput
+{
+    mutable buf: [u8; 20];
+    let start: u64 = |catalog|::number(value, true, @mutable buf);
+    let ok: bool8 = match narrow {
+        true -> start == 4u64 && write(@buf[12..]),
+        false -> start == 4u64 && write(@buf[4..])
+    };
+    ok
+}
+
+machine listing(
+    c: @|cpu|::Cpu,
+    records: @[u8],
+    size: u64,
+    index: u64
+) -> bool8
+    requires index < 9u64
+    terminates by 9u64 - index
+    reaches |process|::StandardOutput
+{
+    let va: u64 = c.pc -% 16u64 +% index *% 4u64;
+    let mark: @[u8] = match index == 4u64 {
+        true -> "=> va=0x",
+        false -> "   va=0x"
+    };
+    let instruction: |window|::Instruction = |window|::fetch(c, records, size, va);
+    let header: bool8 = write(mark) && hex(va, false);
+    let ok: bool8 = match instruction {
+        |window|::Instruction::Alignment -> write(" unaligned"),
+        |window|::Instruction::Abort { esr } -> write(" fault esr=0x") && hex(esr, false),
+        |window|::Instruction::External { address } -> write(" pa=0x") && hex(address, false) && write(" outside RAM"),
+        |window|::Instruction::Ram { physical, word, cached } ->
+            write(" pa=0x") && hex(physical, false) && write(" word=0x") && hex(word as u64, true) && (!cached || write(" tlb"))
+    };
+    let line: bool8 = header && ok && write("\n");
+    transition {
+        !line -> false,
+        index < 8u64 -> listing(c, records, size, index + 1u64),
+        _ -> true
+    }
+}
+
 machine inspect(
     data: @[u8],
     option: @[u8],
@@ -132,10 +181,14 @@ machine inspect(
     blocks?
     reaches |process|::StandardOutput + |process|::StandardError + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
 {
-    let entry: |snapshot|::Catalog = |snapshot|::catalog(data);
+    mutable c: |cpu|::Cpu = |cpu|::create(0u64);
+    let entry: |snapshot|::Catalog = |snapshot|::catalog_cpu(data, @mutable c);
     let span: |catalog|::Span = |catalog|::locate(part, entry);
     let result: i32 = match {
         !entry.valid -> fail("invalid OSAV header, state, RAM records or checksum"),
+        part in |catalog|::Part::Pc && data.length >= 8u64 && entry.ram_offset <= data.length - 8u64 && listing(@c, @data[entry.ram_offset..data.length - 8u64], entry.info.ram, 0u64) ->
+            0i32,
+        part in |catalog|::Part::Pc -> fail("could not write instruction listing"),
         part in |catalog|::Part::Verify && entry.info.target && option.length > |catalog|::PREFIX -> blocks? verify(entry, @option[|catalog|::PREFIX..]),
         part in |catalog|::Part::Verify -> fail("OSAV has no detached target"),
         part in |catalog|::Part::Info && describe(entry) -> 0i32,
@@ -207,7 +260,7 @@ public machine main()
         !(part in |catalog|::Part::Invalid) && end in |args|::ArgumentRead::End && file in |args|::ArgumentRead::End -> blocks? run("", @option[..n], part),
         !(part in |catalog|::Part::Invalid) && end in |args|::ArgumentRead::End && file in |args|::ArgumentRead::Ok && file.length > 0u64 && file.length <= path.length ->
             blocks? run(@path[..file.length], @option[..n], part),
-        _ -> fail("usage: osav (--info | --vars | --disk | --verify-target=DISK.osad) [INPUT.osav]")
+        _ -> fail("usage: osav (--info | --pc | --vars | --disk | --verify-target=DISK.osad) [INPUT.osav]")
     };
     |exit|::ProcessExit::exit_process(code);
 }

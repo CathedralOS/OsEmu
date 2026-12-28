@@ -1,0 +1,132 @@
+// Fetch from an already validated sparse RAM payload. A zero page
+// omitted from the record list is still memory. An external address is
+// never served, even when firmware would normally respond to it.
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use {silicon_arm64}/cpu.omg;
+use {silicon_arm64}/tlb.omg;
+use {silicon_arm64}/mmu.omg;
+use {osemu_virt}/board.omg;
+use {osemu_core}/pages.omg;
+
+public data Instruction [copy] {
+    case Alignment;
+    case Abort(esr: u64);
+    case External(address: u64);
+    case Ram(physical: u64, word: u32, cached: bool8);
+}
+
+data Bank<'a> {
+    size: u64;
+    records: @'a [u8];
+}
+
+machine lookup(
+    records: @[u8],
+    offset: u64,
+    first: u64,
+    count: u64
+) -> u64
+    terminates by count
+    reaches none
+{
+    let half: u64 = count / 2u64;
+    let middle: u64 = first +% half;
+    let pos: u64 = middle *% |pages|::RECORD;
+    let value: u64 = match count != 0u64 && records.length >= |pages|::RECORD && pos <= records.length - |pages|::RECORD {
+        true -> |bytes|::load_u64_le(records, pos),
+        false -> |pages|::INVALID
+    };
+    transition {
+        half >= count || value == |pages|::INVALID -> |pages|::INVALID,
+        offset == value -> pos +% 8u64,
+        offset < value -> lookup(records, offset, first, half),
+        _ -> lookup(records, offset, middle +% 1u64, count - half - 1u64)
+    }
+}
+
+// Both aligned descriptors and instructions fit in a single page.
+machine read<'a>(
+    b: @Bank<'a>,
+    pa: u64,
+    size: u64
+) -> |bus|::BusReadResult64
+    reaches none
+{
+    let at: u64 = pa -% |board|::RAM;
+    let page: u64 = at & 0xFFFFFFFFFFFFF000u64;
+    let base: u64 = lookup(b.records, page, 0u64, b.records.length / |pages|::RECORD);
+    let pos: u64 = base +% (at & 4095u64);
+    let result: |bus|::BusReadResult64 = match {
+        pa < |board|::RAM || size > b.size || at > b.size - size || (at & (size -% 1u64)) != 0u64 ->
+            |bus|::fault_read64(|fault|::HardwareFaultKind::UnmappedRead, 0u64, 0u32),
+        base == |pages|::INVALID -> |bus|::ok_read64(0u64, 0u32),
+        size == 8u64 && b.records.length >= 8u64 && pos <= b.records.length - 8u64 -> |bus|::ok_read64(|bytes|::load_u64_le(b.records, pos), 0u32),
+        size == 4u64 && b.records.length >= 4u64 && pos <= b.records.length - 4u64 -> |bus|::ok_read64(|bytes|::load_u32_le(b.records, pos) as u64, 0u32),
+        _ -> |bus|::fault_read64(|fault|::HardwareFaultKind::UnmappedRead, 0u64, 0u32)
+    };
+    result
+}
+
+TableBus<'a> satisfies |bus|::HardwareBus64<Bank<'a>> {
+    machine read64(
+        b: @mutable Bank<'a>,
+        access: |bus|::BusAccess64
+    ) -> |bus|::BusReadResult64
+        reaches none
+    {
+        transition access.width in |bus|::BusWidth::Doubleword64 && access.kind in |bus|::BusAccessKind::DataRead {
+            true -> read(@$b, access.address, 8u64),
+            false -> |bus|::fault_read64(|fault|::HardwareFaultKind::UnmappedRead, 0u64, 0u32)
+        }
+    }
+
+    machine write64(
+        b: @mutable Bank<'a>,
+        access: |bus|::BusAccess64,
+        value: u64
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
+    }
+}
+
+public machine fetch<'a>(
+    c: @|cpu|::Cpu,
+    records: @'a [u8],
+    size: u64,
+    va: u64
+) -> Instruction
+    reaches none
+{
+    mutable b: Bank<'a> = Bank { size: size, records: records };
+    let mapped: bool8 = (c.sys.sctlr & 1u64) != 0u64;
+    let frame: u64 = match mapped && c.cache.enabled {
+        true -> |tlb|::probe(@c.cache, va, c.user, |bus|::BusAccessKind::InstructionFetch),
+        false -> |tlb|::MISS
+    };
+    let map: |mmu|::Translation = match {
+        !mapped -> |mmu|::Translation { physical: va, .. },
+        frame != |tlb|::MISS -> |mmu|::Translation { physical: frame | (va & 4095u64), .. },
+        _ -> |mmu|::translate::<Bank<'a>,
+        TableBus<'a>>(@mutable b, @c.sys, va, c.user, |bus|::BusAccessKind::InstructionFetch, c.cycles)
+    };
+    let result: Instruction = match {
+        (va & 3u64) != 0u64 -> Instruction::Alignment {},
+        map.esr != 0u64 -> Instruction::Abort { esr: map.esr },
+        _ -> {
+            let data: |bus|::BusReadResult64 = read(@b, map.physical, 4u64);
+            match data.fault_kind in |fault|::HardwareFaultKind::None {
+                true -> Instruction::Ram {
+                        physical: map.physical,
+                        word: (data.value & 0xFFFFFFFFu64) as u32,
+                        cached: frame != |tlb|::MISS
+                    },
+                false -> Instruction::External { address: map.physical }
+            }
+        }
+    };
+    result
+}

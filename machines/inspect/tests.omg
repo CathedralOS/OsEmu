@@ -104,6 +104,35 @@ machine test_split_banks()
     expect(blocked.status in |window|::Status::TableOutsideRam && blocked.fault_address == 0x4000u64);
 }
 
+machine test_reset_segment_and_pages()
+    satisfies InspectTests::run
+{
+    mutable data: [u8; 16384];
+    |slice|::fill_bytes(@mutable data[..], 0u8);
+    |bytes|::store_u32_le(@mutable data[..], 0x1c00u64, 0x2003u32);
+    |bytes|::store_u32_le(@mutable data[..], 0x2014u64, 0x3003u32);
+    data[0x3ffe] = 0x0fu8;
+    data[0x3fff] = 0xaeu8;
+    let ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable data[..] };
+    mutable state: |cpu|::Cpu = |cpu|::create(0xffeu64);
+    state.paged = true;
+    state.cr3 = 0x1000u64;
+    state.cr4 = 0u64;
+    state.cr2 = 0x1234u64;
+    mutable cs: |window|::Segment = |window|::Segment { active: true, base: 0xc000_5000u64, limit: 0xfffu64 };
+    let w: |window|::Window = |window|::segmented(@state, @ram, 0u64, 0u64, cs);
+    expect(w.count == 2u64 && w.bytes[0] == 15u8 && w.bytes[1] == 0xaeu8 && w.physical == 0x3ffeu64);
+    expect(w.status in |window|::Status::SegmentLimit && w.fault_address == 0xc000_6000u64);
+    cs.limit = 0xffffu64;
+    let fault: |window|::Window = |window|::segmented(@state, @ram, 0u64, 0u64, cs);
+    expect(fault.status in |window|::Status::PageFault && fault.error_code == 0u32 && fault.count == 2u64 && state.cr2 == 0x1234u64);
+    expect(ram.data_bytes[0x1c00] == 3u8 && ram.data_bytes[0x2014] == 3u8);
+    state.paged = false;
+    cs.base = 0xffff_f100u64;
+    let wrap: |window|::Window = |window|::segmented(@state, @ram, 0u64, 0u64, cs);
+    expect(wrap.status in |window|::Status::Complete && wrap.physical == 0xfeu64);
+}
+
 machine test_high_half_disjoint_pages()
     satisfies InspectTests::run
 {

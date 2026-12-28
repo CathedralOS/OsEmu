@@ -1,4 +1,5 @@
 use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
 use {silicon_x86}/cpu.omg;
 use {silicon_x86}/paging.omg;
 use {osemu_core}/memory.omg as mem;
@@ -10,6 +11,7 @@ public data Status [copy] {
     case TableOutsideRam;
     case OutsideRam;
     case Wrapped;
+    case SegmentLimit;
 }
 
 public machine message(
@@ -23,7 +25,8 @@ public machine message(
         Status::PageFault -> "page fault on fetch",
         Status::TableOutsideRam -> "page table outside RAM",
         Status::OutsideRam -> "instruction outside RAM",
-        Status::Wrapped -> "RIP wrapped"
+        Status::Wrapped -> "RIP wrapped",
+        Status::SegmentLimit -> "CS limit exceeded"
     }
 }
 
@@ -69,7 +72,13 @@ ReadOnly<'a, 'm> satisfies |bus|::HardwareBus64<View<'a, 'm>> {
         reaches none
     {
         mutable mapped: |bus|::BusAccess64 = access;
-        mapped.address = packed(@$board, access.address, 8u64);
+        let size: u64 = match access.width {
+            |bus|::BusWidth::Byte8 -> 1u64,
+            |bus|::BusWidth::Halfword16 -> 2u64,
+            |bus|::BusWidth::Word32 -> 4u64,
+            _ -> 8u64
+        };
+        mapped.address = packed(@$board, access.address, size);
         |mem|::read(board.memory, mapped)
     }
 
@@ -84,9 +93,15 @@ ReadOnly<'a, 'm> satisfies |bus|::HardwareBus64<View<'a, 'm>> {
     }
 }
 
-machine address<'a, 'm>(
+public data Segment [copy] {
+    active: bool8;
+    base: u64;
+    limit: u64;
+}
+
+machine address<Board, const Reader: |bus|::HardwareBus64<Board>>(
     state: @|cpu|::Cpu,
-    view: @mutable View<'a, 'm>,
+    view: @mutable Board,
     linear: u64
 ) -> |paging|::Translation
     reaches none
@@ -99,14 +114,29 @@ machine address<'a, 'm>(
                 physical: linear,
                 ..
             },
-        _ -> |paging|::translate_bus::<View<'a,
-        'm>, ReadOnly<'a, 'm>>(view, state.physical_40, state.cr3, linear, state.cpl == 3u8, false, true, state.write_protect, state.nxe, state.retired)
+        _ -> |cpu|::translate_page::<Board,
+        Reader>(state, view, linear, true, false)
     }
 }
 
-machine collect<'a, 'm>(
+// Reader must be a side-effect-free view. Walks issue A-bit writes
+// that the adapter must acknowledge without touching physical storage.
+public machine probe<Board, const Reader: |bus|::HardwareBus64<Board>>(
     state: @|cpu|::Cpu,
-    view: @mutable View<'a, 'm>,
+    view: @mutable Board,
+    cs: Segment
+) -> Window
+    reaches none
+{
+    mutable result: Window = Window { status: Status::Complete, .. };
+    collect::<Board, Reader>(state, view, cs, @mutable result, 0u64);
+    result
+}
+
+machine collect<Board, const Reader: |bus|::HardwareBus64<Board>>(
+    state: @|cpu|::Cpu,
+    view: @mutable Board,
+    cs: Segment,
     result: @mutable Window,
     index: u64
 )
@@ -114,26 +144,45 @@ machine collect<'a, 'm>(
     terminates by 15u64 - index
     reaches none
 {
-    let linear: u64 = state.rip +% index;
-    let t: |paging|::Translation = match linear < state.rip {
-        true -> |paging|::Translation { status: |paging|::TranslationStatus::NonCanonical, .. },
-        false -> address(state, view, linear)
+    let offset: u64 = state.rip +% index;
+    let linear: u64 = match cs.active {
+        true -> (cs.base +% offset) & 0xffff_ffffu64,
+        false -> offset
     };
-    let at: u64 = packed(@$view, t.physical, 1u64);
-    let pos: u64 = at -% view.memory.base;
-    let ok: bool8 = at >= view.memory.base && pos < view.memory.data_bytes.length;
+    let beyond: bool8 = cs.active && offset > cs.limit;
+    let t: |paging|::Translation = match offset < state.rip || beyond {
+        true -> |paging|::Translation { status: |paging|::TranslationStatus::NonCanonical, .. },
+        false -> address::<Board,
+        Reader>(state, view, linear)
+    };
+    let data: |bus|::BusReadResult64 = match t.status in |paging|::TranslationStatus::Mapped {
+        true ->
+            Reader::read64(
+                view,
+                |bus|::BusAccess64 {
+                    address: t.physical,
+                    width: |bus|::BusWidth::Byte8,
+                    kind: |bus|::BusAccessKind::InstructionFetch,
+                    privilege: |bus|::BusPrivilege::Supervisor,
+                    sequential: index > 0u64,
+                    master_cycle: state.retired
+                }
+            ),
+        false -> |bus|::ok_read64(0u64, 0u32)
+    };
     let status: Status = match {
-        linear < state.rip -> Status::Wrapped,
+        offset < state.rip -> Status::Wrapped,
+        beyond -> Status::SegmentLimit,
         t.status in |paging|::TranslationStatus::NonCanonical -> Status::NonCanonical,
         t.status in |paging|::TranslationStatus::PageFault -> Status::PageFault,
         t.status in |paging|::TranslationStatus::BusFault -> Status::TableOutsideRam,
-        !ok -> Status::OutsideRam,
+        data.fault_kind != |fault|::HardwareFaultKind::None -> Status::OutsideRam,
         _ -> Status::Complete
     };
     result.status = status;
-    match status in Status::Complete && pos < view.memory.data_bytes.length {
+    match status in Status::Complete {
         true -> {
-            result.bytes[index] = view.memory.data_bytes[pos];
+            result.bytes[index] = (data.value & 255u64) as u8;
             result.count = index + 1u64;
             result.physical = match index == 0u64 {
                 true -> t.physical,
@@ -152,8 +201,8 @@ machine collect<'a, 'm>(
         }
     };
     transition status in Status::Complete && index < 14u64 {
-        true -> collect(state, view, result, index + 1u64),
-        false -> {}
+        true -> collect::<Board,
+        Reader>(state, view, cs, result, index + 1u64), false -> {}
     }
 }
 
@@ -177,10 +226,20 @@ public machine split<'m>(
 ) -> Window
     reaches none
 {
+    segmented(state, ram, low_end, high_start, Segment { .. })
+}
+
+public machine segmented<'a, 'm>(
+    state: @|cpu|::Cpu,
+    ram: @'a |mem|::Ram<'m>,
+    low_end: u64,
+    high_start: u64,
+    cs: Segment
+) -> Window
+    reaches none
+{
     mutable view: View = View { memory: ram, low_end: low_end, high_start: high_start };
-    mutable result: Window = Window { status: Status::Complete, .. };
-    collect(state, @mutable view, @mutable result, 0u64);
-    result
+    probe::<View<'a, 'm>, ReadOnly<'a, 'm>>(state, @mutable view, cs)
 }
 
 // The caller supplies the maximum 44 bytes. No newline or NUL is written.

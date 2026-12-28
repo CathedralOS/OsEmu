@@ -29,12 +29,13 @@ instruction. Use `window::message(w.status)` for text.
 | Complete | Unused |
 | NonCanonical | First noncanonical linear address |
 | Wrapped | Zero after the top of the address space |
+| SegmentLimit | First linear address beyond the saved CS limit |
 | PageFault | Linear address, with x86 fetch fault bits in `w.error_code` |
 | TableOutsideRam | Physical address of a failed page-table read |
 | OutsideRam | Physical address of an instruction byte outside the slice |
 
 Flat mode follows Silicon's identity mapping. Paged mode uses Silicon's
-four-level walker with the CPU's CR3, privilege, NX and address-width
+32-bit or four-level walker with the CPU's CR3, privilege, NX and address-width
 settings. A private bus reads only the provided RAM and acknowledges
 page-walk writes without storing them. This avoids changes to A/D bits,
 CR2, the TLB, code cache and device state. Inspection reads current page
@@ -42,11 +43,26 @@ tables even when the CPU has a cached translation. The RAM backing must
 represent the physical region being inspected. No device, firmware or
 MMIO overlay is consulted.
 
-The reset runner calls `window::split` on an unsupported long-mode
-instruction. It supplies the exclusive low bank end and the start of
-high memory. The same translation applies to page-table entries and
-instruction bytes. The reported address is the guest physical address
-before packing. A firmware or MMIO address in the gap remains unreadable.
+For PC stops, the reset and desktop runners call `window::probe`
+with a read-only adapter over the [physical map](../pc/physical.omg).
+This consults the firmware aliases, PAM shadowing, A20 mask and both
+RAM banks for page-table entries and instruction bytes. It never calls
+MMIO handlers. The reported address is the guest physical address
+before packing. Before handoff the probe checks CS limits and applies
+32-bit wrap after adding the segment base.
+
+### Check the first fetch from ROM
+
+```
+omega build --build-dir build/reset apps/reset/build.omg
+omega run --target windows_x86_64 tools/smoke-rom/build.omg -- --bad-reset > build/bad-reset.rom
+build/reset/osemu_reset --ram=64 --save-stop <build/bad-reset.rom >build/bad-reset.osfc
+build/reset/osemu_reset --ram=64 --load --steps=1 <build/bad-reset.osfc
+```
+
+Both runs printed `instruction physical=0x00000000fffffff0 bytes=0f ff c0 90`
+followed by eleven more bytes. The save succeeded at step 1. Retrying
+the same instruction returned status 1 with zero instructions retired.
 
 ### Check high RAM diagnostics
 

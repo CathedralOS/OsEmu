@@ -1,6 +1,5 @@
 use {omega}/language/core/authority/process_authority.omg as process;
-use {omega}/language/core/collections/byte_observation.omg as bytes;
-use {osemu_core}/memory.omg as mem;
+use {silicon_core}/bus.omg;
 use {osemu_pc}/physical.omg;
 use {osemu_pc}/platform.omg as cold;
 use {osemu_pc}/reboot.omg;
@@ -159,11 +158,38 @@ machine bootstrap<'m>(
     event
 }
 
-public machine stopped<'a>(
+// Physical RAM and firmware only. Never dispatch a read to MMIO or
+// write back a page walk's accessed bits while diagnosing a stop.
+data Peek<'p, 'a> {
+    map: @'p |physical|::Map<'a>;
+}
+
+ReadOnly<'p, 'a> satisfies |bus|::HardwareBus64<Peek<'p, 'a>> {
+    machine read64(
+        board: @mutable Peek<'p, 'a>,
+        access: |bus|::BusAccess64
+    ) -> |bus|::BusReadResult64
+        reaches none
+    {
+        |physical|::read(board.map, access)
+    }
+
+    machine write64(
+        board: @mutable Peek<'p, 'a>,
+        access: |bus|::BusAccess64,
+        value: u64
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        |bus|::ok_write(0u32)
+    }
+}
+
+public machine stopped<'p, 'a>(
     state: @|reset|::State,
     board: @|pc|::Pc,
     reason: |cpu|::Exit,
-    ram: @|mem|::Ram<'a>
+    map: @'p |physical|::Map<'a>
 ) -> i32
     reaches |process|::StandardError
 {
@@ -179,34 +205,27 @@ public machine stopped<'a>(
         |cpu|::Exit::Out { port, width, value } -> port == 244u16 && (width == 1u8 || width == 4u8) && value == 16u32,
         _ -> false
     };
-    // Translate long-mode RIP using a private RAM-only page walk.
-    // Reset code uses its already linearized address.
-    let at: u64 = |physical|::packed(rip, 16u64);
-    match {
-        state.long_mode && reason in |cpu|::Exit::Unsupported ->
-            |diag|::instruction(|window|::split(@board.processor, ram, |physical|::LOW_END, |physical|::HIGH)),
-        reason in |cpu|::Exit::Unsupported && at <= ram.data_bytes.length && ram.data_bytes.length - at >= 16u64 -> {
-            |stderr|::ErrorConsole::write("physical RAM at RIP (little-endian words) ");
-            raw_words(@ram.data_bytes[at..at + 16u64]);
+    match reason in |cpu|::Exit::Unsupported {
+        true -> {
+            mutable view: Peek = Peek { map: map };
+            let cs: |window|::Segment = |window|::Segment {
+                active: !state.long_mode,
+                base: state.cs_base,
+                limit: state.cs_limit
+            };
+            let w: |window|::Window = match state.long_mode {
+                true -> |window|::probe::<Peek<'p,
+                'a>, ReadOnly<'p, 'a>>(@board.processor, @mutable view, cs), false -> |window|::probe::<Peek<'p,
+                'a>, ReadOnly<'p, 'a>>(@state.cpu, @mutable view, cs)
+            };
+            |diag|::instruction(w);
         },
-        _ -> {}
+        false -> {}
     };
     transition {
         debug -> passed(retired),
         state.long_mode -> |diag|::stopped(reason, @board.processor, rip),
         _ -> |diag|::stopped(reason, @state.cpu, rip)
-    }
-
-    machine raw_words(
-        data_bytes: @[u8]
-    )
-        requires data_bytes.length == 16u64
-        reaches |process|::StandardError
-    {
-        |diag|::number(|bytes|::load_u64_le(data_bytes, 0u64));
-        |stderr|::ErrorConsole::write(" ");
-        |diag|::number(|bytes|::load_u64_le(data_bytes, 8u64));
-        |stderr|::ErrorConsole::write_line("");
     }
 
     machine passed(

@@ -136,7 +136,7 @@ left the complete checkpoint SHA-256 unchanged.
 Use `--steps=N --save-stop` to capture the first unsupported
 instruction or the end of the budget, whichever comes first. An
 unsupported instruction prints diagnostics to stderr, including
-[the fetch window](../inspect/) in long mode. The saved step counts that attempt. RIP still
+[the fetch window](../inspect/) even in firmware ROM. The saved step counts that attempt. RIP still
 points to the instruction and the next attempt advances device clocks
 as usual. Other early exits, including unhandled I/O and shutdown,
 do not produce an image. Exit status zero means the checkpoint was

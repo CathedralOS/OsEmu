@@ -633,6 +633,39 @@ The [offline installation lab](../../docs/arm64-disk.md) uses the
 stock Alpine live system to partition a blank target and install an
 EFI loader, Linux and an ext4 root.
 
+### Grow a writable target's page allowance
+
+Put `--target-budget=MIB` before `--target-osad=FILE` to reserve more
+64 KiB slots for a cold boot or a firmware restore. This sets the total
+allowance in MiB. The guest sees the same sectors and partition table.
+The allowance must cover the original budget and stay within both
+the logical size and 65,536 MiB.
+
+Resume with the **original pair**. The launcher verifies the original
+slot count, geometry and page records against the saved guest before
+making the extra slots available. After a successful save, use both new
+files together. The new OSAD also works without `--target-budget`.
+
+The following example reuses `saved.osad` from the Alpine sector test
+above. It increases the allowance from 8 MiB to 256 MiB during a restore
+and compares the result with setting the larger allowance at reset.
+
+```
+app/osemu_arm64 --acpi --map-iso --target-osad=saved.osad --target-out=initial.osad --save-uefi-at=22000000 "$VARS" "$ISO" <"$ROM" >initial.osav
+app/osemu_arm64 --map-iso --target-budget=256 --target-osad=initial.osad --target-out=grown.osad --resave-uefi-at=26000000 "$ROM" "$ISO" <initial.osav >grown.osav
+app/osemu_arm64 --acpi --map-iso --target-budget=256 --target-osad=saved.osad --target-out=larger.osad --save-uefi-at=26000000 "$VARS" "$ISO" <"$ROM" >larger.osav
+cmp larger.osad grown.osad
+cmp larger.osav grown.osav
+cmp -i 2048 saved.osad grown.osad
+```
+
+Both pairs matched at 26 million steps. The last check skipped the
+OSAD header, where the slot count and checksum changed, and compared
+all original page records including the marker. Substituting the grown
+disk for the original, substituting a blank disk of the original size,
+shrinking the allowance or exceeding the logical size each returned 2
+with empty stdout and no target export.
+
 ### Ubuntu Server installer through systemd
 
 Use the same ISO, firmware and working directory as above. The 2 GiB

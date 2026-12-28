@@ -432,7 +432,7 @@ public machine valid_controls(
 ) -> bool8
     reaches none
 {
-    let execution: bool8 = policy.reboot || policy.progress != 0u64 || policy.steps != 0u64 || policy.on_budget;
+    let execution: bool8 = policy.reboot || policy.progress != 0u64 || policy.steps != 0u64 || policy.on_budget || policy.target_mib != 0u64;
     let save: u64 = target (mode);
     let absolute: bool8 = save != 0u64 && save != DIALOG && save != STOP;
     let firmware: bool8 = uefi(mode) || uefi_load(mode);
@@ -559,6 +559,7 @@ machine usage(
     |stderr|::ErrorConsole::write_line("       --load-uefi-send=PLAN and --resave-uefi-send=PLAN start with input at a saved prompt");
     |stderr|::ErrorConsole::write_line("       use -dialog-raw= or -send-raw= in UEFI modes for literal bytes, with explicit CR for Enter");
     |stderr|::ErrorConsole::write_line("       insert --target=GIB,MIB or --target-osad=DISK then --target-out=NEW.osad before a UEFI option");
+    |stderr|::ErrorConsole::write_line("       --target-budget=MIB before --target-osad grows the sparse write budget without resizing the disk");
     |stderr|::ErrorConsole::write_line("       --map-iso before the target or UEFI option requires a stable read-only ISO");
     |stderr|::ErrorConsole::write_line("       --rtc=YYYY-MM-DD after any --server option sets midnight UTC on a fresh boot (2000..2099)");
     |stderr|::ErrorConsole::write_line("       put --vars-out[=NEW.fd] first to export the variable bank after a matched firmware dialog");
@@ -718,6 +719,7 @@ machine staged(
                 progress: |bytes|::load_u64_le(@media[..], 40u64),
                 ..
             };
+            let prior: u64 = |bytes|::load_u32_le(@media[..], 28u64) as u64;
             let result: i32 = match uefi_load(mode) {
                 true ->
                     firmware_resume(
@@ -730,6 +732,7 @@ machine staged(
                         size,
                         @mutable media[|drive|::HEADER..cut],
                         @mutable d,
+                        prior,
                         iso,
                         policy
                     ),
@@ -816,7 +819,7 @@ Virt satisfies |input|::Guest {
         mutable empty: |sparse|::Layout = |sparse|::Layout { .. };
         let code: i32 = match {
             uefi_load(options) ->
-                firmware_resume(primary, secondary, ram, media, options, save, bank, @mutable none[..0], @mutable empty, "", |drive|::Policy { .. }),
+                firmware_resume(primary, secondary, ram, media, options, save, bank, @mutable none[..0], @mutable empty, 0u64, "", |drive|::Policy { .. }),
             uefi(options) -> cold(primary, secondary, ram, media, options, bank, @mutable none[..0], @mutable empty, "", clock.seconds, |drive|::Policy { .. }),
             loading(options) -> resume(primary, ram, media, options, save),
             |slice|::bytes_equal(options, "--fb-ppm") ->
@@ -964,6 +967,34 @@ machine cold(
     result
 }
 
+// The OSAV carries the original OSAD header, including its slot count.
+// Check it against the exact input layout before enabling a larger
+// allowance. The transport cannot issue requests during restoration.
+machine restore_target<'a>(
+    state: @mutable |cpu|::Cpu,
+    b: @mutable |board|::Board<'a>,
+    src: @[u8],
+    prior: u64
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match b.target in |mmio|::Socket::Disk {
+        true -> {
+            let capacity: u64 = b.target.layout.capacity;
+            let valid: bool8 = prior > 0u64 && prior <= capacity && b.target.layout.allocated <= prior;
+            b.target.layout.capacity = prior;
+            let accepted: bool8 = valid && |snapshot|::restore(state, b, src);
+            let expanded: bool8 = match b.target in |mmio|::Socket::Disk {
+                true -> |sparse|::expand(b.target.image.storage.length, @mutable b.target.layout, capacity),
+                false -> false
+            };
+            accepted && expanded
+        },
+        false -> prior == 0u64 && |snapshot|::restore(state, b, src)
+    };
+    ok
+}
+
 machine firmware_resume(
     src: @[u8],
     code: @mutable [u8],
@@ -974,6 +1005,7 @@ machine firmware_resume(
     size: u64,
     arena: @mutable [u8],
     layout: @mutable |sparse|::Layout,
+    prior: u64,
     iso: @[u8],
     policy: |drive|::Policy
 ) -> i32
@@ -1008,7 +1040,7 @@ machine firmware_resume(
                                 true -> @options[offset..],
                                 false -> ""
                             };
-                            let result: i32 = match |snapshot|::restore(@mutable state, @mutable b, src) {
+                            let result: i32 = match restore_target(@mutable state, @mutable b, src, prior) {
                                 true ->
                                     run(
                                         @mutable state,

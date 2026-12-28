@@ -34,6 +34,7 @@ public data Policy [copy] {
     on_budget: bool8;
     steps: u64;
     progress: u64;
+    target_mib: u64;
 }
 
 public machine variables(
@@ -126,6 +127,23 @@ public machine describe(
     d
 }
 
+// Keep the old arena at the start of a larger allocation. The logical
+// sector count determines the table size, so no slot needs moving.
+public machine slots(
+    d: |sparse|::Layout,
+    mib: u64
+) -> u64
+    reaches none
+{
+    let count: u64 = mib *% 16u64;
+    let need: u64 = |sparse|::required(d.sectors, count);
+    transition {
+        mib == 0u64 -> d.capacity,
+        mib > 65536u64 || count < d.capacity || need == 0u64 -> 0u64,
+        _ -> count
+    }
+}
+
 machine fail(
     message: @[u8]
 ) -> i32
@@ -195,6 +213,7 @@ public machine launch<const Engine: |input|::Guest, const Reader: |mapped|::Read
         kind == INVALID || (kind == NAMED && (!blocks? available(dest) || |slice|::bytes_equal(dest, path))) ->
             fail("--vars-out=PATH requires a separate new file"),
         controls.view && second == 0u64 -> fail("--map-iso requires an ISO path"),
+        controls.target_mib != 0u64 && !load -> fail("--target-budget=MIB requires --target-osad=DISK"),
         !fresh_path -> fail("supply --target-out=NEW.osad with a new file path after the target option"),
         attached && !load && d.sectors == 0u64 -> fail("expected --target=GIB,MIB or --target-osad=DISK"),
         file in |args|::ArgumentRead::Ok && file.length > 0u64 && file.length <= 4096u64 && second <= 4096u64 -> {
@@ -241,10 +260,13 @@ machine reserve<const Engine: |input|::Guest, const Reader: |mapped|::ReadOnlyGu
         false -> bytes
     };
     let config: |sparse|::Layout = source.cursor.layout;
-    let need: u64 = |sparse|::required(config.sectors, config.capacity);
+    let capacity: u64 = slots(config, policy.target_mib);
+    let prefix: u64 = HEADER +% |sparse|::required(config.sectors, config.capacity);
+    let need: u64 = |sparse|::required(config.sectors, capacity);
     let cut: u64 = HEADER +% need;
     let total: u64 = cut +% size;
     let result: i32 = match {
+        policy.target_mib != 0u64 && capacity == 0u64 -> fail("target budget cannot shrink or exceed the logical disk size"),
         (need == 0u64) != (output.length == 0u64) || config.capacity > |stream|::MAX_PAGED_SLOTS || total < cut -> fail("invalid ARM64 disk geometry"),
         _ ->
             match |pages|::allocate_bytes(total) {
@@ -252,15 +274,17 @@ machine reserve<const Engine: |input|::Guest, const Reader: |mapped|::ReadOnlyGu
                 |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
                     mutable buffer: |pages|::PageBuffer<u8> = move storage;
                     let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buffer);
-                    let status: i32 = match total <= data.length && cut <= total && cut >= HEADER && cut <= data.length && data.length >= HEADER {
+                    let status: i32 = match total <= data.length && cut <= total && prefix >= HEADER && prefix <= cut && prefix <= data.length
+                            && cut >= HEADER && cut <= data.length && data.length >= HEADER {
                         true -> {
                             let decoded: |paged|::Cursor = match need > 0u64 {
-                                true -> blocks? |arena|::load(source, @mutable data[HEADER..cut]),
+                                true -> blocks? |arena|::load(source, @mutable data[HEADER..prefix]),
                                 false -> source.cursor
                             };
                             |bytes|::store_u64_le(data, 0u64, decoded.layout.sectors);
-                            |bytes|::store_u64_le(data, 8u64, decoded.layout.capacity);
+                            |bytes|::store_u64_le(data, 8u64, capacity);
                             |bytes|::store_u64_le(data, 16u64, decoded.layout.allocated);
+                            |bytes|::store_u32_le(data, 28u64, (decoded.layout.capacity & 0xffffffffu64) as u32);
                             data[24] = policy.store;
                             data[25] = match policy.reboot {
                                 true -> 1u8,

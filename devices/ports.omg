@@ -138,13 +138,15 @@ machine pic_port(
 }
 
 // Standard ISA probes for COM2 through COM4 see an undriven data bus.
-machine absent_uart(
+machine absent_serial_probe(
     port: u16
 ) -> bool8
     reaches none
 {
     let base: u16 = port & 0xFFF8u16;
-    base == 0x2F8u16 || base == 0x3E8u16 || base == 0x2E8u16
+    // No Super I/O chip at either conventional configuration pair.
+    let pair: u16 = port & 0xFFFEu16;
+    base == 0x2F8u16 || base == 0x3E8u16 || base == 0x2E8u16 || pair == 0x2Eu16 || pair == 0x4Eu16
 }
 
 public machine read(
@@ -154,7 +156,7 @@ public machine read(
     reaches none
 {
     let result: Read = match {
-        absent_uart(port) -> Read { handled: true, value: 0xFFu8 },
+        absent_serial_probe(port) -> Read { handled: true, value: 0xFFu8 },
         |dma|::handles(port) -> Read {
                 handled: true,
                 value: |dma|::read(@mutable devices.dma, port)
@@ -208,7 +210,7 @@ public machine write(
     reaches none
 {
     let result: Write = match {
-        absent_uart(port) -> Write { handled: true, transmitted: false, value: value },
+        absent_serial_probe(port) -> Write { handled: true, transmitted: false, value: value },
         |dma|::handles(port) -> {
             |dma|::write(@mutable devices.dma, port, value);
             Write { handled: true, transmitted: false, value: value }

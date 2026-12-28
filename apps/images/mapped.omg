@@ -46,6 +46,16 @@ public machine valid(
     size >= 2048u64 && size <= 0x200000000u64 && (size & 2047u64) == 0u64
 }
 
+// PC checkpoints retain an external ATAPI size and content digest.
+// ARM64 OSAV has its own 8 GiB media bound.
+public machine valid_pc(
+    size: u64
+) -> bool8
+    reaches none
+{
+    size >= 2048u64 && size <= 0x400000000u64 && (size & 2047u64) == 0u64
+}
+
 // An empty firmware path produces an empty secondary slice. Set limit
 // to zero to use the ordinary 64 MiB primary bound, otherwise pass the
 // checkpoint capacity. An optional writable disk remains independent.
@@ -75,6 +85,37 @@ public machine run_export<const Engine: ReadOnlyGuest>(
     terminates?
     reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
 {
+    blocks? open_disc::<Engine>(firmware, iso, media, options, limit, destination, false)
+}
+
+public machine run_pc<const Engine: ReadOnlyGuest>(
+    firmware: @[u8],
+    iso: @[u8],
+    media: @mutable [u8],
+    options: @[u8],
+    limit: u64,
+    destination: @[u8]
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    blocks? open_disc::<Engine>(firmware, iso, media, options, limit, destination, true)
+}
+
+machine open_disc<const Engine: ReadOnlyGuest>(
+    firmware: @[u8],
+    iso: @[u8],
+    media: @mutable [u8],
+    options: @[u8],
+    limit: u64,
+    destination: @[u8],
+    pc: bool8
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
     let size: u64 = blocks? |input|::image_length(iso);
     let clean: bool8 = |bytes|::no_nul(iso);
     let bound: u64 = match limit == 0u64 {
@@ -82,7 +123,8 @@ public machine run_export<const Engine: ReadOnlyGuest>(
         false -> limit
     };
     let result: i32 = match {
-        !valid(size) -> fail("expected a stable regular ISO of whole 2048-byte sectors up to 8 GiB"),
+        pc && !valid_pc(size) -> fail("expected a stable regular PC ISO of whole 2048-byte sectors up to 16 GiB"),
+        !pc && !valid(size) -> fail("expected a stable regular ISO of whole 2048-byte sectors up to 8 GiB"),
         bound > 0x200000000u64 -> fail("invalid primary input capacity"),
         clean ->
             match blocks? |fs|::Filesystem::open(iso as + |paths|::Path) {

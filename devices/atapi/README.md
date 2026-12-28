@@ -119,7 +119,7 @@ and blank manufacturing information (04h). The [layer descriptor](https://learn.
 models one virtual layer starting at physical sector 30000h, even for
 images larger than a physical single-layer DVD. Logical block addresses
 still start at zero. The physical format request fails if the last
-sector cannot fit in 24 bits. All images up to the runner's 8 GiB
+sector cannot fit in 24 bits. All images up to the mapped PC runner's 16 GiB
 limit fit. There is no layer switching, CSS or Blu-ray support.
 
 The 2,052-byte responses consist of a 64-byte prefix followed by zeros.

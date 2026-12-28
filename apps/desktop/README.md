@@ -44,7 +44,8 @@ Only the last two put the optical drive on SATA. `--net` connects a
 [private Ethernet peer](../../docs/net.md). `--rtc=YYYY-MM-DD` sets a
 start date. The two raw disk options each accept up to 128 MiB. A secondary
 disk requires IDE and takes the place of a CD. Optical media can be up to
-8 GiB. `--sparse=GiB,MiB` replaces the raw primary with a blank sparse
+8 GiB when copied or [16 GiB when mapped](#map-large-optical-images).
+`--sparse=GiB,MiB` replaces the raw primary with a blank sparse
 disk. [Checkpoint size limits](../../machines/cold_checkpoint/) still apply.
 
 With a primary disk and ISO attached, `--boot=cd` or `--boot=disk`

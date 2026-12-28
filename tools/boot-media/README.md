@@ -49,7 +49,7 @@ It validates the first catalog entry's signature and checksum. It
 looks for the first bootable no-emulation entry under platform EFh,
 in the default entry or a later section of the first catalog sector.
 
-The ISO limit is 8 GiB. The tool reads a single embedded FAT12 or
+The ISO limit is 16 GiB. The tool reads a single embedded FAT12 or
 FAT16 volume of 2 to 65,535 sectors of 512 bytes. It checks volume
 geometry and FAT capacity, compares mirrors if present, searches
 the short names through at most 64 clusters per subdirectory and

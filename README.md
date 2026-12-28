@@ -313,7 +313,9 @@ The optional [ATAPI CD-ROM](devices/atapi/) uses the secondary master
 and IRQ15. Put `--cdrom IMAGE.iso` before the optional VARS and disk
 arguments. The runner reads the entire disc into private memory. Supply
 whole 2048-byte blocks up to 8 GiB. Allow enough host RAM for the image
-and guest. A PC test exercises packet reads through PCI setup, IRQ15 and
+and guest. For a stable ISO up to 16 GiB use
+[`--map-iso IMAGE.iso`](docs/installer-menu.md#map-the-installer-iso).
+A PC test exercises packet reads through PCI setup, IRQ15 and
 guest INSD. With a private serial GRUB configuration, Alpine 3.22.2
 reached [OpenRC and a root login](docs/reset-frame.md). The
 [Ubuntu Server 24.04.4 check](docs/ubuntu-iso.md) boots the 3.2 GiB

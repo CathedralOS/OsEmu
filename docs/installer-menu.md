@@ -104,7 +104,9 @@ The reset runner accepts `--map-iso IMAGE.iso` in place of
 Use a stable regular file. The mapping is read-only to the emulator.
 Host modifications can still affect the guest. Truncating the file
 can crash the host process. Leave it untouched until the runner exits.
-Omit this option when you need a private copy.
+Omit this option when you need a private copy. A copied PC disc can
+be up to 8 GiB and a mapped one up to 16 GiB. Both sizes require
+whole 2,048-byte sectors. The OSFC file limit stays at 8 GiB.
 
 The following comparison used the stock disc and variables above.
 On macOS arm64 each run reached the frame limit with status 1, RIP
@@ -132,6 +134,30 @@ more pages. Checkpoint creation and restore still read the complete
 image for the media checksum. Mappings and file handles stay outside
 the saved machine. A copied-media checkpoint can resume with a mapped
 ISO and vice versa.
+
+### Check the final sector above 8 GiB
+
+The large-media check used a sparse copy of the
+[APIC Alpine ISO](../devices/fw_cfg/#check-the-pci-interrupt-route-under-linux).
+Use a fresh output name on a filesystem with sparse-file support.
+This extends the device to 16 GiB. The ISO filesystem itself keeps
+its original length.
+
+```
+cp build/apic.iso build/large.iso
+printf 'OSEMU-16-GIB-FINAL' | dd of=build/large.iso bs=2048 seek=8388607 conv=notrunc,sync
+build/reset/osemu_reset --ram=512 --cpu=x86-64-v2 --ahci-cd-msi --steps=8100000000 \
+  '--save-shell=b=/bin/busybox; $b mkdir -p /proc /sys /dev; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b mount -t devtmpfs devtmpfs /dev; $b modprobe sr_mod; $b cat /sys/class/block/sr0/size; $b dd if=/dev/sr0 bs=2048 skip=8388607 count=1 | $b head -c 18; echo END-$((8*8))' \
+  --sparse=64,256 --map-iso build/large.iso "$VARS" <"$CODE" >build/large.osfc 2>build/large.log
+```
+
+Linux reported 33,554,432 sectors of 512 bytes and read the 18-byte
+marker at optical LBA 8,388,607 with zero AHCI errors. Saving took a
+full pass over the disc. File-backed pages can count toward peak RSS.
+Both PC runners resumed for 10,000 steps with the original ISO and
+produced byte-identical OSFC files. Both rejected an ISO with the last sector changed and
+wrote no checkpoint. The media checker accepted the padded Alpine
+image and refused a file one optical sector over the limit.
 
 ## Other installers
 

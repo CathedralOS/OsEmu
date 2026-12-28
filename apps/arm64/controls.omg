@@ -1,0 +1,140 @@
+// Optional firmware controls follow RAM and RTC options. They stay
+// outside the saved board state and the serial dialog plan.
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/collections/slice.omg;
+use {system}/arguments/arguments.omg as args;
+use target.omg as drive;
+
+public const MAX_STEPS: u64 = 1000000000000u64;
+public data Controls [copy] {
+    policy: |drive|::Policy;
+    index: u64;
+    length: u64;
+    invalid: bool8;
+}
+
+// The limit is per invocation. A long installation can span many
+// snapshots, provided the absolute OSAV step remains representable.
+public machine fits(
+    start: u64,
+    requested: u64,
+    fallback: u64
+) -> bool8
+    reaches none
+{
+    let steps: u64 = match requested != 0u64 {
+        true -> requested,
+        false -> fallback
+    };
+    steps <= 0xffffffffffffffffu64 -% start
+}
+
+machine decimal(
+    text: @[u8],
+    at: u64,
+    value: u64
+) -> u64
+    requires at <= text.length
+    terminates by text.length - at
+    reaches none
+{
+    transition {
+        value > MAX_STEPS -> 0u64,
+        at == text.length -> value,
+        at < text.length && text[at] >= 48u8 && text[at] <= 57u8 -> decimal(text, at + 1u64, value *% 10u64 +% (text[at] as u64) -% 48u64),
+        _ -> 0u64
+    }
+}
+
+public machine option(
+    c: @mutable Controls,
+    text: @[u8]
+) -> bool8
+    reaches none
+{
+    let used: bool8 = match {
+        |slice|::bytes_equal(text, "--reboot") -> {
+            c.invalid = c.invalid || c.policy.reboot;
+            c.policy.reboot = true;
+            true
+        },
+        |slice|::bytes_equal(text, "--acpi") -> {
+            c.invalid = c.invalid || c.policy.acpi;
+            c.policy.acpi = true;
+            true
+        },
+        |slice|::bytes_equal(text, "--map-iso") -> {
+            c.invalid = c.invalid || c.policy.view;
+            c.policy.view = true;
+            true
+        },
+        |slice|::bytes_equal(text, "--save-on-budget") -> {
+            c.invalid = c.invalid || c.policy.on_budget;
+            c.policy.on_budget = true;
+            true
+        },
+        |slice|::bytes_starts_with(text, "--steps=") && text.length >= 8u64 -> {
+            let n: u64 = decimal(text, 8u64, 0u64);
+            c.invalid = c.invalid || n == 0u64 || c.policy.steps != 0u64;
+            c.policy.steps = n;
+            true
+        },
+        |slice|::bytes_equal(text, "--progress") || |slice|::bytes_starts_with(text, "--progress=") -> {
+            let n: u64 = match text.length >= 11u64 {
+                true -> decimal(text, 11u64, 0u64),
+                false -> 100000000u64
+            };
+            let allowed: bool8 = n == 1000000u64 || n == 10000000u64 || n == 100000000u64 || n == 1000000000u64 || n == 10000000000u64;
+            c.invalid = c.invalid || !allowed || c.policy.progress != 0u64;
+            c.policy.progress = n;
+            true
+        },
+        _ -> false
+    };
+    used
+}
+
+public machine read(
+    buf: @mutable [u8],
+    index: u64
+) -> Controls
+    blocks?
+    reaches |process|::ProcessArguments
+{
+    mutable c: Controls = Controls { index: index, .. };
+    blocks? next(@mutable c, buf, 6u64);
+    c
+
+    machine next(
+        c: @mutable Controls,
+        buf: @mutable [u8],
+        left: u64
+    )
+        blocks?
+        terminates by left
+        reaches |process|::ProcessArguments
+    {
+        let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(c.index, buf);
+        let used: bool8 = match arg in |args|::ArgumentRead::Ok && arg.length <= buf.length {
+            true -> {
+                c.length = arg.length;
+                option(c, @buf[..arg.length])
+            },
+            false -> {
+                c.length = 0u64;
+                c.invalid = !(arg in |args|::ArgumentRead::End);
+                false
+            }
+        };
+        match used {
+            true -> {
+                c.index = c.index +% 1u64;
+            },
+            false -> {}
+        };
+        transition used && !c.invalid && left > 0u64 {
+            true -> blocks? next(c, buf, left - 1u64),
+            false -> {}
+        }
+    }
+}

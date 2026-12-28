@@ -317,7 +317,8 @@ The resumed `ver` command reached the second prompt at the same PC
 and retired instruction count as the cold boot.
 
 Use `--save-uefi-dialog=PLAN` or `--resave-uefi-dialog=PLAN` to save
-when the final serial wait matches. A failed wait writes no checkpoint.
+when the final serial wait matches. By default a failed wait writes
+no checkpoint.
 The plan belongs to the launcher, so each resume waits for *new* guest
 output. This example takes two checkpoints and issues `ver` between them.
 Use the same paths as above.
@@ -388,13 +389,52 @@ saved PC. Interrupt entry and fetch translation are retained. The failed
 attempt costs no step, CPU cycle or device time. With a core that now
 implements the instruction, resume with a fresh plan for the remaining
 UART interaction. The launcher skips capture during a partially injected
-input line, on budget exhaustion or on any other CPU or board stop.
+input line or on any other CPU or board stop. Budget exhaustion also
+skips capture unless you pass `--save-on-budget`.
 
 For the EDK2 shell example, `--resave-uefi-stop` and
 `--resave-uefi-dialog` produced byte-identical checkpoints at
 step `0x2cb4c556`. A three-instruction test ROM wrote one byte on
 PL011 before an unsupported opcode. The stop checkpoint matched the
 save at step 3 and another retry produced the same bytes.
+
+### Continuing a long firmware run
+
+Put these options after any `--vars-out`, `--server` and `--rtc` flags
+and before the target disk or firmware mode. They can appear in any
+order alongside `--acpi`, `--map-iso` and `--reboot`.
+
+- `--steps=N` allows 1 to 1,000,000,000,000 steps per invocation.
+  A resume adds the allowance to the saved step. Absolute
+  `--save-uefi-at` and `--resave-uefi-at` use their existing profile
+  limits and reject this option.
+- `--progress` prints the absolute step, PC, retired count and timer
+  counter to stderr every 100 million steps. Use `--progress=N` for
+  powers of ten from 1 million through 10 billion. Saves send their
+  serial output to stderr too, so omit this flag for a clean transcript.
+- `--save-on-budget` lets a firmware dialog, send or stop capture
+  succeed when the allowance runs out. Look for `budget exhausted`
+  and `saving step=` before assuming the wait matched. A partially sent
+  input line still prevents capture. When using a writable target,
+  resume with the matching OSAD from the same run.
+
+OSAV stores guest state. The launcher reports the pending wait's
+zero-based byte offset in the original plan as `wait_offset` and the
+number of prefix bytes already seen as `matched`, both in hexadecimal.
+Continue with a fresh dialog beginning at their sum. For example,
+the following capture stopped after typing `ve` with `wait_offset=0xb`
+and `matched=0x9`. The next wait starts at byte 20 of the original plan.
+
+```
+app/osemu_arm64 --steps=750244642 --progress --save-on-budget $'--save-uefi-dialog-raw=Shell> \nve\n\x1b[06;09He\x1b[06;10H' "$VARS" <"$ROM" >pref.osav 2>pref.log
+app/osemu_arm64 --progress=1000000 $'--load-uefi-dialog-raw=\x1b[06;10H\nr\n\x1b[06;10Hr\n\r\nShell> ' "$ROM" <pref.osav >pref.resume
+tail -c 142 keydirect.serial | cmp - pref.resume
+```
+
+The final 142 bytes matched the uninterrupted `ver` run from the
+raw input example. A separate ACPI boot of the Alpine virt ISO saved
+at 22 million steps with progress every 10 million. The checkpoint
+matched `--save-uefi-at=22000000` byte for byte.
 
 ### Optional UEFI server profiles
 
@@ -598,7 +638,7 @@ EFI loader, Linux and an ext4 root.
 Use the same ISO, firmware and working directory as above. The 2 GiB
 server profile runs the normal installer init sequence. The GRUB command
 line keeps the serial console and lets Casper start the live root's
-systemd. Each invocation can advance up to 100 billion steps. Allow
+systemd. Each invocation defaults to 100 billion steps. Allow
 several GiB on the host for checkpoints. Run these examples in Bash
 or Zsh so the dialog strings contain actual newlines and escapes.
 

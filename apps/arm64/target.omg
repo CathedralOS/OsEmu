@@ -19,9 +19,9 @@ use {osemu_ata}/sparse.omg;
 use {osemu_ata_stream}/paged.omg;
 use {osemu_ata_stream}/stream.omg;
 
-// Three u64 disk fields and two run policy bytes. No host paths
+// Three u64 disk fields and a private run policy. No host paths
 // are exposed to the board or saved in guest snapshots.
-public const HEADER: u64 = 32u64;
+public const HEADER: u64 = 48u64;
 public const STDOUT: u8 = 1u8;
 public const NAMED: u8 = 2u8;
 public const INVALID: u8 = 255u8;
@@ -30,6 +30,10 @@ public data Policy [copy] {
     store: u8;
     reboot: bool8;
     acpi: bool8;
+    view: bool8;
+    on_budget: bool8;
+    steps: u64;
+    progress: u64;
 }
 
 public machine variables(
@@ -156,10 +160,8 @@ public machine launch<const Engine: |input|::Guest, const Reader: |mapped|::Read
     first: u64,
     options: @[u8],
     limit: u64,
-    view: bool8,
     store: @[u8],
-    reboot: bool8,
-    acpi: bool8
+    controls: Policy
 ) -> i32
     blocks?
     terminates?
@@ -192,7 +194,7 @@ public machine launch<const Engine: |input|::Guest, const Reader: |mapped|::Read
     let code: i32 = match {
         kind == INVALID || (kind == NAMED && (!blocks? available(dest) || |slice|::bytes_equal(dest, path))) ->
             fail("--vars-out=PATH requires a separate new file"),
-        view && second == 0u64 -> fail("--map-iso requires an ISO path"),
+        controls.view && second == 0u64 -> fail("--map-iso requires an ISO path"),
         !fresh_path -> fail("supply --target-out=NEW.osad with a new file path after the target option"),
         attached && !load && d.sectors == 0u64 -> fail("expected --target=GIB,MIB or --target-osad=DISK"),
         file in |args|::ArgumentRead::Ok && file.length > 0u64 && file.length <= 4096u64 && second <= 4096u64 -> {
@@ -206,8 +208,9 @@ public machine launch<const Engine: |input|::Guest, const Reader: |mapped|::Read
                 second > 0u64 && (size < 2048u64 || (size & 511u64) != 0u64 || size > 0x200000000u64) ->
                     fail("expected a boot disk of 4 or more sectors up to 8 GiB"),
                 _ -> {
-                    let policy: Policy = Policy { store: kind, reboot: reboot, acpi: acpi };
-                    blocks? reserve::<Engine, Reader>(source, @a[..file.length], @b[..second], size, path, options, limit, view, policy, dest)
+                    mutable policy: Policy = controls;
+                    policy.store = kind;
+                    blocks? reserve::<Engine, Reader>(source, @a[..file.length], @b[..second], size, path, options, limit, policy, dest)
                 }
             };
             blocks? |arena|::close(source);
@@ -226,7 +229,6 @@ machine reserve<const Engine: |input|::Guest, const Reader: |mapped|::ReadOnlyGu
     output: @[u8],
     options: @[u8],
     limit: u64,
-    view: bool8,
     policy: Policy,
     destination: @[u8]
 ) -> i32
@@ -234,7 +236,7 @@ machine reserve<const Engine: |input|::Guest, const Reader: |mapped|::ReadOnlyGu
     terminates?
     reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
 {
-    let size: u64 = match view {
+    let size: u64 = match policy.view {
         true -> 0u64,
         false -> bytes
     };
@@ -268,6 +270,12 @@ machine reserve<const Engine: |input|::Guest, const Reader: |mapped|::ReadOnlyGu
                                 true -> 1u8,
                                 false -> 0u8
                             };
+                            data[27] = match policy.on_budget {
+                                true -> 1u8,
+                                false -> 0u8
+                            };
+                            |bytes|::store_u64_le(data, 32u64, policy.steps);
+                            |bytes|::store_u64_le(data, 40u64, policy.progress);
                             let loaded: bool8 = match decoded.status in |stream|::Status::Ok && size > 0u64 {
                                 true -> blocks? |input|::read_image(boot, @mutable data[cut..total]),
                                 false -> size == 0u64
@@ -275,7 +283,7 @@ machine reserve<const Engine: |input|::Guest, const Reader: |mapped|::ReadOnlyGu
                             let code: i32 = match {
                                 !(decoded.status in |stream|::Status::Ok) -> fail(|stream|::message(decoded.status)),
                                 !loaded -> fail("cannot read entire boot disk"),
-                                view -> blocks? |mapped|::run_export::<Reader>(firmware, boot, @mutable data[..total], options, limit, destination),
+                                policy.view -> blocks? |mapped|::run_export::<Reader>(firmware, boot, @mutable data[..total], options, limit, destination),
                                 limit > 0u64 -> blocks? |input|::prepared_export_limit::<Engine>(firmware, @mutable data[..total], options, limit, destination),
                                 _ -> blocks? |input|::prepared_export::<Engine>(firmware, @mutable data[..total], options, destination)
                             };

@@ -26,6 +26,7 @@ use {osemu_serial}/shell.omg;
 use {osemu_serial}/dialog.omg;
 use frame.omg;
 use target.omg as drive;
+use controls.omg;
 use {osemu_ata}/sparse.omg;
 use {osemu_virtio_blk}/mmio.omg;
 use {osemu_virt}/state.omg as devices;
@@ -425,6 +426,20 @@ public machine exports(
     |slice|::bytes_equal(mode, "--uefi-shell") || (plan.offset != 0u64 && !plan.save)
 }
 
+public machine valid_controls(
+    policy: |drive|::Policy,
+    mode: @[u8]
+) -> bool8
+    reaches none
+{
+    let execution: bool8 = policy.reboot || policy.progress != 0u64 || policy.steps != 0u64 || policy.on_budget;
+    let save: u64 = target (mode);
+    let absolute: bool8 = save != 0u64 && save != DIALOG && save != STOP;
+    let firmware: bool8 = uefi(mode) || uefi_load(mode);
+    (!policy.acpi || uefi(mode)) && (!policy.view || firmware) && (!execution || (firmware && !|slice|::bytes_equal(mode, "--uefi-dtb"))) && (!policy.on_budget
+        || save == DIALOG || save == STOP) && (policy.steps == 0u64 || !absolute)
+}
+
 public machine main()
     blocks?
     terminates?
@@ -471,50 +486,9 @@ public machine main()
         memory != 0u64 || clock.rtc -> first_index +% 1u64,
         _ -> first_index
     };
-    let policy: |args|::ArgumentRead = match clock.rtc && skip <= 29u64 {
-        true -> |args|::ProcessArgumentReader::read_argument(index, @mutable flag[skip..skip + 4096u64]),
-        false -> option
-    };
-    let reboot: bool8 = policy in |args|::ArgumentRead::Ok && policy.length == 8u64 && skip <= 29u64 && |slice|::bytes_equal(
-        @flag[skip..skip + 8u64],
-        "--reboot"
-    );
-    let profile: u64 = match reboot {
-        true -> index +% 1u64,
-        false -> index
-    };
-    let platform: |args|::ArgumentRead = match reboot && skip <= 29u64 {
-        true -> |args|::ProcessArgumentReader::read_argument(profile, @mutable flag[skip..skip + 4096u64]),
-        false -> policy
-    };
-    let acpi: bool8 = platform in |args|::ArgumentRead::Ok && platform.length == 6u64 && skip <= 29u64 && |slice|::bytes_equal(
-        @flag[skip..skip + 6u64],
-        "--acpi"
-    );
-    let next: u64 = match acpi {
-        true -> profile +% 1u64,
-        false -> profile
-    };
-    let selected: |args|::ArgumentRead = match acpi && skip <= 29u64 {
-        true -> |args|::ProcessArgumentReader::read_argument(next, @mutable flag[skip..skip + 4096u64]),
-        false -> platform
-    };
-    let view: bool8 = selected in |args|::ArgumentRead::Ok && selected.length == 9u64 && skip <= 29u64 && |slice|::bytes_equal(
-        @flag[skip..skip + 9u64],
-        "--map-iso"
-    );
-    let base: u64 = match view {
-        true -> next +% 1u64,
-        false -> next
-    };
-    let arg: |args|::ArgumentRead = match view && skip <= 29u64 {
-        true -> |args|::ProcessArgumentReader::read_argument(base, @mutable flag[skip..skip + 4096u64]),
-        false -> selected
-    };
-    let count: u64 = match arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && skip <= 29u64 && |slice|::bytes_starts_with(
-            @flag[skip..skip + arg.length],
-            "--"
-        ) {
+    let arg: |controls|::Controls = blocks? |controls|::read(@mutable flag[skip..skip + 4096u64], index);
+    let base: u64 = arg.index;
+    let count: u64 = match arg.length <= 4096u64 && skip <= 29u64 && |slice|::bytes_starts_with(@flag[skip..skip + arg.length], "--") {
         true -> skip + arg.length,
         false -> skip
     };
@@ -525,18 +499,17 @@ public machine main()
     };
     let step: u64 = target (mode);
     let max_save: u64 = |snapshot|::firmware_limit(memory);
-    let staged_boot: bool8 = store.length != 0u64 || view || reboot || acpi;
+    let staged_boot: bool8 = store.length != 0u64 || base != index;
     let large: bool8 = match !staged_boot && (uefi(mode) || uefi_load(mode)) {
         true -> blocks? large_disk(base +% 2u64),
         false -> false
     };
     let code: i32 = match {
         invalid -> fail("expected --rtc or --rtc=YYYY-MM-DD in 2000..2099"),
-        |drive|::selected(mode) && skip <= input.length -> blocks? target_mode(mode, @input[..skip], base +% 1u64, max_save, view, store, reboot, acpi),
-        acpi && !uefi(mode) -> fail("--acpi requires a fresh firmware boot or device tree"),
-        reboot && ((!uefi(mode) && !uefi_load(mode)) || |slice|::bytes_equal(mode, "--uefi-dtb")) -> fail("--reboot requires a firmware boot or restore"),
+        arg.invalid -> fail("invalid or repeated firmware option, step count or progress interval"),
+        |drive|::selected(mode) && skip <= input.length -> blocks? target_mode(mode, @input[..skip], base +% 1u64, max_save, store, arg.policy),
+        !valid_controls(arg.policy, mode) -> fail("incompatible firmware controls or save mode"),
         store.length != 0u64 && !exports(mode) -> fail("--vars-out requires a UEFI shell or a non-saving firmware dialog"),
-        view && !uefi(mode) && !uefi_load(mode) -> fail("--map-iso requires an ARM64 firmware mode"),
         memory != 0u64 && !uefi(mode) && !uefi_load(mode) -> fail("--server=1024 or --server=2048 requires an ARM64 firmware mode"),
         clock.rtc && (loading(mode) || |slice|::bytes_equal(mode, "--raw") || |slice|::bytes_equal(mode, "--fb-ppm") || |slice|::bytes_equal(mode, "--gzip-payload") || |slice|::bytes_equal(mode, "--zstd-payload")) ->
             fail("--rtc applies only to a fresh firmware or Linux boot or device tree"),
@@ -546,7 +519,7 @@ public machine main()
                 true -> max_save,
                 false -> 0u64
             };
-            blocks? |drive|::launch::<TargetVirt, MappedVirt>("", "", base +% 1u64, input, limit, view, store, reboot, acpi)
+            blocks? |drive|::launch::<TargetVirt, MappedVirt>("", "", base +% 1u64, input, limit, store, arg.policy)
         },
         large && uefi(mode) -> blocks? |optical|::run::<Virt>(base +% 1u64, true, input, 0u64),
         large && uefi_load(mode) -> blocks? |optical|::run::<Virt>(base +% 1u64, true, input, max_save),
@@ -591,6 +564,8 @@ machine usage(
     |stderr|::ErrorConsole::write_line("       put --vars-out[=NEW.fd] first to export the variable bank after a matched firmware dialog");
     |stderr|::ErrorConsole::write_line("       --reboot after any RAM and clock options follows PSCI reset within the firmware run budget");
     |stderr|::ErrorConsole::write_line("       --acpi after any --reboot and before --map-iso enables ACPI for a fresh UEFI boot");
+    |stderr|::ErrorConsole::write_line("       --steps=N sets a UEFI run budget, --progress[=N] reports progress every 100M steps by default");
+    |stderr|::ErrorConsole::write_line("       --save-on-budget also saves on exhaustion with a UEFI dialog capture or -stop");
     |stderr|::ErrorConsole::write_line("       osemu_arm64 [--rtc] --fb-dtb|--fb-shell=COMMAND initrd [disk] < Image");
     |stderr|::ErrorConsole::write_line("       osemu_arm64 --fb-ppm < frame.xrgb > frame.ppm");
     |stderr|::ErrorConsole::write_line("       osemu_arm64 [--rtc] --live-login|--live-dialog=PLAN|--live-dtb|--save-live-at=STEP initrd disk.iso < Image");
@@ -607,10 +582,8 @@ machine target_mode(
     header: @[u8],
     first: u64,
     maximum: u64,
-    view: bool8,
     store: @[u8],
-    reboot: bool8,
-    acpi: bool8
+    policy: |drive|::Policy
 ) -> i32
     blocks?
     terminates?
@@ -638,8 +611,7 @@ machine target_mode(
                     };
                     match {
                         limit != 0u64 && prefix(header).rtc -> fail("a firmware checkpoint restores its own RTC"),
-                        acpi && limit != 0u64 -> fail("a firmware checkpoint restores its own ACPI profile"),
-                        reboot && |slice|::bytes_equal(mode, "--uefi-dtb") -> fail("--reboot requires a firmware boot or restore"),
+                        !valid_controls(policy, mode) -> fail("incompatible firmware controls or save mode"),
                         store.length != 0u64 && !exports(mode) -> fail("--vars-out requires a UEFI shell or a non-saving firmware dialog"),
                         (limit != 0u64 || uefi(mode)) && !invalid_dialog(mode) -> {
                             blocks? |drive|::launch::<TargetVirt, MappedVirt>(
@@ -648,10 +620,8 @@ machine target_mode(
                                 first +% 2u64,
                                 @buf[..skip + arg.length],
                                 limit,
-                                view,
                                 store,
-                                reboot,
-                                acpi
+                                policy
                             )
                         },
                         _ -> fail("expected a UEFI mode after --target-out=NEW.osad")
@@ -742,7 +712,11 @@ machine staged(
             let policy: |drive|::Policy = |drive|::Policy {
                 store: media[24],
                 reboot: media[25] == 1u8,
-                acpi: media[26] == 1u8
+                acpi: media[26] == 1u8,
+                on_budget: media[27] == 1u8,
+                steps: |bytes|::load_u64_le(@media[..], 32u64),
+                progress: |bytes|::load_u64_le(@media[..], 40u64),
+                ..
             };
             let result: i32 = match uefi_load(mode) {
                 true ->
@@ -1012,7 +986,8 @@ machine firmware_resume(
     };
     let ok: bool8 = info.valid && info.firmware && info.ram == size && info.disk == media.length +% iso.length && code.length == |nor|::BANK && info.target == (arena.length != 0u64);
     let result: i32 = match {
-        !ok || info.step > 1000000000000u64 -> fail("expected an ARM64 firmware checkpoint with original code and disk"),
+        !ok -> fail("expected an ARM64 firmware checkpoint with original code and disk"),
+        !|controls|::fits(info.step, policy.steps, limit) -> fail("requested firmware run would overflow the cumulative step counter"),
         save != 0u64 && save != DIALOG && save != STOP && (save <= info.step || save -% info.step > limit) -> fail("invalid firmware checkpoint target"),
         info.ram <= ram.length ->
             match |pages|::allocate_bytes(|nor|::BANK) {
@@ -1296,15 +1271,22 @@ machine run<'a>(
     };
     let budget: u64 = match save != PROMPT && save != DIALOG && save != STOP && save > start {
         true -> save - start,
-        false -> limit
+        false ->
+            match policy.steps != 0u64 {
+                true -> policy.steps,
+                false -> limit
+            }
     };
-    let outcome: Outcome = match save == PROMPT && ready {
-        true -> Outcome { event: |board|::Event::Continue, remaining: budget, .. },
-        false -> execute(state, b, @mutable session, budget, save, scanout || vars_stdout, policy.reboot)
+    let outcome: Outcome = match {
+        save == PROMPT && ready -> Outcome { event: |board|::Event::Continue, remaining: budget, .. },
+        policy.progress != 0u64 -> reporting(state, b, @mutable session, start, budget, save, scanout || vars_stdout, policy),
+        _ -> execute(state, b, @mutable session, budget, save, scanout || vars_stdout, policy.reboot)
     };
     let event: |board|::Event = outcome.event;
     let step: u64 = start +% budget -% outcome.remaining;
-    let saving: bool8 = outcome.retry || (save != 0u64 && event in |board|::Event::Continue && (save != PROMPT || |shell|::at_prompt(session.recent))
+    let exhausted: bool8 = policy.on_budget && !session.done && outcome.remaining == 0u64 && event in |board|::Event::Continue;
+    let paused: bool8 = exhausted && !session.active && (save == DIALOG || save == STOP);
+    let saving: bool8 = paused || outcome.retry || (save != 0u64 && event in |board|::Event::Continue && (save != PROMPT || |shell|::at_prompt(session.recent))
         && ((save != DIALOG && save != STOP) || (dialog && session.done)));
     field("pc=0x", state.pc);
     field(" retired=0x", state.retired);
@@ -1322,6 +1304,17 @@ machine run<'a>(
                 |cpu|::Exit::Waiting -> |stderr|::ErrorConsole::write(" waiting for interrupt"),
                 _ -> |stderr|::ErrorConsole::write(" CPU stop")
             },
+        paused -> {
+            |stderr|::ErrorConsole::write(" budget exhausted");
+            match session.dialog.enabled {
+                true -> {
+                    field(" wait_offset=0x", session.dialog.start);
+                    field(" matched=0x", |dialog|::matched_prefix(@session.dialog, session.command));
+                },
+                false -> {}
+            };
+        },
+        exhausted && session.active -> |stderr|::ErrorConsole::write(" budget exhausted during input, checkpoint skipped"),
         saving -> {},
         session.done && dialog -> |stderr|::ErrorConsole::write(" serial dialog matched"),
         session.done -> |stderr|::ErrorConsole::write(" shell prompt returned"),
@@ -1409,6 +1402,45 @@ public machine renew_boot_tree<'a, 's>(
         false -> {}
     };
     ok
+}
+
+// Progress reports are host diagnostics. Preserve absolute steps on
+// resume and keep guest serial input and wait state across intervals.
+machine reporting<'a, 's>(
+    state: @mutable |cpu|::Cpu,
+    b: @mutable |board|::Board<'a>,
+    session: @mutable |shell|::Session<'s>,
+    start: u64,
+    left: u64,
+    save: u64,
+    scanout: bool8,
+    policy: |drive|::Policy
+) -> Outcome
+    terminates by left
+    reaches |process|::StandardOutput + |process|::StandardError
+{
+    let part: u64 = match policy.progress != 0u64 && policy.progress < left {
+        true -> policy.progress,
+        false -> left
+    };
+    mutable result: Outcome = execute(state, b, session, part, save, scanout, policy.reboot);
+    let used: u64 = part -% result.remaining;
+    result.remaining = left -% used;
+    let more: bool8 = result.event in |board|::Event::Continue && !session.done && used == part && left > part;
+    match more {
+        true -> {
+            field("\nprogress step=0x", start +% used);
+            field(" pc=0x", state.pc);
+            field(" retired=0x", state.retired);
+            field(" counter=0x", state.sys.clock.count);
+            |stderr|::ErrorConsole::write_line("");
+        },
+        false -> {}
+    };
+    transition more && used != 0u64 && used < left {
+        true -> reporting(state, b, session, start +% used, left - used, save, scanout, policy),
+        false -> result
+    }
 }
 
 machine execute<'a, 's>(

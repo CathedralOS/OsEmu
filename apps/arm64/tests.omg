@@ -1,4 +1,5 @@
 use main.omg as app;
+use controls.omg;
 use target.omg as drive;
 use {osemu_images}/mapped.omg;
 use {omega}/language/core/collections/byte_observation.omg as bytes;
@@ -73,12 +74,12 @@ machine variable_output()
 machine target_extent()
     satisfies ArmLaunchTests::run
 {
-    mutable buf: [u8; 65576];
+    mutable buf: [u8; 65592];
     |bytes|::store_u64_le(@mutable buf[..], 0u64, 256u64);
     |bytes|::store_u64_le(@mutable buf[..], 8u64, 1u64);
     |bytes|::store_u64_le(@mutable buf[..], 16u64, 1u64);
     check(|drive|::describe(@buf[..]).sectors == 256u64);
-    check(|drive|::describe(@buf[..65575]).sectors == 0u64);
+    check(|drive|::describe(@buf[..65591]).sectors == 0u64);
     check(|drive|::describe(@buf[..23]).sectors == 0u64);
     buf[16] = 2u8;
     check(|drive|::describe(@buf[..]).sectors == 0u64);
@@ -161,6 +162,59 @@ machine firmware_raw_plans()
     check(!|app|::invalid_dialog("--load-uefi-send-raw=\r\nok") && |app|::invalid_dialog("--load-uefi-send=\r\nok"));
     check(|app|::invalid_dialog("--load-uefi-send-raw=\nok") && |app|::invalid_dialog("--uefi-dialog-raw=ok\n\nok"));
     check(!|app|::uefi("--uefi-send-raw=\r\nok") && !|app|::uefi("--save-uefi-send-raw=\r\nok"));
+}
+
+machine firmware_controls()
+    satisfies ArmLaunchTests::run
+{
+    mutable c: |controls|::Controls = |controls|::Controls { .. };
+    check(|controls|::option(@mutable c, "--map-iso"));
+    check(|controls|::option(@mutable c, "--steps=999999999999"));
+    check(|controls|::option(@mutable c, "--progress"));
+    check(|controls|::option(@mutable c, "--save-on-budget"));
+    check(|controls|::option(@mutable c, "--acpi") && |controls|::option(@mutable c, "--reboot"));
+    check(!|controls|::option(@mutable c, "--save-uefi-stop") && !c.invalid);
+    check(c.policy.view && c.policy.acpi && c.policy.reboot && c.policy.on_budget && c.policy.steps == 999999999999u64 && c.policy.progress == 100000000u64);
+    check(|app|::valid_controls(c.policy, "--save-uefi-stop") && |app|::valid_controls(c.policy, "--save-uefi-dialog=ready"));
+    check(!|app|::valid_controls(c.policy, "--resave-uefi-stop") && !|app|::valid_controls(c.policy, "--uefi-shell"));
+    c.policy.acpi = false;
+    check(|app|::valid_controls(c.policy, "--resave-uefi-stop") && |app|::valid_controls(c.policy, "--resave-uefi-send-raw=x\n>"));
+    check(!|app|::valid_controls(c.policy, "--save-uefi-at=4") && !|app|::valid_controls(c.policy, "--uefi-dtb"));
+    c.policy.on_budget = false;
+    check(!|app|::valid_controls(c.policy, "--resave-uefi-at=4") && !|app|::valid_controls(c.policy, "--raw"));
+    check(|app|::valid_controls(c.policy, "--uefi-shell"));
+    check(|controls|::option(@mutable c, "--progress=1000000") && c.invalid);
+}
+
+machine firmware_control_bounds()
+    satisfies ArmLaunchTests::run
+{
+    invalid("--steps=");
+    invalid("--steps=0");
+    invalid("--steps=-1");
+    invalid("--steps=1000000000001");
+    invalid("--steps=123456789123456789123456789");
+    invalid("--progress=1");
+    invalid("--progress=");
+    invalid("--progress=1500000");
+    invalid("--progress=100000000000");
+    mutable c: |controls|::Controls = |controls|::Controls { .. };
+    check(|controls|::option(@mutable c, "--steps=1000000000000") && c.policy.steps == |controls|::MAX_STEPS);
+    check(|controls|::option(@mutable c, "--progress=10000000000") && c.policy.progress == 10000000000u64 && !c.invalid);
+    check(|controls|::option(@mutable c, "--steps=1") && c.invalid);
+    check(|controls|::fits(1000000000000u64, 1000000000000u64, 1u64));
+    check(|controls|::fits(0xfffffffffffffffeu64, 1u64, 2u64));
+    check(!|controls|::fits(0xfffffffffffffffeu64, 0u64, 2u64));
+    check(!|controls|::fits(0xfffffffffffffffeu64, 2u64, 1u64));
+
+    machine invalid(
+        text: @[u8]
+    )
+        crashes? Trap
+    {
+        mutable bad: |controls|::Controls = |controls|::Controls { .. };
+        check(|controls|::option(@mutable bad, text) && bad.invalid);
+    }
 }
 
 machine firmware_stop_flags()

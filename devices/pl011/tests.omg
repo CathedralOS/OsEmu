@@ -1,0 +1,56 @@
+use pl011.omg as uart;
+
+public trait SerialTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine boot_console()
+    satisfies SerialTests::run
+{
+    mutable u: |uart|::Uart = |uart|::reset();
+    check(|uart|::read(@mutable u, 24u64).value == 0x90u32);
+    check(|uart|::read(@mutable u, 0xFE0u64).value == 0x11u32 && |uart|::read(@mutable u, 0xFFCu64).value == 0xB1u32);
+    check(!|uart|::read(@mutable u, 0xFE1u64).handled && !|uart|::write(@mutable u, 0x48u64, 1u32).handled);
+    let tx: |uart|::Write = |uart|::write(@mutable u, 0u64, 0x141u32);
+    check(tx.transmit && tx.byte == 65u8 && !|uart|::interrupt(@u));
+    check(|uart|::write(@mutable u, 0x38u64, 32u32).handled && |uart|::interrupt(@u));
+    check(|uart|::write(@mutable u, 0x44u64, 32u32).handled && !|uart|::interrupt(@u));
+}
+
+machine receive_and_overrun()
+    satisfies SerialTests::run
+{
+    mutable u: |uart|::Uart = |uart|::reset();
+    check(!|uart|::receive(@mutable u, 88u8));
+    _ = |uart|::write(@mutable u, 0x30u64, 0x381u32);
+    _ = |uart|::write(@mutable u, 0x38u64, 16u32);
+    check(!|uart|::write(@mutable u, 0u64, 65u32).transmit && |uart|::interrupt(@u));
+    check(!|uart|::receive(@mutable u, 66u8) && |uart|::read(@mutable u, 4u64).value == 8u32);
+    check(|uart|::read(@mutable u, 0u64).value == 65u32 && !|uart|::interrupt(@u));
+    _ = |uart|::write(@mutable u, 4u64, 1u32);
+    check(|uart|::read(@mutable u, 4u64).value == 0u32);
+    _ = |uart|::write(@mutable u, 0x2Cu64, 0x70u32);
+    _ = |uart|::write(@mutable u, 0x34u64, 0u32);
+    check(|uart|::receive(@mutable u, 1u8) && !|uart|::interrupt(@u));
+    check(|uart|::receive(@mutable u, 2u8) && |uart|::interrupt(@u));
+    check(|uart|::read(@mutable u, 0u64).value == 1u32 && !|uart|::interrupt(@u));
+    check(|uart|::read(@mutable u, 0u64).value == 2u32);
+}

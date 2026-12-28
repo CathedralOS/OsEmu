@@ -1,0 +1,146 @@
+// Single-core AArch64 lab board. A caller owns all RAM and drains
+// transmit events after each step, including a faulting paired store.
+use {silicon_arm64}/cpu.omg;
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use {osemu_core}/memory.omg as mem;
+use {osemu_pl011}/pl011.omg as serial;
+
+public const RAM: u64 = 0x40000000u64;
+public const UART: u64 = 0x09000000u64;
+public const ENTRY: u64 = 0x40200000u64;
+
+public data Board<'a> {
+    ram: |mem|::Ram<'a>;
+    uart: |serial|::Uart;
+    pending: bool8;
+    byte: u8;
+}
+
+public machine create<'a>(
+    ram: @'a mutable [u8]
+) -> Board<'a>
+    reaches none
+{
+    Board {
+        ram: |mem|::Ram { base: RAM, data_bytes: ram },
+        uart: |serial|::reset(),
+        pending: false,
+        byte: 0u8
+    }
+}
+
+machine register(
+    access: |bus|::BusAccess64
+) -> bool8
+    reaches none
+{
+    access.address >= UART && access.address < UART + 4096u64 && (access.address & 3u64) == 0u64 && access.width != |bus|::BusWidth::Doubleword64
+}
+
+machine mask(
+    width: |bus|::BusWidth
+) -> u64
+    reaches none
+{
+    transition width {
+        |bus|::BusWidth::Byte8 -> 255u64,
+        |bus|::BusWidth::Halfword16 -> 65535u64,
+        _ -> 0xFFFF_FFFFu64
+    }
+}
+
+public machine read<'a>(
+    b: @mutable Board<'a>,
+    access: |bus|::BusAccess64
+) -> |bus|::BusReadResult64
+    reaches none
+{
+    let result: |bus|::BusReadResult64 = match register(access) && access.kind == |bus|::BusAccessKind::DataRead {
+        true -> {
+            let reply: |serial|::Read = |serial|::read(@mutable b.uart, access.address -% UART);
+            match reply.handled {
+                true -> |bus|::ok_read64((reply.value as u64) & mask(access.width), 0u32),
+                false -> |bus|::fault_read64(|fault|::HardwareFaultKind::UnmappedRead, 0u64, 0u32)
+            }
+        },
+        false -> |mem|::read(@b.ram, access)
+    };
+    result
+}
+
+public machine write<'a>(
+    b: @mutable Board<'a>,
+    access: |bus|::BusAccess64,
+    value: u64
+) -> |bus|::BusWriteResult
+    reaches none
+{
+    let narrow: u64 = value & mask(access.width);
+    let result: |bus|::BusWriteResult = match {
+        !register(access) || access.kind != |bus|::BusAccessKind::DataWrite -> |mem|::write(@mutable b.ram, access, value),
+        access.address == UART && b.pending -> |bus|::fault_write(|fault|::HardwareFaultKind::BusLockup, 0u32),
+        _ -> {
+            let reply: |serial|::Write = |serial|::write(@mutable b.uart, access.address -% UART, (narrow & 0xFFFF_FFFFu64) as u32);
+            match reply.transmit {
+                true -> {
+                    b.pending = true;
+                    b.byte = reply.byte;
+                },
+                false -> {}
+            };
+            match reply.handled {
+                true -> |bus|::ok_write(0u32),
+                false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
+            }
+        }
+    };
+    result
+}
+
+public VirtBus<'a> satisfies |bus|::HardwareBus64<Board<'a>> {
+    machine read64(
+        b: @mutable Board<'a>,
+        access: |bus|::BusAccess64
+    ) -> |bus|::BusReadResult64
+        reaches none
+    {
+        read(b, access)
+    }
+
+    machine write64(
+        b: @mutable Board<'a>,
+        access: |bus|::BusAccess64,
+        value: u64
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        write(b, access, value)
+    }
+}
+
+public data Event [copy] {
+    case Continue;
+    case Off;
+    case Reset;
+    case Stop(reason: |cpu|::Exit);
+}
+
+public machine step<'a>(
+    state: @mutable |cpu|::Cpu,
+    b: @mutable Board<'a>
+) -> Event
+    reaches none
+{
+    let reason: |cpu|::Exit = |cpu|::step::<Board<'a>, VirtBus::<'a>>(state, b);
+    let psci: bool8 = match reason {
+        |cpu|::Exit::HypervisorCall { hvc } -> hvc == 0u16,
+        _ -> false
+    };
+    transition {
+        reason in |cpu|::Exit::Budget -> Event::Continue,
+        psci && state.x[0] == 0x84000008u64 -> Event::Off,
+        psci && state.x[0] == 0x84000009u64 -> Event::Reset,
+        _ -> Event::Stop { reason: reason }
+    }
+}

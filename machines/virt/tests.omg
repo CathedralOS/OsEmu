@@ -1,0 +1,86 @@
+use board.omg;
+use {silicon_arm64}/smoke.omg;
+use {silicon_arm64}/cpu.omg;
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use {osemu_pl011}/pl011.omg as serial;
+
+public trait VirtTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine boot()
+    satisfies VirtTests::run
+{
+    mutable ram: [u8; 512];
+    |smoke|::image(@mutable ram[..]);
+    mutable b: |board|::Board = |board|::create(@mutable ram[..]);
+    b.ram.base = |board|::ENTRY;
+    mutable state: |cpu|::Cpu = |cpu|::create(|board|::ENTRY);
+    run(@mutable state, @mutable b, "A64:*", 40u64);
+    check(state.retired == 35u64 && state.x[0] == 0x84000008u64 && state.sp == |board|::ENTRY + 512u64);
+
+    machine run<'a>(
+        state: @mutable |cpu|::Cpu,
+        b: @mutable |board|::Board<'a>,
+        expected: @[u8],
+        left: u64
+    )
+        terminates by left
+        crashes? Trap
+    {
+        let event: |board|::Event = |board|::step(state, b);
+        let hit: bool8 = b.pending;
+        check(!hit || (expected.length > 0u64 && expected[0] == b.byte));
+        b.pending = false;
+        transition {
+            event in |board|::Event::Off -> check(expected.length == 0u64),
+            !(event in |board|::Event::Continue) || left == 0u64 -> check(false),
+            hit && expected.length > 0u64 -> run(state, b, @expected[1..], left - 1u64),
+            _ -> run(state, b, expected, left - 1u64)
+        }
+    }
+}
+
+machine device_refusals()
+    satisfies VirtTests::run
+{
+    mutable ram: [u8; 64];
+    mutable b: |board|::Board = |board|::create(@mutable ram[..]);
+    mutable a: |bus|::BusAccess64 = |bus|::BusAccess64 {
+        address: |board|::UART,
+        width: |bus|::BusWidth::Word32,
+        kind: |bus|::BusAccessKind::InstructionFetch,
+        privilege: |bus|::BusPrivilege::Supervisor,
+        ..
+    };
+    _ = |serial|::write(@mutable b.uart, 0x30u64, 0x301u32);
+    check(|serial|::receive(@mutable b.uart, 74u8));
+    check(|board|::read(@mutable b, a).fault_kind == |fault|::HardwareFaultKind::UnmappedInstructionFetch);
+    a.kind = |bus|::BusAccessKind::DataRead;
+    a.width = |bus|::BusWidth::Doubleword64;
+    check(|board|::read(@mutable b, a).fault_kind == |fault|::HardwareFaultKind::UnmappedRead);
+    a.width = |bus|::BusWidth::Byte8;
+    check(|board|::read(@mutable b, a).value == 74u64 && b.uart.count == 0u8);
+    a.kind = |bus|::BusAccessKind::DataWrite;
+    check(|board|::write(@mutable b, a, 0x142u64).fault_kind == |fault|::HardwareFaultKind::None);
+    check(|board|::write(@mutable b, a, 0x77u64).fault_kind == |fault|::HardwareFaultKind::BusLockup && b.byte == 66u8);
+}

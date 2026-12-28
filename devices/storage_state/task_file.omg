@@ -1,0 +1,182 @@
+// ATA PIO commands resume at a word boundary. Only a write in progress
+// owns data that cannot be recovered from the bound medium.
+use {osemu_ata}/ata.omg;
+use {osemu_ata}/sparse.omg;
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+
+public data State [copy] {
+    valid: bool8;
+    task: |ata|::Controller;
+    exhausted: bool8;
+}
+
+public machine capture<'d>(
+    d: @|ata|::Drive<'d>
+) -> State
+    reaches none
+{
+    State {
+        valid: true,
+        task: d.controller,
+        exhausted: d.layout.exhausted
+    }
+}
+
+public machine apply<'d>(
+    d: @mutable |ata|::Drive<'d>,
+    s: @State
+)
+    reaches none
+{
+    d.controller = s.task;
+    d.layout.exhausted = s.exhausted;
+}
+
+machine ready(
+    t: @|ata|::Controller
+) -> bool8
+    reaches none
+{
+    let status: u8 = match (t.control & 4u8) != 0u8 {
+        true -> 0x80u8,
+        false -> 0x50u8
+    };
+    t.features == 0u8 && t.transfer == 0u8 && t.head == 0xa0u8 && t.count == 1u8 && t.lba == 1u64 && t.status == status && t.error == 1u8 && !t.irq
+        && t.phase == |ata|::Phase::Idle && t.cursor == 0u64
+}
+
+machine transfer<'d>(
+    d: @|ata|::Drive<'d>,
+    t: @|ata|::Controller,
+    total: u64
+) -> bool8
+    reaches none
+{
+    let count: u64 = match t.count == 0u8 {
+        true -> 256u64,
+        false -> t.count as u64
+    };
+    let active: bool8 = (t.head & 16u8) == 0u8 && t.error == 0u8 && t.status == 0x58u8 && t.cursor < 256u64;
+    let pio: bool8 = (t.head & 64u8) != 0u8 && t.lba < total && count <= total -% t.lba;
+    let paged: bool8 = d.layout.mode in |sparse|::Mode::Sparse;
+    mutable bytes: [u8; 512];
+    let ok: bool8 = match {
+        (t.control & 4u8) != 0u8 -> ready(t),
+        t.phase == |ata|::Phase::Idle ->
+            t.cursor == 0u64 && ((t.status == 0x50u8 && t.error <= 1u8) || (t.status == 0x51u8 && (t.error == 4u8 || t.error == 16u8))),
+        !active -> false,
+        t.phase == |ata|::Phase::Identify -> true,
+        !pio -> false,
+        !paged -> true,
+        t.phase == |ata|::Phase::WriteSectors -> |sparse|::room(@d.media[..], d.layout, t.lba, count),
+        _ -> |sparse|::read(@d.media[..], d.layout, t.lba, @mutable bytes[..]) && (t.cursor == 0u64 || |slice|::bytes_equal(@bytes[..], @t.staging[..]))
+    };
+    ok
+}
+
+machine valid<'d>(
+    d: @|ata|::Drive<'d>,
+    state: @State,
+    attached_to_sata: bool8
+) -> bool8
+    reaches none
+{
+    let total: u64 = |ata|::sectors(d);
+    let t: |ata|::Controller = state.task;
+    let geometry: bool8 = match d.layout.mode {
+        |sparse|::Mode::Sparse -> {
+            let need: u64 = |sparse|::required(total, d.layout.capacity);
+            need > 0u64 && need <= d.media.length && d.layout.table == |sparse|::pages(total) *% 4u64 && d.layout.allocated <= d.layout.capacity
+        },
+        |sparse|::Mode::Raw -> !state.exhausted && d.layout.sectors == 0u64 && d.layout.table == 0u64 && d.layout.capacity == 0u64 && d.layout.allocated == 0u64,
+        _ -> false
+    };
+    let mode: bool8 = t.transfer <= 1u8 || (t.transfer >= 8u8 && t.transfer <= 12u8);
+    state.valid && geometry && total > 0u64 && t.lba <= |sparse|::MAX_SECTORS && (t.head & 15u8) == 0u8 && mode && (!attached_to_sata || (ready(@t)
+        && t.control == 0u8)) && transfer(d, @t, total)
+}
+
+public machine encode<'d>(
+    d: @|ata|::Drive<'d>,
+    state: @State,
+    attached_to_sata: bool8,
+    out: @mutable [u8]
+) -> bool8
+    requires out.length == 576u64
+    reaches none
+{
+    let t: |ata|::Controller = state.task;
+    let n: u64 = match t.phase == |ata|::Phase::WriteSectors {
+        true -> t.cursor <<% 1u64,
+        false -> 0u64
+    };
+    out[0] = match d.layout.mode in |sparse|::Mode::Sparse {
+        true -> 2u8,
+        false -> 1u8
+    };
+    out[1] = match t.phase {
+        |ata|::Phase::Idle -> 0u8,
+        |ata|::Phase::Identify -> 1u8,
+        |ata|::Phase::ReadSectors -> 2u8,
+        |ata|::Phase::WriteSectors -> 3u8
+    };
+    out[2] = t.control;
+    out[3] = t.features;
+    out[4] = t.transfer;
+    out[5] = t.head;
+    out[6] = t.count;
+    out[7] = t.status;
+    out[8] = t.error;
+    out[9] = match t.irq {
+        true -> 1u8,
+        false -> 0u8
+    };
+    out[10] = match state.exhausted {
+        true -> 1u8,
+        false -> 0u8
+    };
+    |b|::store_u64_le(out, 16u64, t.lba);
+    |b|::store_u64_le(out, 24u64, t.cursor);
+    |b|::store_u64_le(out, 32u64, |ata|::sectors(d));
+    |b|::store_u64_le(out, 40u64, d.layout.capacity);
+    |b|::store_u64_le(out, 48u64, d.layout.allocated);
+    valid(d, state, attached_to_sata) && (n == 0u64 || |slice|::copy_bytes_range(@t.staging[..], out, 0u64, 64u64, n))
+}
+
+public machine decode<'d>(
+    d: @|ata|::Drive<'d>,
+    src: @[u8]
+) -> State
+    requires src.length == 576u64
+    reaches none
+{
+    let phase: |ata|::Phase = match src[1] {
+        1u8 -> |ata|::Phase::Identify,
+        2u8 -> |ata|::Phase::ReadSectors,
+        3u8 -> |ata|::Phase::WriteSectors,
+        _ -> |ata|::Phase::Idle
+    };
+    mutable t: |ata|::Controller = |ata|::Controller {
+        phase: phase,
+        control: src[2],
+        features: src[3],
+        transfer: src[4],
+        head: src[5],
+        count: src[6],
+        status: src[7],
+        error: src[8],
+        irq: src[9] == 1u8,
+        lba: |b|::load_u64_le(src, 16u64),
+        cursor: |b|::load_u64_le(src, 24u64),
+        ..
+    };
+    let ok: bool8 = match {
+        t.cursor >= 256u64 -> false,
+        t.cursor == 0u64 -> true,
+        phase == |ata|::Phase::WriteSectors -> |slice|::copy_bytes_range(src, @mutable t.staging[..], 64u64, 0u64, t.cursor <<% 1u64),
+        phase == |ata|::Phase::ReadSectors && d.layout.mode in |sparse|::Mode::Sparse -> |sparse|::read(@d.media[..], d.layout, t.lba, @mutable t.staging[..]),
+        _ -> true
+    };
+    State { valid: ok, task: t, exhausted: src[10] == 1u8 }
+}

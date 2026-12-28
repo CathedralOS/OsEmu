@@ -6,6 +6,7 @@ use {osemu_ide}/optical_state.omg as cd;
 use {osemu_ata}/ata.omg;
 use {osemu_ata}/sparse.omg;
 use {osemu_ahci}/ahci.omg;
+use task_file.omg as pio;
 use {omega}/language/core/collections/byte_observation.omg as b;
 use {omega}/language/core/collections/slice.omg;
 
@@ -87,8 +88,25 @@ machine header<'d>(
     out[22] = bit(sata.msi.present);
     |b|::store_u64_le(@mutable out[..], 24u64, primary);
     |b|::store_u64_le(@mutable out[..], 32u64, second);
-    empty_drive(@disk.drive) && disk.second in |ide|::Secondary::Absent && inactive(sata) && inactive(optical) && disk.cd.media.length == disc_bytes
-        && (disk.has_cd || disc_bytes == 0u64)
+    (primary != 0u64 || empty_drive(@disk.drive)) && (disk.second in |ide|::Secondary::Absent || (second != 0u64 && !disk.has_cd)) && inactive(sata)
+        && inactive(optical) && disk.cd.media.length == disc_bytes && (disk.has_cd || disc_bytes == 0u64)
+}
+
+machine drives<'d>(
+    disk: @|ide|::Controller<'d>,
+    sata: bool8,
+    primary: @|pio|::State,
+    secondary: @|pio|::State,
+    out: @mutable [u8; 2048]
+) -> bool8
+    reaches none
+{
+    let first: bool8 = disk.drive.media.length == 0u64 || |pio|::encode(@disk.drive, primary, sata, @mutable out[256..832]);
+    let second: bool8 = match disk.second in |ide|::Secondary::Disk {
+        true -> |pio|::encode(@disk.second.data, secondary, false, @mutable out[832..1408]),
+        false -> true
+    };
+    first && second
 }
 
 public machine save<'d>(
@@ -108,7 +126,13 @@ public machine save<'d>(
     ctl.slave_timing = disk.slave_timing;
     ctl.fixed_ports = disk.fixed_ports;
     ctl.cd.controller = disk.cd.controller;
-    let ok: bool8 = out.length == SIZE && header(disk, sata, optical, disc_bytes, @mutable record) && piix(@ctl, disk.has_cd, @mutable record[64..240]);
+    let primary: |pio|::State = |pio|::capture(@disk.drive);
+    let secondary: |pio|::State = match disk.second in |ide|::Secondary::Disk {
+        true -> |pio|::capture(@disk.second.data),
+        false -> |pio|::State { .. }
+    };
+    let ok: bool8 = out.length == SIZE && header(disk, sata, optical, disc_bytes, @mutable record) && piix(@ctl, disk.has_cd, @mutable record[64..240])
+        && drives(disk, sata.present, @primary, @secondary, @mutable record);
     ok && |slice|::copy_bytes_range(@record[..], out, 0u64, 0u64, SIZE)
 }
 
@@ -124,14 +148,36 @@ public machine restore<'d>(
     mutable record: [u8; 2048];
     mutable empty: [u8; 1];
     mutable ctl: |ide|::Controller = |ide|::attach_cd(@mutable empty[..0], disk.cd.media);
+    let primary: |pio|::State = match src.length == SIZE && disk.drive.media.length != 0u64 {
+        true -> |pio|::decode(@disk.drive, @src[256..832]),
+        false -> |pio|::State { .. }
+    };
+    let secondary: |pio|::State = match src.length == SIZE && disk.second in |ide|::Secondary::Disk {
+        true -> |pio|::decode(@disk.second.data, @src[832..1408]),
+        false -> |pio|::State { .. }
+    };
     let ok: bool8 = src.length == SIZE && header(@$disk, @$sata, @$optical, disc_bytes, @mutable record) && |cd|::restore(@mutable ctl, @src[64..240])
-        && ctl.fixed_ports == disk.fixed_ports && piix(@ctl, disk.has_cd, @mutable record[64..240]) && |slice|::bytes_equal(src, @record[..]);
+        && ctl.fixed_ports == disk.fixed_ports && piix(@ctl, disk.has_cd, @mutable record[64..240]) && drives(
+        @$disk,
+        sata.present,
+        @primary,
+        @secondary,
+        @mutable record
+    ) && |slice|::bytes_equal(src, @record[..]);
     match ok {
         true -> {
             disk.command = ctl.command;
             disk.timing = ctl.timing;
             disk.slave_timing = ctl.slave_timing;
             disk.cd.controller = ctl.cd.controller;
+            match disk.drive.media.length != 0u64 {
+                true -> |pio|::apply(@mutable disk.drive, @primary),
+                false -> {}
+            };
+            match disk.second in |ide|::Secondary::Disk {
+                true -> |pio|::apply(@mutable disk.second.data, @secondary),
+                false -> {}
+            };
         },
         false -> {}
     };

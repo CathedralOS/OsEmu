@@ -1,5 +1,7 @@
 use storage_state.omg as record;
 use {osemu_ide}/ide.omg;
+use {osemu_ata}/sparse.omg;
+use {osemu_ata_stream}/stream.omg;
 use {osemu_ahci}/ahci.omg;
 use {osemu_ahci}/pair.omg;
 use {omega}/language/core/collections/slice.omg;
@@ -65,6 +67,139 @@ machine piix_cd()
     check(|record|::save(@disk, @sata, @optical, 4096u64, @mutable data2[..]));
     check(|slice|::bytes_equal(@data1[..], @data2[..]) && |ide|::cd_interrupt(@disk));
     check(|ide|::read(@mutable disk, 0x170u16, 2u8).value == 0x6543u32);
+}
+
+machine begin<'d>(
+    ctl: @mutable |ide|::Controller<'d>,
+    base: u16,
+    opcode: u32,
+    sector: u32
+)
+    crashes? Trap
+{
+    check(|ide|::write(ctl, base +% 6u16, 1u8, 0xe0u32));
+    check(|ide|::write(ctl, base +% 2u16, 1u8, 1u32));
+    check(|ide|::write(ctl, base +% 3u16, 1u8, sector));
+    check(|ide|::write(ctl, base +% 7u16, 1u8, opcode));
+}
+
+machine raw_pair()
+    satisfies StorageStateTests::run
+{
+    mutable a: [u8; 2048];
+    mutable b: [u8; 4096];
+    b[514] = 0x45u8;
+    b[515] = 0xabu8;
+    mutable disk: |ide|::Controller = |ide|::attach_pair(@mutable a[..], @mutable b[..]);
+    disk.fixed_ports = true;
+    mutable sata: |ahci|::Controller = |ahci|::reset(false);
+    mutable optical: |ahci|::Controller = |pair|::optical(false);
+    mutable saved: [u8; 2048];
+    begin(@mutable disk, 0x1f0u16, 0x30u32, 0u32);
+    begin(@mutable disk, 0x170u16, 0x20u32, 1u32);
+    _ = |ide|::read(@mutable disk, 0x170u16, 2u8);
+    fill(@mutable disk, 255u64);
+    check(|record|::save(@disk, @sata, @optical, 0u64, @mutable saved[..]));
+    check(saved[320] == 0x34u8 && saved[829] == 0x12u8 && saved[830] == 0u8);
+    check(disk.drive.media.length == 2048u64 && disk.drive.media[0] == 0u8);
+    check(|ide|::write(@mutable disk, 0x3f6u16, 1u8, 4u32));
+    check(|ide|::write(@mutable disk, 0x376u16, 1u8, 4u32));
+    // A bad later record cannot publish the primary write.
+    saved[857] = 1u8;
+    check(!|record|::restore(@mutable disk, @mutable sata, @mutable optical, 0u64, @saved[..]));
+    check(disk.drive.controller.status == 0x80u8 && disk.drive.controller.cursor == 0u64);
+    saved[857] = 0u8;
+    saved[830] = 1u8;
+    check(!|record|::restore(@mutable disk, @mutable sata, @mutable optical, 0u64, @saved[..]));
+    saved[830] = 0u8;
+    check(|record|::restore(@mutable disk, @mutable sata, @mutable optical, 0u64, @saved[..]));
+    check(|ide|::secondary_interrupt(@disk) && |ide|::read(@mutable disk, 0x170u16, 2u8).value == 0xab45u32);
+    check(|ide|::write(@mutable disk, 0x1f0u16, 2u8, 0x9abcu32));
+    check(disk.drive.media.length == 2048u64 && disk.drive.media[0] == 0x34u8 && disk.drive.media[509] == 0x12u8 && disk.drive.media[511] == 0x9au8);
+    check(|record|::save(@disk, @sata, @optical, 0u64, @mutable saved[..]));
+    check(saved[320] == 0u8 && saved[829] == 0u8);
+
+    machine fill<'a>(
+        ctl: @mutable |ide|::Controller<'a>,
+        left: u64
+    )
+        requires left > 0u64
+        terminates by left
+        crashes? Trap
+    {
+        check(|ide|::write(ctl, 0x1f0u16, 2u8, 0x1234u32));
+        transition left > 1u64 {
+            true -> fill(ctl, left - 1u64),
+            false -> {}
+        }
+    }
+}
+
+machine primary_with_cd()
+    satisfies StorageStateTests::run
+{
+    mutable a: [u8; 2048];
+    mutable image: [u8; 4096];
+    mutable disk: |ide|::Controller = |ide|::attach_cd(@mutable a[..], @image[..]);
+    disk.fixed_ports = true;
+    mutable sata: |ahci|::Controller = |ahci|::reset(false);
+    mutable optical: |ahci|::Controller = |pair|::optical(false);
+    mutable saved: [u8; 2048];
+    begin(@mutable disk, 0x1f0u16, 0xecu32, 255u32);
+    check(|ide|::write(@mutable disk, 0x177u16, 1u8, 0xa1u32));
+    _ = |ide|::read(@mutable disk, 0x1f0u16, 2u8);
+    _ = |ide|::read(@mutable disk, 0x170u16, 4u8);
+    check(|record|::save(@disk, @sata, @optical, 4096u64, @mutable saved[..]));
+    let next: u32 = |ide|::read(@mutable disk, 0x1f0u16, 2u8).value;
+    let packet: u32 = |ide|::read(@mutable disk, 0x170u16, 4u8).value;
+    saved[257] = 2u8;
+    check(!|record|::restore(@mutable disk, @mutable sata, @mutable optical, 4096u64, @saved[..]));
+    check(disk.drive.controller.cursor == 2u64 && disk.cd.controller.cursor == 8u64);
+    saved[257] = 1u8;
+    check(|record|::restore(@mutable disk, @mutable sata, @mutable optical, 4096u64, @saved[..]));
+    check(disk.drive.controller.cursor == 1u64 && disk.cd.controller.cursor == 4u64);
+    check(|ide|::read(@mutable disk, 0x1f0u16, 2u8).value == next && |ide|::read(@mutable disk, 0x170u16, 4u8).value == packet);
+    check(|ide|::write(@mutable disk, 0x3f6u16, 1u8, 4u32));
+    check(|record|::save(@disk, @sata, @optical, 4096u64, @mutable saved[..]));
+    check(|ide|::write(@mutable disk, 0x3f6u16, 1u8, 0u32));
+    check(|record|::restore(@mutable disk, @mutable sata, @mutable optical, 4096u64, @saved[..]));
+    check(disk.drive.controller.status == 0x80u8 && !disk.drive.controller.irq);
+}
+
+machine sparse_read()
+    satisfies StorageStateTests::run
+{
+    mutable a: [u8; 65544];
+    mutable b: [u8; 65544];
+    mutable sector: [u8; 512];
+    mutable saved: [u8; 2048];
+    mutable image: [u8; 68096];
+    mutable source: |ide|::Controller = |ide|::attach(@mutable a[..]);
+    mutable target: |ide|::Controller = |ide|::attach(@mutable b[..]);
+    source.fixed_ports = true;
+    target.fixed_ports = true;
+    mutable sata: |ahci|::Controller = |ahci|::reset(false);
+    mutable optical: |ahci|::Controller = |pair|::optical(false);
+    check(|ide|::blank_primary(@mutable source, 256u64));
+    sector[0] = 0x12u8;
+    sector[2] = 0x23u8;
+    sector[3] = 0x34u8;
+    check(|sparse|::write(source.drive.media, @mutable source.drive.layout, 129u64, @sector[..]));
+    begin(@mutable source, 0x1f0u16, 0x30u32, 0u32);
+    check(source.drive.layout.exhausted);
+    begin(@mutable source, 0x1f0u16, 0x20u32, 129u32);
+    check(|ide|::read(@mutable source, 0x1f0u16, 2u8).value == 0x12u32);
+    check(|record|::save(@source, @sata, @optical, 0u64, @mutable saved[..]));
+    check(saved[320] == 0u8 && saved[322] == 0u8);
+    check(|stream|::save(@source.drive, @mutable image[..]) in |stream|::Status::Ok);
+    check(|ide|::blank_primary(@mutable target, 256u64));
+    check(!|record|::restore(@mutable target, @mutable sata, @mutable optical, 0u64, @saved[..]));
+    check(|stream|::restore(@mutable target.drive, @image[..], 256u64) in |stream|::Status::Ok);
+    check(|record|::restore(@mutable target, @mutable sata, @mutable optical, 0u64, @saved[..]));
+    check(target.drive.layout.exhausted && |ide|::read(@mutable target, 0x1f0u16, 2u8).value == 0x3423u32);
+    saved[273] = 1u8;
+    check(!|record|::restore(@mutable target, @mutable sata, @mutable optical, 0u64, @saved[..]));
+    check(target.drive.controller.cursor == 2u64);
 }
 
 machine piix_empty()

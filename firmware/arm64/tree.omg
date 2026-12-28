@@ -215,7 +215,7 @@ public machine display(
 ) -> u64
     reaches none
 {
-    emit(dst, ram_size, initrd, end, command, disk, rtc, scanout, false)
+    emit(dst, ram_size, initrd, end, command, disk, rtc, scanout, false, false)
 }
 
 public machine firmware(
@@ -225,7 +225,39 @@ public machine firmware(
 ) -> u64
     reaches none
 {
-    emit(dst, ram_size, 0u64, 0u64, "", disk, true, false, true)
+    firmware_disks(dst, ram_size, disk, false)
+}
+
+public machine firmware_disks(
+    dst: @mutable [u8],
+    ram_size: u64,
+    disk: bool8,
+    target: bool8
+) -> u64
+    reaches none
+{
+    emit(dst, ram_size, 0u64, 0u64, "", disk, true, false, true, target)
+}
+
+machine block_device(
+    b: @mutable Builder,
+    name: @[u8],
+    base: u64,
+    spi: u64
+)
+    reaches none
+{
+    begin(b, name);
+    string_property(b, "compatible", "virtio,mmio");
+    prop(b, "reg", 16u64);
+    wide(b, base);
+    wide(b, 512u64);
+    prop(b, "dma-coherent", 0u64);
+    prop(b, "interrupts", 12u64);
+    word(b, 0u64);
+    word(b, spi);
+    word(b, 4u64);
+    word(b, 2u64);
 }
 
 machine emit(
@@ -237,7 +269,8 @@ machine emit(
     disk: bool8,
     rtc: bool8,
     scanout: bool8,
-    cold: bool8
+    cold: bool8,
+    target: bool8
 ) -> u64
     reaches none
 {
@@ -347,19 +380,11 @@ machine emit(
         false -> {}
     };
     match disk {
-        true -> {
-            begin(@mutable b, "virtio_mmio@a000000");
-            string_property(@mutable b, "compatible", "virtio,mmio");
-            prop(@mutable b, "reg", 16u64);
-            wide(@mutable b, 0x0A000000u64);
-            wide(@mutable b, 512u64);
-            prop(@mutable b, "dma-coherent", 0u64);
-            prop(@mutable b, "interrupts", 12u64);
-            word(@mutable b, 0u64);
-            word(@mutable b, 16u64);
-            word(@mutable b, 4u64);
-            word(@mutable b, 2u64);
-        },
+        true -> block_device(@mutable b, "virtio_mmio@a000000", 0x0A000000u64, 16u64),
+        false -> {}
+    };
+    match target {
+        true -> block_device(@mutable b, "virtio_mmio@a000200", 0x0A000200u64, 17u64),
         false -> {}
     };
     word(@mutable b, 2u64);

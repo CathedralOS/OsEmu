@@ -16,6 +16,7 @@ public const UART: u64 = 0x09000000u64;
 public const RTC: u64 = 0x09010000u64;
 public const GIC: u64 = 0x08000000u64;
 public const VIRTIO: u64 = 0x0A000000u64;
+public const TARGET: u64 = VIRTIO + 512u64;
 public const ENTRY: u64 = 0x40200000u64;
 
 public data Board<'a> {
@@ -32,6 +33,8 @@ public data Board<'a> {
     controller: |gic|::Controller;
     transport: |mmio|::State;
     socket: |mmio|::Socket<'a>;
+    target_transport: |mmio|::State;
+    target: |mmio|::Socket<'a>;
     flash: |nor|::Socket<'a>;
     pending: bool8;
     byte: u8;
@@ -53,6 +56,8 @@ public machine create<'a>(
         controller: |gic|::reset(),
         transport: |mmio|::State { .. },
         socket: |mmio|::Socket::Empty,
+        target_transport: |mmio|::State { .. },
+        target: |mmio|::Socket::Empty,
         flash: |nor|::Socket::Empty,
         pending: false,
         byte: 0u8
@@ -149,8 +154,11 @@ machine read_low<'a>(
                 false -> |bus|::fault_read64(|fault|::HardwareFaultKind::UnmappedRead, 0u64, 0u32)
             }
         },
-        access.address >= VIRTIO && access.address < VIRTIO + 512u64 && access.kind == |bus|::BusAccessKind::DataRead -> {
-            let reply: |block|::Read = |mmio|::read(@b.transport, @b.socket, access.address - VIRTIO, width(access));
+        access.address >= VIRTIO && (access.address < TARGET || (access.address < TARGET + 512u64 && b.target in |mmio|::Socket::Disk)) && access.kind == |bus|::BusAccessKind::DataRead -> {
+            let reply: |block|::Read = match access.address < TARGET {
+                true -> |mmio|::read(@b.transport, @b.socket, access.address -% VIRTIO, width(access)),
+                false -> |mmio|::read(@b.target_transport, @b.target, access.address -% TARGET, width(access))
+            };
             match reply.handled {
                 true -> |bus|::ok_read64(reply.value as u64, 0u32),
                 false -> |bus|::fault_read64(|fault|::HardwareFaultKind::UnmappedRead, 0u64, 0u32)
@@ -202,17 +210,33 @@ machine write_low<'a>(
                 false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
             }
         },
-        access.address >= VIRTIO && access.address < VIRTIO + 512u64 && access.kind == |bus|::BusAccessKind::DataWrite -> {
-            let accepted: bool8 = |mmio|::write_profile(
-                @mutable b.transport,
-                @mutable b.socket,
-                access.address - VIRTIO,
-                width(access),
-                (narrow & 0xFFFFFFFFu64) as u32,
-                b.ram.data_bytes,
-                b.ram.base,
-                b.flash in |nor|::Socket::Pair
-            );
+        access.address >= VIRTIO && access.address < TARGET + 512u64 && access.kind == |bus|::BusAccessKind::DataWrite -> {
+            let v: u32 = (narrow & 0xFFFFFFFFu64) as u32;
+            let cold: bool8 = b.flash in |nor|::Socket::Pair;
+            let accepted: bool8 = match access.address < TARGET {
+                true ->
+                    |mmio|::write_profile(
+                        @mutable b.transport,
+                        @mutable b.socket,
+                        access.address -% VIRTIO,
+                        width(access),
+                        v,
+                        b.ram.data_bytes,
+                        b.ram.base,
+                        cold
+                    ),
+                false ->
+                    |mmio|::write_profile(
+                        @mutable b.target_transport,
+                        @mutable b.target,
+                        access.address -% TARGET,
+                        width(access),
+                        v,
+                        b.ram.data_bytes,
+                        b.ram.base,
+                        cold
+                    )
+            };
             match accepted {
                 true -> |bus|::ok_write(0u32),
                 false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
@@ -271,7 +295,7 @@ public data Event [copy] {
 }
 
 // The virtual timer drives PPI 11, the physical timer PPI 14 and
-// PL011 SPI 1. The block transport drives SPI 16. IRQ delivery does
+// PL011 SPI 1. The block transports drive SPI 16 and 17. IRQ delivery does
 // not implicitly acknowledge the GIC.
 public machine synchronize<'a>(
     state: @|cpu|::Cpu,
@@ -305,11 +329,15 @@ machine sample<'a>(
         true -> 1u64 << 48u64,
         false -> 0u64
     };
+    let target: u64 = match |mmio|::interrupt(@b.target_transport) {
+        true -> 1u64 << 49u64,
+        false -> 0u64
+    };
     let alarm: u64 = match |clock|::interrupt(@b.rtc) {
         true -> 1u64 << 34u64,
         false -> 0u64
     };
-    |gic|::sample(@mutable b.controller, physical | virtual | uart | storage | alarm);
+    |gic|::sample(@mutable b.controller, physical | virtual | uart | storage | target | alarm);
 }
 
 // UARTCLK is 24 MHz and the architected timer runs at 62.5 MHz.

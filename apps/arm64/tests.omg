@@ -1,4 +1,7 @@
 use main.omg as app;
+use target.omg as drive;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {osemu_ata}/sparse.omg;
 use {osemu_serial}/shell.omg;
 use {osemu_virt}/board.omg;
 use {silicon_arm64}/cpu.omg;
@@ -6,6 +9,39 @@ use {silicon_arm64}/cpu.omg;
 public trait ArmLaunchTests {
     machine run()
         crashes? Trap;
+}
+
+machine target_options()
+    satisfies ArmLaunchTests::run
+{
+    check(|drive|::selected("--target=1,1") && |drive|::selected("--target-osad=disk.osad"));
+    check(!|drive|::selected("--target-out=result.osad"));
+    let d: |sparse|::Layout = |drive|::fresh("--target=32,512");
+    check(d.sectors == 67108864u64 && d.capacity == 8192u64 && d.table == 2097152u64);
+    check(|drive|::fresh("--target=2047,65536").capacity == 1048576u64);
+    check(|drive|::fresh("--target=1,1024").sectors == 2097152u64);
+    check(|drive|::fresh("--target=1,1025").sectors == 0u64);
+    check(|drive|::fresh("--target=0,1").sectors == 0u64);
+    check(|drive|::fresh("--target=2048,1").sectors == 0u64);
+    check(|drive|::fresh("--target=10,0").sectors == 0u64);
+    check(|drive|::fresh("--target=900,65537").sectors == 0u64);
+    check(|drive|::fresh("--target=10").sectors == 0u64);
+    check(|drive|::fresh("--target=10,1,2").sectors == 0u64);
+    check(|drive|::fresh("--target=10,2x").sectors == 0u64);
+}
+
+machine target_extent()
+    satisfies ArmLaunchTests::run
+{
+    mutable buf: [u8; 65568];
+    |bytes|::store_u64_le(@mutable buf[..], 0u64, 256u64);
+    |bytes|::store_u64_le(@mutable buf[..], 8u64, 1u64);
+    |bytes|::store_u64_le(@mutable buf[..], 16u64, 1u64);
+    check(|drive|::describe(@buf[..]).sectors == 256u64);
+    check(|drive|::describe(@buf[..65567]).sectors == 0u64);
+    check(|drive|::describe(@buf[..23]).sectors == 0u64);
+    buf[16] = 2u8;
+    check(|drive|::describe(@buf[..]).sectors == 0u64);
 }
 
 machine check(

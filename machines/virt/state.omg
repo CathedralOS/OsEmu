@@ -6,10 +6,20 @@ use {osemu_pl011}/pl011.omg;
 use {osemu_pl031}/pl031.omg as clock;
 use {osemu_gic}/gic.omg;
 use {osemu_virtio_blk}/mmio.omg;
+use {osemu_ata_stream}/paged.omg;
+use {osemu_ata_stream}/stream.omg;
 use board.omg;
 
 public const SIZE: u64 = 440u64;
 public const RTC_SIZE: u64 = 48u64;
+const CONTROL: u64 = 104u64;
+public const TARGET_SIZE: u64 = CONTROL + |stream|::HEADER;
+
+public data Target [copy] {
+    valid: bool8;
+    transport: |mmio|::State;
+    exhausted: bool8;
+}
 
 public data Devices [copy] {
     phase: u64;
@@ -165,6 +175,72 @@ machine transport<'a>(
     t.ring.sequence = (number(s, t.ring.sequence as u64, 65535u64) & 65535u64) as u16;
     t.ring.isr = (number(s, t.ring.isr as u64, 3u64) & 255u64) as u8;
     t.ring.broken = flag(s, t.ring.broken);
+}
+
+// A detached disk is bound by its canonical OSAD header including its
+// checksum. The arena's slot order may change when importing the disk.
+machine target_fields<'a>(
+    s: @mutable Stream<'a>,
+    target: @mutable Target
+) -> bool8
+    reaches none
+{
+    transport(s, @mutable target.transport);
+    target.exhausted = flag(s, target.exhausted);
+    s.valid && !s.cursor.overflowed && s.cursor.offset == CONTROL && (target.transport.features & 32u32) == 0u32 && (!target.transport.ring.broken
+        || (target.transport.status & 64u32) != 0u32)
+}
+
+public machine save_target<'a>(
+    b: @|board|::Board<'a>,
+    dst: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match dst.length == TARGET_SIZE && b.target in |mmio|::Socket::Disk && b.target.image.secondary && !b.target.image.read_only {
+        true -> {
+            mutable t: Target = Target {
+                transport: b.target_transport,
+                exhausted: b.target.layout.exhausted,
+                ..
+            };
+            mutable s: Stream = Stream {
+                cursor: |codec|::create_cursor(),
+                src: "",
+                dst: @mutable dst[..CONTROL],
+                valid: true
+            };
+            target_fields(@mutable s, @mutable t) && |paged|::seal(@mutable dst[CONTROL..], @b.target.image.storage[..], b.target.layout) in |stream|::Status::Ok
+        },
+        false -> false
+    };
+    ok
+}
+
+public machine load_target<'a>(
+    b: @|board|::Board<'a>,
+    src: @[u8]
+) -> Target
+    reaches none
+{
+    mutable t: Target = Target { .. };
+    mutable header: [u8; 2048];
+    mutable empty: [u8; 1];
+    let ok: bool8 = match src.length == TARGET_SIZE && b.target in |mmio|::Socket::Disk && b.target.image.secondary && !b.target.image.read_only {
+        true -> {
+            mutable s: Stream = Stream {
+                cursor: |codec|::create_cursor(),
+                src: @src[..CONTROL],
+                dst: @mutable empty[..0],
+                valid: true
+            };
+            target_fields(@mutable s, @mutable t) && |paged|::seal(@mutable header[..], @b.target.image.storage[..], b.target.layout) in |stream|::Status::Ok
+                && |slice|::bytes_equal(@header[..], @src[CONTROL..])
+        },
+        false -> false
+    };
+    t.valid = ok;
+    t
 }
 
 machine fields<'a>(

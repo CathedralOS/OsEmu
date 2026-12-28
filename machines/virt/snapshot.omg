@@ -4,6 +4,7 @@
 // size and full-content fingerprint instead of its bytes. v5 captures
 // the unscaled firmware board, private variables and flash commands.
 // v6 adds the v3 timing fields to v5 for 1 and 2 GiB server profiles.
+// v7 binds a detached writable OSAD target and saves its second queue.
 // Board geometry, CPU, peripheral registers, optional disk,
 // sparse RAM and a trailing FNV-1a checksum. Save between instructions.
 use {silicon_arm64}/cpu.omg;
@@ -24,6 +25,7 @@ const SCALED_MAGIC: u64 = 0x000000035641534Fu64;
 const EXTERNAL_MAGIC: u64 = 0x000000045641534Fu64;
 const FIRMWARE_MAGIC: u64 = 0x000000055641534Fu64;
 const SERVER_MAGIC: u64 = 0x000000065641534Fu64;
+const TARGET_MAGIC: u64 = 0x000000075641534Fu64;
 const REGISTERS: u64 = 40u64 + |processor|::SIZE;
 const DISK: u64 = REGISTERS + |devices|::SIZE;
 const FIXED: u64 = DISK + 8u64;
@@ -60,6 +62,7 @@ public data Info [copy] {
     scaled: bool8;
     external_media: bool8;
     firmware: bool8;
+    target: bool8;
     cpu_phase: u64;
     step: u64;
     recent: u64;
@@ -72,6 +75,17 @@ machine extra(
 {
     transition rtc {
         true -> |devices|::RTC_SIZE,
+        false -> 0u64
+    }
+}
+
+machine target_size(
+    present: bool8
+) -> u64
+    reaches none
+{
+    transition present {
+        true -> |devices|::TARGET_SIZE,
         false -> 0u64
     }
 }
@@ -130,12 +144,15 @@ machine layout<'a>(
         false -> 0u64
     };
     let ro: bool8 = b.socket in |mmio|::Socket::Disk && b.socket.image.read_only;
+    let standard: bool8 = !(b.socket in |mmio|::Socket::Disk && b.socket.image.secondary);
     let cold: bool8 = b.flash in |nor|::Socket::Pair;
+    let target: bool8 = b.target in |mmio|::Socket::Disk;
+    let valid_target: bool8 = !target || (cold && b.target in |mmio|::Socket::Disk && b.target.image.secondary && !b.target.image.read_only);
     let valid_flash: bool8 = !cold || (b.flash in |nor|::Socket::Pair && b.flash.code.length == |nor|::BANK && b.flash.variables.length == |nor|::BANK
         && b.scaled == server_ram(ram) && !b.external_media && b.rtc.present);
     Info {
-        valid: valid_flash && b.ram.base == |board|::RAM && fits(ram, disk, b.external_media, ro, cold) && (!b.external_media || b.scaled) && (b.cpu_phase == 0u64
-            || (b.scaled && b.cpu_phase < 16u64)),
+        valid: standard && valid_target && valid_flash && b.ram.base == |board|::RAM && fits(ram, disk, b.external_media, ro, cold) && (!b.external_media
+            || b.scaled) && (b.cpu_phase == 0u64 || (b.scaled && b.cpu_phase < 16u64)),
         ram: ram,
         disk: disk,
         read_only: ro,
@@ -143,6 +160,7 @@ machine layout<'a>(
         scaled: b.scaled,
         external_media: b.external_media,
         firmware: cold,
+        target: target,
         cpu_phase: b.cpu_phase,
         ..
     }
@@ -155,7 +173,7 @@ public machine measure<'a>(
 {
     let info: Info = layout(b);
     let size: u64 = |pages|::measure(@b.ram.data_bytes[..]);
-    let clock: u64 = extra(info.rtc);
+    let clock: u64 = extra(info.rtc) +% target_size(info.target);
     let storage: u64 = payload_size(info.disk, info.external_media, info.firmware);
     transition info.valid && size != |pages|::INVALID {
         true -> FIXED +% clock +% storage +% size,
@@ -173,7 +191,8 @@ public machine save<'a>(
     reaches none
 {
     let info: Info = layout(b);
-    let base: u64 = DISK +% extra(info.rtc);
+    let target: u64 = DISK +% extra(info.rtc);
+    let base: u64 = target +% target_size(info.target);
     let offset: u64 = base +% payload_size(info.disk, info.external_media, info.firmware);
     let end: u64 = out.length -% 8u64;
     let ro: u64 = match info.read_only {
@@ -181,6 +200,7 @@ public machine save<'a>(
         false -> 0u64
     };
     let magic: u64 = match {
+        info.target -> TARGET_MAGIC,
         info.firmware && info.scaled -> SERVER_MAGIC,
         info.firmware -> FIRMWARE_MAGIC,
         info.external_media -> EXTERNAL_MAGIC,
@@ -192,8 +212,8 @@ public machine save<'a>(
         true -> (info.cpu_phase <<% 2u64) | 2u64,
         false -> info.cpu_phase <<% 2u64
     };
-    let ok: bool8 = match info.valid && recent <= 0xFFFFFFFFFFu64 && out.length >= FIXED && base >= REGISTERS && base <= out.length && base <= offset
-            && offset <= end && end <= out.length {
+    let ok: bool8 = match info.valid && recent <= 0xFFFFFFFFFFu64 && out.length >= FIXED && target >= REGISTERS && target <= out.length && target <= base
+            && base <= out.length && base <= offset && offset <= end && end <= out.length {
         true -> {
             |bytes|::store_u64_le(out, 0u64, magic);
             |bytes|::store_u64_le(out, 8u64, step);
@@ -211,10 +231,8 @@ public machine save<'a>(
                 b.socket in |mmio|::Socket::Disk && !info.external_media -> |slice|::copy_bytes_range(@b.socket.image.storage[..], out, 0u64, base, info.disk),
                 _ -> info.disk == 0u64
             };
-            copied && |processor|::save(c, @mutable out[40..REGISTERS]) && |devices|::save(b, @mutable out[REGISTERS..base]) && |pages|::save(
-                @b.ram.data_bytes[..],
-                @mutable out[offset..end]
-            )
+            copied && |processor|::save(c, @mutable out[40..REGISTERS]) && |devices|::save(b, @mutable out[REGISTERS..target]) && (!info.target
+                || |devices|::save_target(b, @mutable out[target..base])) && |pages|::save(@b.ram.data_bytes[..], @mutable out[offset..end])
         },
         false -> false
     };
@@ -247,15 +265,16 @@ public machine inspect_header(
 ) -> Info
     reaches none
 {
-    let info: Info = match src.length >= 40u64 && length >= FIXED && length <= firmware_limit(0x80000000u64) {
+    let info: Info = match src.length >= 40u64 && length >= FIXED && length <= firmware_limit(0x80000000u64) +% |devices|::TARGET_SIZE {
         true -> {
             let ram: u64 = |bytes|::load_u64_le(src, 16u64);
             let disk: u64 = |bytes|::load_u64_le(src, 24u64);
             let flags: u64 = |bytes|::load_u64_le(src, 32u64);
             let magic: u64 = |bytes|::load_u64_le(src, 0u64);
             let external_media: bool8 = magic == EXTERNAL_MAGIC;
-            let server: bool8 = magic == SERVER_MAGIC;
-            let cold: bool8 = magic == FIRMWARE_MAGIC || server;
+            let target: bool8 = magic == TARGET_MAGIC;
+            let server: bool8 = magic == SERVER_MAGIC || (target && server_ram(ram));
+            let cold: bool8 = magic == FIRMWARE_MAGIC || server || target;
             let scaled: bool8 = magic == SCALED_MAGIC || external_media || server;
             let reserved: u64 = match scaled {
                 true -> 0xFFFF0000000000C0u64,
@@ -263,7 +282,7 @@ public machine inspect_header(
             };
             let ro: bool8 = (flags & 1u64) != 0u64;
             let rtc: bool8 = cold || magic == CLOCK_MAGIC || (scaled && (flags & 2u64) != 0u64);
-            let fixed: u64 = FIXED +% extra(rtc);
+            let fixed: u64 = FIXED +% extra(rtc) +% target_size(target);
             let storage: u64 = payload_size(disk, external_media, cold);
             let payload: u64 = length -% fixed -% storage;
             let profile: bool8 = (magic == MAGIC || rtc || scaled) && server == server_ram(ram) && (!server || (flags & 2u64) != 0u64);
@@ -278,6 +297,7 @@ public machine inspect_header(
                 scaled: scaled,
                 external_media: external_media,
                 firmware: cold,
+                target: target,
                 cpu_phase: (flags >> 2u64) & 15u64,
                 recent: flags >> 8u64,
                 step: |bytes|::load_u64_le(src, 8u64)
@@ -297,16 +317,24 @@ public machine restore<'a>(
 {
     let config: Info = layout(@$b);
     let info: Info = inspect(src);
-    let base: u64 = DISK +% extra(info.rtc);
+    let target: u64 = DISK +% extra(info.rtc);
+    let base: u64 = target +% target_size(info.target);
     let offset: u64 = base +% payload_size(info.disk, info.external_media, info.firmware);
     let end: u64 = src.length -% 8u64;
     let fits: bool8 = info.valid && config.valid && config.ram == info.ram && config.disk == info.disk && config.read_only == info.read_only && config.external_media == info.external_media
-        && config.firmware == info.firmware;
+        && config.firmware == info.firmware && config.target == info.target;
     mutable next: |cpu|::Cpu = |cpu|::create(0u64);
     mutable d: |devices|::Devices = |devices|::Devices { .. };
-    let valid: bool8 = fits && src.length >= FIXED && end <= src.length && base >= REGISTERS && base <= src.length && base <= offset && offset <= end
-        && |bytes|::load_u64_le(src, src.length - 8u64) == |codec|::fnv1a_hash_bytes(@src[..end]) && |processor|::restore(@mutable next, @src[40..REGISTERS])
-        && |devices|::load(@mutable d, @src[REGISTERS..base]) && |pages|::validate(info.ram, @src[offset..end]);
+    let verified: bool8 = fits && src.length >= FIXED && end <= src.length && target >= REGISTERS && target <= src.length && target <= base && base <= src.length
+        && base <= offset && offset <= end && |bytes|::load_u64_le(src, src.length - 8u64) == |codec|::fnv1a_hash_bytes(@src[..end]) && |processor|::restore(
+        @mutable next,
+        @src[40..REGISTERS]
+    ) && |devices|::load(@mutable d, @src[REGISTERS..target]) && |pages|::validate(info.ram, @src[offset..end]);
+    let secondary: |devices|::Target = match verified && info.target && target <= base && base <= src.length {
+        true -> |devices|::load_target(@$b, @src[target..base]),
+        false -> |devices|::Target { .. }
+    };
+    let valid: bool8 = verified && (!info.target || secondary.valid);
     let media_hash: u64 = match valid && info.firmware {
         true -> disk_hash(@$b),
         false -> 0u64
@@ -332,6 +360,13 @@ public machine restore<'a>(
             b.rtc = d.rtc;
             b.controller = d.controller;
             b.transport = d.transport;
+            b.target_transport = secondary.transport;
+            match b.target in |mmio|::Socket::Disk {
+                true -> {
+                    b.target.layout.exhausted = secondary.exhausted;
+                },
+                false -> {}
+            };
             b.uart_phase = d.phase;
             b.scaled = info.scaled;
             b.cpu_phase = info.cpu_phase;

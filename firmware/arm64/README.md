@@ -283,6 +283,64 @@ shasum -a 256 ubuntu.result
 Expected SHA-256 is
 `77f290b7e7830ed335078a5a153a3b159f620a9655d188eae790edc941312e12`.
 
+### Writable VirtIO disk alongside an installer
+
+Insert two options before the UEFI mode and after any `--server` option.
+Use `--target=GIB,MIB` for a blank disk or `--target-osad=FILE` for a
+previously exported [OSAD](../../devices/ata_stream/). Follow either
+with `--target-out=NEW.osad`. The first number sets the logical size in
+GiB (1–2,047). The second sets the allocation budget in MiB (1–65,536,
+up to the logical size). Each touched 64 KiB page consumes one slot.
+Writes that exceed the budget report a guest I/O error.
+
+The optional boot image stays read-only at `0x0a000000` on SPI 16.
+The target uses `0x0a000200`, SPI 17 and its own queue and device ID.
+The launcher uses private memory and exports the target only on a
+successful stop. It refuses to overwrite an existing file. Check the
+exit status before using either output. A host I/O error can leave an
+incomplete file.
+
+The following lab writes to the first sector of a **new blank guest
+disk**. Use the Alpine virt ISO from the login lab above and run in
+`build/arm64/edk/` with Bash or Zsh. GRUB starts the unmodified kernel
+and initramfs. The serial commands load both VirtIO modules and list
+the guest partitions. Leave the blank target option in the first boot.
+
+```
+ROM=/opt/homebrew/share/qemu/edk2-aarch64-code.fd
+VARS=/opt/homebrew/share/qemu/edk2-arm-vars.fd
+ISO=../live/alpine-virt-3.22.2-aarch64.iso
+BOOT=$'The highlighted entry will be executed automatically\nc\ngrub> \nlinux /boot/vmlinuz-virt earlycon=pl011,0x09000000 console=ttyAMA0 nokaslr rdinit=/bin/sh\ngrub> \ninitrd /boot/initramfs-virt\ngrub> \nboot\n~ # \n/bin/busybox mount -t devtmpfs devtmpfs /dev\n~ # \n/bin/busybox mount -t proc proc /proc\n~ # \nmodprobe virtio_mmio\n~ # \nmodprobe virtio_blk\n~ # \n/bin/busybox cat /proc/partitions\n~ # '
+WRITE=$'\necho ARM64-DISK-42 >/dev/vdb\n~ # \n/bin/busybox sync\n~ # '
+READ=$'/bin/busybox head -c 14 /dev/vdb\nARM64-DISK-42'
+app/osemu_arm64 --target=8,8 --target-out=saved.osad "--save-uefi-dialog=$BOOT$WRITE" "$VARS" "$ISO" <"$ROM" >saved.osav 2>saved.log
+app/osemu_arm64 --target-osad=saved.osad --target-out=resumed.osad "--load-uefi-send=$READ" "$ROM" "$ISO" <saved.osav >resumed.serial
+app/osemu_arm64 --target-osad=saved.osad --target-out=booted.osad "--uefi-dialog=$BOOT"$'\n'"$READ" "$VARS" "$ISO" <"$ROM" >booted.serial
+cmp saved.osad resumed.osad
+cmp saved.osad booted.osad
+shasum -a 256 saved.osad
+```
+
+Alpine reported 78,372 KiB for `vda` and 8,388,608 KiB for `vdb`.
+The checkpoint captured step `0x6ed3b8b9`. The resumed guest and a
+separate cold boot both read `ARM64-DISK-42`. All three disk exports
+were 68,096 bytes with SHA-256
+`4cc915abf21e5dad508d1fe87cc27b4cff2652973a7ccb094285b320da25c2cd`.
+
+OSAV v7 keeps the v5 or v6 firmware profile and adds 2,152 bytes after
+the board registers. These contain the second transport, its exhaustion
+flag and the canonical OSAD header including the disk checksum. Keep
+the matching OSAD beside the checkpoint. Restoring the lab with a
+different blank 8 GiB disk returned status 2 before any guest output.
+The original single-drive modes retain their previous formats.
+
+The target can also boot alone. An EDK2 shell test converted the FAT
+disk from [the ESP generator](../../tools/esp/) with
+[`osad_raw --from-raw=16`](../../tools/osad-raw/). The shell wrote
+`TARGET.TXT` on `fs0:`, resumed from the saved pair and read it back.
+Converting the updated OSAD to raw and extracting the file with 7-Zip
+independently confirmed the UTF-16LE contents.
+
 ### Ubuntu Server installer through systemd
 
 Use the same ISO, firmware and working directory as above. The 2 GiB

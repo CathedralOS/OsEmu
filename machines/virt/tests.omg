@@ -4,6 +4,8 @@ use firmware_state.omg;
 use state.omg as registers;
 use snapshot.omg;
 use {osemu_gic}/gic.omg;
+use {osemu_ata}/sparse.omg;
+use {osemu_virtio_blk}/mmio.omg;
 use {silicon_arm64}/smoke.omg;
 use {silicon_arm64}/cpu.omg;
 use {silicon_core}/bus.omg;
@@ -660,6 +662,14 @@ machine server_snapshot_header()
     header[4] = 5u8;
     header[32] = 1u8;
     check(|snapshot|::inspect_header(@header[..], minimal).valid);
+    header[4] = 7u8;
+    check(!|snapshot|::inspect_header(@header[..], minimal).valid);
+    let target: |snapshot|::Info = |snapshot|::inspect_header(@header[..], minimal +% |registers|::TARGET_SIZE);
+    check(target.valid && target.target && target.firmware && !target.scaled);
+    |bytes|::store_u64_le(@mutable header[..], 16u64, 0x40000000u64);
+    header[32] = 63u8;
+    let large: |snapshot|::Info = |snapshot|::inspect_header(@header[..], max +% |registers|::TARGET_SIZE);
+    check(large.valid && large.target && large.firmware && large.scaled && large.cpu_phase == 15u64);
 }
 
 machine scaled_timer_window()
@@ -690,6 +700,81 @@ machine scaled_timer_window()
     check(|board|::wake(@mutable state, @mutable b));
     check(state.sys.clock.count == 10u64 && b.rtc.phase == 10u64 && b.uart_phase == 105u64 && b.cpu_phase == 3u64);
     check(state.retired == 64u64);
+}
+
+machine target_binding()
+    satisfies VirtTests::run
+{
+    mutable ram: [u8; 4096];
+    mutable arena: [u8; 65544];
+    mutable sector: [u8; 512];
+    mutable record: [u8; 2152];
+    mutable layout: |sparse|::Layout = |sparse|::create(@mutable arena[..], 256u64);
+    sector[0] = 42u8;
+    check(|sparse|::write(@mutable arena[..], @mutable layout, 177u64, @sector[..]));
+    layout.exhausted = true;
+    mutable b: |board|::Board = |board|::create(@mutable ram[..]);
+    b.target = |mmio|::attach_target(@mutable arena[..], layout);
+    b.target_transport.ring.sequence = 17u16;
+    b.target_transport.ring.isr = 1u8;
+    check(|registers|::save_target(@b, @mutable record[..]));
+    let t: |registers|::Target = |registers|::load_target(@b, @record[..]);
+    check(t.valid && t.transport.ring.sequence == 17u16 && t.transport.ring.isr == 1u8 && t.exhausted);
+    check(!|registers|::load_target(@b, @record[..2151]).valid);
+    record[16] = 32u8; // a writable target cannot negotiate read-only
+    check(!|registers|::load_target(@b, @record[..]).valid);
+    record[16] = 0u8;
+    record[96] = 2u8;
+    check(!|registers|::load_target(@b, @record[..]).valid);
+    record[96] = 1u8;
+    record[104] = record[104] ^ 1u8;
+    check(!|registers|::load_target(@b, @record[..]).valid);
+    record[104] = record[104] ^ 1u8;
+    match b.target in |mmio|::Socket::Disk && b.target.image.storage.length > 8u64 {
+        true -> {
+            b.target.image.storage[8] = 255u8;
+        },
+        false -> {}
+    };
+    check(!|registers|::load_target(@b, @record[..]).valid);
+}
+
+machine target_aperture()
+    satisfies VirtTests::run
+{
+    mutable ram: [u8; 4096];
+    mutable disk: [u8; 2048];
+    mutable arena: [u8; 65544];
+    mutable b: |board|::Board = |board|::disk(@mutable ram[..], @mutable disk[..], true);
+    mutable a: |bus|::BusAccess64 = |bus|::BusAccess64 {
+        address: |board|::TARGET,
+        width: |bus|::BusWidth::Word32,
+        kind: |bus|::BusAccessKind::DataRead,
+        privilege: |bus|::BusPrivilege::Supervisor,
+        ..
+    };
+    check(|board|::read(@mutable b, a).fault_kind == |fault|::HardwareFaultKind::UnmappedRead);
+    let layout: |sparse|::Layout = |sparse|::create(@mutable arena[..], 256u64);
+    b.target = |mmio|::attach_target(@mutable arena[..], layout);
+    check(|board|::read(@mutable b, a).value == 0x74726976u64);
+    a.address = |board|::TARGET + 256u64;
+    check(|board|::read(@mutable b, a).value == 256u64);
+    a.address = |board|::VIRTIO + 256u64;
+    check(|board|::read(@mutable b, a).value == 4u64);
+    a.address = |board|::TARGET + 0x40u64;
+    a.kind = |bus|::BusAccessKind::DataWrite;
+    check(|board|::write(@mutable b, a, 1u64).fault_kind == |fault|::HardwareFaultKind::None);
+    mutable state: |cpu|::Cpu = |cpu|::create(|board|::RAM);
+    _ = |board|::synchronize(@state, @mutable b);
+    check(b.controller.pins == 0x2000000000000u64 && !b.transport.ring.broken);
+    a.address = |board|::VIRTIO + 0x64u64;
+    _ = |board|::write(@mutable b, a, 2u64);
+    _ = |board|::synchronize(@state, @mutable b);
+    check(b.controller.pins == 0x2000000000000u64);
+    a.address = |board|::TARGET + 0x64u64;
+    _ = |board|::write(@mutable b, a, 2u64);
+    _ = |board|::synchronize(@state, @mutable b);
+    check(b.controller.pins == 0u64);
 }
 
 machine virtio_aperture()

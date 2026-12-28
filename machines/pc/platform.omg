@@ -28,6 +28,7 @@ use {osemu_virtio_blk}/virtio_blk.omg as blk;
 use physical.omg;
 use {osemu_core}/memory.omg as mem;
 use {osemu_flash}/flash.omg;
+use {omega}/language/core/collections/slice.omg;
 
 public data System<'mem> {
     network: |net|::Link;
@@ -498,6 +499,34 @@ machine settle<'m>(
 // A subclock decrements a timer at most once. Hand a possible expiry,
 // a queued vector or a priority change back to normal arbitration.
 Clock<'m> satisfies |cpu|::WindowClock<System<'m>> {
+    // issue() has bounded the full clock window and prepared deferred
+    // only when both timers and interrupts can wait. Restrict the
+    // whole store span to the contiguous low bank below live BARs.
+    machine repeat_store(
+        board: @mutable System<'m>,
+        priority: u8,
+        address: u64,
+        count: u64,
+        value: u8
+    ) -> bool8
+        reaches none
+    {
+        let end: u64 = address +% count;
+        let allowed: bool8 = match board.deferred != 0u64 && (board.local.tpr >> 4u8) == priority && board.memory.ram.base == 0u64 && count >= 8u64
+                && count <= 4096u64 && address < end && end <= board.memory.ram.data_bytes.length && ordinary(@$board, address) && ordinary(
+                @$board,
+                end -% 8u64
+            ) {
+            true -> {
+                |slice|::fill_bytes(@mutable board.memory.ram.data_bytes[address..end], value);
+                board.deferred = board.deferred +% (count -% 1u64);
+                true
+            },
+            false -> false
+        };
+        allowed
+    }
+
     machine advance(
         board: @mutable System<'m>,
         priority: u8

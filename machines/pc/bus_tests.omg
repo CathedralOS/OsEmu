@@ -1625,6 +1625,68 @@ machine test_slice_pic_shadow()
     expect(|cpu|::timestamp(@board.processor) == 4u64);
 }
 
+machine prepare_repeat_store<'m>(
+    board: @mutable |pc|::Pc,
+    system: @mutable |cold|::System<'m>
+)
+    crashes? Trap
+{
+    // REP STOSB / RDTSC / HLT. One identity-mapped gigabyte.
+    write_mmio(system, 0u64, 0x1003u64);
+    write_mmio(system, 0x1000u64, 0x83u64);
+    write_mmio(system, 0x100000u64, 0x310FAAF3u64);
+    write_mmio(system, 0x100004u64, 0xF4u64);
+    board.processor.rip = 0x100000u64;
+    board.processor.gpr[0] = 0x5Au64;
+    board.processor.gpr[1] = 84u64;
+    board.processor.gpr[7] = 0x101000u64;
+    board.processor.paged = true;
+    board.processor.code_cache.enabled = true;
+    |cpu|::set_tlb(@mutable board.processor, true);
+    let first: |pc|::Advance = |cold|::active_slice(board, system, 1u64);
+    expect(first.steps == 1u64 && board.processor.rep_progress && board.processor.gpr[1] == 83u64);
+}
+
+machine test_repeat_store_pit_and_tsc()
+    satisfies BusTests::run
+{
+    mutable low: LowPages = LowPages { .. };
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    system.memory.ram = |mem|::Ram { base: 0u64, data_bytes: @mutable low.ram[..] };
+    mutable board: |pc|::Pc = |pc|::power_on();
+    prepare_repeat_store(@mutable board, @mutable system);
+    let edge: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 100u64);
+    expect(edge.steps == 62u64 && board.processor.retired == 0u64 && board.processor.gpr[1] == 21u64);
+    expect(board.processor.rip == 0x100000u64 && board.phase == 63u8 && |cpu|::timestamp(@board.processor) == 63u64);
+    expect(|cold|::read(@mutable system, transaction(0x10103Eu64, |bus|::BusWidth::Halfword16)).value == 0x5Au64);
+    let done: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 100u64);
+    expect(done.steps == 23u64 && done.event in |pc|::Event::Stop && done.event.reason in |cpu|::Exit::Halted);
+    expect(board.processor.gpr[0] == 84u64 && board.processor.gpr[1] == 0u64 && board.processor.gpr[7] == 0x101054u64);
+    expect(board.phase == 22u8 && board.processor.retired == 3u64 && |cpu|::timestamp(@board.processor) == 86u64);
+    expect(|cold|::read(@mutable system, transaction(0x101052u64, |bus|::BusWidth::Word32)).value == 0x5A5Au64);
+}
+
+machine test_repeat_store_lapic_deadline()
+    satisfies BusTests::run
+{
+    mutable low: LowPages = LowPages { .. };
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    system.memory.ram = |mem|::Ram { base: 0u64, data_bytes: @mutable low.ram[..] };
+    mutable board: |pc|::Pc = |pc|::power_on();
+    prepare_repeat_store(@mutable board, @mutable system);
+    board.processor.rflags = 0x202u64;
+    write_mmio(@mutable system, 0xFEE000F0u64, 0x1FFu64);
+    write_mmio(@mutable system, 0xFEE00320u64, 0x41u64);
+    write_mmio(@mutable system, 0xFEE00380u64, 2u64);
+    let irq: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 64u64);
+    expect(irq.steps == 4u64 && irq.event in |pc|::Event::Stop && irq.event.reason in |cpu|::Exit::Interrupt && irq.event.reason.vector == 0x41u8);
+    expect(board.phase == 5u8 && board.processor.gpr[1] == 80u64 && board.processor.gpr[7] == 0x101004u64);
+    expect(board.processor.rip == 0x100000u64 && board.processor.retired == 0u64 && board.processor.rep_progress);
+    expect(|cold|::read(@mutable system, transaction(0x101000u64, |bus|::BusWidth::Doubleword64)).value == 0x5A5A5A5Au64);
+}
+
 machine test_rdtsc_across_rep_and_pit_boundary()
     satisfies BusTests::run
 {

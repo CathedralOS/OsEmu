@@ -1,0 +1,330 @@
+// 24-input xAPIC I/O controller. The board routes GSIs to input pins,
+// synchronizes those pins and explicitly services pending requests.
+use {osemu_lapic}/lapic.omg;
+
+public const BASE: u64 = 0xFEC0_0000u64;
+public const INPUTS: u8 = 24u8;
+const MASK: u32 = 0x1_0000u32;
+const LEVEL: u32 = 0x8000u32;
+const REMOTE: u32 = 0x4000u32;
+const LOW: u32 = 0x2000u32;
+const LOGICAL: u32 = 0x800u32;
+const WRITABLE: u32 = 0x1_AFFFu32;
+
+public data Read [copy] {
+    handled: bool8;
+    value: u32;
+}
+
+public data Controller [copy] {
+    id: u32;
+    select: u8;
+    route: [u32; 24];
+    destination: [u8; 24];
+    // A change of polarity only reinterprets raw electrical samples.
+    asserted: u32;
+    electrical: u32;
+    ready: u32;
+}
+
+public machine reset(
+) -> Controller
+    reaches none
+{
+    Controller {
+        route: [
+            MASK,
+            MASK,
+            MASK,
+            MASK,
+            MASK,
+            MASK,
+            MASK,
+            MASK,
+            MASK,
+            MASK,
+            MASK,
+            MASK,
+            MASK,
+            MASK,
+            MASK,
+            MASK,
+            MASK,
+            MASK,
+            MASK,
+            MASK,
+            MASK,
+            MASK,
+            MASK,
+            MASK
+        ],
+        ..
+    }
+}
+
+public machine read(
+    io: @Controller,
+    offset: u16
+) -> Read
+    reaches none
+{
+    let index: u8 = io.select;
+    let slot: u64 = ((index -% 0x10u8) >> 1u8) as u64;
+    transition {
+        offset == 0u16 -> Read { handled: true, value: index as u32 },
+        offset != 0x10u16 -> Read { .. },
+        index == 0u8 || index == 2u8 -> Read { handled: true, value: io.id },
+        index == 1u8 -> Read { handled: true, value: 0x0017_0020u32 },
+        slot >= 24u64 -> Read { .. },
+        (index & 1u8) == 0u8 -> Read { handled: true, value: io.route[slot] },
+        _ -> Read {
+                handled: true,
+                value: (io.destination[slot] as u32) <<% 24u32
+            }
+    }
+}
+
+public machine write(
+    io: @mutable Controller,
+    offset: u16,
+    value: u32
+) -> bool8
+    reaches none
+{
+    let index: u8 = io.select;
+    let slot: u64 = ((index -% 0x10u8) >> 1u8) as u64;
+    let accepted: bool8 = match {
+        offset == 0u16 -> {
+            io.select = (value & 255u32) as u8;
+            true
+        },
+        offset == 0x40u16 -> {
+            eoi(io, (value & 255u32) as u8);
+            true
+        },
+        offset != 0x10u16 -> false,
+        index == 0u8 -> {
+            io.id = value & 0x0F00_0000u32;
+            true
+        },
+        slot >= 24u64 -> false,
+        (index & 1u8) != 0u8 -> {
+            io.destination[slot] = (value >> 24u32) as u8;
+            true
+        },
+        _ -> configure(io, slot, value)
+    };
+    accepted
+}
+
+machine configure(
+    io: @mutable Controller,
+    slot: u64,
+    value: u32
+) -> bool8
+    requires slot < 24u64
+    reaches none
+{
+    let mode: u32 = (value >> 8u32) & 7u32;
+    let accepted: bool8 = (value & MASK) != 0u32 || (mode <= 1u32 && (value & 255u32) >= 16u32);
+    let bit: u32 = 1u32 <<% (slot as u32);
+    let old: u32 = io.route[slot];
+    // Read-only delivery status is always idle. Remote IRR survives
+    // masking, and an explicit switch to edge mode clears it.
+    let remote: u32 = match (value & LEVEL) != 0u32 {
+        true -> old & REMOTE,
+        false -> 0u32
+    };
+    let entry: u32 = (value & WRITABLE) | remote;
+    match accepted {
+        true -> {
+            io.route[slot] = entry;
+            match ((old ^ entry) & LOW) != 0u32 && (io.electrical & bit) != 0u32 {
+                true -> {
+                    io.asserted = io.asserted ^ bit;
+                },
+                false -> {}
+            };
+            match {
+                (entry & (MASK | REMOTE)) != 0u32 -> {
+                    io.ready = io.ready & (bit ^ 0xFFFF_FFFFu32);
+                },
+                (entry & LEVEL) != 0u32 -> {
+                    io.ready = (io.ready & (bit ^ 0xFFFF_FFFFu32)) | (io.asserted & bit);
+                },
+                (old & LEVEL) != 0u32 -> {
+                    io.ready = io.ready & (bit ^ 0xFFFF_FFFFu32);
+                },
+                _ -> {}
+            };
+        },
+        false -> {}
+    };
+    accepted
+}
+
+// Logical assertion API for board devices such as the PIT and RTC.
+public machine set_irq(
+    io: @mutable Controller,
+    pin: u8,
+    asserted: bool8
+) -> bool8
+    reaches none
+{
+    transition pin < INPUTS {
+        true -> sample(io, pin, asserted, false),
+        false -> false
+    }
+}
+
+// Electrical pin API for active-low wires and falling edge detection.
+public machine drive(
+    io: @mutable Controller,
+    pin: u8,
+    high: bool8
+) -> bool8
+    reaches none
+{
+    transition pin < INPUTS {
+        true -> sample(io, pin, high, true),
+        false -> false
+    }
+}
+
+machine sample(
+    io: @mutable Controller,
+    pin: u8,
+    value: bool8,
+    raw: bool8
+) -> bool8
+    requires pin < INPUTS
+    reaches none
+{
+    let bit: u32 = 1u32 <<% (pin as u32);
+    let clear: u32 = bit ^ 0xFFFF_FFFFu32;
+    let entry: u32 = io.route[pin as u64];
+    let asserted: bool8 = value != (raw && (entry & LOW) != 0u32);
+    let rising: bool8 = asserted && (io.asserted & bit) == 0u32;
+    io.electrical = match raw {
+        true -> io.electrical | bit,
+        false -> io.electrical & clear
+    };
+    io.asserted = match asserted {
+        true -> io.asserted | bit,
+        false -> io.asserted & clear
+    };
+    io.ready = match {
+        (entry & (MASK | REMOTE)) != 0u32 -> io.ready & clear,
+        (entry & LEVEL) != 0u32 -> (io.ready & clear) | (io.asserted & bit),
+        rising -> io.ready | bit,
+        _ -> io.ready
+    };
+    true
+}
+
+machine addressed(
+    local: @|lapic|::Local,
+    entry: u32,
+    destination: u8
+) -> bool8
+    reaches none
+{
+    let logical: u8 = (local.ldr >> 24u32) as u8;
+    transition {
+        destination == 255u8 -> true,
+        (entry & LOGICAL) == 0u32 -> destination == 0u8,
+        local.dfr == 0xFFFF_FFFFu32 -> (destination & logical) != 0u8,
+        _ -> (destination & 0xF0u8) == (logical & 0xF0u8) && (destination & logical & 15u8) != 0u8
+    }
+}
+
+// Offer every unmasked request in deterministic pin order. Priority
+// arbitration happens in the destination LAPIC, after all deliveries.
+// Return true when at least one interrupt was accepted by the local APIC.
+public machine service(
+    io: @mutable Controller,
+    local: @mutable |lapic|::Local
+) -> bool8
+    reaches none
+{
+    transition io.ready == 0u32 {
+        true -> false,
+        false -> scan(io, local, 0u64, false)
+    }
+
+    machine scan(
+        io: @mutable Controller,
+        local: @mutable |lapic|::Local,
+        slot: u64,
+        received: bool8
+    ) -> bool8
+        requires slot < 24u64
+        terminates by 24u64 - slot
+        reaches none
+    {
+        let bit: u32 = 1u32 <<% (slot as u32);
+        let active: bool8 = (io.ready & bit) != 0u32;
+        let entry: u32 = io.route[slot];
+        let vector: u8 = (entry & 255u32) as u8;
+        let level: bool8 = (entry & LEVEL) != 0u32;
+        let offered: bool8 = active && addressed(@$local, entry, io.destination[slot]);
+        let accepted: bool8 = match offered {
+            true -> |lapic|::receive(local, vector, level),
+            false -> false
+        };
+        match {
+            accepted && level -> {
+                io.route[slot] = entry | REMOTE;
+                io.ready = io.ready & (bit ^ 0xFFFF_FFFFu32);
+            },
+            active && !level -> {
+                io.ready = io.ready & (bit ^ 0xFFFF_FFFFu32);
+            },
+            _ -> {}
+        };
+        transition slot < 23u64 && io.ready != 0u32 {
+            true -> scan(io, local, slot + 1u64, received || accepted),
+            false -> received || accepted
+        }
+    }
+}
+
+// Broadcast EOI uses the retired vector, not the pin number. Multiple
+// shared level inputs can have outstanding deliveries of the same vector.
+public machine eoi(
+    io: @mutable Controller,
+    vector: u8
+)
+    reaches none
+{
+    clear(io, vector as u32, 0u64)
+
+    machine clear(
+        io: @mutable Controller,
+        vector: u32,
+        slot: u64
+    )
+        requires slot < 24u64
+        terminates by 24u64 - slot
+        reaches none
+    {
+        let entry: u32 = io.route[slot];
+        let bit: u32 = 1u32 <<% (slot as u32);
+        match (entry & (LEVEL | REMOTE | 255u32)) == (LEVEL | REMOTE | vector) {
+            true -> {
+                io.route[slot] = entry & (REMOTE ^ 0xFFFF_FFFFu32);
+                match (entry & MASK) == 0u32 {
+                    true -> {
+                        io.ready = io.ready | (io.asserted & bit);
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition slot < 23u64 {
+            true -> clear(io, vector, slot + 1u64),
+            false -> {}
+        }
+    }
+}

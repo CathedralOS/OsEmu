@@ -1,0 +1,242 @@
+use ioapic.omg;
+use {osemu_lapic}/lapic.omg;
+
+public trait IoapicTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine set(
+    io: @mutable |ioapic|::Controller,
+    index: u32,
+    value: u32
+)
+    crashes? Trap
+{
+    check(|ioapic|::write(io, 0u16, index));
+    check(|ioapic|::write(io, 0x10u16, value));
+}
+
+machine get(
+    io: @mutable |ioapic|::Controller,
+    index: u32
+) -> u32
+    crashes? Trap
+{
+    check(|ioapic|::write(io, 0u16, index));
+    let result: |ioapic|::Read = |ioapic|::read(@$io, 0x10u16);
+    check(result.handled);
+    result.value
+}
+
+machine test_smoke()
+    satisfies IoapicTests::run
+{
+    mutable io: |ioapic|::Controller = |ioapic|::reset();
+    mutable local: |lapic|::Local = |lapic|::reset();
+    check(|lapic|::write(@mutable local, 0xF0u16, 0x1FFu32));
+    set(@mutable io, 0x14u32, 0x31u32);
+    check(get(@mutable io, 0x14u32) == 0x31u32);
+    check(|ioapic|::set_irq(@mutable io, 2u8, true));
+    check(|ioapic|::service(@mutable io, @mutable local));
+    check(|lapic|::acknowledge(@mutable local) == 0x31u8);
+}
+
+machine finish(
+    io: @mutable |ioapic|::Controller,
+    local: @mutable |lapic|::Local
+)
+    crashes? Trap
+{
+    let vector: u8 = local.servicing;
+    check(|lapic|::write(local, 0xB0u16, 0u32));
+    |ioapic|::eoi(io, vector);
+}
+
+machine test_mmio_layout()
+    satisfies IoapicTests::run
+{
+    mutable io: |ioapic|::Controller = |ioapic|::reset();
+    check(|ioapic|::BASE == 0xFEC0_0000u64 && |ioapic|::INPUTS == 24u8);
+    check(get(@mutable io, 0u32) == 0u32 && get(@mutable io, 1u32) == 0x0017_0020u32);
+    check(!|ioapic|::write(@mutable io, 0x10u16, 0u32));
+    set(@mutable io, 0u32, 0xFEFF_FFFFu32);
+    check(get(@mutable io, 0u32) == 0x0E00_0000u32 && get(@mutable io, 2u32) == 0x0E00_0000u32);
+    check(get(@mutable io, 0x10u32) == 0x10000u32 && get(@mutable io, 0x3Eu32) == 0x10000u32);
+    set(@mutable io, 0x3Fu32, 0xFEDC_BA98u32);
+    check(get(@mutable io, 0x3Fu32) == 0xFE00_0000u32);
+    set(@mutable io, 0x3Eu32, 0xFFFF_FFFFu32);
+    check(get(@mutable io, 0x3Eu32) == 0x1AFFFu32);
+    check(!|ioapic|::write(@mutable io, 0x10u16, 0x400u32));
+    check(!|ioapic|::write(@mutable io, 0x10u16, 0x0Fu32));
+    check(get(@mutable io, 0x3Eu32) == 0x1AFFFu32);
+    check(|ioapic|::write(@mutable io, 0u16, 0x1340u32));
+    check(|ioapic|::read(@io, 0u16).value == 0x40u32);
+    check(!|ioapic|::read(@io, 0x10u16).handled);
+    check(!|ioapic|::write(@mutable io, 0x10u16, 0u32));
+    check(!|ioapic|::write(@mutable io, 0x11u16, 0u32));
+    check(!|ioapic|::read(@io, 0x40u16).handled);
+    check(!|ioapic|::set_irq(@mutable io, 24u8, true));
+    check(!|ioapic|::drive(@mutable io, 255u8, true));
+    check(io.ready == 0u32 && io.asserted == 0u32);
+}
+
+machine test_masked_edges_and_pulses()
+    satisfies IoapicTests::run
+{
+    mutable io: |ioapic|::Controller = |ioapic|::reset();
+    mutable local: |lapic|::Local = |lapic|::reset();
+    check(|lapic|::write(@mutable local, 0xF0u16, 0x1FFu32));
+    check(|ioapic|::set_irq(@mutable io, 23u8, true));
+    set(@mutable io, 0x3Eu32, 0x5Fu32);
+    check(|ioapic|::set_irq(@mutable io, 23u8, true));
+    check(!|ioapic|::service(@mutable io, @mutable local));
+    // A short pulse persists until service. Continued assertion cannot
+    // create a second edge, including after EOI.
+    check(|ioapic|::set_irq(@mutable io, 23u8, false));
+    check(|ioapic|::set_irq(@mutable io, 23u8, true));
+    check(|ioapic|::set_irq(@mutable io, 23u8, false));
+    check(|ioapic|::service(@mutable io, @mutable local));
+    check(|lapic|::acknowledge(@mutable local) == 0x5Fu8);
+    check(get(@mutable io, 0x3Eu32) == 0x5Fu32);
+    finish(@mutable io, @mutable local);
+    check(|ioapic|::set_irq(@mutable io, 23u8, true));
+    check(|ioapic|::service(@mutable io, @mutable local));
+    check(|lapic|::acknowledge(@mutable local) == 0x5Fu8);
+    finish(@mutable io, @mutable local);
+    check(|ioapic|::set_irq(@mutable io, 23u8, true));
+    check(!|ioapic|::service(@mutable io, @mutable local));
+}
+
+machine test_held_level_and_eoi()
+    satisfies IoapicTests::run
+{
+    mutable io: |ioapic|::Controller = |ioapic|::reset();
+    mutable local: |lapic|::Local = |lapic|::reset();
+    check(|ioapic|::set_irq(@mutable io, 9u8, true));
+    set(@mutable io, 0x22u32, 0x8049u32);
+    check(!|ioapic|::service(@mutable io, @mutable local));
+    check(get(@mutable io, 0x22u32) == 0x8049u32);
+    check(|lapic|::write(@mutable local, 0xF0u16, 0x1FFu32));
+    check(|lapic|::write(@mutable local, 0x80u16, 0x40u32));
+    check(|ioapic|::service(@mutable io, @mutable local));
+    check(get(@mutable io, 0x22u32) == 0xC049u32 && !|lapic|::pending(@local));
+    check(|lapic|::read(@local, 0x1A0u16).value == 0x200u32);
+    check(|lapic|::write(@mutable local, 0x80u16, 0u32));
+    check(|lapic|::acknowledge(@mutable local) == 0x49u8);
+    |ioapic|::eoi(@mutable io, 0x48u8);
+    check(!|ioapic|::service(@mutable io, @mutable local));
+    finish(@mutable io, @mutable local);
+    check(|ioapic|::service(@mutable io, @mutable local));
+    check(|lapic|::acknowledge(@mutable local) == 0x49u8);
+    check(|ioapic|::set_irq(@mutable io, 9u8, false));
+    check(get(@mutable io, 0x22u32) == 0xC049u32);
+    finish(@mutable io, @mutable local);
+    check(get(@mutable io, 0x22u32) == 0x8049u32 && !|ioapic|::service(@mutable io, @mutable local));
+}
+
+machine test_physical_and_logical_routing()
+    satisfies IoapicTests::run
+{
+    mutable io: |ioapic|::Controller = |ioapic|::reset();
+    mutable local: |lapic|::Local = |lapic|::reset();
+    check(|lapic|::write(@mutable local, 0xF0u16, 0x1FFu32));
+    set(@mutable io, 0x10u32, 0x8040u32);
+    set(@mutable io, 0x11u32, 0x0100_0000u32);
+    check(|ioapic|::set_irq(@mutable io, 0u8, true));
+    check(!|ioapic|::service(@mutable io, @mutable local));
+    check(get(@mutable io, 0x10u32) == 0x8040u32);
+    set(@mutable io, 0x11u32, 0xFF00_0000u32);
+    check(|ioapic|::service(@mutable io, @mutable local));
+    check(|lapic|::acknowledge(@mutable local) == 0x40u8);
+    check(|ioapic|::set_irq(@mutable io, 0u8, false));
+    finish(@mutable io, @mutable local);
+    // Lowest priority logical route on a single-processor flat bus.
+    set(@mutable io, 0x10u32, 0x8941u32);
+    set(@mutable io, 0x11u32, 0x0600_0000u32);
+    check(|lapic|::write(@mutable local, 0xD0u16, 0x0100_0000u32));
+    check(|ioapic|::set_irq(@mutable io, 0u8, true));
+    check(!|ioapic|::service(@mutable io, @mutable local));
+    check(|lapic|::write(@mutable local, 0xD0u16, 0x0200_0000u32));
+    check(|ioapic|::service(@mutable io, @mutable local));
+    check(|lapic|::acknowledge(@mutable local) == 0x41u8);
+    finish(@mutable io, @mutable local);
+    // Cluster ID must match as well as the four-bit processor bitmap.
+    check(|lapic|::write(@mutable local, 0xE0u16, 0u32));
+    check(|lapic|::write(@mutable local, 0xD0u16, 0x4200_0000u32));
+    check(!|ioapic|::service(@mutable io, @mutable local));
+    set(@mutable io, 0x11u32, 0x4600_0000u32);
+    check(|ioapic|::service(@mutable io, @mutable local));
+    check(|lapic|::acknowledge(@mutable local) == 0x41u8);
+}
+
+machine test_polarity_and_trigger_change()
+    satisfies IoapicTests::run
+{
+    mutable io: |ioapic|::Controller = |ioapic|::reset();
+    mutable local: |lapic|::Local = |lapic|::reset();
+    check(|lapic|::write(@mutable local, 0xF0u16, 0x1FFu32));
+    check(|ioapic|::drive(@mutable io, 1u8, true));
+    set(@mutable io, 0x12u32, 0xA055u32);
+    check(!|ioapic|::service(@mutable io, @mutable local));
+    check(|ioapic|::drive(@mutable io, 1u8, false));
+    check(|ioapic|::service(@mutable io, @mutable local));
+    check(|lapic|::acknowledge(@mutable local) == 0x55u8);
+    set(@mutable io, 0x12u32, 0x1A055u32);
+    check(get(@mutable io, 0x12u32) == 0x1E055u32);
+    set(@mutable io, 0x12u32, 0x12055u32);
+    check(get(@mutable io, 0x12u32) == 0x12055u32);
+    finish(@mutable io, @mutable local);
+    set(@mutable io, 0x12u32, 0x2055u32);
+    check(!|ioapic|::service(@mutable io, @mutable local));
+    check(|ioapic|::drive(@mutable io, 1u8, true));
+    check(!|ioapic|::service(@mutable io, @mutable local));
+    check(|ioapic|::drive(@mutable io, 1u8, false));
+    check(|ioapic|::service(@mutable io, @mutable local));
+    check(|lapic|::acknowledge(@mutable local) == 0x55u8);
+}
+
+machine test_shared_level_directed_eoi()
+    satisfies IoapicTests::run
+{
+    mutable io: |ioapic|::Controller = |ioapic|::reset();
+    mutable local: |lapic|::Local = |lapic|::reset();
+    check(|lapic|::write(@mutable local, 0xF0u16, 0x1FFu32));
+    set(@mutable io, 0x30u32, 0x8050u32);
+    set(@mutable io, 0x32u32, 0x8050u32);
+    set(@mutable io, 0x34u32, 0x80F1u32);
+    check(|ioapic|::set_irq(@mutable io, 16u8, true));
+    check(|ioapic|::set_irq(@mutable io, 17u8, true));
+    check(|ioapic|::set_irq(@mutable io, 18u8, true));
+    check(|ioapic|::service(@mutable io, @mutable local));
+    check(get(@mutable io, 0x30u32) == 0xC050u32 && get(@mutable io, 0x32u32) == 0xC050u32);
+    check(|lapic|::acknowledge(@mutable local) == 0xF1u8);
+    check(|ioapic|::set_irq(@mutable io, 18u8, false));
+    finish(@mutable io, @mutable local);
+    check(|lapic|::acknowledge(@mutable local) == 0x50u8);
+    check(|ioapic|::set_irq(@mutable io, 16u8, false));
+    check(|lapic|::write(@mutable local, 0xB0u16, 0u32));
+    check(!|ioapic|::service(@mutable io, @mutable local));
+    check(|ioapic|::write(@mutable io, 0x40u16, 0x50u32));
+    check(get(@mutable io, 0x30u32) == 0x8050u32 && get(@mutable io, 0x32u32) == 0x8050u32);
+    check(|ioapic|::service(@mutable io, @mutable local));
+    check(get(@mutable io, 0x30u32) == 0x8050u32 && get(@mutable io, 0x32u32) == 0xC050u32);
+    check(|lapic|::acknowledge(@mutable local) == 0x50u8);
+}

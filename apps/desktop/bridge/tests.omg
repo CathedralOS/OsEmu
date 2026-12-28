@@ -1,6 +1,8 @@
 use display.omg;
 use keyboard.omg;
 use pointer.omg;
+use tablet.omg;
+use {osemu_uhci}/uhci.omg;
 use {osemu_vga}/vga.omg;
 use {osemu_devices}/ports.omg;
 use {osemu_replay}/inputs.omg;
@@ -9,6 +11,25 @@ use {osemu_replay}/wire.omg;
 public trait BridgeTests {
     machine run()
         crashes? Trap;
+}
+
+machine absolute_input()
+    satisfies BridgeTests::run
+{
+    check(|tablet|::axis(19i32, 0u32) == 0u16 && |tablet|::axis(1i32, 1u32) == 0u16);
+    check(|tablet|::axis(-1i32, 800u32) == 0u16 && |tablet|::axis(0i32, 800u32) == 0u16);
+    check(|tablet|::axis(799i32, 800u32) == 32767u16 && |tablet|::axis(999i32, 800u32) == 32767u16);
+    check(|tablet|::axis(512i32, 1025u32) == 16384u16 && |tablet|::axis(320i32, 641u32) == 16384u16);
+    mutable usb: |uhci|::Device = |uhci|::cold(true);
+    mutable bytes: [u8; 88];
+    mutable log: |inputs|::Log = |inputs|::Log { buffer: @mutable bytes[..], recording: true, step: 123u64, .. };
+    |tablet|::sample(@mutable log, @mutable usb, 123u16, 32767u16, 17u8, 0i32);
+    |tablet|::sample(@mutable log, @mutable usb, 123u16, 32767u16, 1u8, 0i32);
+    check(log.cursor == 1u64 && usb.host.tablet.buttons == 1u8 && usb.host.tablet.pending);
+    check(|wire|::same(|wire|::get(@log.buffer[..], 0u64), |wire|::point(123u64, 123u16, 32767u16, 1u8, 0i32)));
+    |tablet|::sample(@mutable log, @mutable usb, 123u16, 32767u16, 0u8, -999i32);
+    check(log.cursor == 2u64 && !log.failed && usb.host.tablet.wheel == -127i32);
+    check(|wire|::same(|wire|::get(@log.buffer[..], 1u64), |wire|::point(123u64, 123u16, 32767u16, 0u8, -127i32)));
 }
 
 machine check(

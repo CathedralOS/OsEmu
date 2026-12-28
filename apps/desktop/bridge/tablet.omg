@@ -1,0 +1,45 @@
+use {osemu_replay}/inputs.omg;
+use {osemu_replay}/wire.omg;
+use {osemu_uhci}/uhci.omg;
+
+// Client units and pointer events share the same origin and scale.
+// Map the first and last pixel to both ends of the HID logical range.
+public machine axis(
+    position: i32,
+    extent: u32
+) -> u16
+    reaches none
+{
+    let span: u64 = (extent as u64) -% 1u64;
+    transition {
+        position <= 0i32 || extent < 2u32 -> 0u16,
+        (position as u64) >= span -> 32767u16,
+        _ -> ((((position as u64) *% 32767u64 +% (span >> 1u64)) / span) & 32767u64) as u16
+    }
+}
+
+public machine sample(
+    log: @mutable |inputs|::Log,
+    usb: @mutable |uhci|::Device,
+    x: u16,
+    y: u16,
+    buttons: u8,
+    wheel: i32
+)
+    reaches none
+{
+    let mask: u8 = buttons & 7u8;
+    let dz: i32 = match {
+        wheel > 127i32 -> 127i32,
+        wheel < -127i32 -> -127i32,
+        _ -> wheel
+    };
+    let changed: bool8 = x != usb.host.tablet.x || y != usb.host.tablet.y || mask != usb.host.tablet.buttons || dz != 0i32;
+    match {
+        !changed -> {},
+        |uhci|::point(usb, x, y, mask, dz) -> |inputs|::append(log, |wire|::point(0u64, x, y, mask, dz)),
+        _ -> {
+            log.failed = true;
+        }
+    };
+}

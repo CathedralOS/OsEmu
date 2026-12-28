@@ -34,13 +34,21 @@ u16 at 4, size 688 as u16 at 6 and FNV-1a-64 over bytes 16 through 687 at
 | Start | Length | Contents |
 | --- | --- | --- |
 | 16 | 40 | COM1 registers, flags, FIFO head and count, elapsed idle ticks and all 16 FIFO slots |
-| 56 | 8 | Primary and secondary ELCR, two reserved bytes, POST byte, fast A20 gate, reset latch and PIT edge |
+| 56 | 2 | Primary and secondary ELCR |
+| 58 | 2 | ISA PnP address selection and read port bits 9 through 2 |
+| 60 | 4 | POST byte, fast A20 gate, reset latch and PIT edge |
 | 64 | 16 | Primary and secondary 8259A, eight bytes each including priority, pins and initialization phase |
 | 80 | 96 | Three 32-byte 8254 counters with transfer and read-back latches, divisors and phase. Port B occupies byte 87 |
 | 176 | 112 | Two 48-byte 8237A controllers with byte pointers and four channels each, then all 16 page latches |
 | 288 | 176 | 8042 state, keyboard, mouse, pending commands, resend packet and all 64 tagged queue slots |
 | 464 | 160 | RTC calendar, CMOS selector and battery, crystal phase and PIT remainder, then all 128 CMOS bytes |
 | 624 | 64 | PCI configuration address, i440FX and PIIX4 registers, 24-bit PM counter and fractional remainder |
+
+Byte 58 is zero for idle, one for read port setup and two for serial
+isolation. Byte 59 is zero for no port or 128 through 255 for an ISA
+port at `(value << 2) | 3`. Older images restore both as zero.
+An empty ISA bus returns 0xff during isolation only at the selected
+port. Existing controllers retain priority over the probe.
 
 Bytes 310 and 311 carry the PS/2 mouse ID and rate negotiation phase.
 Byte 324 holds the optional fifth resend byte. Bytes 325 and 326 store

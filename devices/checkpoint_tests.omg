@@ -28,6 +28,39 @@ machine expect(
     }
 }
 
+machine isa_isolation()
+    satisfies CheckpointTests::run
+{
+    mutable d: |ports|::Devices = |ports|::reset();
+    mutable p: |pci|::Bus = |pci|::i440fx();
+    mutable copy: |ports|::Devices = |ports|::reset();
+    mutable bus: |pci|::Bus = |pci|::Bus { .. };
+    expect(!|ports|::read(@mutable d, 0x213u16).handled);
+    expect(|ports|::write(@mutable d, 0x279u16, 0u8).handled);
+    round_trip(@d, @p, @mutable copy, @mutable bus);
+    expect(|ports|::write(@mutable copy, 0xa79u16, 0x84u8).handled);
+    expect(!|ports|::read(@mutable copy, 0x213u16).handled);
+    expect(|ports|::write(@mutable copy, 0x279u16, 1u8).handled);
+    round_trip(@copy, @bus, @mutable d, @mutable p);
+    let isolation: |ports|::Read = |ports|::read(@mutable d, 0x213u16);
+    expect(isolation.handled && isolation.value == 255u8);
+    expect(!|ports|::read(@mutable d, 0x233u16).handled && !|ports|::write(@mutable d, 0x213u16, 0u8).handled);
+    _ = |ports|::write(@mutable d, 0x279u16, 2u8);
+    expect(!|ports|::read(@mutable d, 0x213u16).handled);
+    _ = |ports|::write(@mutable d, 0x279u16, 0u8);
+    _ = |ports|::write(@mutable d, 0xa79u16, 254u8);
+    _ = |ports|::write(@mutable d, 0x279u16, 1u8);
+    // The selected isolation address overlaps the live COM1 LCR.
+    expect(|ports|::write(@mutable d, 0x3fbu16, 3u8).handled);
+    expect(|ports|::read(@mutable d, 0x3fbu16).value == 3u8);
+    mutable record: [u8; 688];
+    d.pnp_select = 3u8;
+    expect(!|codec|::save(@d, @p, @mutable record[..]));
+    d.pnp_select = 1u8;
+    d.pnp_read = 127u8;
+    expect(!|codec|::save(@d, @p, @mutable record[..]));
+}
+
 machine smbus_mid_address()
     satisfies CheckpointTests::run
 {

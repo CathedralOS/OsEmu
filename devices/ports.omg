@@ -17,6 +17,8 @@ public data Devices [copy] {
     fast_gate: bool8;
     fast_reset: bool8;
     pit_edge: bool8;
+    pnp_select: u8;
+    pnp_read: u8;
     dma: |dma|::Pair;
 }
 
@@ -52,6 +54,8 @@ public machine with_ram(
         fast_gate: false,
         fast_reset: false,
         pit_edge: false,
+        pnp_select: 0u8,
+        pnp_read: 0u8,
         clock: |rtc|::reset(memory_mib),
         pit: |pit|::reset()
     }
@@ -237,6 +241,9 @@ public machine read(
                 value: |pit|::read(@mutable devices.pit, port)
             },
         pic_port(port) -> Read { handled: true, value: |pic|::read(@devices.pic, port) },
+        // With no ISA PnP cards no one drives the isolation sequence.
+        // Only float the selected port and defer to every real device.
+        devices.pnp_select == 2u8 && devices.pnp_read >= 128u8 && port == (((devices.pnp_read as u16) << 2u16) | 3u16) -> Read { handled: true, value: 0xffu8 },
         _ -> Read { handled: false, value: 0xFFu8 }
     };
     result
@@ -250,6 +257,28 @@ public machine write(
     reaches none
 {
     let result: Write = match {
+        // Address 0 sets the read data port, address 1 selects serial
+        // isolation. No card participates, so no key or CSN is accepted.
+        port == 0x279u16 -> {
+            devices.pnp_select = match value {
+                0u8 -> 1u8,
+                1u8 -> 2u8,
+                _ -> 0u8
+            };
+            Write { handled: true, transmitted: false, value: value }
+        },
+        port == 0xa79u16 -> {
+            match devices.pnp_select == 1u8 {
+                true -> {
+                    devices.pnp_read = match value >= 128u8 {
+                        true -> value,
+                        false -> 0u8
+                    };
+                },
+                false -> {}
+            };
+            Write { handled: true, transmitted: false, value: value }
+        },
         absent_legacy_probe(port) -> Write { handled: true, transmitted: false, value: value },
         |dma|::handles(port) -> {
             |dma|::write(@mutable devices.dma, port, value);

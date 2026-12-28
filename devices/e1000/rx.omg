@@ -74,6 +74,8 @@ machine buffer_size(
 data Plan {
     start: [u64; 6];
     count: u32;
+    packet_sum: u32;
+    flags: u32;
 }
 
 machine gather<const Map: |dma|::Translate>(
@@ -153,14 +155,20 @@ machine publish(
         false -> unit
     };
     let descriptor: u64 = |dma|::at(ring, d.rx.head);
+    // The whole packet checksum belongs to the first descriptor,
+    // while IP/TCP status and errors are meaningful only at EOP.
+    let sum: u32 = match at == 0u32 {
+        true -> plan.packet_sum <<% 16u32,
+        false -> 0u32
+    };
     let status: u32 = match last {
-        true -> 7u32,
+        true -> 3u32 | plan.flags,
         false -> 1u32
     };
     _ = |slice|::copy_bytes_range(frame, ram, offset, plan.start[at], n);
     match descriptor <= |dma|::INVALID - 16u64 && descriptor + 16u64 <= ram.length {
         true -> {
-            |b|::store_u32_le(ram, descriptor + 8u64, (n & 65535u64) as u32);
+            |b|::store_u32_le(ram, descriptor + 8u64, ((n & 65535u64) as u32) | sum);
             |b|::store_u32_le(ram, descriptor + 12u64, status);
         },
         false -> {}
@@ -208,6 +216,8 @@ public machine inject<const Map: |dma|::Translate>(
                 },
                 false -> {}
             };
+            plan.packet_sum = |checksum|::packet(@packet[..bytes], d.misc[18]);
+            plan.flags = |checksum|::receive(frame, d.misc[18]);
             publish(d, ram, ring, @plan, @packet[..bytes], size, 0u32);
             d.rx_packets = d.rx_packets +% 1u32;
             d.rx_bytes = d.rx_bytes +% padded +% 4u64;

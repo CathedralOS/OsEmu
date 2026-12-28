@@ -151,6 +151,93 @@ machine checkpoint_roundtrip()
     check(!|checkpoint|::restore::<upper>(@mutable next, 32768u64, @record[..]) && next.eeprom.bits == 2u32);
 }
 
+machine udp_receive()
+    satisfies EthernetTests::run
+{
+    // 192.0.2.1:53 to 192.0.2.2:4660, one-byte payload. IP and
+    // transport lengths exclude minimum-frame padding and FCS.
+    mutable frame: [u8; 43] = [
+        2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 2, 8, 0, 0x45, 0, 0, 29, 0, 0, 0x40, 0, 64, 17, 0xb6, 0xcc, 192, 0, 2, 1, 192, 0, 2, 2, 0, 53, 0x12, 0x34, 0, 9, 0x48,
+        0x6f, 0x21
+    ];
+    check(|checksum|::receive(@frame[..], 0u32) == 4u32);
+    check(|checksum|::receive(@frame[..], 0x100u32) == 0x40u32 && |checksum|::receive(@frame[..], 0x200u32) == 0x20u32);
+    check(|checksum|::receive(@frame[..], 0x300u32) == 0x60u32 && |checksum|::packet(@frame[..], 14u32) == 0x841eu32);
+    mutable ram: [u8; 4096];
+    mutable d: |s|::Device = |s|::attach();
+    d.rx = |s|::Ring { base: 128u64, bytes: 128u32, tail: 2u32, .. };
+    d.rctl = 0x04000002u32;
+    d.command = 4u32;
+    |n|::write(@mutable d, 0x5000u32, 0xfffffb0eu32);
+    check(|n|::read(@mutable d, 0x5000u32) == 0x30eu32);
+    |b|::store_u64_le(@mutable ram[..], 128u64, 512u64);
+    |b|::store_u64_le(@mutable ram[..], 144u64, 1024u64);
+    check(|rx|::inject::<|dma|::flat>(@mutable d, @mutable ram[..], @frame[..]) in |rx|::Delivery::Delivered);
+    check(|b|::load_u32_le(@ram[..], 136u64) == 0x841e003cu32 && |b|::load_u32_le(@ram[..], 140u64) == 0x63u32);
+    frame[42] = 0x22u8;
+    check(|checksum|::receive(@frame[..], 0x300u32) == 0x2060u32);
+    frame[24] = 0u8;
+    check(|rx|::inject::<|dma|::flat>(@mutable d, @mutable ram[..], @frame[..]) in |rx|::Delivery::Delivered);
+    check(|b|::load_u32_le(@ram[..], 156u64) == 0x6063u32 && ram[1066] == 0x22u8 && d.bad_dma == 0u64);
+    frame[40] = 0u8;
+    frame[41] = 0u8;
+    check(|checksum|::receive(@frame[..], 0x300u32) == 0x4040u32);
+    check(|checksum|::receive(@frame[..], 0x200u32) == 4u32);
+    check(|checksum|::packet(@frame[..], 44u32) == 0u32);
+}
+
+machine tcp_receive()
+    satisfies EthernetTests::run
+{
+    mutable frame: [u8; 54] = [
+        2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 2, 8, 0, 0x45, 0, 0, 40, 0, 0, 0x40, 0, 64, 6, 0xb6, 0xcc, 192, 0, 2, 1, 192, 0, 2, 2, 0, 53, 0x12, 0x34, 0, 0, 0, 1,
+        0, 0, 0, 0, 0x50, 2, 0x20, 0, 0xf9, 0x74, 0, 0
+    ];
+    check(|checksum|::receive(@frame[..], 0x300u32) == 0x60u32);
+    check(|checksum|::receive(@frame[..53], 0x300u32) == 4u32);
+    frame[46] = 0x40u8;
+    check(|checksum|::receive(@frame[..], 0x300u32) == 0x40u32);
+    frame[46] = 0x50u8;
+    frame[50] = 0u8;
+    check(|checksum|::receive(@frame[..], 0x300u32) == 0x2060u32);
+    frame[20] = 0x20u8;
+    frame[24] = 0xd6u8;
+    check(|checksum|::receive(@frame[..], 0x300u32) == 0x40u32);
+    frame[21] = 1u8;
+    check(|checksum|::receive(@frame[..], 0x200u32) == 4u32);
+    frame[14] = 0x44u8;
+    check(|checksum|::receive(@frame[..], 0x300u32) == 4u32);
+}
+
+machine udp6_receive()
+    satisfies EthernetTests::run
+{
+    mutable frame: [u8; 63];
+    frame[12] = 0x86u8;
+    frame[13] = 0xddu8;
+    frame[14] = 0x60u8;
+    frame[19] = 9u8;
+    frame[20] = 17u8;
+    frame[37] = 1u8;
+    frame[53] = 2u8;
+    frame[55] = 53u8;
+    frame[56] = 0x12u8;
+    frame[57] = 0x34u8;
+    frame[59] = 9u8;
+    frame[60] = 0xccu8;
+    frame[61] = 0x70u8;
+    frame[62] = 0x21u8;
+    check(|checksum|::receive(@frame[..], 0x300u32) == 4u32);
+    check(|checksum|::receive(@frame[..], 0x700u32) == 0x20u32);
+    frame[62] = 0xffu8;
+    check(|checksum|::receive(@frame[..], 0x700u32) == 0x2020u32);
+    frame[59] = 8u8;
+    check(|checksum|::receive(@frame[..], 0x700u32) == 4u32);
+    frame[59] = 9u8;
+    frame[20] = 0u8;
+    check(|checksum|::receive(@frame[..], 0x700u32) == 4u32);
+}
+
 machine receive_plan()
     satisfies EthernetTests::run
 {
@@ -179,6 +266,7 @@ machine receive_plan()
     |b|::store_u64_le(@mutable ram[..], 128u64, 768u64);
     check(|rx|::inject::<|dma|::flat>(@mutable d, @mutable ram[..], @frame[..]) in |rx|::Delivery::Delivered);
     check(ram[512] == 2u8 && ram[911] == 0x5au8 && ram[252] == 1u8 && ram[140] == 7u8 && ram[249] == 1u8 && ram[136] == 144u8);
+    check(|b|::load_u32_le(@ram[..], 248u64) == 0xfda40100u32 && |b|::load_u32_le(@ram[..], 136u64) == 144u32);
     check(d.rx.head == 1u32 && d.rx_bytes == 404u64 && d.cause == 0xd0u32);
     check(|n|::read(@mutable d, 0x4074u32) == 1u32 && |n|::read(@mutable d, 0x4074u32) == 0u32);
 }
@@ -397,5 +485,8 @@ machine transfer()
     check(|rx|::inject::<|dma|::flat>(@mutable d, @mutable ram[..], @packet[..60]) in |rx|::Delivery::Delivered);
     check(ram[0x3008] == 64u8 && ram[0x300c] == 7u8 && ram[0x403b] == 0x7fu8 && d.rx.head == 1u32 && d.cause == 0x83u32);
     check(|b|::load_u32_le(@ram[..], 0x403cu64) == |checksum|::fcs(@packet[..60]));
+    let full: u32 = |checksum|::packet(@ram[0x4000..0x4040], 0u32);
+    check(full != |checksum|::packet(@packet[..60], 0u32));
+    check(|b|::load_u32_le(@ram[..], 0x3008u64) == ((full <<% 16u32) | 64u32));
     check(|checksum|::fcs("123456789") == 0xcbf43926u32);
 }

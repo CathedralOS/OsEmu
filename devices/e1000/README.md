@@ -29,8 +29,7 @@ omega build --compare-tests devices/e1000/build.omg
 * Call `rx::inject::<Map>` with one 14–1518 byte Ethernet frame without
   FCS. The receiver checks address filters, pads to 60 bytes, appends
   CRC32 unless SECRC is set and scatters into up to six descriptors.
-  No packet waits in a host queue. `Full` signals RX overrun. The
-  receiver marks checksums unverified for the guest network stack.
+  No packet waits in a host queue. `Full` signals RX overrun.
 * DMA requires PCI bus mastering. `Map(address, bytes)` maps a complete
   physical span to a borrowed RAM offset or returns `dma::INVALID`.
   `dma::flat` is for contiguous RAM. Descriptor rings use 64-bit guest
@@ -47,6 +46,27 @@ omega build --compare-tests devices/e1000/build.omg
   checksum contexts and an interrupted EEPROM read. Save guest RAM
   separately. Restore validates register constraints and active ring
   geometry against the supplied map before replacing the device.
+
+## Receive checksum offload
+
+The first descriptor contains the 16-bit packet checksum from the
+`RXCSUM.PCSS` byte offset through the delivered padding and any retained
+FCS. The last descriptor reports IP and transport results in the IPCS,
+TCPCS, IPE and TCPE bits, following sections 3.2.3 and 3.2.9 of the
+[Intel controller manual](https://www.intel.com/content/dam/doc/manual/pci-pci-x-family-gbe-controllers-software-dev-manual.pdf#page=34).
+When neither check ran, IXSM leaves validation to guest software.
+
+At register `5000h`, bit 8 enables IPv4 header checks including options.
+Bit 9 enables TCP and UDP checks on complete Ethernet II IPv4 packets.
+Setting bit 10 as well enables TCP and UDP on IPv6 without extension
+headers. Fragmented packets, invalid transport lengths, UDP without
+a checksum, VLAN and SNAP frames get no transport result.
+
+In the [Alpine live test](../../docs/net.md#exercise-the-intel-driver),
+Linux 6.12.51 programmed `RXCSUM=0200h`. Temporary diagnostic counters
+recorded two verified UDP replies during DHCP and zero checksum errors.
+Both ICMP requests succeeded. The normal runner reports the totals
+of 11 TX, 5 RX, zero missed frames and zero DMA errors.
 
 ## PCI power states
 

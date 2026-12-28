@@ -448,6 +448,40 @@ machine queued_dma()
     check(sata.failed && sata.error.valid && sata.error.low == 0x40000008u32 && sata.error.task == 0x1051u32 && sata.active == 1u32);
 }
 
+machine sata_index_resume()
+    satisfies StorageStateTests::run
+{
+    mutable empty: [u8; 1];
+    mutable disk: |ide|::Controller = |ide|::attach(@mutable empty[..0]);
+    mutable sata: |ahci|::Controller = |ahci|::reset(false);
+    mutable optical: |ahci|::Controller = |pair|::optical(true);
+    mutable saved: [u8; 2048];
+    mutable legacy: [u8; 2048];
+    check(|record|::save(@disk, @sata, @optical, 2048u64, @mutable legacy[..]));
+    |ahci|::offer_idp(@mutable sata);
+    check(|ahci|::config_write(@mutable sata, 32u8, 4u8, 0xc000u32));
+    check(|ahci|::config_write(@mutable sata, 4u8, 2u8, 7u32));
+    sata.io_index = 0x1a4u32;
+    check(|record|::save(@disk, @sata, @optical, 2048u64, @mutable saved[..]));
+    check(|record|::restore(@mutable disk, @mutable sata, @mutable optical, 2048u64, @legacy[..]));
+    check(sata.io_bar == 0u32 && sata.io_index == 0u32 && |ahci|::config_read(@sata, 52u8, 1u8) == 0u32);
+    saved[1576] = 3u8;
+    check(!|record|::restore(@mutable disk, @mutable sata, @mutable optical, 2048u64, @saved[..]));
+    saved[1576] = 1u8;
+    saved[1580] = 0xa5u8;
+    check(!|record|::restore(@mutable disk, @mutable sata, @mutable optical, 2048u64, @saved[..]));
+    saved[1580] = 0xa4u8;
+    saved[1581] = 0x11u8;
+    check(!|record|::restore(@mutable disk, @mutable sata, @mutable optical, 2048u64, @saved[..]));
+    saved[1581] = 1u8;
+    saved[1832] = 1u8;
+    check(!|record|::restore(@mutable disk, @mutable sata, @mutable optical, 2048u64, @saved[..]));
+    saved[1832] = 0u8;
+    check(sata.io_bar == 0u32 && sata.command == 0u32);
+    check(|record|::restore(@mutable disk, @mutable sata, @mutable optical, 2048u64, @saved[..]));
+    check(|ahci|::claims_io(@sata, 0xc014u16, 4u8) && |pair|::read_io(@sata, @optical, 0xc014u16) == 0xeb140101u32);
+}
+
 machine packet_pair()
     satisfies StorageStateTests::run
 {

@@ -122,6 +122,14 @@ The SATA records retain PCI and port registers, queued tags, error
 log, counters, disk standby, packet medium state and MSI programming
 and latch. Port byte 18 holds standby for an attached disk. An optical
 port cannot use this bit.
+
+Port zero holds the [SATA index and data interface](../ahci/#sata-index-and-data-ports).
+Relative bytes 168–171 store PCI BAR4 including its I/O indicator.
+Bytes 172–175 store the aligned index into the 4 KiB AHCI aperture.
+Zero in both fields restores the original MMIO-only profile. That
+profile rejects PCI I/O enable. The second port has no independent
+BAR4 or index. Invalid fields reject the entire record.
+
 The command engine runs synchronously. A submitted command can wait
 for the FIS receiver or command engine to start. Its descriptors and
 received FIS area live in guest RAM. Restore the matching RAM before

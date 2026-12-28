@@ -284,6 +284,39 @@ to `/controller`, synced and unmounted it. A fresh Alpine boot with
 `--ahci-cd` mounted the exported image, read the file and unmounted
 cleanly. Both exports contained seven allocated pages.
 
+## SATA index and data ports
+
+Cold PC builds expose PCI capability `12h` at `A8h`. When MSI is
+available it remains first in the list at `50h`. The SATA capability
+points into a relocatable 32-byte I/O BAR4, following
+[AHCI 1.3.1 sections 2.4 and 10.14](https://www.intel.com/content/dam/www/public/us/en/documents/technical-specifications/serial-ata-ahci-spec-rev1-3-1.pdf)
+and the [ICH9 layout in QEMU](https://github.com/qemu/qemu/blob/v11.0.0/hw/ide/ich.c#L141-L155).
+Direct Linux keeps the MMIO-only profile.
+
+Enable PCI I/O decoding and use aligned 32-bit accesses. Write the
+byte offset of the AHCI register to BAR4 + 16, then read or write
+BAR4 + 20. The [index](pair.omg) retains bits 11 through 2 until
+changed. The data port uses the same register and DMA engine as
+BAR5, including interrupt delivery and the second port when present.
+It works with PCI memory decoding disabled. DMA still needs bus
+mastering. Host software should use one access mechanism at a time.
+The [storage checkpoint](../storage_state/#sata-recovery) preserves
+the assigned I/O ports and current selection.
+
+An Alpine 3.22.2 cold boot with `--ram=512 --cpu=x86-64-v2
+--ahci-cd-msi --boot=cd` and a `--sparse=64,8` primary assigned
+BAR4 at `C000h`. The Linux guest used four-byte transfers to
+`/sys/bus/pci/devices/0000:00:03.0/resource4`. Writing `FFFFF00Fh`
+at byte 16 selected offset `0Ch` and byte 20 returned `3` for the
+two implemented ports. After syncing a disk marker and unbinding
+`ahci`, the guest selected `100h`, wrote `8000h` to the command list
+base and saved an OSFC. On resume both values remained intact.
+Selecting `1A4h` returned the ATAPI signature `EB140101h`. Rebinding
+`ahci` found the CD-ROM and the marker on the 64 GiB disk with no
+controller errors. The same Linux probe on QEMU ICH9 returned
+`3Fh` for six implemented ports and matched the index masking and
+command list base readback.
+
 ## Message-signaled interrupts
 
 The cold runner offers `--ahci-msi` for a SATA disk and

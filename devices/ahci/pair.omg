@@ -31,6 +31,46 @@ public machine read(
     }
 }
 
+// The caller checks claims_io before dispatch. The index names an
+// aligned byte offset into the full 4 KiB AHCI aperture. Selecting
+// another register never advances the index implicitly.
+public machine read_io(
+    disk: @|ahci|::Controller,
+    cd: @|ahci|::Controller,
+    port: u16
+) -> u32
+    reaches none
+{
+    transition port & 31u16 {
+        16u16 -> disk.io_index,
+        20u16 -> read(disk, cd, disk.io_index),
+        _ -> 0u32
+    }
+}
+
+public machine write_io<'d, const Map: |dma|::Translate>(
+    disk: @mutable |ahci|::Controller,
+    cd: @mutable |ahci|::Controller,
+    ram: @mutable [u8],
+    media: @mutable |ata|::Drive<'d>,
+    disc: @[u8],
+    port: u16,
+    value: u32
+)
+    reaches none
+{
+    match port & 31u16 {
+        16u16 -> {
+            disk.io_index = value & 0xffcu32;
+        },
+        20u16 -> {
+            let offset: u32 = disk.io_index;
+            write::<Map>(disk, cd, ram, media, disc, offset, value);
+        },
+        _ -> {}
+    };
+}
+
 public machine write<'d, const Map: |dma|::Translate>(
     disk: @mutable |ahci|::Controller,
     cd: @mutable |ahci|::Controller,
@@ -49,7 +89,7 @@ public machine write<'d, const Map: |dma|::Translate>(
     };
     match cd.present {
         true -> {
-            cd.command = disk.command;
+            cd.command = disk.command & 0x406u32;
             cd.wide = disk.wide;
             match {
                 second -> |ahci|::write_port::<Map>(cd, ram, media, disc, offset -% 0x80u32, value),

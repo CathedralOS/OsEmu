@@ -170,6 +170,19 @@ public machine dma_bytes(
     }
 }
 
+// Both ABAR and SATA IDP issue DMA against the same physical span.
+machine sata_limit<'m>(
+    system: @System<'m>
+) -> u64
+    reaches none
+{
+    transition {
+        system.memory.ram.base != 0u64 -> 0u64,
+        system.sata.wide -> system.memory.ram.data_bytes.length,
+        _ -> dma_bytes(system.memory.ram.data_bytes.length)
+    }
+}
+
 machine ethernet_bar<'m>(
     system: @System<'m>,
     access: |bus|::BusAccess64
@@ -424,11 +437,8 @@ public machine write<'m>(
             settle(system);
             // Validate CLB, RFIS, each command table and each PRD
             // independently. No valid span straddles the PCI hole.
-            let limit: u64 = match system.sata.wide {
-                true -> system.memory.ram.data_bytes.length,
-                false -> dma_bytes(system.memory.ram.data_bytes.length)
-            };
-            match system.memory.ram.base == 0u64 && limit > 0u64 && limit <= system.memory.ram.data_bytes.length {
+            let limit: u64 = sata_limit(system);
+            match limit > 0u64 && limit <= system.memory.ram.data_bytes.length {
                 true -> {
                     |pair|::write::<|physical|::packed>(
                         @mutable system.sata,
@@ -764,6 +774,11 @@ machine legacy<'m>(
                         handled: true,
                         value: |ahci|::config_read(@system.sata, |piix|::offset(address, port), width)
                     },
+                system.sata.io_bar != 0u32 && |ahci|::claims_io(@system.sata, port, width) ->
+                    |vga|::Read {
+                        handled: true,
+                        value: |pair|::read_io(@system.sata, @system.optical, port)
+                    },
                 system.express.present && |piix|::selected(address, |nvme|::CONFIG_ADDRESS, port, width) ->
                     |vga|::Read {
                         handled: true,
@@ -794,6 +809,25 @@ machine legacy<'m>(
                 (system.sata.present || system.optical.present) && |piix|::selected(address, |ahci|::CONFIG_ADDRESS, port, width) -> {
                     system.sata_dirty = true;
                     |ahci|::config_write(@mutable system.sata, |piix|::offset(address, port), width, value)
+                },
+                system.sata.io_bar != 0u32 && |ahci|::claims_io(@system.sata, port, width) -> {
+                    let limit: u64 = sata_limit(system);
+                    match limit > 0u64 && limit <= system.memory.ram.data_bytes.length {
+                        true -> {
+                            |pair|::write_io::<|physical|::packed>(
+                                @mutable system.sata,
+                                @mutable system.optical,
+                                @mutable system.memory.ram.data_bytes[..limit],
+                                @mutable system.disk.drive,
+                                system.disc,
+                                port,
+                                value
+                            );
+                            system.sata_dirty = true;
+                            true
+                        },
+                        false -> false
+                    }
                 },
                 system.express.present && |piix|::selected(address, |nvme|::CONFIG_ADDRESS, port, width) -> {
                     system.sata_dirty = true;

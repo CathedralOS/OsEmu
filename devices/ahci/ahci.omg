@@ -20,6 +20,9 @@ public data Controller [copy] {
     messages: u64;
     refused: u64;
     bar: u32;
+    // Zero retains the MMIO-only profile. An unassigned I/O BAR is 1.
+    io_bar: u32;
+    io_index: u32;
     line: u8;
     ghc: u32;
     pending: u32;
@@ -75,6 +78,16 @@ public machine interrupt(
     reaches none
 {
     c.pending != 0u32 && (c.ghc & 2u32) != 0u32 && (c.command & 0x400u32) == 0u32 && !c.msi.enabled
+}
+
+// Advertise only on boards that also route BAR4 to this controller.
+public machine offer_idp(
+    c: @mutable Controller
+)
+    reaches none
+{
+    c.io_bar = 1u32;
+    c.io_index = 0u32;
 }
 
 // Only boards with an external message route may expose this capability.
@@ -145,29 +158,50 @@ machine header(
         true -> 0x0008_0000u32,
         false -> 0u32
     };
-    let capabilities: u32 = match c.msi.present {
+    let idp: u32 = match c.io_bar != 0u32 {
+        true -> 0xa8u32,
+        false -> 0u32
+    };
+    let capabilities: u32 = match c.msi.present || idp != 0u32 {
         true -> 0x00100000u32,
         false -> 0u32
     };
     let pointer: u32 = match c.msi.present {
         true -> 0x50u32,
-        false -> 0u32
+        false -> idp
     };
-    transition field {
+    let result: u32 = match field {
         0u8 -> 0x2922_8086u32,
         4u8 -> c.command | pending | capabilities,
         8u8 -> 0x0106_0102u32,
+        32u8 -> c.io_bar,
         36u8 -> c.bar,
         44u8 -> 0x2922_8086u32,
         52u8 -> pointer,
         60u8 -> 0x100u32 | (c.line as u32),
-        0x50u8 -> |msi|::read(@c.msi, 0u8),
+        0x50u8 ->
+            match c.msi.present {
+                true -> |msi|::read(@c.msi, 0u8) | (idp <<% 8u32),
+                false -> 0u32
+            },
         0x54u8 -> |msi|::read(@c.msi, 4u8),
         0x58u8 -> |msi|::read(@c.msi, 8u8),
         0x5cu8 -> |msi|::read(@c.msi, 12u8),
         0x90u8 -> 0x0001_0040u32,
+        0xa8u8 ->
+            match idp != 0u32 {
+                true -> 0x00100012u32,
+                false -> 0u32
+            },
+        // SATA capability 1.0, BAR location 8 (BAR4), offset four DWORDs.
+        0xacu8 ->
+            match idp != 0u32 {
+                true -> 0x48u32,
+                false -> 0u32
+            },
         _ -> 0u32
-    }
+    };
+    result
 }
 
 public machine config_read(
@@ -196,7 +230,15 @@ public machine config_write(
     let next: u32 = (previous & (bits ^ 0xffff_ffffu32)) | ((value <<% shift) & bits);
     match field {
         4u8 -> {
-            c.command = next & 0x406u32;
+            c.command = next & (0x406u32 | (c.io_bar & 1u32));
+        },
+        32u8 -> {
+            match c.io_bar != 0u32 {
+                true -> {
+                    c.io_bar = (next & 0xffffffe0u32) | 1u32;
+                },
+                false -> {}
+            };
         },
         36u8 -> {
             c.bar = next & 0xffff_f000u32;
@@ -220,6 +262,16 @@ public machine claims(
     reaches none
 {
     (c.command & 2u32) != 0u32 && c.bar != 0u32 && (address -% (c.bar as u64)) < 4096u64 && (address & 3u64) == 0u64
+}
+
+public machine claims_io(
+    c: @Controller,
+    port: u16,
+    width: u8
+) -> bool8
+    reaches none
+{
+    width == 4u8 && (port & 3u16) == 0u16 && (c.command & 1u32) != 0u32 && c.io_bar > 1u32 && c.io_bar == ((port as u32) & 0xffe0u32) +% 1u32
 }
 
 machine linked(
@@ -456,6 +508,8 @@ public machine write_port<'d, const Map: |dma|::Translate>(
                 true -> {
                     let cmd: u32 = c.command;
                     let bar: u32 = c.bar;
+                    let io_bar: u32 = c.io_bar;
+                    let io_index: u32 = c.io_index;
                     let line: u8 = c.line;
                     let present: bool8 = c.present;
                     let standby: bool8 = c.standby;
@@ -470,6 +524,8 @@ public machine write_port<'d, const Map: |dma|::Translate>(
                     c.optical = optical;
                     c.command = cmd;
                     c.bar = bar;
+                    c.io_bar = io_bar;
+                    c.io_index = io_index;
                     c.line = line;
                 },
                 false -> {

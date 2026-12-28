@@ -1188,6 +1188,59 @@ machine test_cold_sata_pci_dma_irq()
     expect(system.sata.messages == 2u64 && |lapic|::acknowledge(@mutable system.local) == 0x45u8);
 }
 
+machine idp_write<'m>(
+    board: @mutable |pc|::Pc,
+    system: @mutable |cold|::System<'m>,
+    offset: u32,
+    value: u32
+)
+    crashes? Trap
+{
+    send(board, system, 0xc010u16, 4u8, offset);
+    send(board, system, 0xc014u16, 4u8, value);
+}
+
+machine test_cold_sata_indexed_dma()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    storage.disk[0] = 0x71u8;
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    system.sata = |ahci|::reset(true);
+    |ahci|::offer_idp(@mutable system.sata);
+    send(@mutable board, @mutable system, 0xcf8u16, 4u8, |ahci|::CONFIG_ADDRESS + 32u32);
+    send(@mutable board, @mutable system, 0xcfcu16, 4u8, 0xc000u32);
+    send(@mutable board, @mutable system, 0xcf8u16, 4u8, |ahci|::CONFIG_ADDRESS + 4u32);
+    send(@mutable board, @mutable system, 0xcfcu16, 2u8, 5u32);
+    idp_write(@mutable board, @mutable system, 4u32, 2u32);
+    idp_write(@mutable board, @mutable system, 0x100u32, 0x400u32);
+    idp_write(@mutable board, @mutable system, 0x108u32, 0x800u32);
+    idp_write(@mutable board, @mutable system, 0x114u32, 1u32);
+    idp_write(@mutable board, @mutable system, 0x118u32, 0x11u32);
+    write_mmio(@mutable system, 0x400u64, 0x10005u64);
+    write_mmio(@mutable system, 0x408u64, 0x1000u64);
+    write_mmio(@mutable system, 0x1000u64, 0x00c88027u64);
+    write_mmio(@mutable system, 0x1004u64, 0x40000000u64);
+    write_mmio(@mutable system, 0x100cu64, 1u64);
+    write_mmio(@mutable system, 0x1080u64, 0x1800u64);
+    write_mmio(@mutable system, 0x108cu64, 511u64);
+    idp_write(@mutable board, @mutable system, 0x138u32, 1u32);
+    expect(system.sata.issued == 1u64 && system.sata.errors == 0u64 && system.sata.read_bytes == 512u64);
+    expect(|cold|::read(@mutable system, transaction(0x1800u64, |bus|::BusWidth::Byte8)).value == 0x71u64);
+    send(@mutable board, @mutable system, 0xc010u16, 4u8, 8u32);
+    let irq: |pc|::Event = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::In { port: 0xc014u16, width: 4u8 });
+    expect(irq in |pc|::Event::Continue && board.processor.gpr[0] == 1u64);
+    |cold|::synchronize(@board, @mutable system);
+    expect((system.io.asserted & 0x800u32) != 0u32 && |ahci|::interrupt(@system.sata));
+    idp_write(@mutable board, @mutable system, 0x110u32, 1u32);
+    idp_write(@mutable board, @mutable system, 8u32, 1u32);
+    |cold|::synchronize(@board, @mutable system);
+    expect((system.io.asserted & 0x800u32) == 0u32 && !|ahci|::interrupt(@system.sata));
+    expect(|reboot|::restart(@mutable board, @mutable system, 256u64));
+    expect(system.sata.io_bar == 1u32 && system.sata.io_index == 0u32 && system.sata.command == 0u32);
+}
+
 machine test_cold_sata_optical_only()
     satisfies BusTests::run
 {

@@ -64,6 +64,47 @@ machine setup(
     |dma|::put(@mutable h.ram[..], 0x1080u64, 0x2000u32);
 }
 
+machine output(
+    h: @mutable Host,
+    port: u16,
+    value: u32
+)
+    reaches none
+{
+    mutable drive: |ata|::Drive = |ata|::attach(@mutable h.media[..]);
+    |pair|::write_io::<|dma|::flat>(@mutable h.disk, @mutable h.cd, @mutable h.ram[..], @mutable drive, @h.disc[..], port, value)
+}
+
+machine optical_idp()
+    satisfies PacketTests::run
+{
+    mutable h: Host = Host { .. };
+    setup(@mutable h);
+    |ahci|::offer_idp(@mutable h.disk);
+    check(|ahci|::config_write(@mutable h.disk, 32u8, 4u8, 0xc000u32));
+    check(|ahci|::config_write(@mutable h.disk, 4u8, 2u8, 5u32));
+    output(@mutable h, 0xc010u16, 0xfffff1a7u32);
+    check(|pair|::read_io(@h.disk, @h.cd, 0xc014u16) == 0xeb140101u32);
+    output(@mutable h, 0xc000u16, 0x100u32);
+    check(|pair|::read_io(@h.disk, @h.cd, 0xc010u16) == 0x1a4u32 && |pair|::read_io(@h.disk, @h.cd, 0xc000u16) == 0u32);
+    |dma|::put(@mutable h.ram[..], 0x400u64, 0x10005u32);
+    |dma|::put(@mutable h.ram[..], 0x1000u64, 0xa18027u32);
+    |dma|::put(@mutable h.ram[..], 0x108cu64, 511u32);
+    output(@mutable h, 0xc010u16, 0x1b8u32);
+    output(@mutable h, 0xc014u16, 1u32);
+    check(h.cd.issued == 1u64 && h.cd.errors == 0u64 && |dma|::get(@h.ram[..], 0x2000u64) == 0x85c0u32);
+    check(|ahci|::interrupt(@h.disk) && h.disk.pending == 2u32);
+    // Bus master off. The same request must not change RAM.
+    check(|ahci|::config_write(@mutable h.disk, 4u8, 2u8, 1u32));
+    |dma|::put(@mutable h.ram[..], 0x2000u64, 0x12345678u32);
+    output(@mutable h, 0xc014u16, 1u32);
+    check((h.cd.status & 0x20000000u32) != 0u32 && |dma|::get(@h.ram[..], 0x2000u64) == 0x12345678u32);
+    output(@mutable h, 0xc010u16, 4u32);
+    output(@mutable h, 0xc014u16, 1u32);
+    check(h.disk.io_bar == 0xc001u32 && h.disk.io_index == 4u32 && h.disk.command == 1u32);
+    check(h.cd.io_bar == 0u32 && h.cd.command == 0u32 && h.cd.cmd == 0u32 && h.disk.pending == 0u32);
+}
+
 machine optical_identify()
     satisfies PacketTests::run
 {

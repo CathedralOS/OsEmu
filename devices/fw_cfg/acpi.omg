@@ -30,6 +30,43 @@ public const HPET_SIZE: u64 = 56u64;
 public const TABLES_SIZE: u64 = HPET + HPET_SIZE;
 public const RSDP_SIZE: u64 = 20u64;
 
+// The second Processor object adds 13 bytes to the DSDT. Keep the
+// HPET table aligned and clear of both that object and the NIC route.
+public machine hpet_offset(
+    dual: bool8
+) -> u64
+    reaches none
+{
+    transition dual {
+        true -> HPET + 16u64,
+        false -> HPET
+    }
+}
+
+public machine dsdt_length(
+    network: bool8,
+    dual: bool8
+) -> u64
+    reaches none
+{
+    let base: u64 = dsdt_size(network);
+    transition dual {
+        true -> base +% 13u64,
+        false -> base
+    }
+}
+
+public machine madt_length(
+    dual: bool8
+) -> u64
+    reaches none
+{
+    transition dual {
+        true -> MADT_SIZE + 8u64,
+        false -> MADT_SIZE
+    }
+}
+
 public machine little(
     value: u64,
     at: u64
@@ -196,7 +233,8 @@ machine isa(
 machine dsdt(
     ram: u64,
     network: bool8,
-    at: u64
+    dual: bool8,
+    index: u64
 ) -> u8
     reaches none
 {
@@ -306,9 +344,18 @@ machine dsdt(
         true -> 261u64,
         false -> 249u64
     };
-    let size: u64 = dsdt_size(network);
+    let size: u64 = dsdt_length(network, dual);
+    // Extend Scope (\_PR_) and insert Processor (CPU1, 1, 0, 0)
+    // immediately after CPU0. The following scopes are unchanged.
+    let ap: [u8; 13] = [0x5B, 0x83, 0x0B, 0x43, 0x50, 0x55, 0x31, 1, 0, 0, 0, 0, 0];
+    let at: u64 = match dual && index >= 69u64 {
+        true -> index -% 13u64,
+        false -> index
+    };
     transition {
         at < 36u64 -> header("DSDT", size, at),
+        dual && index == 37u64 -> 0x20u8,
+        dual && index >= 56u64 && index < 69u64 -> literal(@ap[..], index -% 56u64),
         network && at == 57u64 -> 0x4Au8, // Scope (_SB_) package length 378
         network && at == 66u64 -> 0x41u8, // Device (PCI0) length 369
         network && (at == 58u64 || at == 67u64) -> 0x17u8,
@@ -375,20 +422,29 @@ machine fadt(
 }
 
 machine madt(
-    at: u64
+    dual: bool8,
+    index: u64
 ) -> u8
     reaches none
 {
+    let at: u64 = match dual && index >= 60u64 {
+        true -> index -% 8u64,
+        false -> index
+    };
+    let length: u64 = madt_length(dual);
     transition {
-        at < 36u64 -> header("APIC", MADT_SIZE, at),
+        at < 36u64 -> header("APIC", length, at),
         at < 40u64 -> little(0xFEE0_0000u64, at -% 36u64),
         at == 40u64 -> 1u8, // PCAT_COMPAT (dual PIC)
         // Processor 0, local APIC 0, enabled.
         at == 45u64 -> 8u8,
         at == 48u64 -> 1u8,
-        // I/O APIC ID 0, GSI base 0.
+        // Processor 1, local APIC 1, enabled.
+        dual && index >= 52u64 && index < 60u64 -> little(0x0000000101010800u64, index -% 52u64),
+        // I/O APIC ID 0 on the original board or 2 with two cores.
         at == 52u64 -> 1u8,
         at == 53u64 -> 12u8,
+        at == 54u64 && dual -> 2u8,
         at >= 56u64 && at < 60u64 -> little(0xFEC0_0000u64, at -% 56u64),
         // ISA IRQ0 -> GSI 2 (conforming high, edge).
         at == 64u64 || at == 68u64 -> 2u8,
@@ -434,18 +490,30 @@ public machine profile(
 ) -> u8
     reaches none
 {
-    let size: u64 = dsdt_size(network);
+    topology(ram, at, network, false)
+}
+
+public machine topology(
+    ram: u64,
+    at: u64,
+    network: bool8,
+    dual: bool8
+) -> u8
+    reaches none
+{
+    let size: u64 = dsdt_length(network, dual);
+    let timer: u64 = hpet_offset(dual);
     transition {
         at < 4u64 -> literal("FACS", at),
         at < FADT -> little(64u64, at -% 4u64),
         at < MADT -> fadt(at -% FADT),
-        at < RSDT -> madt(at -% MADT),
+        at < RSDT -> madt(dual, at -% MADT),
         at < RSDT + 36u64 -> header("RSDT", RSDT_SIZE, at -% RSDT),
         at < RSDT + 40u64 -> little(FADT, at -% (RSDT + 36u64)),
         at < RSDT + 44u64 -> little(MADT, at -% (RSDT + 40u64)),
-        at < DSDT -> little(HPET, at -% (RSDT + 44u64)),
-        at < DSDT +% size -> dsdt(ram, network, at -% DSDT),
-        at >= HPET && at < TABLES_SIZE -> event_timer(at -% HPET),
+        at < DSDT -> little(timer, at -% (RSDT + 44u64)),
+        at < DSDT +% size -> dsdt(ram, network, dual, at -% DSDT),
+        at >= timer && at < timer +% HPET_SIZE -> event_timer(at -% timer),
         _ -> 0u8
     }
 }

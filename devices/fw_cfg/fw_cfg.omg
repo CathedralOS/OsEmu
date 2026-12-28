@@ -23,6 +23,7 @@ const E820_BYTES: u64 = 40u64;
 public data Device [copy] {
     valid: bool8;
     network: bool8;
+    dual: bool8;
     boot: u8;
     ram_bytes: u64;
     high_bytes: u64;
@@ -97,17 +98,20 @@ public machine valid_cursor(
     device.valid && |order|::valid(device.boot) && (device.selector & 0x4000u16) == 0u16 && device.cursor <= size(
         device.selector,
         device.high_bytes,
-        device.boot
+        device.boot,
+        device.dual
     )
 }
 
 machine size(
     key: u16,
     high: u64,
-    boot: u8
+    boot: u8,
+    dual: bool8
 ) -> u64
     reaches none
 {
+    let timer: u64 = |acpi|::hpet_offset(dual);
     transition {
         key == 0u16 || key == 1u16 -> 4u64,
         key == 3u16 -> 8u64,
@@ -116,7 +120,7 @@ machine size(
         key == DIRECTORY -> DIRECTORY_BYTES,
         key == E820 && high != 0u64 -> E820_BYTES + 20u64,
         key == E820 -> E820_BYTES,
-        key == TABLES -> |acpi|::TABLES_SIZE,
+        key == TABLES -> timer +% |acpi|::HPET_SIZE,
         key == LOADER -> |linker|::SIZE,
         key == RSDP -> |acpi|::RSDP_SIZE,
         key == SMBIOS_ANCHOR -> |smbios|::ANCHOR_SIZE,
@@ -131,15 +135,16 @@ machine size(
 machine directory(
     at: u64,
     high: u64,
-    boot: u8
+    boot: u8,
+    dual: bool8
 ) -> u8
     reaches none
 {
     let index: u64 = at -% 4u64;
     let key: u16 = E820 +% (((index >> 6u64) & 7u64) as u16);
     let field: u64 = index & 63u64;
-    let length: u64 = size(key, high, boot);
-    let total: u64 = size(DIRECTORY, high, boot);
+    let length: u64 = size(key, high, boot, dual);
+    let total: u64 = size(DIRECTORY, high, boot, dual);
     let name: u64 = field -% 8u64;
     transition {
         at == 3u64 && boot != 0u8 -> 7u8,
@@ -194,15 +199,16 @@ machine item(
         // Revision 1 advertises traditional programmed I/O only.
         key == 1u16 -> |acpi|::little(1u64, at),
         key == 3u16 -> |acpi|::little(device.ram_bytes, at),
+        (key == 5u16 || key == 15u16) && device.dual -> |acpi|::little(2u64, at),
         key == 4u16 || key == 5u16 || key == 15u16 -> |acpi|::little(1u64, at),
-        key == DIRECTORY -> directory(at, device.high_bytes, device.boot),
+        key == DIRECTORY -> directory(at, device.high_bytes, device.boot, device.dual),
         key == BOOT_ORDER -> |order|::byte(device.boot, at),
         key == E820 -> e820(low, device.high_bytes, at),
-        key == TABLES -> |acpi|::profile(low, at, device.network),
-        key == LOADER -> |linker|::profile(at, device.network),
+        key == TABLES -> |acpi|::topology(low, at, device.network, device.dual),
+        key == LOADER -> |linker|::topology(at, device.network, device.dual),
         key == RSDP -> |acpi|::rsdp(at),
         key == SMBIOS_ANCHOR -> |smbios|::anchor(device.high_bytes, at),
-        key == SMBIOS_TABLES -> |smbios|::tables(device.ram_bytes, device.high_bytes, at),
+        key == SMBIOS_TABLES -> |smbios|::topology(device.ram_bytes, device.high_bytes, at, device.dual),
         _ -> 0u8
     }
 }
@@ -218,7 +224,7 @@ public machine read(
         true -> {
             let value: u8 = item(device);
             // Saturate at EOF so arbitrary over-reads always return zero.
-            match device.cursor < size(device.selector, device.high_bytes, device.boot) {
+            match device.cursor < size(device.selector, device.high_bytes, device.boot, device.dual) {
                 true -> {
                     device.cursor = device.cursor + 1u64;
                 },

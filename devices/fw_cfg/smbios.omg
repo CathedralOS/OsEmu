@@ -90,17 +90,24 @@ machine chassis(
 }
 
 machine processor(
+    dual: bool8,
     at: u64
 ) -> u8
     reaches none
 {
     transition {
+        // One populated socket with two enabled cores, one thread per
+        // core. Include both legacy and extended SMBIOS 3.0 counts.
+        dual && at >= 35u64 && at <= 37u64 -> 2u8,
+        dual && at == 38u64 -> 12u8, // 64-bit capable and multi-core
+        dual && (at == 42u64 || at == 44u64 || at == 46u64) -> 2u8,
         at == 0u64 || at == 3u64 || at == 38u64 -> 4u8,
         at == 1u64 -> 48u8,
         at == 4u64 || (at >= 35u64 && at <= 37u64) -> 1u8,
         at == 5u64 || at == 16u64 -> 3u8,
         at == 6u64 || at == 7u64 || at == 25u64 || at == 40u64 -> 2u8,
         // CPUID leaf 1, EAX and EDX with the cold PC's local APIC.
+        dual && at >= 8u64 && at < 16u64 -> |wire|::little(0x17818b7900000600u64, at -% 8u64),
         at >= 8u64 && at < 16u64 -> |wire|::little(0x07818b7900000600u64, at -% 8u64),
         at == 24u64 -> 0x41u8,
         at >= 26u64 && at < 32u64 -> 255u8,
@@ -175,12 +182,23 @@ public machine tables(
 ) -> u8
     reaches none
 {
+    topology(ram, high, at, false)
+}
+
+public machine topology(
+    ram: u64,
+    high: u64,
+    at: u64,
+    dual: bool8
+) -> u8
+    reaches none
+{
     let end: u64 = size(high) -% 6u64;
     transition {
         at < BOARD -> system(at),
         at < CHASSIS -> board(at -% BOARD),
         at < CPU -> chassis(at -% CHASSIS),
-        at < ARRAY -> processor(at -% CPU),
+        at < ARRAY -> processor(dual, at -% CPU),
         at < DIMM -> array(at -% ARRAY),
         at < MAP -> dimm(ram, at -% DIMM),
         at < MAP + RANGE -> mapping(0u8, 0u64, ram -% high, at -% MAP),

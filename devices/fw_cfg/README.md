@@ -19,10 +19,10 @@ programmed I/O.
 | 0001h | Revision 1 |
 | 0003h | RAM size in bytes |
 | 0004h | Headless flag |
-| 0005h, 000Fh | Boot CPU count and APIC ID limit, both 1 |
+| 0005h, 000Fh | Boot CPU count and APIC ID limit, both 1 by default or 2 for dual-core |
 | 0019h | Big-endian count and six 64-byte file records, seven with explicit boot order |
 | 0020h | `etc/e820`, two or three packed little-endian address ranges |
-| 0021h | `etc/acpi/tables`, 968 bytes of relocatable ACPI data |
+| 0021h | `etc/acpi/tables`, 968 bytes by default or 984 for dual-core |
 | 0022h | `etc/table-loader`, fifteen 128-byte linker commands |
 | 0023h | `etc/acpi/rsdp`, 20-byte revision 0 root pointer |
 | 0024h | `etc/smbios/smbios-anchor`, 24-byte SMBIOS 3.0 entry point |
@@ -36,6 +36,25 @@ firmware input map. OVMF derives low memory from the contiguous run at
 zero and makes its own reservations for the legacy window and loaded
 images. See the [fw_cfg specification](https://www.qemu.org/docs/master/specs/fw_cfg.html)
 and [OVMF low-memory detection](https://github.com/tianocore/edk2/blob/master/OvmfPkg/Library/PlatformInitLib/MemDetect.c#L163-L186).
+
+## Describe two cores
+
+Set `device.dual = true` after `reset` or `split_ram` and before
+firmware reads the device. Keep this topology fixed across resets
+and restores. Only enable it on a board with matching processor,
+interrupt delivery and CPUID support. The flag changes firmware data
+and leaves processor startup and scheduling to the board.
+
+The dual-core profile describes one socket with two enabled cores and
+one thread per core. Both SMBIOS type 4 count fields and their extended
+versions report two cores, two enabled cores and two threads. The
+processor ID has EAX 600h and EDX 17818B79h. The MADT has two enabled
+local APIC entries with IDs 0 and 1, corresponding to AML processors
+`CPU0` and `CPU1`. The I/O APIC ID is 2. The HPET table moves from
+390h to 3A0h to leave space for the longer DSDT with a NIC. Its MMIO
+address remains FED00000h. The tests read both profiles through the
+selector and data ports, apply relocations and verify table checksums
+with and without the extra interrupt route.
 
 ## Choose the disk or CD for a cold boot
 
@@ -110,7 +129,7 @@ describe a single virtual PC with no assigned serial number or UUID.
 | Type | Contents |
 | --- | --- |
 | 1, 2, 3 | CathedralOS OsEmu PC, i440FX board and desktop enclosure |
-| 4 | One core and thread, matching the reset CPU signature and APIC feature bits |
+| 4 | One socket, one thread per core, matching the CPU signature and APIC feature bits |
 | 16, 17 | One populated slot, 16 GiB maximum, configured MiB installed |
 | 19 | One inclusive KiB range per RAM bank, excluding the PCI hole |
 | 127 | End of the input structures |
@@ -186,7 +205,7 @@ instructions. These measurements are specific to the test host.
 
 ## Cold firmware ACPI
 
-The profile matches the single-processor cold PC. The i440FX
+The default profile matches the single-processor cold PC. The i440FX
 tables use 32-bit physical pointers plus the revision 3 FADT's 64-bit
 X_DSDT. Each pointer starts as an offset in
 `etc/acpi/tables`. Firmware allocates that file on a 64-byte boundary below

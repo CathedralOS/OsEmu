@@ -11,11 +11,13 @@ public trait SmbiosTests {
 
 machine read(
     mib: u64,
+    dual: bool8,
     out: @mutable [u8]
 )
     crashes? Trap
 {
     mutable d: |cfg|::Device = |cfg|::split_ram(mib);
+    d.dual = dual;
     mutable entry: [u8; 24];
     |util|::select_item(@mutable d, 0x24u32);
     |wire|::fetch(@mutable d, @mutable entry[..], 0u64);
@@ -32,7 +34,7 @@ machine identity_and_cpu()
     satisfies SmbiosTests::run
 {
     mutable data: [u8; 309];
-    read(256u64, @mutable data[..]);
+    read(256u64, false, @mutable data[..]);
     |util|::expect(data[0] == 1u8 && data[1] == 27u8 && data[4] == 1u8 && data[5] == 2u8);
     |util|::expect(|slice|::bytes_equal(@data[27..53], "CathedralOS\0OsEmu PC\01.0\0\0"));
     |util|::expect(data[53] == 2u8 && data[54] == 15u8 && data[65] == data[91]);
@@ -51,11 +53,24 @@ machine identity_and_cpu()
     |util|::expect(|bytes|::load_u32_le(@data[..], 278u64) == 262143u32);
 }
 
+machine dual_core_one_socket()
+    satisfies SmbiosTests::run
+{
+    mutable data: [u8; 342];
+    read(4096u64, true, @mutable data[..]);
+    |util|::expect(data[123] == 4u8 && data[124] == 48u8 && data[147] == 0x41u8);
+    |util|::expect(|bytes|::load_u32_le(@data[..], 131u64) == 0x600u32);
+    |util|::expect(|bytes|::load_u32_le(@data[..], 135u64) == 0x17818b79u32);
+    |util|::expect(data[158] == 2u8 && data[159] == 2u8 && data[160] == 2u8 && data[161] == 12u8);
+    |util|::expect(|bytes|::load_u32_le(@data[..], 165u64) == 0x00020002u32);
+    |util|::expect(data[169] == 2u8 && data[170] == 0u8 && data[198] == 16u8 && data[336] == 127u8);
+}
+
 machine split_memory()
     satisfies SmbiosTests::run
 {
     mutable data: [u8; 342];
-    read(4097u64, @mutable data[..]);
+    read(4097u64, false, @mutable data[..]);
     |util|::expect(data[235] == 1u8 && data[236] == 16u8);
     |util|::expect(data[270] == 19u8 && data[303] == 19u8 && data[272] != data[305]);
     |util|::expect(data[283] == 16u8 && data[316] == 16u8);

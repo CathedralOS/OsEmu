@@ -35,7 +35,7 @@ machine borrowed_images()
     mutable storage: [u8; 512];
     mutable ram: [u8; 512];
     ram[0] = 79u8;
-    mutable disk: |media|::Image = |media|::Image { storage: @mutable storage[..], read_only: true, .. };
+    mutable disk: |media|::Image = |media|::Image { storage: @mutable storage[..], view: "", read_only: true, .. };
     check(!|media|::transfer(@mutable disk, @mutable ram[..], true, 0u64, 0u64, 512u64));
     check(disk.storage[0] == 0u8);
     disk.read_only = false;
@@ -694,32 +694,55 @@ machine arm_sparse_target()
     mutable wrong: [u8; 65543];
     mutable missing: |mmio|::Socket = |mmio|::attach_target(@mutable wrong[..], layout);
     check(missing in |mmio|::Socket::Empty);
+}
 
-    machine submit<'a>(
-        c: @mutable |mmio|::State,
-        d: @mutable |mmio|::Socket<'a>,
-        ram: @mutable [u8],
-        op: u32,
-        sector: u64,
-        length: u32
-    )
-        requires ram.length == 32768u64
-        crashes? Trap
-    {
-        let direction: u32 = match op == 1u32 {
-            true -> 0u32,
-            false -> 2u32
-        };
-        check(|mmio|::write(c, d, 0x70u64, 4u64, 0u32, ram, BANK));
-        configure_mmio(c, d, ram, 0x40001u32);
-        request(ram, op, sector, length, direction);
-        desc(ram, 0u64, BANK + 0x3000u64, 16u32, 1u32, 1u32);
-        desc(ram, 1u64, BANK + 0x4000u64, length, 1u32 | direction, 2u32);
-        desc(ram, 2u64, BANK + 0x3100u64, 1u32, 2u32, 0u32);
-        check(|mmio|::write(c, d, 0x70u64, 4u64, 7u32, ram, BANK));
-        check(|mmio|::write(c, d, 0x50u64, 4u64, 0u32, ram, BANK));
-        check(|mmio|::interrupt(@$c));
-    }
+machine arm_view()
+    satisfies VirtioBlkTests::run
+{
+    mutable ram: [u8; 32768];
+    mutable disk: [u8; 2048];
+    mutable empty: [u8; 1];
+    mutable wrong: [u8; 1];
+    disk[1536] = 42u8;
+    disk[2047] = 73u8;
+    mutable c: |mmio|::State = |mmio|::State { .. };
+    mutable d: |mmio|::Socket = |mmio|::attach_view(@mutable empty[..0], @disk[..]);
+    check(|mmio|::read(@c, @d, 0x100u64, 4u64).value == 4u32);
+    check(|mmio|::read(@c, @d, 0x10u64, 4u64).value == 0x266u32);
+    submit(@mutable c, @mutable d, @mutable ram[..], 1u32, 3u64, 512u32);
+    check(ram[0x3100] == 1u8 && !c.ring.broken);
+    submit(@mutable c, @mutable d, @mutable ram[..], 0u32, 3u64, 512u32);
+    check(ram[0x3100] == 0u8 && ram[0x4000] == 42u8 && ram[0x41FF] == 73u8);
+    submit(@mutable c, @mutable d, @mutable ram[..], 0u32, 4u64, 512u32);
+    check(ram[0x3100] == 1u8 && !c.ring.broken);
+    check(|mmio|::attach_view(@mutable wrong[..], @disk[..]) in |mmio|::Socket::Empty);
+    check(|mmio|::attach_view(@mutable wrong[..0], @disk[..2047]) in |mmio|::Socket::Empty);
+}
+
+machine submit<'a>(
+    c: @mutable |mmio|::State,
+    d: @mutable |mmio|::Socket<'a>,
+    ram: @mutable [u8],
+    op: u32,
+    sector: u64,
+    length: u32
+)
+    requires ram.length == 32768u64
+    crashes? Trap
+{
+    let direction: u32 = match op == 1u32 {
+        true -> 0u32,
+        false -> 2u32
+    };
+    check(|mmio|::write(c, d, 0x70u64, 4u64, 0u32, ram, BANK));
+    configure_mmio(c, d, ram, 0x40001u32);
+    request(ram, op, sector, length, direction);
+    desc(ram, 0u64, BANK + 0x3000u64, 16u32, 1u32, 1u32);
+    desc(ram, 1u64, BANK + 0x4000u64, length, 1u32 | direction, 2u32);
+    desc(ram, 2u64, BANK + 0x3100u64, 1u32, 2u32, 0u32);
+    check(|mmio|::write(c, d, 0x70u64, 4u64, 7u32, ram, BANK));
+    check(|mmio|::write(c, d, 0x50u64, 4u64, 0u32, ram, BANK));
+    check(|mmio|::interrupt(@$c));
 }
 
 machine pci_firmware_read()

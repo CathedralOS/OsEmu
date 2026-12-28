@@ -12,6 +12,7 @@ use {system}/arguments/arguments.omg as args;
 use {system}/filesystem/filesystem.omg as fs;
 use {system}/filesystem/filesystem_host.omg as paths;
 use {osemu_images}/input.omg;
+use {osemu_images}/mapped.omg;
 use {osemu_disk_host}/arena.omg;
 use {osemu_disk_host}/disk.omg;
 use {osemu_ata}/sparse.omg;
@@ -130,12 +131,13 @@ machine available(
     free
 }
 
-public machine launch<const Engine: |input|::Guest>(
+public machine launch<const Engine: |input|::Guest, const Reader: |mapped|::ReadOnlyGuest>(
     flag: @[u8],
     output: @[u8],
     first: u64,
     options: @[u8],
-    limit: u64
+    limit: u64,
+    view: bool8
 ) -> i32
     blocks?
     terminates?
@@ -156,6 +158,10 @@ public machine launch<const Engine: |input|::Guest>(
     let load: bool8 = flag.length > 14u64 && |slice|::bytes_starts_with(flag, "--target-osad=");
     let fresh_path: bool8 = blocks? available(output);
     let code: i32 = match {
+        view && second == 0u64 -> fail("--map-iso requires an ISO path"),
+        view && flag.length == 0u64 && file in |args|::ArgumentRead::Ok && file.length > 0u64 && file.length <= 4096u64 && second <= 4096u64 ->
+            blocks? |mapped|::run::<Reader>(@a[..file.length], @b[..second], @mutable extra[..0], options, limit),
+        view && flag.length == 0u64 -> fail("expected a firmware image and one ISO path"),
         !fresh_path -> fail("supply --target-out=NEW.osad with a new file path after the target option"),
         !load && d.sectors == 0u64 -> fail("expected --target=GIB,MIB or --target-osad=DISK"),
         file in |args|::ArgumentRead::Ok && file.length > 0u64 && file.length <= 4096u64 && second <= 4096u64 && output.length >= 13u64 -> {
@@ -168,7 +174,9 @@ public machine launch<const Engine: |input|::Guest>(
                 !(source.cursor.status in |stream|::Status::Ok) -> fail(|stream|::message(source.cursor.status)),
                 second > 0u64 && (size < 2048u64 || (size & 511u64) != 0u64 || size > 0x200000000u64) ->
                     fail("expected a boot disk of 4 or more sectors up to 8 GiB"),
-                _ -> blocks? reserve::<Engine>(source, @a[..file.length], @b[..second], size, @output[13..], options, limit)
+                _ -> {
+                    blocks? reserve::<Engine, Reader>(source, @a[..file.length], @b[..second], size, @output[13..], options, limit, view)
+                }
             };
             blocks? |arena|::close(source);
             result
@@ -178,19 +186,24 @@ public machine launch<const Engine: |input|::Guest>(
     code
 }
 
-machine reserve<const Engine: |input|::Guest>(
+machine reserve<const Engine: |input|::Guest, const Reader: |mapped|::ReadOnlyGuest>(
     source: |arena|::Source,
     firmware: @[u8],
     boot: @[u8],
-    size: u64,
+    bytes: u64,
     output: @[u8],
     options: @[u8],
-    limit: u64
+    limit: u64,
+    view: bool8
 ) -> i32
     blocks?
     terminates?
-    reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+    reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
 {
+    let size: u64 = match view {
+        true -> 0u64,
+        false -> bytes
+    };
     let config: |sparse|::Layout = source.cursor.layout;
     let need: u64 = |sparse|::required(config.sectors, config.capacity);
     let cut: u64 = HEADER +% need;
@@ -216,6 +229,7 @@ machine reserve<const Engine: |input|::Guest>(
                             let code: i32 = match {
                                 !(decoded.status in |stream|::Status::Ok) -> fail(|stream|::message(decoded.status)),
                                 !loaded -> fail("cannot read entire boot disk"),
+                                view -> blocks? |mapped|::run::<Reader>(firmware, boot, @mutable data[..total], options, limit),
                                 limit > 0u64 -> blocks? |input|::prepared_checkpoint::<Engine>(firmware, @mutable data[..total], options, limit),
                                 _ -> blocks? |input|::prepared::<Engine>(firmware, @mutable data[..total], options)
                             };

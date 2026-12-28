@@ -12,6 +12,7 @@ use {silicon_arm64}/checkpoint.omg as processor;
 use {silicon_core}/binary_codec.omg as codec;
 use {osemu_core}/pages.omg;
 use {osemu_virtio_blk}/mmio.omg;
+use {osemu_virtio_blk}/media.omg;
 use {omega}/language/core/collections/byte_observation.omg as bytes;
 use {omega}/language/core/collections/slice.omg;
 use board.omg;
@@ -127,9 +128,10 @@ machine disk_hash<'a>(
 ) -> u64
     reaches none
 {
-    transition b.socket in |mmio|::Socket::Disk {
-        true -> |codec|::fnv1a_hash_bytes(@b.socket.image.storage[..]),
-        false -> 0u64
+    transition {
+        b.socket in |mmio|::Socket::Disk && b.socket.image.view.length != 0u64 -> |codec|::fnv1a_hash_bytes(b.socket.image.view),
+        b.socket in |mmio|::Socket::Disk -> |codec|::fnv1a_hash_bytes(@b.socket.image.storage[..]),
+        _ -> 0u64
     }
 }
 
@@ -140,12 +142,12 @@ machine layout<'a>(
 {
     let ram: u64 = b.ram.data_bytes.length;
     let disk: u64 = match b.socket in |mmio|::Socket::Disk {
-        true -> b.socket.image.storage.length,
+        true -> |media|::length(@b.socket.image),
         false -> 0u64
     };
     let ro: bool8 = b.socket in |mmio|::Socket::Disk && b.socket.image.read_only;
-    let standard: bool8 = !(b.socket in |mmio|::Socket::Disk && b.socket.image.secondary);
     let cold: bool8 = b.flash in |nor|::Socket::Pair;
+    let standard: bool8 = !(b.socket in |mmio|::Socket::Disk && (b.socket.image.secondary || (b.socket.image.view.length != 0u64 && !cold && !b.external_media)));
     let target: bool8 = b.target in |mmio|::Socket::Disk;
     let valid_target: bool8 = !target || (cold && b.target in |mmio|::Socket::Disk && b.target.image.secondary && !b.target.image.read_only);
     let valid_flash: bool8 = !cold || (b.flash in |nor|::Socket::Pair && b.flash.code.length == |nor|::BANK && b.flash.variables.length == |nor|::BANK
@@ -224,7 +226,7 @@ public machine save<'a>(
                 info.firmware && base <= offset && offset <= out.length -> |firmware|::save(@b.flash, disk_hash(b), @mutable out[base..offset]),
                 info.firmware -> false,
                 b.socket in |mmio|::Socket::Disk && info.external_media && out.length >= 8u64 && base <= out.length - 8u64 -> {
-                    let hash: u64 = |codec|::fnv1a_hash_bytes(@b.socket.image.storage[..]);
+                    let hash: u64 = disk_hash(b);
                     |bytes|::store_u64_le(out, base, hash);
                     true
                 },
@@ -345,7 +347,7 @@ public machine restore<'a>(
                 info.firmware && base <= offset && offset <= src.length -> |firmware|::restore(@mutable b.flash, media_hash, @src[base..offset]),
                 info.firmware -> false,
                 b.socket in |mmio|::Socket::Disk && info.external_media && src.length >= 8u64 && base <= src.length - 8u64 ->
-                    |bytes|::load_u64_le(src, base) == |codec|::fnv1a_hash_bytes(@b.socket.image.storage[..]),
+                    |bytes|::load_u64_le(src, base) == disk_hash(@$b),
                 b.socket in |mmio|::Socket::Disk && !info.external_media -> |slice|::copy_bytes_range(src, b.socket.image.storage, base, 0u64, info.disk),
                 _ -> info.disk == 0u64
             };

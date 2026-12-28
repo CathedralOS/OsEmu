@@ -157,6 +157,12 @@ the RAM bank's physical origin. Queue PFNs and descriptor addresses are
 guest physical addresses. The engine rejects addresses below the bank
 and validates offsets against the full span before any DMA.
 
+Use `mmio::attach_view(empty, view)` to expose immutable media. Pass
+a zero-length mutable slice and a nonempty view of whole sectors.
+The device advertises read-only storage and copies successful reads
+directly into guest RAM. It rejects writes even after a transport
+reset. The caller keeps the view alive throughout device use.
+
 The ARM64 firmware board opts into larger read descriptors with
 `write_profile`. The read-only disk and absence of a negotiated
 `VIRTIO_BLK_F_SIZE_MAX` are both required. EDK2 reads the Alpine

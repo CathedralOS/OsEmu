@@ -283,9 +283,42 @@ shasum -a 256 ubuntu.result
 Expected SHA-256 is
 `77f290b7e7830ed335078a5a153a3b159f620a9655d188eae790edc941312e12`.
 
+### Read-only ISO mapping
+
+For firmware boots and restores, put `--map-iso` after any `--server`
+option and before any writable target options. The last argument must
+be a regular ISO file containing whole 2,048-byte sectors, from one
+sector through 8 GiB. The default launcher copies the file.
+
+With this option, the host maps the ISO read-only. **Keep the ISO
+unchanged and untruncated until the process exits.** External edits
+may become visible to the guest and truncation can fault the host.
+The device gets an immutable byte slice and copies only requested data
+into guest RAM. Saving or loading OSAV still scans the entire ISO to
+check the media fingerprint. Either input method can restore the
+other's checkpoints.
+
+Run in `build/arm64/edk` with the Ubuntu Server image above.
+
+```
+ROM=/opt/homebrew/share/qemu/edk2-aarch64-code.fd
+VARS=/opt/homebrew/share/qemu/edk2-arm-vars.fd
+ISO=../casper/ubuntu-24.04.5-live-server-arm64.iso
+/usr/bin/time -l app/osemu_arm64 --server=2048 '--uefi-dialog=GNU GRUB' "$VARS" "$ISO" <"$ROM" >copied.grub
+/usr/bin/time -l app/osemu_arm64 --server=2048 --map-iso '--uefi-dialog=GNU GRUB' "$VARS" "$ISO" <"$ROM" >mapped.grub
+cmp copied.grub mapped.grub
+```
+
+On macOS the two boots reached the same PC `0xbfdd3c34` after
+`0x14d0bea68` instructions with identical 956-byte serial logs.
+Maximum resident set size through that stop fell from 4,041,916,416
+to 221,118,464 bytes. Usage later in the installer depends on how many
+pages the guest and host touch.
+
 ### Writable VirtIO disk alongside an installer
 
-Insert two options before the UEFI mode and after any `--server` option.
+Insert two options before the UEFI mode and after any `--server` and
+`--map-iso` options.
 Use `--target=GIB,MIB` for a blank disk or `--target-osad=FILE` for a
 previously exported [OSAD](../../devices/ata_stream/). Follow either
 with `--target-out=NEW.osad`. The first number sets the logical size in

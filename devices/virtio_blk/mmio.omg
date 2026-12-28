@@ -33,8 +33,28 @@ public machine attach<'a>(
 {
     let valid: bool8 = |media|::valid(storage.length);
     transition valid {
-        true -> Socket::Disk {
-                image: |media|::Image { storage: storage, read_only: read_only, .. },
+        true ->
+            Socket::Disk {
+                image: |media|::Image { storage: storage, view: "", read_only: read_only, .. },
+                layout: |sparse|::Layout { mode: |sparse|::Mode::Raw, .. }
+            },
+        false -> Socket::Empty
+    }
+}
+
+// The empty slice has no writable sectors. The view outlives this
+// socket and the guest cannot negotiate away its read-only flag.
+public machine attach_view<'a>(
+    empty: @'a mutable [u8],
+    view: @'a [u8]
+) -> Socket<'a>
+    reaches none
+{
+    let valid: bool8 = empty.length == 0u64 && |media|::valid(view.length);
+    transition valid {
+        true ->
+            Socket::Disk {
+                image: |media|::Image { storage: empty, view: view, read_only: true, .. },
                 layout: |sparse|::Layout { mode: |sparse|::Mode::Raw, .. }
             },
         false -> Socket::Empty
@@ -52,7 +72,12 @@ public machine attach_target<'a>(
     let sectors: u64 = |sparse_io|::sectors(storage.length, layout);
     transition layout.mode in |sparse|::Mode::Sparse && sectors > 0u64 {
         true -> Socket::Disk {
-                image: |media|::Image { storage: storage, read_only: false, secondary: true },
+                image: |media|::Image {
+                    storage: storage,
+                    view: "",
+                    read_only: false,
+                    secondary: true
+                },
                 layout: layout
             },
         false -> Socket::Empty
@@ -113,7 +138,7 @@ public machine read<'a>(
 {
     let present: bool8 = socket in Socket::Disk;
     let sectors: u64 = match socket in Socket::Disk {
-        true -> |sparse_io|::sectors(socket.image.storage.length, socket.layout),
+        true -> |sparse_io|::sectors(|media|::length(@socket.image), socket.layout),
         false -> 0u64
     };
     let features: u32 = match socket in Socket::Disk {

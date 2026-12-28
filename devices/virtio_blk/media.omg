@@ -4,8 +4,21 @@ use {omega}/language/core/collections/slice.omg;
 
 public data Image<'disk> {
     storage: @'disk mutable [u8];
+    // A borrowed read-only image never aliases the mutable arena.
+    view: @'disk [u8];
     read_only: bool8;
     secondary: bool8;
+}
+
+public machine length<'a>(
+    image: @Image<'a>
+) -> u64
+    reaches none
+{
+    transition image.view.length > 0u64 {
+        true -> image.view.length,
+        false -> image.storage.length
+    }
 }
 
 public machine valid(
@@ -27,8 +40,9 @@ public machine transfer<'disk>(
     reaches none
 {
     transition {
-        write && image.read_only -> false,
+        write && (image.read_only || image.view.length != 0u64) -> false,
         write -> |slice|::copy_bytes_range(ram, image.storage, guest_at, disk_at, length),
+        image.view.length > 0u64 -> |slice|::copy_bytes_range(image.view, ram, disk_at, guest_at, length),
         _ -> |slice|::copy_bytes_range(@image.storage[..], ram, disk_at, guest_at, length)
     }
 }

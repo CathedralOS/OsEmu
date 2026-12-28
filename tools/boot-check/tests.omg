@@ -119,3 +119,27 @@ machine test_timer_and_ring3()
         26u64
     );
 }
+
+machine cold_disk_handoff()
+    satisfies BootCheckTests::run
+{
+    let cold: |markers|::Profile = |markers|::Profile::Cold;
+    let loading: @[u8] = |markers|::expected(cold, 0u64);
+    let start: @[u8] = |markers|::expected(cold, 1u64);
+    check(|markers|::count(cold) == 29u64);
+    check(!|markers|::matches(cold, 0u64, start));
+    check(!|markers|::matches(cold, 1u64, loading));
+    check(!|markers|::matches(cold, 0u64, "Hello from Omega"));
+    check(|markers|::matches(cold, 2u64, "Hello from Omega"));
+    check(|markers|::matches(cold, 3u64, "Owned 167 MiB"));
+    check(!|markers|::matches(cold, 3u64, "Owned 0 MiB"));
+    check(|markers|::matches(cold, 28u64, "Ring-3 fault ok"));
+    mutable capture: [u8; 160];
+    capture[0] = 27u8;
+    check(|slice|::copy_bytes_range("[2J", @mutable capture[..], 0u64, 1u64, 3u64));
+    check(|slice|::copy_bytes_range(loading, @mutable capture[..], 0u64, 4u64, loading.length));
+    let end: u64 = 4u64 +% loading.length;
+    check(end < 160u64 && |markers|::matches(cold, 0u64, @capture[0..end]));
+    capture[3] = 65u8;
+    check(end < 160u64 && !|markers|::matches(cold, 0u64, @capture[0..end]));
+}

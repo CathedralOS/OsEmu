@@ -1,4 +1,4 @@
-// Read a single guest-only serial transcript from stdin. By default require
+// Read a single serial transcript from stdin. By default require
 // the current kernel's complete 27-stage run. Legacy must be requested.
 use {omega}/language/core/authority/process_authority.omg as process;
 use {omega}/language/core/process/process_exit.omg as exit;
@@ -53,6 +53,7 @@ machine report(
     let code: i32 = match result.status == |markers|::Status::Passed {
         true -> {
             let text: @[u8] = match profile {
+                |markers|::Profile::Cold -> "PASS cold 2/2 OVMF disk lines and 27/27 Cathedral stages",
                 |markers|::Profile::Full -> "PASS full 27/27 through Ring-3 fault ok",
                 |markers|::Profile::Hello -> "PASS hello 29/29 through user bundle exited ok",
                 |markers|::Profile::Legacy -> "PASS legacy 15/15 through Mapping checked"
@@ -62,6 +63,7 @@ machine report(
         },
         false -> {
             let name: @[u8] = match profile {
+                |markers|::Profile::Cold -> "FAIL cold ",
                 |markers|::Profile::Full -> "FAIL full ",
                 |markers|::Profile::Hello -> "FAIL hello ",
                 |markers|::Profile::Legacy -> "FAIL legacy "
@@ -135,14 +137,16 @@ public machine main()
     let legacy: bool8 = arg in |args|::ArgumentRead::Ok && arg.length == 8u64 && |slice|::bytes_equal(@mode[0..8], "--legacy");
     let full: bool8 = arg in |args|::ArgumentRead::End || (arg in |args|::ArgumentRead::Ok && arg.length == 6u64 && |slice|::bytes_equal(@mode[0..6], "--full"));
     let hello: bool8 = arg in |args|::ArgumentRead::Ok && arg.length == 7u64 && |slice|::bytes_equal(@mode[0..7], "--hello");
+    let cold: bool8 = arg in |args|::ArgumentRead::Ok && arg.length == 6u64 && |slice|::bytes_equal(@mode[0..6], "--cold");
     let profile: |markers|::Profile = match {
+        cold -> |markers|::Profile::Cold,
         legacy -> |markers|::Profile::Legacy,
         hello -> |markers|::Profile::Hello,
         _ -> |markers|::Profile::Full
     };
-    let code: i32 = match more in |args|::ArgumentRead::End && (legacy || full || hello) {
+    let code: i32 = match more in |args|::ArgumentRead::End && (legacy || full || hello || cold) {
         true -> blocks? ingest(profile, @mutable serial[..], 0u64),
-        false -> error("usage: boot_check [--full | --legacy | --hello] < guest.serial")
+        false -> error("usage: boot_check [--full | --legacy | --hello | --cold] < guest.serial")
     };
     |exit|::ProcessExit::exit_process(code);
 }

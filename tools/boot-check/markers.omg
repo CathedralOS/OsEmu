@@ -1,10 +1,11 @@
 // Cathedral fcfec051, tools/boot/qemu/stage.omg. This oracle accepts one
-// complete guest-only serial capture. No firmware preamble, marker fragments,
+// complete serial capture. Only Cold includes the two OVMF lines. No fragments,
 // duplicates, reordered lines or extra bytes. Require LF or CRLF even for
 // the last line so a capture cut off in the middle of a write cannot pass.
 use {omega}/language/core/collections/slice.omg;
 
 public data Profile [copy] {
+    case Cold;
     case Full;
     case Hello;
     case Legacy;
@@ -30,6 +31,7 @@ public machine count(
     reaches none
 {
     transition profile {
+        Profile::Cold -> 29u64,
         Profile::Full -> 27u64,
         Profile::Hello -> 29u64,
         Profile::Legacy -> 15u64
@@ -51,6 +53,11 @@ public machine expected(
     let total: u64 = count(profile);
     transition {
         index >= total -> "end of serial capture",
+        profile == Profile::Cold && index == 0u64 ->
+            "BdsDxe: loading Boot0001 \"UEFI OsEmu PIO Disk CATHEDRAL-LAB-DATA \" from PciRoot(0x0)/Pci(0x1,0x1)/Ata(Primary,Master,0x0)",
+        profile == Profile::Cold && index == 1u64 ->
+            "BdsDxe: starting Boot0001 \"UEFI OsEmu PIO Disk CATHEDRAL-LAB-DATA \" from PciRoot(0x0)/Pci(0x1,0x1)/Ata(Primary,Master,0x0)",
+        profile == Profile::Cold -> marker(index -% 2u64),
         profile == Profile::Hello && index == 25u64 -> "Cathedral kernel: starting supplied initial program",
         profile == Profile::Hello && index == 26u64 -> "300 dots followed by hello from a separately compiled Omega program",
         profile == Profile::Hello && index == 27u64 -> "Cathedral kernel: initial program stopped: Returned(0)",
@@ -150,6 +157,35 @@ machine hello(
     }
 }
 
+// OVMF initializes the serial console with a sequence of screen clears,
+// cursor-home and mode commands. Accept only these commands before BDS.
+machine loading(
+    line: @[u8],
+    text: @[u8],
+    pos: u64
+) -> bool8
+    requires pos <= line.length
+    terminates by line.length - pos
+    reaches none
+{
+    let start: bool8 = pos < line.length && line[pos] == 27u8;
+    let rest: @[u8] = match pos < line.length {
+        true -> @line[pos + 1u64..],
+        false -> ""
+    };
+    let size: u64 = match {
+        !start -> 0u64,
+        |slice|::bytes_starts_with(rest, "[2J") -> 4u64,
+        |slice|::bytes_starts_with(rest, "[01;01H") -> 8u64,
+        |slice|::bytes_starts_with(rest, "[=3h") -> 5u64,
+        _ -> 0u64
+    };
+    transition size != 0u64 && size <= line.length - pos {
+        true -> loading(line, text, pos + size),
+        false -> |slice|::bytes_equal(@line[pos..], text)
+    }
+}
+
 public machine matches(
     profile: Profile,
     index: u64,
@@ -159,7 +195,9 @@ public machine matches(
 {
     let text: @[u8] = expected(profile, index);
     transition {
-        index == 1u64 -> owned(line),
+        profile == Profile::Cold && index == 0u64 -> loading(line, text, 0u64),
+        profile == Profile::Cold && index == 3u64 -> owned(line),
+        profile != Profile::Cold && index == 1u64 -> owned(line),
         profile == Profile::Hello && index == 26u64 -> hello(line),
         _ -> |slice|::bytes_equal(line, text)
     }

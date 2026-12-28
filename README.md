@@ -4,16 +4,17 @@ An embeddable full-system emulator in [Omega](https://github.com/CathedralOS/Ome
 The first machine targets x86-64 PCs, starting with the hardware exercised by
 [Cathedral](https://github.com/CathedralOS/Cathedral). The [Cathedral kernel
 smoke run](docs/cathedral.md) passes 27 milestones through Ring-3 fault
-containment using synthetic UEFI. A [separately linked Cathedral user
+containment with both synthetic UEFI and a reset-vector boot through
+OVMF from a GPT disk. A [separately linked Cathedral user
 program](docs/bundle.md) also runs and returns zero. The full Cathedral
 desktop reaches its user picker on the synthetic UEFI path. Its 1024×768
-frame matched QEMU byte for byte. Cold firmware and distribution boots
-remain in development.
+frame matched QEMU byte for byte. The direct Linux loader has also
+reached interactive shells in Alpine and Ubuntu.
 
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `e214806` or newer for the x86-64 interpreter and checkpoints.
+directories. Use Silicon `832dbb8` or newer for the x86-64 interpreter and checkpoints.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```
@@ -149,7 +150,8 @@ build/reset/osemu_reset < build/smoke.rom
 build/reset/osemu_reset OVMF_VARS.fd < OVMF_CODE.fd
 omega build --build-dir build/esp tools/esp/build.omg
 build/esp/osemu_esp < BOOTX64.EFI > build/boot.raw
-build/reset/osemu_reset OVMF_VARS.fd build/boot.raw < OVMF_CODE.fd
+build/reset/osemu_reset OVMF_VARS.fd build/boot.raw < OVMF_CODE.fd > build/cold.serial 2> build/cold.log
+omega run --target windows_x86_64 tools/boot-check/build.omg -- --cold < build/cold.serial
 build/reset/osemu_reset --cdrom installer.iso OVMF_VARS.fd build/boot.raw < OVMF_CODE.fd
 ```
 
@@ -189,18 +191,24 @@ The [ESP generator](tools/esp/) creates a 64 MiB GPT disk from an EFI
 binary and an optional Cathedral bundle. The generated disk with the
 archived kernel alone passed all 27 checks in QEMU with OVMF on the
 primary IDE channel. This is an independent check of the disk image.
-The Homebrew QEMU 11.0.2 EDK2 x64 CODE and i386 VARS pair reached long
-mode at `0xfffff773`, decompressed its firmware volume and loaded
-`PlatformPei.efi`. Repeated INSB reads on fw_cfg port 511h then let
-the firmware proceed through `CpuMpPei.efi` to `Tcg2ConfigPei.efi`.
-With the absent TPM window and long-mode POP support the same firmware
-loaded DXE Core and more than 70 drivers. With x87 memory operations
-in Silicon `ff1cbc9`, OVMF entered BDS, initialized a 1280×800 graphics
-mode and probed the IDE drive selector. Unsupported instructions
+
+For the cold check use the [archived kernel](docs/cathedral.md) alone,
+a fresh Homebrew QEMU 11.0.2 `edk2-i386-vars.fd` template and
+`edk2-x86_64-code.fd`. The checker requires the OVMF load and start
+messages for Boot0001 on the primary IDE master followed by all 27
+kernel stages. OsEmu reported 168 MiB owned memory, eight timer wakes,
+a Ring-3 syscall and fault, then debug exit 0x10 at retirement count
+`0x3db2a6cf`. The raw disk SHA-256 was
+`b7d29c8d335b26d9345faee981e800d51cc52a2b86242ac0d1658c52e717f92e`.
+This path uses no synthetic EFI services. The PC reports 40 physical
+address bits to limit firmware page table construction. The same boot
+with 52 bits took `0x7e1507fe` retired instructions. The runner allows
+ten billion steps.
+
+Unsupported instructions
 in the RAM range include two little-endian words from the corresponding
 physical address in the stop report. This preview assumes identity
-mapping and never accesses MMIO. OVMF initialization and disk boot
-remain in progress. This path has no synthetic EFI services.
+mapping and never accesses MMIO.
 
 ## Run an x64 EFI application
 

@@ -1,0 +1,284 @@
+// Three 32-bit comparators on a free-running 64-bit counter. Each
+// comparator can use one dedicated I/O APIC line, GSI 20 through 22.
+public const BASE: u64 = 0xfed00000u64;
+public const ID: u64 = 0x80862201u64;
+public const PERIOD: u64 = 1000000000000000u64 / 14318184u64;
+const MASK: u64 = 0xffffffffu64;
+const WRITABLE: u32 = 0x3e4eu32;
+
+public data Timer [copy] {
+    control: u32;
+    target: u32;
+    interval: u32;
+}
+
+public data Hpet [copy] {
+    enabled: bool8;
+    counter: u64;
+    phase: u64;
+    status: u8;
+    pulses: u8;
+    timers: [Timer; 3];
+}
+
+public machine access(
+    offset: u64,
+    width: u8
+) -> bool8
+    reaches none
+{
+    offset < 1024u64 && ((width == 4u8 && (offset & 3u64) == 0u64) || (width == 8u8 && (offset & 7u64) == 0u64))
+}
+
+public machine read(
+    h: @Hpet,
+    offset: u64,
+    width: u8
+) -> u64
+    reaches none
+{
+    let reg: u64 = offset & 0x3f8u64;
+    let index: u64 = (reg -% 256u64) >> 5u64;
+    let data: u64 = match {
+        reg == 0u64 -> ID | (PERIOD <<% 32u64),
+        reg == 16u64 && h.enabled -> 1u64,
+        reg == 32u64 -> h.status as u64,
+        reg == 240u64 -> h.counter,
+        index < 3u64 && (reg & 31u64) == 0u64 -> (h.timers[index].control as u64) | 16u64 | (1u64 <<% (52u64 +% index)),
+        index < 3u64 && (reg & 31u64) == 8u64 -> h.timers[index].target as u64,
+        _ -> 0u64
+    };
+    let valid: bool8 = access(offset, width);
+    transition {
+        !valid -> 0u64,
+        width == 8u8 -> data,
+        (offset & 4u64) == 0u64 -> data & MASK,
+        _ -> data >> 32u64
+    }
+}
+
+public machine write(
+    h: @mutable Hpet,
+    offset: u64,
+    width: u8,
+    value: u64
+) -> bool8
+    reaches none
+{
+    let valid: bool8 = access(offset, width);
+    let index: u64 = (offset -% 256u64) >> 5u64;
+    let low: u32 = (value & MASK) as u32;
+    match {
+        !valid -> {},
+        offset == 16u64 -> {
+            h.enabled = (low & 1u32) != 0u32;
+        },
+        offset == 32u64 -> {
+            h.status = h.status & ((low & 7u32) as u8 ^ 7u8);
+        },
+        offset == 240u64 && width == 8u8 -> {
+            h.counter = value;
+        },
+        offset == 240u64 -> {
+            h.counter = (h.counter & 0xffffffff00000000u64) | (value & MASK);
+        },
+        offset == 244u64 -> {
+            h.counter = (h.counter & MASK) | (value <<% 32u64);
+        },
+        index < 3u64 && (offset & 31u64) == 0u64 -> {
+            let bit: u8 = 1u8 <<% index;
+            h.timers[index].control = low & WRITABLE;
+            match (low & 2u32) == 0u32 {
+                true -> {
+                    h.status = h.status & (bit ^ 7u8);
+                },
+                false -> {}
+            };
+        },
+        index < 3u64 && (offset & 31u64) == 8u64 -> {
+            let control: u32 = h.timers[index].control;
+            match (control & 8u32) == 0u32 || (control & 64u32) != 0u32 {
+                true -> {
+                    h.timers[index].target = low;
+                },
+                false -> {}
+            };
+            match (control & 8u32) != 0u32 {
+                true -> {
+                    h.timers[index].interval = low;
+                },
+                false -> {}
+            };
+            h.timers[index].control = control & 0xffffffbfu32;
+        },
+        _ -> {}
+    };
+    valid
+}
+
+machine distance(
+    target: u32,
+    counter: u32
+) -> u64
+    reaches none
+{
+    let delta: u32 = target -% counter;
+    transition delta == 0u32 {
+        true -> 0x100000000u64,
+        false -> delta as u64
+    }
+}
+
+public machine deadline(
+    h: @Hpet,
+    index: u64
+) -> u64
+    reaches none
+{
+    let bit: u8 = 1u8 <<% (index & 3u64);
+    transition h.enabled && index < 3u64 && (h.status & bit) == 0u8 && (h.timers[index].control & 0x3e04u32) == (4u32 | ((20u32 +% (index as u32)) <<% 9u32)) {
+        true -> distance(h.timers[index].target, (h.counter & MASK) as u32),
+        false -> 0u64
+    }
+}
+
+public machine tick(
+    h: @mutable Hpet,
+    ticks: u64
+)
+    reaches none
+{
+    match h.enabled && ticks != 0u64 {
+        true -> {
+            update(h, ticks, 0u64);
+            update(h, ticks, 1u64);
+            update(h, ticks, 2u64);
+            h.counter = h.counter +% ticks;
+        },
+        false -> {}
+    };
+
+    machine update(
+        h: @mutable Hpet,
+        ticks: u64,
+        index: u64
+    )
+        requires index < 3u64
+        reaches none
+    {
+        let t: Timer = h.timers[index];
+        let until: u64 = distance(t.target, (h.counter & MASK) as u32);
+        let interval: u64 = t.interval as u64;
+        let bit: u8 = 1u8 <<% index;
+        let route: u32 = (t.control >> 9u32) & 31u32;
+        match ticks >= until {
+            true -> {
+                // Coalesce missed periods arithmetically, preserving phase.
+                match (t.control & 8u32) != 0u32 && interval != 0u64 {
+                    true -> {
+                        let next: u64 = interval -% ((ticks - until) % interval);
+                        h.timers[index].target = ((h.counter +% ticks +% next) & MASK) as u32;
+                    },
+                    false -> {}
+                };
+                match (t.control & 4u32) != 0u32 && (route as u64) == 20u64 +% index {
+                    true -> {
+                        match (t.control & 2u32) != 0u32 {
+                            true -> {
+                                h.status = h.status | bit;
+                            },
+                            false -> {
+                                h.pulses = h.pulses | bit;
+                            }
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+    }
+}
+
+// Twelve device ticks per PIT input clock. Keep the fractional tick on
+// the finest supported phase grid regardless of the selected CPU rate.
+machine unit(
+    shift: u8
+) -> u64
+    ensures result > 0u64 && result <= 192u64
+    reaches none
+{
+    transition shift {
+        1u8 -> 96u64,
+        2u8 -> 48u64,
+        3u8 -> 24u64,
+        4u8 -> 12u64,
+        _ -> 192u64
+    }
+}
+
+public machine cycles(
+    h: @Hpet,
+    index: u64,
+    shift: u8
+) -> u64
+    reaches none
+{
+    let ticks: u64 = deadline(h, index);
+    let rate: u64 = unit(shift);
+    transition ticks == 0u64 {
+        true -> 0u64,
+        false -> (ticks *% 1024u64 -% h.phase +% rate -% 1u64) / rate
+    }
+}
+
+public machine advance(
+    h: @mutable Hpet,
+    clocks: u64,
+    shift: u8
+)
+    reaches none
+{
+    let rate: u64 = unit(shift);
+    let fine: u64 = (clocks & 1023u64) *% rate +% h.phase;
+    let ticks: u64 = (clocks >> 10u64) *% rate +% (fine >> 10u64);
+    match h.enabled {
+        true -> {
+            h.phase = fine & 1023u64;
+            tick(h, ticks);
+        },
+        false -> {}
+    };
+}
+
+// Check the next CPU clock before consuming it inside a cached window.
+// Leave the actual expiry for board arbitration.
+public machine boundary(
+    h: @Hpet,
+    shift: u8
+) -> bool8
+    reaches none
+{
+    let next: u32 = ((h.counter +% 1u64) & MASK) as u32;
+    h.enabled && h.phase +% unit(shift) >= 1024u64 && ((h.timers[0].target == next && (h.timers[0].control & 4u32) != 0u32) || (h.timers[1].target == next
+        && (h.timers[1].control & 4u32) != 0u32) || (h.timers[2].target == next && (h.timers[2].control & 4u32) != 0u32))
+}
+
+public machine subclock(
+    h: @mutable Hpet,
+    shift: u8
+)
+    reaches none
+{
+    let fine: u64 = h.phase +% unit(shift);
+    match h.enabled {
+        true -> {
+            h.phase = fine & 1023u64;
+            match fine >= 1024u64 {
+                true -> tick(h, 1u64),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}

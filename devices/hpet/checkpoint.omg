@@ -1,0 +1,113 @@
+use {omega}/language/core/collections/byte_observation.omg as b;
+use hpet.omg;
+
+public const SIZE: u64 = 64u64;
+
+machine valid(
+    h: @|hpet|::Hpet
+) -> bool8
+    reaches none
+{
+    let mode: u32 = h.timers[0].control | h.timers[1].control | h.timers[2].control;
+    let level: u32 = ((h.timers[0].control >> 1u32) & 1u32) | (h.timers[1].control & 2u32) | ((h.timers[2].control & 2u32) <<% 1u32);
+    h.phase < 1024u64 && ((h.status as u32) & level) == (h.status as u32) && h.pulses < 8u8 && (mode & 0x3e4eu32) == mode
+}
+
+public machine measure(
+    h: @|hpet|::Hpet
+) -> u64
+    reaches none
+{
+    let a: |hpet|::Timer = h.timers[0];
+    let b: |hpet|::Timer = h.timers[1];
+    let c: |hpet|::Timer = h.timers[2];
+    let timers: u32 = a.control | a.target | a.interval | b.control | b.target | b.interval | c.control | c.target | c.interval;
+    transition timers == 0u32 && !h.enabled && h.counter == 0u64 && h.phase == 0u64 && h.status == 0u8 && h.pulses == 0u8 {
+        true -> 0u64,
+        false -> SIZE
+    }
+}
+
+public machine save(
+    h: @|hpet|::Hpet,
+    out: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = valid(h) && measure(h) == out.length;
+    match ok && out.length == SIZE {
+        true -> {
+            |b|::store_u64_le(out, 0u64, h.counter);
+            |b|::store_u64_le(out, 8u64, h.phase);
+            out[16] = match h.enabled {
+                true -> 1u8,
+                false -> 0u8
+            };
+            out[17] = h.status;
+            out[18] = h.pulses;
+            out[19] = 0u8;
+            put(h.timers[0], out, 20u64);
+            put(h.timers[1], out, 32u64);
+            put(h.timers[2], out, 44u64);
+            |b|::store_u64_le(out, 56u64, 0u64);
+        },
+        false -> {}
+    };
+    ok
+
+    machine put(
+        timer: |hpet|::Timer,
+        out: @mutable [u8],
+        at: u64
+    )
+        requires out.length == SIZE && at <= 44u64
+        reaches none
+    {
+        |b|::store_u32_le(out, at, timer.control);
+        |b|::store_u32_le(out, at + 4u64, timer.target);
+        |b|::store_u32_le(out, at + 8u64, timer.interval);
+    }
+}
+
+public machine restore(
+    h: @mutable |hpet|::Hpet,
+    src: @[u8]
+) -> bool8
+    reaches none
+{
+    let candidate: |hpet|::Hpet = match src.length == SIZE {
+        true ->
+            |hpet|::Hpet {
+                counter: |b|::load_u64_le(src, 0u64),
+                phase: |b|::load_u64_le(src, 8u64),
+                enabled: src[16] == 1u8,
+                status: src[17],
+                pulses: src[18],
+                timers: [get(src, 20u64), get(src, 32u64), get(src, 44u64)]
+            },
+        false -> |hpet|::Hpet { .. }
+    };
+    let ok: bool8 = src.length == 0u64 || (src.length == SIZE && src[16] <= 1u8 && src[19] == 0u8 && |b|::load_u64_le(src, 56u64) == 0u64 && valid(@candidate)
+        && measure(@candidate) == SIZE);
+    match ok {
+        true -> {
+            $h = candidate;
+        },
+        false -> {}
+    };
+    ok
+
+    machine get(
+        src: @[u8],
+        at: u64
+    ) -> |hpet|::Timer
+        requires src.length == SIZE && at <= 44u64
+        reaches none
+    {
+        |hpet|::Timer {
+            control: |b|::load_u32_le(src, at),
+            target: |b|::load_u32_le(src, at + 4u64),
+            interval: |b|::load_u32_le(src, at + 8u64)
+        }
+    }
+}

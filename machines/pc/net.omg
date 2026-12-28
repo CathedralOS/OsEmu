@@ -1,0 +1,141 @@
+// Opt-in direct Linux lab. Frames are exchanged only with net_peer.
+// No host interface, background traffic, routing or external input.
+use {osemu_virtio_net}/virtio_net.omg as nic;
+use {osemu_virtio_net}/queues.omg;
+use {osemu_core}/memory.omg as mem;
+use {osemu_devices}/pic.omg;
+use {silicon_x86}/cpu.omg;
+use pc.omg;
+use piix.omg;
+use net_peer.omg as peer;
+
+public data Link {
+    device: |nic|::Device;
+    tx: u64;
+    rx: u64;
+    missed: u64;
+}
+
+public machine isolated(
+) -> Link
+    reaches none
+{
+    Link { device: |nic|::attach(), .. }
+}
+
+public machine active_slice<'m>(
+    board: @mutable |pc|::Pc,
+    ram: @mutable |mem|::Ram<'m>,
+    link: @mutable Link,
+    limit: u64
+) -> |pc|::Advance
+    requires limit > 0u64
+    reaches none
+{
+    let issued: |pc|::Issued = |pc|::active_issue(board, ram, limit);
+    let event: |pc|::Event = match ram.base == 0u64 {
+        true -> dispatch(board, ram.data_bytes, link, issued.reason),
+        false -> |pc|::dispatch(board, issued.reason)
+    };
+    |pc|::finish_slice(board, ram, event, issued.steps)
+}
+
+public machine dispatch(
+    board: @mutable |pc|::Pc,
+    ram: @mutable [u8],
+    link: @mutable Link,
+    reason: |cpu|::Exit
+) -> |pc|::Event
+    reaches none
+{
+    let address: u32 = board.pci.address;
+    let handled: bool8 = match reason {
+        |cpu|::Exit::In { port, width } -> {
+            let response: |nic|::Read = match {
+                |piix|::selected(address, |nic|::CONFIG_ADDRESS, port, width) ->
+                    |nic|::Read {
+                        handled: true,
+                        value: |nic|::config_read(@link.device, |piix|::offset(address, port), width)
+                    },
+                |nic|::claims(@link.device, port, width) -> |nic|::read(@mutable link.device, port, width),
+                _ -> |nic|::Read { .. }
+            };
+            match response.handled {
+                true -> |cpu|::complete_in(@mutable board.processor, width, response.value),
+                false -> {}
+            };
+            response.handled
+        },
+        |cpu|::Exit::Out { port, width, value } ->
+            match {
+                |piix|::selected(address, |nic|::CONFIG_ADDRESS, port, width) ->
+                    |nic|::config_write(@mutable link.device, |piix|::offset(address, port), width, value),
+                |nic|::claims(@link.device, port, width) -> |nic|::write(@mutable link.device, ram, port, width, value),
+                _ -> false
+            },
+        _ -> false
+    };
+    match handled {
+        true -> {
+            match link.device.pair.count != 0u64 {
+                true -> exchange(link, ram),
+                false -> {}
+            };
+            let pending: bool8 = |nic|::interrupt(@link.device);
+            _ = |pic|::set_irq(@mutable board.devices.pic, |nic|::IRQ, pending);
+        },
+        false -> {}
+    };
+    transition handled {
+        true -> |pc|::Event::Continue,
+        false -> |pc|::dispatch(board, reason)
+    }
+}
+
+machine exchange(
+    link: @mutable Link,
+    ram: @mutable [u8]
+)
+    reaches none
+{
+    mutable packet: [u8; 1518];
+    // At most a full FIFO plus a full available ring can be waiting.
+    drain(link, ram, @mutable packet[..], |nic|::QUEUE_SIZE + 8u64)
+
+    machine drain(
+        link: @mutable Link,
+        ram: @mutable [u8],
+        packet: @mutable [u8],
+        left: u64
+    )
+        terminates by left
+        reaches none
+    {
+        let result: |queues|::Result = |nic|::drain(@mutable link.device, ram, packet);
+        match result in |queues|::Result::Packet {
+            true -> {
+                link.tx = link.tx +% 1u64;
+                let n: u64 = |peer|::reply(packet, result.length);
+                match n > 0u64 && n <= packet.length {
+                    true -> {
+                        let delivered: |queues|::Delivery = |nic|::inject(@mutable link.device, ram, @packet[0..n]);
+                        match delivered in |queues|::Delivery::Delivered {
+                            true -> {
+                                link.rx = link.rx +% 1u64;
+                            },
+                            false -> {
+                                link.missed = link.missed +% 1u64;
+                            }
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition left > 1u64 && link.device.pair.count != 0u64 {
+            true -> drain(link, ram, packet, left - 1u64),
+            false -> {}
+        }
+    }
+}

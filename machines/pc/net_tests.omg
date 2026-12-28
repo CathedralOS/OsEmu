@@ -1,0 +1,188 @@
+use net_peer.omg as peer;
+use net.omg;
+use {osemu_core}/memory.omg as mem;
+use {osemu_devices}/pic.omg;
+use {silicon_x86}/cpu.omg;
+use {omega}/language/core/collections/byte_observation.omg as b;
+use pc.omg;
+
+public trait NetTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine guest_net_probe()
+    satisfies NetTests::run
+{
+    mutable code: [u8; 2] = [0xEDu8, 0xEDu8];
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable code[..] };
+    mutable board: |pc|::Pc = |pc|::direct_linux(0u64, 1024u64);
+    mutable link: |net|::Link = |net|::isolated();
+    board.pci.address = 0x8000_2000u32;
+    board.processor.gpr[2] = 0xCFCu64;
+    let a: |pc|::Advance = |net|::active_slice(@mutable board, @mutable ram, @mutable link, 10u64);
+    check(a.steps == 1u64 && a.event in |pc|::Event::Continue && board.processor.gpr[0] == 0x1000_1AF4u64);
+    board.pci.address = 0x8000_0000u32;
+    let b: |pc|::Advance = |net|::active_slice(@mutable board, @mutable ram, @mutable link, 10u64);
+    check(b.steps == 1u64 && b.event in |pc|::Event::Continue && board.processor.gpr[0] == 0x1237_8086u64);
+}
+
+machine echo_checksums()
+    satisfies NetTests::run
+{
+    mutable p: [u8; 60];
+    p[0] = 2u8;
+    p[5] = 2u8;
+    p[6] = 2u8;
+    p[11] = 1u8;
+    p[12] = 8u8;
+    p[14] = 0x45u8;
+    p[17] = 29u8;
+    p[20] = 0x40u8;
+    p[22] = 64u8;
+    p[23] = 1u8;
+    p[24] = 0xb6u8;
+    p[25] = 0xdcu8;
+    p[26] = 192u8;
+    p[28] = 2u8;
+    p[29] = 2u8;
+    p[30] = 192u8;
+    p[32] = 2u8;
+    p[33] = 1u8;
+    p[34] = 8u8;
+    p[36] = 0x3au8;
+    p[37] = 0xcau8;
+    p[38] = 0x12u8;
+    p[39] = 0x34u8;
+    p[41] = 1u8;
+    p[42] = 0xabu8;
+    p[43] = 255u8;
+    check(|peer|::checksum(@p[14..34]) == 0u16 && |peer|::checksum(@p[34..43]) == 0u16);
+    // Truncated datagram, invalid destination and mismatched checksums.
+    check(|peer|::reply(@mutable p[..], 42u64) == 0u64);
+    check(|peer|::reply(@mutable p[0..43], 43u64) == 0u64);
+    p[5] = 3u8;
+    check(|peer|::reply(@mutable p[..], 43u64) == 0u64);
+    p[5] = 2u8;
+    p[24] = 0u8;
+    check(|peer|::reply(@mutable p[..], 43u64) == 0u64);
+    p[24] = 0xb6u8;
+    p[42] = 0xaau8;
+    check(|peer|::reply(@mutable p[..], 43u64) == 0u64);
+    p[42] = 0xabu8;
+    // Fragment offset 1 with a recomputed IP checksum.
+    p[21] = 1u8;
+    p[25] = 0xdbu8;
+    check(|peer|::checksum(@p[14..34]) == 0u16 && |peer|::reply(@mutable p[..], 43u64) == 0u64);
+    p[21] = 0u8;
+    p[25] = 0xdcu8;
+    check(|peer|::reply(@mutable p[..], 43u64) == 60u64);
+    check(p[5] == 1u8 && p[11] == 2u8 && p[29] == 1u8 && p[33] == 2u8);
+    check(p[34] == 0u8 && p[36] == 0x42u8 && p[37] == 0xcau8);
+    check(p[38] == 0x12u8 && p[39] == 0x34u8 && p[41] == 1u8 && p[42] == 0xabu8 && p[43] == 0u8);
+    check(|peer|::checksum(@p[14..34]) == 0u16 && |peer|::checksum(@p[34..43]) == 0u16);
+    check(|peer|::reply(@mutable p[..], 60u64) == 0u64);
+}
+
+machine put(
+    board: @mutable |pc|::Pc,
+    ram: @mutable [u8],
+    link: @mutable |net|::Link,
+    port: u16,
+    width: u8,
+    value: u32
+)
+    crashes? Trap
+{
+    let out: |cpu|::Exit = |cpu|::Exit::Out { port: port, width: width, value: value };
+    check(|net|::dispatch(board, ram, link, out) in |pc|::Event::Continue);
+}
+
+machine arp_interrupt()
+    satisfies NetTests::run
+{
+    mutable ram: [u8; 32768];
+    mutable board: |pc|::Pc = |pc|::direct_linux(0u64, 1024u64);
+    mutable link: |net|::Link = |net|::isolated();
+    board.pci.address = 0x8000_2004u32;
+    put(@mutable board, @mutable ram[..], @mutable link, 0xcfcu16, 2u8, 5u32);
+    put(@mutable board, @mutable ram[..], @mutable link, 0xc048u16, 4u8, 1u32);
+    put(@mutable board, @mutable ram[..], @mutable link, 0xc04eu16, 2u8, 1u32);
+    put(@mutable board, @mutable ram[..], @mutable link, 0xc048u16, 4u8, 3u32);
+    put(@mutable board, @mutable ram[..], @mutable link, 0xc052u16, 1u8, 7u32);
+    |b|::store_u64_le(@mutable ram[..], 0x1000u64, 0x6000u64);
+    |b|::store_u32_le(@mutable ram[..], 0x1008u64, 2048u32);
+    ram[0x100c] = 2u8;
+    ram[0x1802] = 1u8;
+    |b|::store_u64_le(@mutable ram[..], 0x3000u64, 0x5000u64);
+    |b|::store_u32_le(@mutable ram[..], 0x3008u64, 52u32);
+    ram[0x3802] = 1u8;
+    arp(@mutable ram[0x500a..0x5034]);
+    put(@mutable board, @mutable ram[..], @mutable link, 0xc050u16, 2u8, 1u32);
+    check(link.tx == 1u64 && link.rx == 1u64 && link.missed == 0u64);
+    check(ram[0x2002] == 1u8 && ram[0x4002] == 1u8 && ram[0x2008] == 70u8);
+    check(ram[0x600f] == 1u8 && ram[0x6015] == 2u8 && ram[0x601f] == 2u8);
+    check(ram[0x6029] == 1u8 && ram[0x6033] == 2u8);
+    check((|pic|::asserted(@board.devices.pic) & 0x400u32) != 0u32);
+    let input: |cpu|::Exit = |cpu|::Exit::In { port: 0xc053u16, width: 1u8 };
+    check(|net|::dispatch(@mutable board, @mutable ram[..], @mutable link, input) in |pc|::Event::Continue);
+    check((board.processor.gpr[0] & 255u64) == 1u64 && (|pic|::asserted(@board.devices.pic) & 0x400u32) == 0u32);
+    // A second request with no new RX credit cannot overwrite guest data.
+    ram[0x3802] = 2u8;
+    ram[0x600f] = 0xccu8;
+    put(@mutable board, @mutable ram[..], @mutable link, 0xc050u16, 2u8, 1u32);
+    check(link.tx == 2u64 && link.rx == 1u64 && link.missed == 1u64 && ram[0x600f] == 0xccu8);
+    // Ignore a request for an unrelated address without routing it.
+    ram[0x3802] = 3u8;
+    ram[0x5033] = 9u8;
+    put(@mutable board, @mutable ram[..], @mutable link, 0xc050u16, 2u8, 1u32);
+    check(link.tx == 3u64 && link.rx == 1u64 && link.missed == 1u64);
+
+    machine arp(
+        p: @mutable [u8]
+    )
+        requires p.length == 42u64
+        reaches none
+    {
+        p[0] = 255u8;
+        p[1] = 255u8;
+        p[2] = 255u8;
+        p[3] = 255u8;
+        p[4] = 255u8;
+        p[5] = 255u8;
+        p[6] = 2u8;
+        p[11] = 1u8;
+        p[12] = 8u8;
+        p[13] = 6u8;
+        p[15] = 1u8;
+        p[16] = 8u8;
+        p[18] = 6u8;
+        p[19] = 4u8;
+        p[21] = 1u8;
+        p[22] = 2u8;
+        p[27] = 1u8;
+        p[28] = 192u8;
+        p[30] = 2u8;
+        p[31] = 2u8;
+        p[38] = 192u8;
+        p[40] = 2u8;
+        p[41] = 1u8;
+    }
+}

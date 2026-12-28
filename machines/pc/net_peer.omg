@@ -1,0 +1,142 @@
+// A single Ethernet peer for the opt-in direct Linux lab. No socket,
+// routing, clock, dynamic address assignment or forwarding. Frames stay
+// in caller-owned buffers. Only the synthetic guest can address this peer.
+use {omega}/language/core/collections/slice.omg;
+
+const GUEST_MAC: [u8; 6] = [2, 0, 0, 0, 0, 1];
+const PEER_MAC: [u8; 6] = [2, 0, 0, 0, 0, 2];
+const BROADCAST: [u8; 6] = [255, 255, 255, 255, 255, 255];
+const GUEST_IP: [u8; 4] = [192, 0, 2, 2];
+const PEER_IP: [u8; 4] = [192, 0, 2, 1];
+
+// Big-endian Internet checksum. Pad an odd final octet with a zero.
+public machine checksum(
+    data: @[u8]
+) -> u16
+    reaches none
+{
+    fold(data, 0u64, 0u32)
+
+    machine fold(
+        data: @[u8],
+        offset: u64,
+        sum: u32
+    ) -> u16
+        requires offset <= data.length
+        terminates by data.length - offset
+        reaches none
+    {
+        let byte: u32 = match offset < data.length {
+            true -> data[offset] as u32,
+            false -> 0u32
+        };
+        let word: u32 = match (offset & 1u64) == 0u64 {
+            true -> byte <<% 8u32,
+            false -> byte
+        };
+        let part: u32 = sum +% word;
+        let updated: u32 = (part & 65535u32) +% (part >> 16u32);
+        transition {
+            offset == data.length -> ((updated ^ 65535u32) & 65535u32) as u16,
+            _ -> fold(data, offset + 1u64, updated)
+        }
+    }
+}
+
+machine arp(
+    p: @mutable [u8]
+) -> u64
+    requires p.length >= 60u64
+    reaches none
+{
+    let valid: bool8 = p[14] == 0u8 && p[15] == 1u8 && p[16] == 8u8 && p[17] == 0u8 && p[18] == 6u8 && p[19] == 4u8 && p[20] == 0u8 && p[21] == 1u8
+        && |slice|::bytes_equal(@p[22..28], @GUEST_MAC[..]) && |slice|::bytes_equal(@p[28..32], @GUEST_IP[..]) && |slice|::bytes_equal(@p[38..42], @PEER_IP[..]);
+    let size: u64 = match valid {
+        true -> {
+            p[21] = 2u8;
+            _ = |slice|::copy_bytes_range(@PEER_MAC[..], p, 0u64, 22u64, 6u64);
+            _ = |slice|::copy_bytes_range(@PEER_IP[..], p, 0u64, 28u64, 4u64);
+            _ = |slice|::copy_bytes_range(@GUEST_MAC[..], p, 0u64, 32u64, 6u64);
+            _ = |slice|::copy_bytes_range(@GUEST_IP[..], p, 0u64, 38u64, 4u64);
+            42u64
+        },
+        false -> 0u64
+    };
+    size
+}
+
+machine echo(
+    p: @mutable [u8],
+    received: u64
+) -> u64
+    requires p.length >= 60u64
+    reaches none
+{
+    let total: u64 = ((p[16] as u64) <<% 8u64) | (p[17] as u64);
+    let end: u64 = total +% 14u64;
+    // IPv4 without options or fragmentation. Accept the Don't Fragment
+    // bit, reject nonzero fragment offsets, MF and reserved flags.
+    let valid: bool8 = total >= 28u64 && total <= 1500u64 && end <= received && end >= 42u64 && end <= p.length && p[14] == 0x45u8 && (p[20] & 0xbfu8) == 0u8
+        && p[21] == 0u8 && p[22] > 0u8 && p[23] == 1u8 && p[34] == 8u8 && p[35] == 0u8 && |slice|::bytes_equal(@p[26..30], @GUEST_IP[..]) && |slice|::bytes_equal(
+        @p[30..34],
+        @PEER_IP[..]
+    ) && checksum(@p[14..34]) == 0u16 && checksum(@p[34..end]) == 0u16;
+    let size: u64 = match valid && end >= 42u64 && end <= p.length {
+        true -> {
+            _ = |slice|::copy_bytes_range(@PEER_IP[..], p, 0u64, 26u64, 4u64);
+            _ = |slice|::copy_bytes_range(@GUEST_IP[..], p, 0u64, 30u64, 4u64);
+            p[22] = 64u8;
+            p[24] = 0u8;
+            p[25] = 0u8;
+            p[34] = 0u8;
+            p[36] = 0u8;
+            p[37] = 0u8;
+            let ip: u16 = checksum(@p[14..34]);
+            let icmp: u16 = checksum(@p[34..end]);
+            p[24] = (ip >> 8u16) as u8;
+            p[25] = (ip & 255u16) as u8;
+            p[36] = (icmp >> 8u16) as u8;
+            p[37] = (icmp & 255u16) as u8;
+            end
+        },
+        false -> 0u64
+    };
+    size
+}
+
+// Transform a drained frame in place, returning the number of reply
+// bytes. Unknown or malformed frames are ignored without mutation.
+public machine reply(
+    packet: @mutable [u8],
+    received: u64
+) -> u64
+    reaches none
+{
+    let size: u64 = match packet.length >= 60u64 && received >= 42u64 && received <= packet.length && |slice|::bytes_equal(@packet[6..12], @GUEST_MAC[..])
+            && packet[12] == 8u8 {
+        true -> {
+            let local: bool8 = |slice|::bytes_equal(@packet[0..6], @PEER_MAC[..]);
+            match {
+                packet[13] == 6u8 && (local || |slice|::bytes_equal(@packet[0..6], @BROADCAST[..])) -> arp(packet),
+                packet[13] == 0u8 && local -> echo(packet, received),
+                _ -> 0u64
+            }
+        },
+        false -> 0u64
+    };
+    let padded: u64 = match size > 0u64 && packet.length >= 60u64 {
+        true -> {
+            _ = |slice|::copy_bytes_range(@GUEST_MAC[..], packet, 0u64, 0u64, 6u64);
+            _ = |slice|::copy_bytes_range(@PEER_MAC[..], packet, 0u64, 6u64, 6u64);
+            match size < 60u64 {
+                true -> {
+                    |slice|::fill_bytes(@mutable packet[size..60], 0u8);
+                    60u64
+                },
+                false -> size
+            }
+        },
+        false -> 0u64
+    };
+    padded
+}

@@ -16,6 +16,7 @@ use {system}/arguments/arguments.omg as args;
 use {osemu_ide}/ide.omg;
 use {osemu_pc}/piix.omg;
 use {osemu_pc}/virtio.omg;
+use {osemu_pc}/net.omg;
 use {osemu_virtio_blk}/virtio_blk.omg as blk;
 use {osemu_linux}/boot_options.omg as flags;
 use {osemu_checkpoint}/checkpoint.omg as snap;
@@ -289,8 +290,9 @@ machine resume(
         },
         false -> {}
     };
+    mutable link: |net|::Link = |net|::Link { .. };
     transition restored {
-        true -> execute(@mutable board, @mutable memory, @mutable console, BUDGET, plan, @mutable disk, @mutable block),
+        true -> execute(@mutable board, @mutable memory, @mutable console, BUDGET, plan, @mutable disk, @mutable block, @mutable link),
         false -> reject_load()
     }
 }
@@ -341,7 +343,21 @@ machine enter<'d, 'v>(
     |diag|::number(image.initrd_base);
     |stderr|::ErrorConsole::write_line("");
     mutable console: |shell|::Session = |shell|::Session { command: command, .. };
-    execute(@mutable board, @mutable memory, @mutable console, BUDGET, plan, disk, drive)
+    mutable link: |net|::Link = |net|::isolated();
+    let status: i32 = execute(@mutable board, @mutable memory, @mutable console, BUDGET, plan, disk, drive, @mutable link);
+    match plan.network {
+        true -> {
+            |stderr|::ErrorConsole::write("isolated Ethernet tx=");
+            |diag|::number(link.tx);
+            |stderr|::ErrorConsole::write(" rx=");
+            |diag|::number(link.rx);
+            |stderr|::ErrorConsole::write(" missed=");
+            |diag|::number(link.missed);
+            |stderr|::ErrorConsole::write_line("");
+        },
+        false -> {}
+    };
+    status
 }
 
 machine execute<'a, 's, 'd, 'v>(
@@ -351,7 +367,8 @@ machine execute<'a, 's, 'd, 'v>(
     left: u64,
     plan: |flags|::Plan,
     disk: @mutable |ide|::Controller<'d>,
-    drive: @mutable |blk|::Drive<'v>
+    drive: @mutable |blk|::Drive<'v>,
+    link: @mutable |net|::Link
 ) -> i32
     requires left <= BUDGET
     terminates by left
@@ -373,6 +390,7 @@ machine execute<'a, 's, 'd, 'v>(
                 steps: 0u64,
                 event: |pc|::Event::Stop { reason: |cpu|::Exit::Budget }
             },
+        plan.network -> |net|::active_slice(board, ram, link, span),
         plan.media in |flags|::Storage::None -> |pc|::active_slice(board, ram, span),
         plan.media in |flags|::Storage::Virtio -> |virtio|::active_slice(board, ram, drive, span),
         _ -> |piix|::active_slice(board, ram, disk, span)
@@ -403,7 +421,7 @@ machine execute<'a, 's, 'd, 'v>(
         plan.save && steps > 0u64 && steps <= left && (console.done || (before_input && console.active) || plan.step == BUDGET - (left - steps)) ->
             |capture|::emit(board, ram, drive, BUDGET - (left - steps)),
         console.done -> 0i32,
-        steps > 0u64 && steps <= left -> execute(board, ram, console, left - steps, plan, disk, drive),
+        steps > 0u64 && steps <= left -> execute(board, ram, console, left - steps, plan, disk, drive, link),
         _ -> 1i32
     }
 }

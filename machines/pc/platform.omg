@@ -232,6 +232,32 @@ public machine write<'m>(
     result
 }
 
+// A subclock decrements a timer at most once. Hand a possible expiry,
+// a queued vector or a priority change back to normal arbitration.
+Clock<'m> satisfies |cpu|::WindowClock<System<'m>> {
+    machine advance(
+        board: @mutable System<'m>,
+        priority: u8
+    ) -> bool8
+        reaches none
+    {
+        transition {
+            board.local.current == 1u32 || board.local.requested != 0u8 || board.io.ready != 0u32 || (board.local.tpr >> 4u8) != priority -> false,
+            board.local.current == 0u32 -> true,
+            _ -> advance_timer(board)
+        }
+    }
+}
+
+machine advance_timer<'m>(
+    system: @mutable System<'m>
+) -> bool8
+    reaches none
+{
+    |lapic|::tick(@mutable system.local, 1u64);
+    true
+}
+
 Code<'m> satisfies |cpu|::CodeMemory<System<'m>> {
     machine peek(
         board: @System<'m>,
@@ -451,18 +477,27 @@ machine issue<'m>(
     let ready: bool8 = (pic || system.local.requested != 0u8) && |cpu|::interrupt_ready(@board.processor);
     let local: bool8 = ready && |lapic|::pending(@system.local);
     let interrupt: bool8 = local || (ready && pic);
-    let reason: |cpu|::Exit = match interrupt {
-        true -> {
+    let window: |cpu|::Window = match {
+        interrupt -> {
             let vector: u8 = match local {
                 true -> |lapic|::acknowledge(@mutable system.local),
                 false -> |ports|::acknowledge(@mutable board.devices)
             };
-            |cpu|::hardware_interrupt::<System<'m>, SystemBus::<'m>>(@mutable board.processor, system, vector)
+            let exit: |cpu|::Exit = |cpu|::hardware_interrupt::<System<'m>, SystemBus::<'m>>(@mutable board.processor, system, vector);
+            |cpu|::Window { reason: exit, steps: 1u64 }
         },
-        false -> |cpu|::step_with_code::<System<'m>,
-        SystemBus::<'m>, Code::<'m>>(@mutable board.processor, system)
+        pic || budget - done == 1u64 -> {
+            let exit: |cpu|::Exit = |cpu|::step_with_code::<System<'m>, SystemBus::<'m>, Code::<'m>>(@mutable board.processor, system);
+            |cpu|::Window { reason: exit, steps: 1u64 }
+        },
+        _ -> |cpu|::run_window::<System<'m>,
+        SystemBus::<'m>, Code::<'m>, Clock::<'m>>(@mutable board.processor, system, budget - done)
     };
-    let steps: u64 = done + 1u64;
+    let reason: |cpu|::Exit = window.reason;
+    let steps: u64 = done + window.steps;
+    // The first subclock is already included. A window cannot cross
+    // the next PIT boundary, so account for its remaining clocks here.
+    board.phase = (board.phase +% (((window.steps - 1u64) & 63u64) as u8)) & 63u8;
     // EOI and route writes can make an IOAPIC vector deliverable. Return
     // for synchronization before the next attempt, even with IF clear.
     transition {

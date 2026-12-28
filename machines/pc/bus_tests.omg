@@ -492,6 +492,47 @@ machine test_slice_lapic_mmio_timer()
     expect(board.phase == 5u8 && board.processor.rip == 5u64 && board.processor.retired == 4u64 && !board.processor.halted);
 }
 
+machine test_paged_timer_window()
+    satisfies BusTests::run
+{
+    // A high flash MOV followed by three XORs and HLT. The MOV programs
+    // the timer via the local APIC during a cached code-page window.
+    mutable storage: ColdStorage = ColdStorage { .. };
+    storage.rom[0] = 0x89u8;
+    storage.rom[1] = 0x01u8;
+    storage.rom[2] = 0x31u8;
+    storage.rom[3] = 0xC0u8;
+    storage.rom[4] = 0x31u8;
+    storage.rom[5] = 0xC0u8;
+    storage.rom[6] = 0x31u8;
+    storage.rom[7] = 0xC0u8;
+    storage.rom[8] = 0xF4u8;
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    // Reuse the physical page at zero for PML4[0], PDPT[3] and both
+    // identity-mapped two-MiB leaves at PD[503] and PD[511].
+    write_mmio(@mutable system, 0u64, 3u64);
+    write_mmio(@mutable system, 24u64, 3u64);
+    write_mmio(@mutable system, 4024u64, 0xFEE00083u64);
+    write_mmio(@mutable system, 4088u64, 0xFFE00083u64);
+    write_mmio(@mutable system, 0xFEE000F0u64, 0x1FFu64);
+    write_mmio(@mutable system, 0xFEE00320u64, 0x41u64);
+    board.processor.rflags = 0x202u64;
+    board.processor.gpr[0] = 2u64;
+    board.processor.gpr[1] = 0xFEE00380u64;
+    board.processor.rip = 0xFFFFF000u64;
+    board.processor.paged = true;
+    board.processor.code_cache.enabled = true;
+    |cpu|::set_tlb(@mutable board.processor, true);
+    let warm: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 1u64);
+    expect(warm.event in |pc|::Event::Continue && board.processor.rip == 0xFFFFF002u64);
+    write_mmio(@mutable system, 0xFEE00380u64, 0u64);
+    board.processor.rip = 0xFFFFF000u64;
+    let irq: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 64u64);
+    expect(irq.steps == 5u64 && irq.event in |pc|::Event::Stop && irq.event.reason in |cpu|::Exit::Interrupt && irq.event.reason.vector == 0x41u8);
+    expect(board.phase == 6u8 && board.processor.rip == 0xFFFFF008u64 && board.processor.retired == 5u64 && !board.processor.halted);
+}
+
 machine test_slice_ioapic_eoi()
     satisfies BusTests::run
 {

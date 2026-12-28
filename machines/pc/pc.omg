@@ -162,6 +162,17 @@ public machine finish_slice<'m>(
     Advance { event: final_event, steps: steps }
 }
 
+RamClock<'m> satisfies |cpu|::WindowClock<|mem|::Ram<'m>> {
+    machine advance(
+        board: @mutable |mem|::Ram<'m>,
+        priority: u8
+    ) -> bool8
+        reaches none
+    {
+        true
+    }
+}
+
 RamCode<'m> satisfies |cpu|::CodeMemory<|mem|::Ram<'m>> {
     machine peek(
         board: @|mem|::Ram<'m>,
@@ -245,8 +256,13 @@ public machine active_issue<'m>(
     {
         // REP iterations and exceptions delivered through the IDT count as
         // attempts even when the guest retirement counter does not change.
-        let reason: |cpu|::Exit = |cpu|::step_with_code::<|mem|::Ram<'a>, |mem|::RamBus::<'a>, RamCode::<'a>>(@mutable pc.processor, ram);
-        let steps: u64 = done + 1u64;
+        let window: |cpu|::Window = |cpu|::run_window::<|mem|::Ram<'a>, |mem|::RamBus::<'a>, RamCode::<'a>, RamClock::<'a>>(
+            @mutable pc.processor,
+            ram,
+            budget - done
+        );
+        let reason: |cpu|::Exit = window.reason;
+        let steps: u64 = done + window.steps;
         transition {
             reason in |cpu|::Exit::Budget && steps < budget -> batch(pc, ram, budget, steps),
             _ -> finish(pc, reason, steps)

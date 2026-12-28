@@ -126,6 +126,8 @@ increase strictly and must be smaller than the limit. The runner
 offers each event to the emulated controller before that step. If the
 controller refuses an event the log identifies the step.
 
+- `STEP:power` presses the [ACPI power button](../devices/PCI.md#press-the-power-button).
+  Guest software decides whether to shut down.
 - `STEP:serial:BYTE` injects one COM1 receive byte, decimal 0 through
   255. Use 13 for Return. Leave enough time for the guest to drain its
   UART between events. A full receiver or internal loopback refuses input.

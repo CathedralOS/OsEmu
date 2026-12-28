@@ -20,6 +20,7 @@ public const WHEEL: u8 = 8u8;
 // Only OSIN has a cold PC and hence a USB controller.
 public const POINT: u8 = 9u8;
 public const HID: u8 = 10u8;
+public const POWER_BUTTON: u8 = 11u8;
 
 public const BUDGET: u8 = 0u8;
 public const HALTED: u8 = 1u8;
@@ -176,12 +177,20 @@ public machine input(
     e.kind == RECEIVE || e.kind == KEY || e.kind == MOUSE || e.kind == WHEEL
 }
 
+public machine power(
+    step: u64
+) -> Event
+    reaches none
+{
+    Event { step: step, kind: POWER_BUTTON, .. }
+}
+
 public machine cold_input(
     e: Event
 ) -> bool8
     reaches none
 {
-    input(e) || e.kind == POINT || e.kind == HID
+    input(e) || e.kind == POINT || e.kind == HID || e.kind == POWER_BUTTON
 }
 
 public machine valid(
@@ -194,6 +203,7 @@ public machine valid(
     let port: bool8 = width == 1u64 || width == 2u64 || width == 4u64;
     transition {
         e.kind == RECEIVE -> zero && e.rip == 0u64,
+        e.kind == POWER_BUTTON -> zero && e.tag == 0u8 && e.rip == 0u64,
         e.kind == HID -> e.rip == 0u64 && e.arg == 0u64 && e.detail <= 1u32 && ((e.tag >= 4u8 && e.tag <= 101u8) || (e.tag >= 224u8 && e.tag <= 231u8)),
         e.kind == KEY -> e.rip == 0u64 && e.arg == 0u64 && e.detail < 4u32 && e.tag != 0u8 && (e.tag < 128u8 || e.tag == 0x83u8),
         e.kind == MOUSE -> e.rip == 0u64 && e.tag < 32u8 && e.arg <= 0xFFFF_FFFFu64,
@@ -458,7 +468,7 @@ public machine inspect(
     {
         let e: Event = get(data, index);
         let due: bool8 = interval != 0u64 && (e.step +% 1u64) % interval == 0u64;
-        let ok: bool8 = valid(e) && e.kind != POINT && e.kind != HID && (e.kind != CHECK || due);
+        let ok: bool8 = valid(e) && (!cold_input(e) || input(e)) && (e.kind != CHECK || due);
         let budget: bool8 = e.kind == STOP && e.tag == BUDGET;
         let duplicate: bool8 = index > 0u64 && e.step == previous.step;
         let after_output: bool8 = !input(previous);

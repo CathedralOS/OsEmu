@@ -51,8 +51,62 @@ at PMBA + 0 is write-one-to-clear. PM1 enable at +2 and SCI_EN at +4 gate
 The board routes RTC alarms to PM1 independently of IRQ8. Callers can
 also signal a global lock release or a power button press explicitly.
 `pc.sci_deadline` compares timer and alarm deadlines in PIT input clocks.
-The cold board handles S5 power-off. SMM and USB functions are outside
-this profile.
+The cold board handles S5 power-off and can enable the
+[UHCI controller](uhci/) at 00:01.2. SMM is outside this profile.
+
+### Press the power button
+
+The cold PC accepts a `STEP:power` event in reset and desktop schedules.
+The button latches PM1_STS bit 8. When the guest enables the fixed event
+and SCI, the board asserts IRQ9 until the guest acknowledges the status.
+Pressing again with status still set leaves one pending event. Only the
+guest can initiate S5. For a guest that handles the switch by shutting
+down, allow time for filesystems to unmount and use disk export to
+retain the changes.
+
+To check the interrupt directly, use the
+[Alpine APIC disc](fw_cfg/#check-the-pci-interrupt-route-under-linux).
+Start from an initramfs shell with proc, sysfs and devtmpfs mounted.
+In the **guest**, load the drivers from the disc's module image.
+
+```
+b=/bin/busybox
+$b modprobe sr_mod
+$b modprobe isofs
+$b modprobe loop
+$b modprobe squashfs
+$b mkdir /cd /mod
+$b mount -r -t iso9660 /dev/sr0 /cd
+$b mount -t squashfs -o loop,ro /cd/boot/modloop-virt /mod
+$b mount -o bind /mod/modules /lib/modules
+$b modprobe button
+$b modprobe evdev
+$b cat /proc/bus/input/devices
+```
+
+Find the handler for `Power Button`. On the 512 MiB single-core AHCI
+test it was `event1`. Start a reader with
+`$b dd if=/dev/input/event1 of=/events bs=24 count=4 &`
+and save the machine as `build/listen.osfc`. Then run from the host.
+
+```
+PLAN='20000000,7000000:power'
+build/reset/osemu_reset --ram=512 --load --save-at="$PLAN" --map-iso build/apic.iso \
+  <build/listen.osfc >build/pressed.osfc
+build/desktop/osemu_desktop --hidden --save --map-iso --schedule="$PLAN" \
+  --record=build/switch.osin build/listen.osfc build/apic.iso >build/recorded.osfc
+build/desktop/osemu_desktop --hidden --save --map-iso --replay=build/switch.osin \
+  build/listen.osfc build/apic.iso >build/replayed.osfc
+cmp build/pressed.osfc build/recorded.osfc
+cmp build/pressed.osfc build/replayed.osfc
+build/reset/osemu_reset --ram=512 --load --steps=90000000 \
+  $'--send=$b grep -i acpi /proc/interrupts; $b cat /sys/firmware/acpi/interrupts/ff_pwr_btn; $b hexdump -C /events; echo DONE-$((15*7))\nDONE-105' \
+  --map-iso build/apic.iso <build/pressed.osfc
+```
+
+All three checkpoints matched. Linux 6.12.51 reported one ACPI IRQ9
+and one fixed power event. The 96 input bytes contained key code 116
+with values 1 and 0, each followed by a synchronization record.
 
 ## PIIX4 SMBus host
 

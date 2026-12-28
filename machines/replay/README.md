@@ -153,6 +153,13 @@ usages are 4 through 101 and modifiers 224 through 231. Use
 `STEP:hid:USAGE:DOWN` for a USB edge. Existing `key` inputs always
 target PS/2, including on a PC with both keyboards.
 
+OSIN kind 11 is a momentary [ACPI power-button press](../../devices/PCI.md#press-the-power-button).
+Only the step and kind are nonzero fields when the press is after
+step zero. Use `STEP:power` in a cold PC schedule. This sets the
+power-button status bit even when the guest has disabled its interrupt.
+OSRP rejects kinds 9 through 11. Its power-off stop tag records the
+guest's own shutdown.
+
 Call `inspect` with the initial checksum and an independent step ceiling
 before playback. On each boundary, `deliver` applies due inputs and
 `budget` bounds the next execution slice. A refusal leaves the cursor

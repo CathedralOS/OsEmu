@@ -220,3 +220,63 @@ machine dialog_validation()
     |shell|::resume(@mutable immediate, next.recent);
     check(immediate.active && !immediate.submitted);
 }
+
+machine raw_dialog_bytes()
+    satisfies SerialTests::run
+{
+    mutable s: |shell|::Session = |shell|::Session { command: "?\n\x1b[B\n!\n\r\n>\r", .. };
+    mutable uart: |pl011|::Uart = |pl011|::reset();
+    check(|shell|::start_dialog_raw(@mutable s) && !s.active);
+    |shell|::observe(@mutable s, 63u8);
+    |shell|::feed_pl011(@mutable s, @mutable uart);
+    check(s.active && s.cursor == 2u64);
+    _ = |pl011|::write(@mutable uart, 0x30u64, 0x301u32);
+    _ = |pl011|::write(@mutable uart, 0x2Cu64, 16u32);
+    |shell|::feed_pl011(@mutable s, @mutable uart);
+    check(!s.active && s.submitted && !s.done && uart.count == 3u8);
+    check(|pl011|::read(@mutable uart, 0u64).value == 27u32);
+    check(|pl011|::read(@mutable uart, 0u64).value == 91u32);
+    check(|pl011|::read(@mutable uart, 0u64).value == 66u32);
+    |shell|::observe(@mutable s, 33u8);
+    |shell|::feed_pl011(@mutable s, @mutable uart);
+    check(!s.active && s.submitted && !s.done && uart.count == 1u8);
+    check(|pl011|::read(@mutable uart, 0u64).value == 13u32);
+    |shell|::observe(@mutable s, 62u8);
+    check(!s.done);
+    |shell|::observe(@mutable s, 13u8);
+    check(s.done);
+}
+
+machine raw_initial_send()
+    satisfies SerialTests::run
+{
+    mutable s: |shell|::Session = |shell|::Session { command: "0123456789abcdef\n>", .. };
+    mutable pc: |ports|::Devices = |ports|::reset();
+    _ = |ports|::write(@mutable pc, 0x3FAu16, 0xC1u8);
+    check(|shell|::start_send_raw(@mutable s) && s.active);
+    |shell|::feed(@mutable s, @mutable pc);
+    check(pc.com1.count == 16u64 && s.cursor == 17u64 && !s.active && !pc.com1.overrun);
+    |shell|::observe(@mutable s, 62u8);
+    check(s.done);
+    s.command = "x\n>";
+    check(|shell|::start_send(@mutable s) && s.active && !s.dialog.raw);
+    |shell|::feed(@mutable s, @mutable pc);
+    check(s.active && s.cursor == 0u64);
+    _ = |ports|::write(@mutable pc, 0x3FAu16, 0xC3u8);
+    |shell|::feed(@mutable s, @mutable pc);
+    check(!s.active && pc.com1.count == 2u64);
+}
+
+machine raw_validation()
+    satisfies SerialTests::run
+{
+    check(|dialog|::valid_raw("wait") && |dialog|::valid_raw("a\nx\nb"));
+    check(!|dialog|::valid_raw("a\n\nb") && !|dialog|::valid_send_raw("\na"));
+    check(!|dialog|::valid_raw("a\nx") && !|dialog|::valid_send_raw("x"));
+    check(!|dialog|::valid_send_raw("x\n") && !|dialog|::valid_raw("a\nx\n"));
+    check(!|dialog|::valid_raw("a\n\0\nb") && !|dialog|::valid_send_raw("x\n\0"));
+    check(|dialog|::valid_send_raw("\r\n>") && |dialog|::valid_raw("?\n\r\n>"));
+    mutable wait: [u8; 129];
+    |slice|::fill_bytes(@mutable wait[..], 65u8);
+    check(!|dialog|::valid_raw(@wait[..]) && |dialog|::valid_raw(@wait[..128]));
+}

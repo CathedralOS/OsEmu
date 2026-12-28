@@ -19,7 +19,7 @@ public machine start_dialog<'s>(
 ) -> bool8
     reaches none
 {
-    begin(session, false)
+    begin(session, false, false)
 }
 
 public machine start_send<'s>(
@@ -27,18 +27,37 @@ public machine start_send<'s>(
 ) -> bool8
     reaches none
 {
-    begin(session, true)
+    begin(session, true, false)
+}
+
+public machine start_send_raw<'s>(
+    session: @mutable Session<'s>
+) -> bool8
+    reaches none
+{
+    begin(session, true, true)
+}
+
+public machine start_dialog_raw<'s>(
+    session: @mutable Session<'s>
+) -> bool8
+    reaches none
+{
+    begin(session, false, true)
 }
 
 machine begin<'s>(
     session: @mutable Session<'s>,
-    send: bool8
+    send: bool8,
+    raw: bool8
 ) -> bool8
     reaches none
 {
-    let valid: bool8 = match send {
-        true -> |dialog|::valid_send(session.command),
-        false -> |dialog|::valid(session.command)
+    let valid: bool8 = match {
+        send && raw -> |dialog|::valid_send_raw(session.command),
+        raw -> |dialog|::valid_raw(session.command),
+        send -> |dialog|::valid_send(session.command),
+        _ -> |dialog|::valid(session.command)
     };
     match valid {
         true -> {
@@ -46,6 +65,7 @@ machine begin<'s>(
             session.cursor = 0u64;
             session.done = false;
             session.submitted = false;
+            session.dialog.raw = raw;
             |dialog|::begin(@mutable session.dialog, session.command, 0u64);
         },
         false -> {}
@@ -142,11 +162,19 @@ machine advance<'a>(
 )
     reaches none
 {
-    session.active = !end;
-    session.submitted = end;
-    session.cursor = pos +% 1u64;
-    match end && session.dialog.enabled && pos < session.command.length {
-        true -> |dialog|::begin(@mutable session.dialog, session.command, pos + 1u64),
+    // A full FIFO may leave no room for a separate terminator. For a
+    // raw send the wait starts at once, including at that boundary.
+    let next: u64 = pos +% 1u64;
+    let finished: bool8 = session.dialog.raw && line_end(@$session, next);
+    let delimiter: u64 = match finished {
+        true -> next,
+        false -> pos
+    };
+    session.active = !(end || finished);
+    session.submitted = end || finished;
+    session.cursor = delimiter +% 1u64;
+    match session.submitted && session.dialog.enabled && delimiter < session.command.length {
+        true -> |dialog|::begin(@mutable session.dialog, session.command, delimiter + 1u64),
         false -> {}
     };
 }
@@ -187,7 +215,7 @@ public machine feed_pl011<'s>(
             true -> advance(session, pos, end),
             false -> {}
         };
-        transition accepted && !end && room > 1u64 {
+        transition accepted && session.active && room > 1u64 {
             true -> send(session, uart, room - 1u64),
             false -> {}
         }
@@ -228,7 +256,7 @@ public machine feed<'s>(
             true -> advance(session, pos, end),
             false -> {}
         };
-        transition accepted && !end && room > 1u64 {
+        transition accepted && session.active && room > 1u64 {
             true -> send(session, devices, room - 1u64),
             false -> {}
         }

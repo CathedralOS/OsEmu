@@ -2,12 +2,45 @@
 // Route the whole transaction once. Crossings cannot update backing RAM
 // hidden behind a flash window, even for an unaligned guest store.
 use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
 use {osemu_core}/memory.omg as mem;
 use {osemu_flash}/flash.omg;
 
 public data Map<'mem> {
     ram: |mem|::Ram<'mem>;
     rom: |flash|::Flash<'mem>;
+    mask_a20: bool8;
+}
+
+machine gate(
+    access: |bus|::BusAccess64,
+    masked: bool8
+) -> |bus|::BusAccess64
+    reaches none
+{
+    mutable routed: |bus|::BusAccess64 = access;
+    routed.address = match masked {
+        true -> access.address & 0xFFFF_FFFF_FFEF_FFFFu64,
+        false -> access.address
+    };
+    routed
+}
+
+// Masked transactions straddling the discontinuity require two accesses.
+// Reject these before any write until the CPU can issue split transfers.
+machine split(
+    access: |bus|::BusAccess64,
+    masked: bool8
+) -> bool8
+    reaches none
+{
+    let last: u64 = match access.width {
+        |bus|::BusWidth::Byte8 -> 0u64,
+        |bus|::BusWidth::Halfword16 -> 1u64,
+        |bus|::BusWidth::Word32 -> 3u64,
+        |bus|::BusWidth::Doubleword64 -> 7u64
+    };
+    masked && (access.address & 0xFFFFFu64) +% last >= 0x100000u64
 }
 
 public machine read<'mem>(
@@ -16,10 +49,13 @@ public machine read<'mem>(
 ) -> |bus|::BusReadResult64
     reaches none
 {
-    let rom: bool8 = |flash|::claims(@board.rom, access);
-    transition rom {
-        true -> |flash|::read(@board.rom, access),
-        false -> |mem|::read(@board.ram, access)
+    let request: |bus|::BusAccess64 = gate(access, board.mask_a20);
+    let crossing: bool8 = split(access, board.mask_a20);
+    let rom: bool8 = |flash|::claims(@board.rom, request);
+    transition {
+        crossing -> |bus|::fault_read64(|fault|::HardwareFaultKind::AlignmentFault, 0u64, 0u32),
+        rom -> |flash|::read(@board.rom, request),
+        _ -> |mem|::read(@board.ram, request)
     }
 }
 
@@ -30,10 +66,13 @@ public machine write<'mem>(
 ) -> |bus|::BusWriteResult
     reaches none
 {
-    let rom: bool8 = |flash|::claims(@board.rom, access);
-    transition rom {
-        true -> |flash|::write(@mutable board.rom, access, value),
-        false -> |mem|::write(@mutable board.ram, access, value)
+    let request: |bus|::BusAccess64 = gate(access, board.mask_a20);
+    let crossing: bool8 = split(access, board.mask_a20);
+    let rom: bool8 = |flash|::claims(@board.rom, request);
+    transition {
+        crossing -> |bus|::fault_write(|fault|::HardwareFaultKind::AlignmentFault, 0u32),
+        rom -> |flash|::write(@mutable board.rom, request, value),
+        _ -> |mem|::write(@mutable board.ram, request, value)
     }
 }
 

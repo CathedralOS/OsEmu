@@ -13,6 +13,8 @@ public data Devices [copy] {
     input: |ps2|::Controller;
     post: u8;
     clock: |rtc|::Rtc;
+    fast_gate: bool8;
+    fast_reset: bool8;
 }
 
 public data Read [copy] {
@@ -35,6 +37,8 @@ public machine reset(
         pic: |pic|::reset(),
         input: |ps2|::reset(),
         post: 0u8,
+        fast_gate: false,
+        fast_reset: false,
         clock: |rtc|::reset(256u64),
         pit: |pit|::reset()
     }
@@ -86,12 +90,23 @@ public machine mouse(
     ok
 }
 
+public machine a20(
+    devices: @Devices
+) -> bool8
+    reaches none
+{
+    devices.fast_gate || |ps2|::a20(@devices.input)
+}
+
 public machine take_reset(
     devices: @mutable Devices
 ) -> bool8
     reaches none
 {
-    |ps2|::take_reset(@mutable devices.input)
+    let requested: bool8 = |ps2|::take_reset(@mutable devices.input);
+    let fast: bool8 = devices.fast_reset;
+    devices.fast_reset = false;
+    requested || fast
 }
 
 machine sync_com1(
@@ -118,6 +133,13 @@ public machine read(
     reaches none
 {
     let result: Read = match {
+        port == 0x92u16 -> {
+            let gate: u8 = match devices.fast_gate {
+                true -> 2u8,
+                false -> 0u8
+            };
+            Read { handled: true, value: gate }
+        },
         port == |rtc|::INDEX || port == |rtc|::DATA -> {
             let byte: |rtc|::Read = |rtc|::read(@mutable devices.clock, port);
             sync_rtc(devices);
@@ -160,6 +182,11 @@ public machine write(
     reaches none
 {
     let result: Write = match {
+        port == 0x92u16 -> {
+            devices.fast_gate = (value & 2u8) != 0u8;
+            devices.fast_reset = devices.fast_reset || (value & 1u8) != 0u8;
+            Write { handled: true, transmitted: false, value: value }
+        },
         port == |rtc|::INDEX || port == |rtc|::DATA -> {
             let ok: bool8 = |rtc|::write(@mutable devices.clock, port, value);
             sync_rtc(devices);

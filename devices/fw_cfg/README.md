@@ -22,7 +22,7 @@ programmed I/O.
 | 0005h, 000Fh | Boot CPU count and APIC ID limit, both 1 |
 | 0019h | Big-endian count and four 64-byte file records |
 | 0020h | `etc/e820`, two or three packed little-endian address ranges |
-| 0021h | `etc/acpi/tables`, 693 bytes of relocatable ACPI data |
+| 0021h | `etc/acpi/tables`, 713 bytes of relocatable ACPI data |
 | 0022h | `etc/table-loader`, twelve 128-byte linker commands |
 | 0023h | `etc/acpi/rsdp`, 20-byte revision 0 root pointer |
 
@@ -82,7 +82,7 @@ OVMF discovers tables from the pointer targets and builds its own root tables.
 | 0C0h | FADT (`FACP`) | SCI 9, PM1 events at B000h, control at B004h, 24-bit timer at B008h |
 | 140h | MADT (`APIC`) | Local APIC 0 at FEE00000h, I/O APIC 0 at FEC00000h, legacy PIC pair |
 | 1A0h | RSDT | Pointers to FADT and MADT |
-| 1D0h | DSDT | Processor 0, PCI bus 0, PCI root windows, PIIX4 PM at 00:01.3 |
+| 1D0h | DSDT | Processor 0, PCI bus 0, PCI root windows, slot 3 INTA, PIIX4 PM at 00:01.3 |
 
 PCI0.`_CRS` uses fixed [address descriptors](https://uefi.org/specs/ACPI/6.5/06_Device_Configuration.html#address-space-resource-descriptors)
 for buses 00–FF, the I/O space outside CF8–CFF, the legacy VGA window
@@ -92,6 +92,11 @@ Without these windows Linux refused the fixed IDE ports. With them the
 Alpine serial disc, 2048 MiB of RAM and a 64 GiB sparse disk booted
 without a `pci=nocrs` override. Linux discovered both IDE channels and
 read back a marker from LBA 134217727.
+
+The PCI root's [`_PRT`](https://uefi.org/specs/ACPI/6.5/06_Device_Configuration.html#prt-pci-routing-table)
+routes INTA on slot 3 to GSI 11. This fixed connection applies to
+all functions in the slot. The [SATA controller](../ahci/) uses it at
+`00:03.0` on `--ahci` boots. The slot stays empty on the PIIX-only profile.
 
 The PIT uses GSI 2 for ISA IRQ0. IRQ9 uses GSI 9 with active-high level
 triggering. The PM ports assume the
@@ -103,5 +108,34 @@ port, system sleep methods, hotplug, or PCI interrupt link devices.
 Run `omega build --compare-tests devices/fw_cfg/build.omg` from OsEmu.
 The ACPI tests read the port streams, apply the linker commands at several
 allocation addresses and validate the resulting pointers, headers, checksums,
-processor identity, PM registers and interrupt overrides. This is a device
+processor identity, PM registers, PCI route and interrupt overrides. This is a device
 test and does not itself run OVMF.
+
+## Check the PCI interrupt route under Linux
+
+Use the [Alpine serial ISO recipe](../../docs/reset-frame.md#boot-the-alpine-initramfs-on-the-serial-console),
+removing `noapic nosmp` from the GRUB command line before patching
+the image. Save the result as `build/apic.iso`. Use the
+[exported SATA disk](../ahci/#restore-with-64-bit-dma) with its
+last-sector marker, the OVMF firmware pair and the reset runner.
+
+```
+build/reset/osemu_reset --ram=512 --ahci \
+  '--shell=b=/bin/busybox; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b mount -t devtmpfs devtmpfs /dev; $b modprobe sd_mod; $b dd if=/dev/sda bs=512 skip=134217727 count=1 | $b hexdump -C; $b cat /proc/interrupts' \
+  --sparse=64,256 --cdrom build/apic.iso "$VARS" build/sata.osad \
+  < "$CODE" > build/apic.serial 2> build/apic.log
+```
+
+Under Alpine 3.22.2, Linux used ACPI for routing and reported the
+following interrupts after reading `SATA-COLD` from the disk.
+
+```text
+  0:       1205   IO-APIC   2-edge      timer
+ 11:          5   IO-APIC  11-fasteoi   ahci[0000:00:03.0]
+ 15:         17   IO-APIC  15-edge      ata_piix
+```
+
+The AHCI log showed five commands and zero errors. At 4096 MiB, using
+the original serial ISO with `noapic nosmp`, the same read returned
+the marker with five AHCI interrupts on IRQ11 through the legacy PIC.
+Both boots completed without a missing PCI interrupt route warning.

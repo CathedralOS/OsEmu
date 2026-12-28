@@ -33,10 +33,11 @@ public machine observe<'s>(
 )
     reaches none
 {
+    session.recent = ((session.recent <<% 8u64) | (byte as u64)) & 0xFFFFFFFFFFu64;
     transition {
         session.done || session.active -> {},
         session.dialog.enabled -> respond(session, byte),
-        _ -> prompt(session, byte)
+        _ -> prompt(session)
     }
 }
 
@@ -72,13 +73,24 @@ public machine at_prompt(
     recent == 0x0A7E202320u64 || recent == 0x7E202320u64 || recent == 0x0A2F202320u64 || recent == 0x2F202320u64 || tail == 0x0A2320u64 || recent == 0x2320u64
 }
 
-machine prompt<'s>(
+public machine resume<'s>(
     session: @mutable Session<'s>,
-    byte: u8
+    recent: u64
 )
     reaches none
 {
-    session.recent = ((session.recent <<% 8u64) | (byte as u64)) & 0xFFFFFFFFFFu64;
+    session.recent = recent;
+    match !session.dialog.enabled {
+        true -> prompt(session),
+        false -> {}
+    };
+}
+
+machine prompt<'s>(
+    session: @mutable Session<'s>
+)
+    reaches none
+{
     match session.command.length != 0u64 && at_prompt(session.recent) {
         true -> {
             session.done = session.submitted;

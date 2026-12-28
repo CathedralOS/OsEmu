@@ -37,8 +37,8 @@ A stop before the requested step or before long mode returns status 2.
 
 `--load` follows the RAM option and takes the checkpoint on stdin.
 It restores the PIT ratio and clock phase. The caller can choose a fresh
-`--shell`, `--dialog` or `--frame` plan. Host input schedules, pending
-prompt matches and output destinations are outside the record. Time
+`--shell`, `--dialog` or `--frame` plan. Host input schedules, partial
+dialog matches and output destinations are outside the record. Time
 offsets in a new plan are relative to the resume point.
 
 The test above reached `RESUME-42` and powered off through ACPI S5
@@ -97,14 +97,40 @@ larger because only allocated pages are included. Use a raw disk for
 the optional secondary drive. A CD and secondary disk share one slot.
 Omit separate disk and VARS exports when saving.
 
+## Stop on serial output
+
+`--save-dialog` waits for the last match in an ordinary serial dialog.
+`--save-shell` sends a command at the root prompt and saves when the
+prompt returns. Both accept a preceding `--steps` budget. On a timeout,
+shutdown or reset before the match the runner returns 2 without a
+checkpoint. Redirect stdout to a new file and keep stderr as the log.
+
+```
+build/reset/osemu_reset --ram=512 --load --steps=800000000 '--save-dialog=~ # ' --cdrom build/apic.iso <build/sata.osfc >build/prompt.osfc 2>build/prompt.log
+build/reset/osemu_reset --ram=512 --load '--save-shell=b=/bin/busybox; echo READY-$((7*6))' --cdrom build/apic.iso <build/prompt.osfc >build/ready.osfc 2>build/ready.log
+build/reset/osemu_reset --ram=512 --load '--shell=$b echo NEXT-$((8*9))' --cdrom build/apic.iso <build/ready.osfc
+```
+
+The runner recognizes the saved UART tail, so a fresh shell command
+starts immediately at an existing prompt. A new dialog waits for new
+output. In the SATA lab the first command matched at step 0xa0417b60.
+The image was identical to a separate `--save-at=288645973` run from
+`sata.osfc`. A 200-step wait for `NEVER` returned 2 with empty stdout.
+
+Repeating the ext4 lab above with `--save-shell` in place of `--shell`
+saved the unmounted guest at step 0xb9901996. A new `--shell` reused
+the guest variable `b`, mounted the filesystem and read `DISK-42` from
+`/mnt/resume` without the original disk file.
+
 ## Record layout
 
 Integers are little endian. The 128-byte header contains the checksum
 over bytes 8 through EOF, magic and version, absolute step, backing
 sizes, ISO fingerprint, RAM payload size, fw_cfg cursor, PIT state,
 flash command, pending device synchronization and the disk payload
-length at offset 112. Records follow in
-this order.
+length at offset 112. The low 40 bits at offset 120 hold the last five
+COM1 output bytes, newest byte first. Earlier images read as an empty
+tail. Records follow in this order.
 
 | Bytes | Contents |
 | ---: | --- |

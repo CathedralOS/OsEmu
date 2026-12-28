@@ -129,11 +129,11 @@ public machine main()
     |bytes|::store_u64_le(@mutable flag[..], 0u64, |choice|::control(|choice|::Run { limit: budget, vars_out: vars_out, pit_shift: shift }));
     let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(first, @mutable flag[8..]);
     let frame: bool8 = arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && |slice|::bytes_starts_with(@flag[8..8u64 + arg.length], "--frame=");
-    let saving: bool8 = arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && |slice|::bytes_starts_with(@flag[8..8u64 + arg.length], "--save-at=");
-    let selected: bool8 = arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && (frame || saving || |slice|::bytes_starts_with(
-        @flag[8..8u64 + arg.length],
-        "--shell="
-    ) || |slice|::bytes_starts_with(@flag[8..8u64 + arg.length], "--dialog="));
+    let action: |choice|::Action = match arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 {
+        true -> |choice|::action(@flag[8..8u64 + arg.length]),
+        false -> |choice|::Action { .. }
+    };
+    let selected: bool8 = frame || action.save || action.skip != 0u64;
     let code: i32 = match {
         mib == 0u64 -> {
             |stderr|::ErrorConsole::write_line("expected --ram=MIB from 64 to 16384 before other options");
@@ -155,7 +155,7 @@ public machine main()
             |stderr|::ErrorConsole::write_line("expected --steps=1..1000000000000 before serial or media options, incompatible with --frame");
             2i32
         },
-        (saving || load) && (vars_out || named || (load && !(controller in |choice|::Bus::Piix)) || mib > 4096u64 || (saving && timed)) -> {
+        (action.save || load) && (vars_out || named || (load && !(controller in |choice|::Bus::Piix)) || mib > 4096u64 || (action.timed && timed)) -> {
             |stderr|::ErrorConsole::write_line("checkpoints support up to 4096 MiB. Use --save-at instead of --steps, omit VARS export and let --load restore the controller");
             2i32
         },
@@ -215,8 +215,8 @@ machine select_media(
             |stderr|::ErrorConsole::write_line("--disk-out=NEW.osad needs a separate new path immediately after --sparse=GIB[,MIB]");
             2i32
         },
-        (output || named) && flag.length >= 8u64 && |slice|::bytes_starts_with(@flag[8..], "--save-at=") -> {
-            |stderr|::ErrorConsole::write_line("--save-at includes the disk and cannot be combined with a disk export");
+        (output || named) && flag.length >= 8u64 && |choice|::action(@flag[8..]).save -> {
+            |stderr|::ErrorConsole::write_line("checkpoints include the disk and cannot be combined with a disk export");
             2i32
         },
         output && run.vars_out -> {
@@ -482,20 +482,18 @@ machine boot_media(
         false -> ""
     };
     let layout: |choice|::Layout = |choice|::split(options);
-    let saving: bool8 = layout.flag_size <= options.length && |slice|::bytes_starts_with(@options[..layout.flag_size], "--save-at=");
-    let budget: u64 = match saving && layout.flag_size <= options.length {
+    let action: |choice|::Action = match layout.flag_size <= options.length {
+        true -> |choice|::action(@options[..layout.flag_size]),
+        false -> |choice|::Action { .. }
+    };
+    let saving: bool8 = action.save;
+    let budget: u64 = match action.timed && layout.flag_size <= options.length {
         true -> |choice|::save_at(@options[..layout.flag_size]),
         false -> run.limit
     };
-    let dialog: bool8 = layout.flag_size >= 9u64 && layout.flag_size <= options.length && |slice|::bytes_starts_with(@options[..layout.flag_size], "--dialog=");
-    let serial: bool8 = dialog || (layout.flag_size >= 8u64 && layout.flag_size <= options.length && |slice|::bytes_starts_with(
-        @options[..layout.flag_size],
-        "--shell="
-    ));
-    let skip: u64 = match dialog {
-        true -> 9u64,
-        false -> 8u64
-    };
+    let dialog: bool8 = action.dialog;
+    let serial: bool8 = action.skip != 0u64;
+    let skip: u64 = action.skip;
     let command: @[u8] = match serial && layout.flag_size > skip && layout.flag_size <= options.length {
         true -> @options[skip..layout.flag_size],
         false -> ""
@@ -776,13 +774,22 @@ machine start_system<'s>(
             |diag|::number(map.vars_base);
             |stderr|::ErrorConsole::write_line("");
             let limit: u64 = plan.limit;
-            let base: u64 = |snapshot|::header(image).step;
+            let saved: |snapshot|::Header = |snapshot|::header(image);
+            let base: u64 = saved.step;
             let ready: bool8 = match image.length != 0u64 {
                 true -> {
                     state.long_mode = true;
                     |savepoint|::resume(@mutable board, @mutable memory, image)
                 },
                 false -> true
+            };
+            mutable stop: Stop = Stop { saving: saving, elapsed: limit };
+            match ready && image.length != 0u64 {
+                true -> {
+                    |shell|::resume(session, saved.recent);
+                    |shell|::feed(session, @mutable board.devices);
+                },
+                false -> {}
             };
             let result: i32 = match ready && base <= 0xFFFFFFFFFFFFFFFFu64 - limit {
                 true ->
@@ -794,7 +801,7 @@ machine start_system<'s>(
                         capture || saving || profile.output || profile.vars_out,
                         session,
                         limit,
-                        saving
+                        @mutable stop
                     ),
                 false -> 2i32
             };
@@ -860,7 +867,7 @@ machine start_system<'s>(
                 false -> {}
             };
             match {
-                saving && result == 3i32 -> |savepoint|::emit(@board, @memory, base +% limit),
+                saving && result == 3i32 && !memory.disk.drive.layout.exhausted -> |savepoint|::emit(@board, @memory, base +% stop.elapsed, session.recent),
                 saving -> {
                     |stderr|::ErrorConsole::write_line("guest did not reach the requested long-mode checkpoint");
                     2i32
@@ -904,6 +911,11 @@ machine emit_vars(
     code
 }
 
+data Stop {
+    saving: bool8;
+    elapsed: u64;
+}
+
 machine execute<'m, 's>(
     state: @mutable |reset|::State,
     board: @mutable |pc|::Pc,
@@ -912,7 +924,7 @@ machine execute<'m, 's>(
     capture: bool8,
     session: @mutable |shell|::Session<'s>,
     left: u64,
-    saving: bool8
+    stop: @mutable Stop
 ) -> i32
     terminates by left
     reaches |process|::StandardOutput + |process|::StandardError
@@ -970,15 +982,22 @@ machine execute<'m, 's>(
         false -> {}
     };
     let wake: bool8 = state.long_mode && event in |pc|::Event::Stop && event.reason in |cpu|::Exit::Halted && |cold|::wake(board, memory);
+    match session.done && stop.saving {
+        true -> {
+            stop.elapsed = plan.limit -% left +% steps;
+        },
+        false -> {}
+    };
     transition {
         failed -> frame_failure(),
         missed -> refused(plan.limit -% left),
-        left == 0u64 && saving && state.long_mode -> 3i32,
+        left == 0u64 && stop.saving && session.command.length == 0u64 && state.long_mode -> 3i32,
         event in |pc|::Event::Reset -> |diag|::reset(),
         event in |pc|::Event::PowerOff -> power_off(board.processor.retired, session),
         event in |pc|::Event::Stop && !wake -> stopped(state, board, event.reason, @memory.memory.ram.data_bytes[..]),
+        session.done && stop.saving && state.long_mode -> 3i32,
         session.done -> 0i32,
-        steps > 0u64 && steps <= left -> execute(state, board, memory, plan, capture, session, left - steps, saving),
+        steps > 0u64 && steps <= left -> execute(state, board, memory, plan, capture, session, left - steps, stop),
         _ -> 1i32
     }
 

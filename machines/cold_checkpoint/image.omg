@@ -45,6 +45,7 @@ public data Status [copy] {
 
 public data Header [copy] {
     valid: bool8;
+    recent: u64;
     step: u64;
     ram: u64;
     vram: u64;
@@ -81,9 +82,10 @@ public machine header(
         let disks: u64 = |b|::load_u64_le(src, 112u64);
         let ok: bool8 = |b|::load_u64_le(src, 8u64) == MAGIC && |flash|::layout(code, vars).valid && |pages|::supported(ram) && |pages|::supported(vram)
             && split >= start && split <= src.length && src.length <= MAX_IMAGE && disks <= src.length -% split && |b|::load_u32_le(src, 100u64) == 0u32
-            && |b|::load_u64_le(src, 120u64) == 0u64;
+            && |b|::load_u64_le(src, 120u64) <= 0xFFFFFFFFFFu64;
         Header {
             valid: ok,
+            recent: |b|::load_u64_le(src, 120u64),
             step: |b|::load_u64_le(src, 16u64),
             code: code,
             vars: vars,
@@ -185,6 +187,18 @@ public machine save<'m>(
 ) -> Status
     reaches none
 {
+    save_serial(board, system, step, 0u64, out)
+}
+
+public machine save_serial<'m>(
+    board: @|pc|::Pc,
+    system: @|cold|::System<'m>,
+    step: u64,
+    recent: u64,
+    out: @mutable [u8]
+) -> Status
+    reaches none
+{
     let start: u64 = FIXED +% system.memory.rom.code.length +% system.memory.rom.vars.length;
     let split: u64 = start +% |pages|::measure(@system.memory.ram.data_bytes[..]);
     let disks: u64 = |payload|::measure(@system.disk);
@@ -216,7 +230,7 @@ public machine save<'m>(
             ) && |pages|::save(@system.memory.ram.data_bytes[..], @mutable out[start..split]) && |pages|::save(@system.vram[..], @mutable out[split..last])
                 && |payload|::save(@system.disk, @mutable out[last..]);
             match ok {
-                true -> seal(board, system, step, split - start, out),
+                true -> seal(board, system, step, split - start, recent, out),
                 false -> Status::Pages
             }
         },
@@ -230,6 +244,7 @@ machine seal<'m>(
     system: @|cold|::System<'m>,
     step: u64,
     payload: u64,
+    recent: u64,
     out: @mutable [u8]
 ) -> Status
     requires out.length >= FIXED
@@ -257,6 +272,7 @@ machine seal<'m>(
     out[99] = bit(system.sata_dirty);
     |b|::store_u64_le(out, 104u64, system.memory.rom.target);
     |b|::store_u64_le(out, 112u64, |payload|::measure(@system.disk));
+    |b|::store_u64_le(out, 120u64, recent & 0xFFFFFFFFFFu64);
     let sum: u64 = |codec|::fnv1a_hash_bytes(@out[8..]);
     |b|::store_u64_le(out, 0u64, sum);
     Status::Ok

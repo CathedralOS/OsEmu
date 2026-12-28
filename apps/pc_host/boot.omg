@@ -1,0 +1,182 @@
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {osemu_core}/memory.omg as mem;
+use {osemu_pc}/physical.omg;
+use {osemu_pc}/platform.omg as cold;
+use {osemu_pc}/reboot.omg;
+use {osemu_rtc}/calendar.omg;
+use {osemu_devices}/ports.omg;
+use {osemu_pc}/pc.omg;
+use {osemu_diagnostics}/stop.omg as diag;
+use {osemu_inspect}/window.omg;
+use {silicon_x86}/cpu.omg;
+use {silicon_x86}/code_cache.omg;
+use {silicon_x86_reset}/reset.omg;
+use {system}/console/stderr.omg;
+
+// Both runners start with the same bus width and vendor and transition
+// from the reset core to the protected long-mode PC at the same boundary.
+public machine configure(
+    state: @mutable |reset|::State,
+    board: @mutable |pc|::Pc,
+    ram: u64,
+    v2: bool8,
+    days: u64,
+    primary_lba: bool8
+) -> bool8
+    reaches none
+{
+    state.cpu.physical_40 = true;
+    state.cpu.intel_vendor = true;
+    |pc|::cold_ram(@mutable state.cpu, ram);
+    |calendar|::advance(@mutable board.devices.clock.time, days *% 86400u64);
+    match primary_lba {
+        true -> |ports|::primary_lba(@mutable board.devices),
+        false -> {}
+    };
+    |cpu|::set_x86_64_v2(@mutable state.cpu, v2) && |cpu|::set_x86_64_v2(@mutable board.processor, v2)
+}
+
+public machine issue<'m>(
+    state: @mutable |reset|::State,
+    board: @mutable |pc|::Pc,
+    memory: @mutable |cold|::System<'m>,
+    limit: u64,
+    extra: @mutable [|code_cache|::Entry]
+) -> |pc|::Advance
+    reaches |process|::StandardError
+{
+    let progress: |pc|::Advance = match {
+        limit == 0u64 -> |pc|::Advance {
+                event: |pc|::Event::Stop { reason: |cpu|::Exit::Budget },
+                steps: 0u64
+            },
+        state.long_mode && limit > 0u64 -> |cold|::active_cached(board, memory, limit, extra),
+        _ -> {
+            |cold|::advance(board, memory);
+            let event: |pc|::Event = bootstrap(state, board, memory);
+            |pc|::Advance { event: event, steps: 1u64 }
+        }
+    };
+    progress
+}
+
+public machine restart<'m>(
+    state: @mutable |reset|::State,
+    board: @mutable |pc|::Pc,
+    memory: @mutable |cold|::System<'m>,
+    step: u64
+) -> bool8
+    reaches |process|::StandardError
+{
+    let size: u64 = memory.memory.ram.data_bytes.length;
+    let mib: u64 = size >> 20u64;
+    let ok: bool8 = mib >= 64u64 && mib <= 16384u64 && |reboot|::restart(board, memory, mib);
+    match ok {
+        true -> {
+            $state = |reset|::create();
+            state.cpu.physical_40 = true;
+            state.cpu.intel_vendor = true;
+            |pc|::cold_ram(@mutable state.cpu, size);
+            _ = |cpu|::set_x86_64_v2(@mutable state.cpu, board.processor.x86_64_v2);
+            |stderr|::ErrorConsole::write("guest reset at step ");
+            |diag|::number(step);
+            |stderr|::ErrorConsole::write_line("");
+        },
+        false -> {}
+    };
+    ok
+}
+
+machine bootstrap<'m>(
+    state: @mutable |reset|::State,
+    board: @mutable |pc|::Pc,
+    memory: @mutable |cold|::System<'m>
+) -> |pc|::Event
+    reaches |process|::StandardError
+{
+    let reason: |cpu|::Exit = |reset|::run::<|cold|::System<'m>, |cold|::SystemBus::<'m>>(state, memory, 1u64);
+    let event: |pc|::Event = match {
+        state.long_mode -> {
+            board.processor = state.cpu;
+            board.processor.deliver_gates = true;
+            board.processor.apic_enabled = true;
+            |cpu|::set_tlb(@mutable board.processor, true);
+            board.processor.code_cache.enabled = true;
+            |stderr|::ErrorConsole::write("long mode rip=");
+            |diag|::number(board.processor.rip);
+            |stderr|::ErrorConsole::write_line("");
+            |pc|::Event::Continue
+        },
+        reason in |cpu|::Exit::Budget -> |pc|::Event::Continue,
+        _ -> {
+            board.processor = state.cpu;
+            let outcome: |pc|::Event = |cold|::dispatch(board, memory, reason);
+            state.cpu = board.processor;
+            outcome
+        }
+    };
+    event
+}
+
+public machine stopped<'a>(
+    state: @|reset|::State,
+    board: @|pc|::Pc,
+    reason: |cpu|::Exit,
+    ram: @|mem|::Ram<'a>
+) -> i32
+    reaches |process|::StandardError
+{
+    let rip: u64 = match state.long_mode {
+        true -> board.processor.rip,
+        false -> |reset|::linear(state)
+    };
+    let retired: u64 = match state.long_mode {
+        true -> board.processor.retired,
+        false -> state.cpu.retired
+    };
+    let debug: bool8 = match reason {
+        |cpu|::Exit::Out { port, width, value } -> port == 244u16 && (width == 1u8 || width == 4u8) && value == 16u32,
+        _ -> false
+    };
+    // Translate long-mode RIP using a private RAM-only page walk.
+    // Reset code uses its already linearized address.
+    let at: u64 = |physical|::packed(rip, 16u64);
+    match {
+        state.long_mode && reason in |cpu|::Exit::Unsupported ->
+            |diag|::instruction(|window|::split(@board.processor, ram, |physical|::LOW_END, |physical|::HIGH)),
+        reason in |cpu|::Exit::Unsupported && at <= ram.data_bytes.length && ram.data_bytes.length - at >= 16u64 -> {
+            |stderr|::ErrorConsole::write("physical RAM at RIP (little-endian words) ");
+            raw_words(@ram.data_bytes[at..at + 16u64]);
+        },
+        _ -> {}
+    };
+    transition {
+        debug -> passed(retired),
+        state.long_mode -> |diag|::stopped(reason, @board.processor, rip),
+        _ -> |diag|::stopped(reason, @state.cpu, rip)
+    }
+
+    machine raw_words(
+        data_bytes: @[u8]
+    )
+        requires data_bytes.length == 16u64
+        reaches |process|::StandardError
+    {
+        |diag|::number(|bytes|::load_u64_le(data_bytes, 0u64));
+        |stderr|::ErrorConsole::write(" ");
+        |diag|::number(|bytes|::load_u64_le(data_bytes, 8u64));
+        |stderr|::ErrorConsole::write_line("");
+    }
+
+    machine passed(
+        retired: u64
+    ) -> i32
+        reaches |process|::StandardError
+    {
+        |stderr|::ErrorConsole::write("debug exit 0x10 retired=");
+        |diag|::number(retired);
+        |stderr|::ErrorConsole::write_line("");
+        0i32
+    }
+}

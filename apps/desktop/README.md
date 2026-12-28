@@ -29,6 +29,9 @@ topology come from the file.
 build/desktop/osemu_desktop --cpu=x86-64-v2 build/alpine.osfc build/apic.iso
 ```
 
+Use `--reboot` to follow guest resets through the firmware on the same
+disks. A reset clears held input and starts a new boot with the same
+RAM and clock. Saving is available again after the CPU reaches long mode.
 Close the window to stop. `--steps=N` stops after N additional machine
 steps. `--save` writes a new OSFC to stdout on close or at that limit.
 Always redirect it to a **different** path. Keep the result only on exit
@@ -66,8 +69,11 @@ build/reset/osemu_reset --load --save-at=1000000 < build/picker.osfc > build/con
 cmp build/window.osfc build/control.osfc
 ```
 
-On macOS arm64 this comparison passed for a Cathedral smoke kernel during
-an OVMF boot and for Alpine Linux after a reboot with a sparse disk, SATA
+On macOS arm64 this comparison passed for the full two-disk Cathedral
+desktop. The frame captured one step after restoring the window checkpoint
+matched the QEMU user picker byte for byte. Other matches included a
+Cathedral smoke kernel, a 4 GiB Alpine guest with VirtIO block and Ethernet
+and Alpine Linux after a reboot with a sparse disk, SATA
 optical drive, MSI and x86-64-v2. The Alpine case used the same ISO with
 both commands and `--ram=512` on the headless command. Windows x64 and
 Linux x64 were cross-built. The input tests supply Omega window events

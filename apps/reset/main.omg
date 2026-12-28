@@ -6,25 +6,21 @@ use {osemu_images}/input.omg;
 use {osemu_images}/optical.omg as iso;
 use {osemu_cold_checkpoint}/image.omg as snapshot;
 use {osemu_storage_state}/payload.omg as drives;
-use {osemu_checkpoints}/checkpoint.omg as savepoint;
+use {osemu_pc_host}/checkpoint.omg as savepoint;
 use {omega}/language/core/collections/slice.omg;
 use {omega}/language/core/collections/byte_observation.omg as bytes;
 use {osemu_core}/memory.omg as mem;
-use {osemu_pc}/physical.omg;
 use {osemu_pc}/platform.omg as cold;
 use {osemu_pc}/assembly.omg;
-use {osemu_pc}/reboot.omg;
-use {osemu_rtc}/calendar.omg;
+use {osemu_pc_host}/boot.omg as firmware;
 use {osemu_vga}/vga.omg;
 use primary.omg;
 use {osemu_ata_stream}/stream.omg;
 use disk.omg;
-use {osemu_devices}/ports.omg;
 use {system}/virtual_memory/pages.omg;
 use {osemu_pc}/pc.omg;
 use {osemu_flash}/flash.omg;
 use {osemu_diagnostics}/stop.omg as diag;
-use {osemu_inspect}/window.omg;
 use {silicon_x86}/cpu.omg;
 use {silicon_x86}/code_cache.omg;
 use {silicon_x86_reset}/reset.omg;
@@ -801,25 +797,18 @@ machine start_system<'s>(
     mutable memory: |cold|::System = |assembly|::bind(config, code, vars, ram, vram, media, disc, secondary);
     let primary: |stream|::Status = |disk|::prepare(@mutable memory.disk, @$profile);
     mutable state: |reset|::State = |reset|::create();
-    // A 40-bit bus leaves room for the high RAM bank without asking
-    // firmware for a 64 TiB identity map.
-    state.cpu.physical_40 = true;
-    // Match direct Linux from reset. glibc checks the CPUID vendor
-    // before it queries the baseline x86-64 instruction set.
-    state.cpu.intel_vendor = true;
-    |pc|::cold_ram(@mutable state.cpu, memory.memory.ram.data_bytes.length);
     mutable board: |pc|::Pc = match mib >= 64u64 && mib <= |choice|::MAX_MIB {
         true -> |pc|::power_on_with_ram(mib),
         false -> |pc|::power_on()
     };
-    |calendar|::advance(@mutable board.devices.clock.time, profile.days *% 86400u64);
-    let accepted: bool8 = |cpu|::set_x86_64_v2(@mutable state.cpu, profile.v2) && |cpu|::set_x86_64_v2(@mutable board.processor, profile.v2);
-    match attached && !profile.sata && !profile.virtio {
-        true -> {
-            |ports|::primary_lba(@mutable board.devices);
-        },
-        false -> {}
-    };
+    let accepted: bool8 = |firmware|::configure(
+        @mutable state,
+        @mutable board,
+        memory.memory.ram.data_bytes.length,
+        profile.v2,
+        profile.days,
+        attached && !profile.sata && !profile.virtio
+    );
     let result: i32 = match {
         !accepted -> {
             |stderr|::ErrorConsole::write_line("CPU profile requires 16-byte atomic RAM");
@@ -1099,12 +1088,7 @@ machine execute<'m, 's>(
                 event: |pc|::Event::Stop { reason: |cpu|::Exit::Budget },
                 steps: 0u64
             },
-        state.long_mode && limit > 0u64 -> |cold|::active_cached(board, memory, limit, extra),
-        _ -> {
-            |cold|::advance(board, memory);
-            let first: |pc|::Event = bootstrap(state, board, memory);
-            |pc|::Advance { event: first, steps: 1u64 }
-        }
+        _ -> |firmware|::issue(state, board, memory, limit, extra)
     };
     let event: |pc|::Event = progress.event;
     let steps: u64 = progress.steps;
@@ -1128,7 +1112,7 @@ machine execute<'m, 's>(
     // Never reinterpret a completed OUT or a pending IN as a retry.
     let retry: bool8 = stop.on_stop && state.long_mode && event in |pc|::Event::Stop && event.reason in |cpu|::Exit::Unsupported;
     let restarted: bool8 = match stop.follow && event in |pc|::Event::Reset && !memory.disk.drive.layout.exhausted {
-        true -> restart(state, board, memory, plan.limit -% left +% steps),
+        true -> |firmware|::restart(state, board, memory, plan.limit -% left +% steps),
         false -> false
     };
     match (session.done && stop.saving) || retry {
@@ -1144,7 +1128,7 @@ machine execute<'m, 's>(
         event in |pc|::Event::Reset && !restarted -> |diag|::reset(),
         event in |pc|::Event::PowerOff -> power_off(board.processor.retired, session),
         event in |pc|::Event::Stop && retry -> unsupported(state, board, event.reason, @memory.memory.ram),
-        event in |pc|::Event::Stop && !wake -> stopped(state, board, event.reason, @memory.memory.ram),
+        event in |pc|::Event::Stop && !wake -> |firmware|::stopped(state, board, event.reason, @memory.memory.ram),
         session.done && stop.saving && state.long_mode -> 3i32,
         session.done -> 0i32,
         steps > 0u64 && steps <= left -> execute(state, board, memory, plan, capture, session, left - steps, stop, extra),
@@ -1159,7 +1143,7 @@ machine execute<'m, 's>(
     ) -> i32
         reaches |process|::StandardError
     {
-        _ = stopped(state, board, reason, ram);
+        _ = |firmware|::stopped(state, board, reason, ram);
         3i32
     }
 
@@ -1195,125 +1179,5 @@ machine execute<'m, 's>(
         |diag|::number(step);
         |stderr|::ErrorConsole::write_line("");
         1i32
-    }
-}
-
-machine restart<'m>(
-    state: @mutable |reset|::State,
-    board: @mutable |pc|::Pc,
-    memory: @mutable |cold|::System<'m>,
-    step: u64
-) -> bool8
-    reaches |process|::StandardError
-{
-    let size: u64 = memory.memory.ram.data_bytes.length;
-    let mib: u64 = size >> 20u64;
-    let ok: bool8 = mib >= 64u64 && mib <= 16384u64 && |reboot|::restart(board, memory, mib);
-    match ok {
-        true -> {
-            $state = |reset|::create();
-            state.cpu.physical_40 = true;
-            state.cpu.intel_vendor = true;
-            |pc|::cold_ram(@mutable state.cpu, size);
-            _ = |cpu|::set_x86_64_v2(@mutable state.cpu, board.processor.x86_64_v2);
-            |stderr|::ErrorConsole::write("guest reset at step ");
-            |diag|::number(step);
-            |stderr|::ErrorConsole::write_line("");
-        },
-        false -> {}
-    };
-    ok
-}
-
-machine bootstrap<'m>(
-    state: @mutable |reset|::State,
-    board: @mutable |pc|::Pc,
-    memory: @mutable |cold|::System<'m>
-) -> |pc|::Event
-    reaches |process|::StandardError
-{
-    let reason: |cpu|::Exit = |reset|::run::<|cold|::System<'m>, |cold|::SystemBus::<'m>>(state, memory, 1u64);
-    let event: |pc|::Event = match {
-        state.long_mode -> {
-            board.processor = state.cpu;
-            board.processor.deliver_gates = true;
-            board.processor.apic_enabled = true;
-            |cpu|::set_tlb(@mutable board.processor, true);
-            board.processor.code_cache.enabled = true;
-            |stderr|::ErrorConsole::write("long mode rip=");
-            |diag|::number(board.processor.rip);
-            |stderr|::ErrorConsole::write_line("");
-            |pc|::Event::Continue
-        },
-        reason in |cpu|::Exit::Budget -> |pc|::Event::Continue,
-        _ -> {
-            board.processor = state.cpu;
-            let outcome: |pc|::Event = |cold|::dispatch(board, memory, reason);
-            state.cpu = board.processor;
-            outcome
-        }
-    };
-    event
-}
-
-machine stopped<'a>(
-    state: @|reset|::State,
-    board: @|pc|::Pc,
-    reason: |cpu|::Exit,
-    ram: @|mem|::Ram<'a>
-) -> i32
-    reaches |process|::StandardError
-{
-    let rip: u64 = match state.long_mode {
-        true -> board.processor.rip,
-        false -> |reset|::linear(state)
-    };
-    let retired: u64 = match state.long_mode {
-        true -> board.processor.retired,
-        false -> state.cpu.retired
-    };
-    let debug: bool8 = match reason {
-        |cpu|::Exit::Out { port, width, value } -> port == 244u16 && (width == 1u8 || width == 4u8) && value == 16u32,
-        _ -> false
-    };
-    // Translate long-mode RIP using a private RAM-only page walk.
-    // Reset code uses its already linearized address.
-    let at: u64 = |physical|::packed(rip, 16u64);
-    match {
-        state.long_mode && reason in |cpu|::Exit::Unsupported ->
-            |diag|::instruction(|window|::split(@board.processor, ram, |physical|::LOW_END, |physical|::HIGH)),
-        reason in |cpu|::Exit::Unsupported && at <= ram.data_bytes.length && ram.data_bytes.length - at >= 16u64 -> {
-            |stderr|::ErrorConsole::write("physical RAM at RIP (little-endian words) ");
-            raw_words(@ram.data_bytes[at..at + 16u64]);
-        },
-        _ -> {}
-    };
-    transition {
-        debug -> passed(retired),
-        state.long_mode -> |diag|::stopped(reason, @board.processor, rip),
-        _ -> |diag|::stopped(reason, @state.cpu, rip)
-    }
-
-    machine raw_words(
-        data_bytes: @[u8]
-    )
-        requires data_bytes.length == 16u64
-        reaches |process|::StandardError
-    {
-        |diag|::number(|bytes|::load_u64_le(data_bytes, 0u64));
-        |stderr|::ErrorConsole::write(" ");
-        |diag|::number(|bytes|::load_u64_le(data_bytes, 8u64));
-        |stderr|::ErrorConsole::write_line("");
-    }
-
-    machine passed(
-        retired: u64
-    ) -> i32
-        reaches |process|::StandardError
-    {
-        |stderr|::ErrorConsole::write("debug exit 0x10 retired=");
-        |diag|::number(retired);
-        |stderr|::ErrorConsole::write_line("");
-        0i32
     }
 }

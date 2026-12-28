@@ -12,23 +12,26 @@ use {osemu_pc}/pc.omg;
 use {osemu_pc}/platform.omg as cold;
 use {osemu_vga}/vga.omg;
 use {osemu_diagnostics}/stop.omg as diag;
-use {osemu_checkpoints}/checkpoint.omg;
+use {osemu_pc_host}/checkpoint.omg;
 use {silicon_x86}/cpu.omg;
 use {silicon_x86}/code_cache.omg;
 use events.omg;
 use {window}/window.omg as api;
 use {osemu_bridge}/display.omg;
 use {osemu_vga}/dispi.omg;
-use {osemu_inspect}/window.omg as inspect;
-use {osemu_pc}/physical.omg;
+use {osemu_pc_host}/boot.omg as firmware;
+use {silicon_x86_reset}/reset.omg;
 
 public data Run [copy] {
     limit: u64;
     hidden: bool8;
     save: bool8;
     v2: bool8;
+    reboot: bool8;
 }
 data Session {
+    boot: |reset|::State;
+    reboot: bool8;
     input: |events|::Input;
     step: u64;
     recent: u64;
@@ -129,7 +132,7 @@ machine run_slice<'m>(
     terminates by left
     reaches |streams|::StandardError
 {
-    let progress: |pc|::Advance = |cold|::active_cached(board, system, left, extra);
+    let progress: |pc|::Advance = |firmware|::issue(@mutable state.boot, board, system, left, extra);
     let event: |pc|::Event = progress.event;
     state.step = state.step +% progress.steps;
     match event {
@@ -140,32 +143,29 @@ machine run_slice<'m>(
         |pc|::Event::Debug { debug_byte } -> |stderr|::ErrorConsole::write_byte(debug_byte as i32),
         _ -> {}
     };
-    let wake: bool8 = event in |pc|::Event::Stop && event.reason in |cpu|::Exit::Halted && |cold|::wake(board, system);
+    let wake: bool8 = state.boot.long_mode && event in |pc|::Event::Stop && event.reason in |cpu|::Exit::Halted && |cold|::wake(board, system);
+    let restarted: bool8 = state.reboot && event in |pc|::Event::Reset && !system.disk.drive.layout.exhausted && |firmware|::restart(
+        @mutable state.boot,
+        board,
+        system,
+        state.step
+    );
+    match restarted {
+        true -> {
+            mutable empty: |events|::Input;
+            state.input = empty;
+            state.redraw = true;
+        },
+        false -> {}
+    };
     let steps: u64 = progress.steps;
     let result: i32 = match {
         event in |pc|::Event::PowerOff -> {
             |stderr|::ErrorConsole::write_line("guest powered off");
             0i32
         },
-        event in |pc|::Event::Reset -> |diag|::reset(),
-        event in |pc|::Event::Stop && !wake -> {
-            let reason: |cpu|::Exit = event.reason;
-            match reason in |cpu|::Exit::Unsupported {
-                true -> |diag|::instruction(|inspect|::split(@board.processor, @system.memory.ram, |physical|::LOW_END, |physical|::HIGH)),
-                false -> {}
-            };
-            let debug: bool8 = match reason {
-                |cpu|::Exit::Out { port, width, value } -> port == 244u16 && (width == 1u8 || width == 4u8) && value == 16u32,
-                _ -> false
-            };
-            match debug {
-                true -> {
-                    |stderr|::ErrorConsole::write_line("debug exit 0x10");
-                    0i32
-                },
-                false -> |diag|::stopped(reason, @board.processor, board.processor.rip)
-            }
-        },
+        event in |pc|::Event::Reset && !restarted -> |diag|::reset(),
+        event in |pc|::Event::Stop && !wake -> |firmware|::stopped(@state.boot, @$board, event.reason, @system.memory.ram),
         steps == 0u64 || steps > left -> 2i32,
         _ -> MORE
     };
@@ -225,6 +225,8 @@ public machine start<'m>(
 {
     mutable window: |api|::Window;
     mutable state: Session;
+    state.boot.long_mode = true;
+    state.reboot = run.reboot;
     state.redraw = true;
     state.step = step;
     state.recent = recent;
@@ -252,6 +254,7 @@ public machine start<'m>(
     let blocked: bool8 = state.input.keys.pending || state.input.mouse.dirty;
     transition {
         status == 0i32 && run.save && state.done -> rejected("guest exited before desktop save"),
+        status == 0i32 && run.save && !state.boot.long_mode -> rejected("cannot save before long mode"),
         status == 0i32 && run.save && blocked -> rejected("cannot save with pending host releases"),
         status == 0i32 && run.save -> |checkpoint|::emit(@$board, @$system, state.step, state.recent),
         _ -> status

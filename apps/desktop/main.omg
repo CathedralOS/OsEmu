@@ -12,7 +12,7 @@ use {system}/console/stderr.omg;
 use {osemu_pc}/pc.omg;
 use {osemu_pc}/platform.omg as cold;
 use {osemu_vga}/vga.omg;
-use {osemu_checkpoints}/checkpoint.omg;
+use {osemu_pc_host}/checkpoint.omg;
 use {silicon_x86}/cpu.omg;
 use {silicon_x86}/code_cache.omg;
 use live.omg;
@@ -31,7 +31,7 @@ machine usage(
 ) -> i32
     reaches |streams|::StandardError
 {
-    |stderr|::ErrorConsole::write_line("usage: osemu_desktop [--hidden] [--steps=N] [--save] [--cpu=x86-64-v2] CHECKPOINT.osfc [ORIGINAL.iso]");
+    |stderr|::ErrorConsole::write_line("usage: osemu_desktop [--hidden] [--steps=N] [--save] [--reboot] [--cpu=x86-64-v2] CHECKPOINT.osfc [ORIGINAL.iso]");
     2i32
 }
 
@@ -80,6 +80,10 @@ machine option_or_path(
     reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |streams|::ProcessArguments + |process|::ProcessExit + |vm|::OsPageMemory + |streams|::StandardError + |clock|::TimeHost
 {
     let accepted: bool8 = match {
+        !run.reboot && |slice|::bytes_equal(text, "--reboot") -> {
+            run.reboot = true;
+            true
+        },
         !run.hidden && |slice|::bytes_equal(text, "--hidden") -> {
             run.hidden = true;
             true
@@ -100,7 +104,7 @@ machine option_or_path(
     };
     let option: bool8 = |slice|::bytes_starts_with(text, "--");
     transition {
-        accepted && index < 5u64 -> blocks? parse(run, index + 1u64),
+        accepted && index < 6u64 -> blocks? parse(run, index + 1u64),
         text.length == 0u64 || option || (run.hidden && run.limit == 0u64) -> usage(),
         _ -> blocks? source(text, index +% 1u64, $run)
     }
@@ -341,7 +345,13 @@ machine resume<'m>(
         true -> run.limit,
         false -> 0xffffffffffffffffu64 - h.step
     };
-    let bounded: |live|::Run = |live|::Run { limit: limit, hidden: run.hidden, v2: run.v2, save: run.save };
+    let bounded: |live|::Run = |live|::Run {
+        limit: limit,
+        hidden: run.hidden,
+        v2: run.v2,
+        save: run.save,
+        reboot: run.reboot
+    };
     let result: i32 = match {
         !|cpu|::set_x86_64_v2(@mutable board.processor, run.v2) -> fail("CPU profile requires atomic RAM"),
         !|checkpoint|::resume(@mutable board, system, src) -> 2i32,

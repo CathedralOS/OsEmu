@@ -15,6 +15,7 @@ public const ENTRY: u64 = 0x40200000u64;
 public data Board<'a> {
     ram: |mem|::Ram<'a>;
     uart: |serial|::Uart;
+    uart_phase: u64;
     controller: |gic|::Controller;
     pending: bool8;
     byte: u8;
@@ -28,6 +29,7 @@ public machine create<'a>(
     Board {
         ram: |mem|::Ram { base: RAM, data_bytes: ram },
         uart: |serial|::reset(),
+        uart_phase: 0u64,
         controller: |gic|::reset(),
         pending: false,
         byte: 0u8
@@ -180,7 +182,25 @@ public machine synchronize<'a>(
     |gic|::highest(@b.controller) != |gic|::NONE
 }
 
-// While idle, advance only as far as the next timer expiration.
+// UARTCLK is 24 MHz and the architected timer runs at 62.5 MHz.
+// Keep fractional cycles across short advances and WFI skips.
+public machine tick<'a>(
+    state: @mutable |cpu|::Cpu,
+    b: @mutable Board<'a>,
+    clocks: u64
+)
+    reaches none
+{
+    |cpu|::tick(state, clocks);
+    let phase: u64 = b.uart_phase +% (clocks % 125u64) * 48u64;
+    b.uart_phase = phase % 125u64;
+    match b.uart.remaining != 0u64 {
+        true -> |serial|::tick(@mutable b.uart, (clocks / 125u64) *% 48u64 +% phase / 125u64),
+        false -> {}
+    };
+}
+
+// While idle, advance only as far as the next timer or receive timeout.
 // Leave unrelated waits visible to the application.
 public machine wake<'a>(
     state: @mutable |cpu|::Cpu,
@@ -188,7 +208,7 @@ public machine wake<'a>(
 ) -> bool8
     reaches none
 {
-    advance(state, b, 2u64)
+    advance(state, b, 3u64)
 
     // A masked PPI may expire before the timer Linux actually uses.
     // Each of the two comparators can cross its deadline at most once.
@@ -201,10 +221,15 @@ public machine wake<'a>(
         reaches none
     {
         let now: bool8 = synchronize(state, b);
-        let delay: u64 = |cpu|::until_timer(state);
+        let timer: u64 = |cpu|::until_timer(state);
+        let receive: u64 = (b.uart.remaining *% 125u64 +% 47u64 -% b.uart_phase) / 48u64;
+        let delay: u64 = match b.uart.remaining > 0u64 && (timer == 0u64 || receive < timer) {
+            true -> receive,
+            false -> timer
+        };
         let run: bool8 = !now && delay != 0u64 && left > 0u64;
         match run {
-            true -> |cpu|::tick(state, delay),
+            true -> tick(state, b, delay),
             false -> {}
         };
         transition run && left > 0u64 {

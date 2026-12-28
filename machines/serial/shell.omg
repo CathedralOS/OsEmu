@@ -1,6 +1,7 @@
 // A single line over the emulated UART. No guest RAM or instruction
 // addresses participate in prompt matching or command delivery.
 use {osemu_devices}/ports.omg;
+use {osemu_pl011}/pl011.omg;
 
 public data Session<'s> {
     command: @'s [u8];
@@ -30,6 +31,53 @@ public machine observe<'s>(
         },
         false -> {}
     };
+}
+
+// Wait for the guest to drain each batch. A final short batch raises
+// the UART's own receive timeout below the FIFO trigger level.
+public machine feed_pl011<'s>(
+    session: @mutable Session<'s>,
+    uart: @mutable |pl011|::Uart
+)
+    reaches none
+{
+    let room: u64 = match (uart.line & 16u32) != 0u32 {
+        true -> 16u64,
+        false -> 1u64
+    };
+    transition session.active && uart.count == 0u8 {
+        true -> send(session, uart, room),
+        false -> {}
+    }
+
+    machine send<'a>(
+        session: @mutable Session<'a>,
+        uart: @mutable |pl011|::Uart,
+        room: u64
+    )
+        terminates by room
+        reaches none
+    {
+        let pos: u64 = session.cursor;
+        let end: bool8 = pos >= session.command.length;
+        let byte: u8 = match pos < session.command.length {
+            true -> session.command[pos],
+            false -> 13u8
+        };
+        let accepted: bool8 = |pl011|::receive(uart, byte);
+        match accepted {
+            true -> {
+                session.active = !end;
+                session.submitted = end;
+                session.cursor = pos +% 1u64;
+            },
+            false -> {}
+        };
+        transition accepted && !end && room > 1u64 {
+            true -> send(session, uart, room - 1u64),
+            false -> {}
+        }
+    }
 }
 
 public machine feed<'s>(

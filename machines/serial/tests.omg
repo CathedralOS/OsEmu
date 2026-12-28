@@ -1,5 +1,6 @@
 use {osemu_devices}/ports.omg;
 use shell.omg;
+use {osemu_pl011}/pl011.omg;
 
 public trait SerialTests {
     machine run()
@@ -32,6 +33,27 @@ machine prompt<'s>(
     |shell|::observe(session, 32u8);
     |shell|::observe(session, 35u8);
     |shell|::observe(session, 32u8);
+}
+
+machine arm_console()
+    satisfies SerialTests::run
+{
+    mutable session: |shell|::Session = |shell|::Session { command: "ok", .. };
+    mutable uart: |pl011|::Uart = |pl011|::reset();
+    prompt(@mutable session);
+    |shell|::feed_pl011(@mutable session, @mutable uart);
+    check(session.cursor == 0u64 && session.active);
+    _ = |pl011|::write(@mutable uart, 0x30u64, 0x301u32);
+    |shell|::feed_pl011(@mutable session, @mutable uart);
+    |shell|::feed_pl011(@mutable session, @mutable uart);
+    check(session.cursor == 1u64 && uart.errors == 0u32 && |pl011|::read(@mutable uart, 0u64).value == 111u32);
+    _ = |pl011|::write(@mutable uart, 0x2Cu64, 16u32);
+    |shell|::feed_pl011(@mutable session, @mutable uart);
+    check(!session.active && session.submitted && !session.done && uart.count == 2u8);
+    check(|pl011|::read(@mutable uart, 0u64).value == 107u32 && |pl011|::read(@mutable uart, 0u64).value == 13u32);
+    |shell|::observe(@mutable session, 10u8);
+    prompt(@mutable session);
+    check(session.done);
 }
 
 machine test_wait_for_complete_prompt()

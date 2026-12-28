@@ -22,7 +22,10 @@ omega run --target windows_x86_64 ../Silicon/processors/arm64/reference/build.om
 The 512-byte guest wrote `A64:*` to stdout and requested PSCI SYSTEM_OFF
 after 35 retired instructions. The runner returns 0 on poweroff, 1 on a
 machine stop or expired instruction budget, and 2 on input errors.
-Diagnostics use stderr.
+Diagnostics use stderr. With Linux, `--shell=COMMAND` waits for a
+root prompt, sends one line to the PL011 FIFO and returns 0 on a
+second prompt. Check the command response separately. The runner
+stops after ten billion steps if the guest has yet to respond.
 
 ## Alpine Linux
 
@@ -49,12 +52,17 @@ The board supplies a single-CPU PSCI 0.2 subset over HVC and a
 [GICv2](../devices/gic/). The runner advances the 62.5 MHz counter by
 one tick per step. WFI can advance to a timer deadline. The virtual
 timer uses INTID 27, the physical timer 30 and PL011 33.
+The [PL011 receive timeout](https://documentation-service.arm.com/static/5e8e3655fd977155116a9042#page=73)
+uses the programmed baud divisor and 24 MHz UART clock. A short batch
+can wake an idle guest even when the FIFO stays below its trigger.
 
 With Silicon `a8c56b6`, OsEmu booted through the MMU switch, earlycon,
 `gic_handle_irq`, timer setup, ttyAMA0 and initramfs unpacking. Linux
 printed `Freeing initrd memory: 8704K` at 11.202128 guest seconds. The
 next stop was unsupported word `0xf800081f` at `0xffff800080be01e0`
 after `0x3025651c` retired instructions.
+With Silicon `95e3a22` the same kernel and initramfs reached a userspace
+SIMD instruction, `0x4e010c20`, after `0x302f541f` retired instructions.
 
 ## Independent tree check
 

@@ -1,4 +1,5 @@
 use board.omg;
+use {osemu_gic}/gic.omg;
 use {silicon_arm64}/smoke.omg;
 use {silicon_arm64}/cpu.omg;
 use {silicon_core}/bus.omg;
@@ -161,4 +162,28 @@ machine timer_vector()
         };
         check(|board|::write(b, a, value).fault_kind == |fault|::HardwareFaultKind::None);
     }
+}
+
+machine partial_uart_wake()
+    satisfies VirtTests::run
+{
+    mutable ram: [u8; 64];
+    mutable b: |board|::Board = |board|::create(@mutable ram[..]);
+    mutable state: |cpu|::Cpu = |cpu|::create(|board|::RAM);
+    _ = |serial|::write(@mutable b.uart, 0x30u64, 0x301u32);
+    _ = |serial|::write(@mutable b.uart, 0x2Cu64, 16u32);
+    _ = |serial|::write(@mutable b.uart, 0x38u64, 0x50u32);
+    _ = |serial|::write(@mutable b.uart, 0x24u64, 13u32);
+    _ = |serial|::write(@mutable b.uart, 0x28u64, 1u32);
+    check(|serial|::receive(@mutable b.uart, 62u8));
+    check(|gic|::write(@mutable b.controller, 0x821u64, 1u64, 1u64));
+    check(|gic|::write(@mutable b.controller, 0x104u64, 4u64, 2u64));
+    check(|gic|::write(@mutable b.controller, 0u64, 4u64, 1u64));
+    check(|gic|::write(@mutable b.controller, 0x10000u64, 4u64, 1u64));
+    check(|gic|::write(@mutable b.controller, 0x10004u64, 4u64, 255u64));
+    |board|::tick(@mutable state, @mutable b, 123u64);
+    check(!|board|::synchronize(@state, @mutable b));
+    check(|board|::wake(@mutable state, @mutable b));
+    check(state.sys.clock.count == 17355u64 && |gic|::highest(@b.controller) == 33u64);
+    check(|serial|::read(@mutable b.uart, 0u64).value == 62u32 && !|board|::synchronize(@state, @mutable b));
 }

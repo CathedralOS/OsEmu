@@ -99,7 +99,12 @@ cmp build/next.osfc build/observed.osfc
 
 Each line on stderr shows the cumulative checkpoint step in hexadecimal,
 the bootstrap address or long-mode RIP, CR3, clock and retirement count,
-and the two AHCI command counts. The sampling interval starts anew on
+and the two AHCI command counts. Attached AHCI and NVMe controllers
+also report cumulative read and write bytes. The SATA optical read
+counter is separate. NVMe includes an issued command count. For sparse
+disks `pages=USED/CAPACITY` shows the number of 64 KiB pages currently
+allocated against the disk's write budget. Controller counts reset on
+guest reboot while disk allocations survive. The sampling interval starts anew on
 resume. The first sample is after one full interval. HALT can advance
 the board clock by more than one tick per attempt. Register samples
 describe activity but do not establish that a boot was successful.

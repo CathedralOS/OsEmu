@@ -1,0 +1,339 @@
+// Validate the complete scatter/gather list before a write. Reject
+// self-modifying DMA so re-reading a descriptor is always deterministic.
+use {osemu_ata}/ata.omg;
+use {osemu_ata}/sparse.omg;
+use {osemu_ata}/identify.omg;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/collections/byte_observation.omg as b;
+
+public const MAX_PRD: u64 = 256u64;
+
+public data List [copy] {
+    clb: u64;
+    fb: u64;
+    table: u64;
+    count: u64;
+}
+
+public machine fits(
+    data: @[u8],
+    at: u64,
+    amount: u64
+) -> bool8
+    reaches none
+{
+    let end: u64 = at +% amount;
+    end > at && end <= data.length && end <= 0x1_0000_0000u64
+}
+
+public machine get(
+    data: @[u8],
+    at: u64
+) -> u32
+    reaches none
+{
+    let value: u32 = match at < data.length && data.length - at >= 4u64 {
+        true -> |b|::load_u32_le(data, at),
+        false -> 0u32
+    };
+    value
+}
+
+public machine put(
+    data: @mutable [u8],
+    at: u64,
+    value: u32
+)
+    reaches none
+{
+    match at < data.length && data.length - at >= 4u64 {
+        true -> |b|::store_u32_le(data, at, value),
+        false -> {}
+    };
+}
+
+public machine apart(
+    a: u64,
+    len_a: u64,
+    b: u64,
+    len_b: u64
+) -> bool8
+    reaches none
+{
+    a +% len_a <= b || b +% len_b <= a
+}
+
+data Entry [copy] {
+    addr: u64;
+    size: u64;
+    ioc: bool8;
+}
+
+machine entry(
+    ram: @[u8],
+    list: List,
+    index: u64
+) -> Entry
+    reaches none
+{
+    let pos: u64 = list.table +% 128u64 +% index *% 16u64;
+    let addr: u64 = get(ram, pos) as u64;
+    let flags: u32 = get(ram, pos +% 12u64);
+    let n: u64 = ((flags & 0x3f_ffffu32) as u64) + 1u64;
+    let range: u64 = 128u64 +% list.count *% 16u64;
+    let valid: bool8 = index < list.count && get(ram, pos +% 4u64) == 0u32 && (addr & 1u64) == 0u64 && (n & 1u64) == 0u64 && fits(ram, addr, n)
+        && apart(addr, n, list.clb, 1024u64) && apart(addr, n, list.fb, 256u64) && apart(addr, n, list.table, range);
+    transition valid {
+        true -> Entry { addr: addr, size: n, ioc: (flags & 0x8000_0000u32) != 0u32 },
+        false -> Entry { .. }
+    }
+}
+
+public data Check [copy] {
+    valid: bool8;
+    ioc: bool8;
+}
+
+public machine validate(
+    ram: @[u8],
+    list: List,
+    amount: u64
+) -> Check
+    reaches none
+{
+    transition list.count <= MAX_PRD {
+        true -> walk(ram, list, list.count, amount, false),
+        false -> Check { .. }
+    }
+
+    machine walk(
+        ram: @[u8],
+        list: List,
+        left: u64,
+        bytes: u64,
+        ioc: bool8
+    ) -> Check
+        terminates by left
+        reaches none
+    {
+        let e: Entry = entry(ram, list, list.count -% left);
+        transition {
+            left == 0u64 -> Check { valid: bytes == 0u64, ioc: ioc },
+            e.size == 0u64 || e.size > bytes -> Check { .. },
+            _ -> walk(ram, list, left - 1u64, bytes - e.size, ioc || e.ioc)
+        }
+    }
+}
+
+// The backing format is shared with the PIO drive. One extended
+// command can span 65,536 sectors, so count all needed pages here.
+public machine writable<'d>(
+    disk: @mutable |ata|::Drive<'d>,
+    lba: u64,
+    count: u64
+) -> bool8
+    reaches none
+{
+    let d: |sparse|::Layout = disk.layout;
+    let first: u64 = lba >> 7u64;
+    let last: u64 = (lba +% count -% 1u64) >> 7u64;
+    let ok: bool8 = match {
+        !(d.mode in |sparse|::Mode::Sparse) -> true,
+        d.allocated > d.capacity || last < first || count > 65536u64 || count == 0u64 -> false,
+        _ -> room(@disk.media[..], d, first, last -% first +% 1u64, d.capacity - d.allocated)
+    };
+    match !ok {
+        true -> {
+            disk.layout.exhausted = true;
+        },
+        false -> {}
+    };
+    ok
+
+    machine room(
+        src: @[u8],
+        d: |sparse|::Layout,
+        page: u64,
+        left: u64,
+        free: u64
+    ) -> bool8
+        terminates by left
+        reaches none
+    {
+        let slot: u64 = |sparse|::slot(src, d, page);
+        transition {
+            left == 0u64 -> true,
+            slot > d.allocated || (slot == 0u64 && free == 0u64) -> false,
+            slot == 0u64 -> room(src, d, page +% 1u64, left - 1u64, free -% 1u64),
+            _ -> room(src, d, page +% 1u64, left - 1u64, free)
+        }
+    }
+}
+
+machine identify_word(
+    index: u64,
+    sectors: u64
+) -> u16
+    reaches none
+{
+    let normal: u16 = |identify|::word(index, sectors);
+    transition index {
+        // ATA strings are pairs in big endian word order.
+        27u64 -> 0x4f73u16,
+        28u64 -> 0x456du16,
+        29u64 -> 0x7520u16,
+        30u64 -> 0x5341u16,
+        31u64 -> 0x5441u16,
+        32u64 -> 0x2044u16,
+        33u64 -> 0x6973u16,
+        34u64 -> 0x6b20u16,
+        49u64 -> 0x0b00u16,
+        53u64 -> 6u16,
+        63u64 -> 7u16,
+        76u64 -> 6u16,
+        80u64 -> 0x01f0u16,
+        83u64 -> 0x7400u16,
+        86u64 -> 0x3400u16,
+        87u64 -> 0x4000u16,
+        88u64 -> 0x407fu16,
+        100u64 -> (sectors & 65535u64) as u16,
+        101u64 -> ((sectors >> 16u64) & 65535u64) as u16,
+        _ -> normal
+    }
+}
+
+machine identify_page(
+    sector: @mutable [u8],
+    sectors: u64,
+    pos: u64
+)
+    requires pos <= 256u64 && sector.length == 512u64
+    terminates by 256u64 - pos
+    reaches none
+{
+    let word: u16 = identify_word(pos, sectors);
+    let at: u64 = pos *% 2u64;
+    let next: u64 = at +% 1u64;
+    match at < 512u64 && next < 512u64 {
+        true -> {
+            sector[at] = (word & 255u16) as u8;
+            sector[next] = ((word >> 8u16) & 255u16) as u8;
+        },
+        false -> {}
+    };
+    transition pos < 256u64 {
+        true -> identify_page(sector, sectors, pos + 1u64),
+        false -> {}
+    }
+}
+
+data Cursor [copy] {
+    index: u64;
+    offset: u64;
+}
+
+machine move_sector(
+    ram: @mutable [u8],
+    list: List,
+    p: @mutable Cursor,
+    data: @mutable [u8],
+    write: bool8,
+    left: u64
+) -> bool8
+    requires left <= 512u64
+    terminates by left
+    reaches none
+{
+    let e: Entry = entry(@ram[..], list, p.index);
+    let room: u64 = e.size -% p.offset;
+    let n: u64 = match room < left {
+        true -> room,
+        false -> left
+    };
+    let at: u64 = e.addr +% p.offset;
+    let done: u64 = 512u64 - left;
+    let ok: bool8 = match {
+        p.offset >= e.size || n == 0u64 -> false,
+        write -> |slice|::copy_bytes_range(@ram[..], data, at, done, n),
+        _ -> |slice|::copy_bytes_range(@data[..], ram, done, at, n)
+    };
+    match ok {
+        true -> {
+            match n == room {
+                true -> {
+                    p.index = p.index +% 1u64;
+                    p.offset = 0u64;
+                },
+                false -> {
+                    p.offset = p.offset +% n;
+                }
+            };
+        },
+        false -> {}
+    };
+    transition {
+        !ok || n == 0u64 || n > left -> false,
+        n == left -> true,
+        _ -> move_sector(ram, list, p, data, write, left - n)
+    }
+}
+
+public machine execute<'d>(
+    disk: @mutable |ata|::Drive<'d>,
+    ram: @mutable [u8],
+    list: List,
+    lba: u64,
+    count: u64,
+    write: bool8,
+    identify: bool8
+) -> bool8
+    reaches none
+{
+    mutable p: Cursor = Cursor { .. };
+    mutable sector: [u8; 512];
+    match identify {
+        true -> {
+            let sectors: u64 = |ata|::sectors(disk);
+            identify_page(@mutable sector[..], sectors, 0u64);
+        },
+        false -> {}
+    };
+    transition count > 0u64 {
+        true -> run(disk, ram, list, lba, count, write, identify, @mutable p, @mutable sector[..]),
+        false -> true
+    }
+
+    machine run<'a>(
+        disk: @mutable |ata|::Drive<'a>,
+        ram: @mutable [u8],
+        list: List,
+        lba: u64,
+        count: u64,
+        write: bool8,
+        identify: bool8,
+        p: @mutable Cursor,
+        data: @mutable [u8]
+    ) -> bool8
+        terminates by count
+        reaches none
+    {
+        let offset: u64 = lba <<% 9u64;
+        let sparse: bool8 = disk.layout.mode in |sparse|::Mode::Sparse;
+        let ready: bool8 = match {
+            write || identify -> true,
+            sparse -> |sparse|::read(@disk.media[..], disk.layout, lba, data),
+            _ -> |slice|::copy_bytes_range(@disk.media[..], data, offset, 0u64, 512u64)
+        };
+        let moved: bool8 = ready && move_sector(ram, list, p, data, write, 512u64);
+        let ok: bool8 = match {
+            !moved || !write -> moved,
+            sparse -> |sparse|::write(disk.media, @mutable disk.layout, lba, @data[..]),
+            _ -> |slice|::copy_bytes_range(@data[..], disk.media, 0u64, offset, 512u64)
+        };
+        transition {
+            !ok -> false,
+            count <= 1u64 -> true,
+            _ -> run(disk, ram, list, lba +% 1u64, count - 1u64, write, identify, p, data)
+        }
+    }
+}

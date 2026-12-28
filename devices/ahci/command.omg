@@ -1,0 +1,142 @@
+// One non-queued command at a time. Every address originates in the
+// guest. Only checked ranges in its contiguous RAM participate in DMA.
+use transfer.omg as dma;
+use {osemu_ata}/ata.omg;
+
+public const DHRS: u32 = 1u32;
+public const PSS: u32 = 2u32;
+public const DPS: u32 = 32u32;
+public const HBFS: u32 = 0x2000_0000u32;
+public const TFES: u32 = 0x4000_0000u32;
+
+public data Result [copy] {
+    tfd: u32;
+    cause: u32;
+    opcode: u8;
+    bytes: u64;
+    write: bool8;
+    reset: bool8;
+    power: bool8;
+}
+
+machine failure(
+    opcode: u8,
+    error: u32,
+    cause: u32
+) -> Result
+    reaches none
+{
+    Result {
+        tfd: (error <<% 8u32) | 0x51u32,
+        cause: cause,
+        opcode: opcode,
+        ..
+    }
+}
+
+public machine execute<'d>(
+    disk: @mutable |ata|::Drive<'d>,
+    ram: @mutable [u8],
+    clb: u64,
+    fb: u64,
+    slot: u64
+) -> Result
+    reaches none
+{
+    let header: u64 = clb +% slot *% 32u64;
+    let flags: u32 = |dma|::get(@ram[..], header);
+    let table: u64 = |dma|::get(@ram[..], header +% 8u64) as u64;
+    let count: u64 = (flags >> 16u32) as u64;
+    let len: u64 = 128u64 +% count *% 16u64;
+    let list: |dma|::List = |dma|::List { clb: clb, fb: fb, table: table, count: count };
+    let valid: bool8 = slot < 32u64 && |dma|::fits(@ram[..], clb, 1024u64) && |dma|::fits(@ram[..], fb, 256u64) && |dma|::apart(clb, 1024u64, fb, 256u64)
+        && count <= |dma|::MAX_PRD && (table & 127u64) == 0u64 && |dma|::get(@ram[..], header +% 12u64) == 0u32 && |dma|::fits(@ram[..], table, len)
+        && |dma|::apart(table, len, clb, 1024u64) && |dma|::apart(table, len, fb, 256u64);
+    let result: Result = match valid {
+        true -> {
+            |dma|::put(ram, header +% 4u64, 0u32);
+            let reply: Result = dispatch(disk, ram, list, flags);
+            |dma|::put(ram, header +% 4u64, (reply.bytes & 0xffff_ffffu64) as u32);
+            reply
+        },
+        false -> failure(0u8, 4u32, HBFS)
+    };
+    result
+}
+
+machine dispatch<'d>(
+    disk: @mutable |ata|::Drive<'d>,
+    ram: @mutable [u8],
+    list: |dma|::List,
+    flags: u32
+) -> Result
+    reaches none
+{
+    let first: u32 = |dma|::get(@ram[..], list.table);
+    let low: u32 = |dma|::get(@ram[..], list.table +% 4u64);
+    let high: u32 = |dma|::get(@ram[..], list.table +% 8u64);
+    let end: u32 = |dma|::get(@ram[..], list.table +% 12u64);
+    let cmd: u8 = ((first >> 16u32) & 255u32) as u8;
+    let features: u32 = first >> 24u32;
+    let mode: u32 = end & 255u32;
+    let pio: bool8 = mode <= 1u32 || (mode >= 8u32 && mode <= 12u32);
+    let dma_mode: bool8 = (mode >= 32u32 && mode <= 34u32) || (mode >= 64u32 && mode <= 70u32);
+    let set: bool8 = cmd == 0xefu8 && features == 3u32 && (pio || dma_mode);
+    let power: bool8 = cmd == 0xe5u8;
+    let flush: bool8 = cmd == 0xe7u8 || cmd == 0xeau8;
+    let id: bool8 = cmd == 0xecu8;
+    let read: bool8 = cmd == 0xc8u8 || cmd == 0x25u8 || cmd == 0x20u8 || cmd == 0x24u8;
+    let write: bool8 = cmd == 0xcau8 || cmd == 0x35u8 || cmd == 0x30u8 || cmd == 0x34u8;
+    let ext: bool8 = cmd == 0x25u8 || cmd == 0x35u8 || cmd == 0x24u8 || cmd == 0x34u8;
+    let upper: u64 = match ext {
+        true -> (high & 0xffffffu32) as u64,
+        false -> ((low >> 24u32) & 15u32) as u64
+    };
+    let lba: u64 = ((low & 0xffffffu32) as u64) | (upper <<% 24u64);
+    let n: u64 = match {
+        id -> 1u64,
+        ext && (end & 65535u32) != 0u32 -> (end & 65535u32) as u64,
+        ext -> 65536u64,
+        mode == 0u32 -> 256u64,
+        _ -> mode as u64
+    };
+    let total: u64 = |ata|::sectors(disk);
+    let write_flag: bool8 = (flags & 64u32) != 0u32;
+    let cfl: u32 = flags & 31u32;
+    let valid: bool8 = cfl >= 5u32 && cfl <= 16u32 && (flags & 0xf020u32) == 0u32 && (first & 0xfffu32) == 0x27u32;
+    let io: |dma|::Check = |dma|::validate(@ram[..], list, n <<% 9u64);
+    let interrupt: u32 = match io.ioc {
+        true -> DHRS | DPS,
+        false -> DHRS
+    };
+    let cause: u32 = match id || cmd == 0x20u8 || cmd == 0x24u8 {
+        true -> interrupt | PSS,
+        false -> interrupt
+    };
+    let result: Result = match {
+        !valid || total == 0u64 -> failure(cmd, 4u32, TFES),
+        (first & 0x8000u32) == 0u32 && list.count == 0u64 -> {
+            let state: u32 = match (end & 0x0400_0000u32) != 0u32 {
+                true -> 0x80u32,
+                false -> 0x50u32
+            };
+            Result { tfd: state, reset: true, .. }
+        },
+        (first & 0x8000u32) == 0u32 -> failure(cmd, 4u32, TFES),
+        (set || power || flush) && !write_flag && list.count == 0u64 -> Result { tfd: 0x50u32, cause: DHRS, opcode: cmd, power: power, .. },
+        !(id || read || write) || write_flag != write -> failure(cmd, 4u32, TFES),
+        !id && ((low & 0x4000_0000u32) == 0u32 || lba >= total || n > total - lba) -> failure(cmd, 16u32, TFES),
+        !io.valid -> failure(cmd, 4u32, HBFS),
+        write && !|dma|::writable(disk, lba, n) -> failure(cmd, 4u32, TFES),
+        !|dma|::execute(disk, ram, list, lba, n, write, id) -> failure(cmd, 4u32, HBFS),
+        _ -> Result {
+                tfd: 0x50u32,
+                cause: cause,
+                opcode: cmd,
+                bytes: n <<% 9u64,
+                write: write,
+                ..
+            }
+    };
+    result
+}

@@ -1,0 +1,165 @@
+// Optional direct Linux bus. All DMA targets the same RAM bytes the CPU
+// uses. The CPU cannot fetch code from the PCI register aperture.
+use pc.omg;
+use piix.omg;
+use {osemu_ahci}/ahci.omg;
+use {osemu_ata}/ata.omg;
+use {osemu_core}/memory.omg as mem;
+use {osemu_devices}/pic.omg;
+use {osemu_devices}/ports.omg;
+use {silicon_x86}/cpu.omg;
+use {silicon_core}/bus.omg;
+
+data Window<'m, 'd, 's> {
+    ram: |mem|::Ram<'m>;
+    drive: @'s mutable |ata|::Drive<'d>;
+    hba: @'s mutable |ahci|::Controller;
+    dirty: bool8;
+}
+
+Code<'m, 'd, 's> satisfies |cpu|::CodeMemory<Window<'m, 'd, 's>> {
+    machine peek(
+        w: @Window<'m, 'd, 's>,
+        address: u64
+    ) -> |cpu|::Word
+        reaches none
+    {
+        |pc|::fetch_word(@w.ram.data_bytes[..], address)
+    }
+}
+
+Memory<'m, 'd, 's> satisfies |bus|::HardwareBus64<Window<'m, 'd, 's>> {
+    machine read64(
+        w: @mutable Window<'m, 'd, 's>,
+        access: |bus|::BusAccess64
+    ) -> |bus|::BusReadResult64
+        reaches none
+    {
+        let mmio: bool8 = access.address >= w.ram.data_bytes.length && access.kind != |bus|::BusAccessKind::InstructionFetch && access.width == |bus|::BusWidth::Word32
+            && |ahci|::claims(@$w.hba, access.address);
+        let result: |bus|::BusReadResult64 = match mmio {
+            true -> {
+                let value: u32 = |ahci|::read(@$w.hba, (access.address & 4095u64) as u32);
+                |bus|::ok_read64(value as u64, 0u32)
+            },
+            false -> |mem|::read(@w.ram, access)
+        };
+        result
+    }
+
+    machine write64(
+        w: @mutable Window<'m, 'd, 's>,
+        access: |bus|::BusAccess64,
+        value: u64
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        let mmio: bool8 = access.address >= w.ram.data_bytes.length && access.width == |bus|::BusWidth::Word32 && |ahci|::claims(@$w.hba, access.address);
+        let result: |bus|::BusWriteResult = match mmio {
+            true -> {
+                |ahci|::write(w.hba, w.ram.data_bytes, w.drive, (access.address & 4095u64) as u32, (value & 0xffffffffu64) as u32);
+                w.dirty = true;
+                |bus|::ok_write(0u32)
+            },
+            false -> |mem|::write(@mutable w.ram, access, value)
+        };
+        result
+    }
+}
+
+machine dispatch(
+    board: @mutable |pc|::Pc,
+    c: @mutable |ahci|::Controller,
+    reason: |cpu|::Exit
+) -> |pc|::Event
+    reaches none
+{
+    let address: u32 = board.pci.address;
+    let handled: bool8 = match reason {
+        |cpu|::Exit::In { port, width } ->
+            match |piix|::selected(address, |ahci|::CONFIG_ADDRESS, port, width) {
+                true -> {
+                    let value: u32 = |ahci|::config_read(@$c, |piix|::offset(address, port), width);
+                    |cpu|::complete_in(@mutable board.processor, width, value);
+                    true
+                },
+                false -> false
+            },
+        |cpu|::Exit::Out { port, width, value } ->
+            |piix|::selected(address, |ahci|::CONFIG_ADDRESS, port, width) && |ahci|::config_write(c, |piix|::offset(address, port), width, value),
+        _ -> false
+    };
+    transition handled {
+        true -> |pc|::Event::Continue,
+        false -> |pc|::dispatch(board, reason)
+    }
+}
+
+public machine active_slice<'m, 'd, 's>(
+    board: @mutable |pc|::Pc,
+    ram: @'s mutable |mem|::Ram<'m>,
+    drive: @'s mutable |ata|::Drive<'d>,
+    hba: @'s mutable |ahci|::Controller,
+    limit: u64
+) -> |pc|::Advance
+    requires limit > 0u64
+    reaches none
+{
+    mutable window: Window<'s, 'd, 's> = Window {
+        ram: |mem|::Ram { base: ram.base, data_bytes: @mutable ram.data_bytes[..] },
+        drive: drive,
+        hba: hba,
+        dirty: false
+    };
+    |pc|::active_step(board);
+    let left: u64 = 64u64 - ((board.phase & 63u8) as u64);
+    let irq: bool8 = |ports|::interrupt(@board.devices);
+    let budget: u64 = match {
+        irq -> 1u64,
+        left < limit -> left,
+        _ -> limit
+    };
+    issue(board, @mutable window, irq, budget, 0u64)
+}
+
+machine issue<'m, 'd, 's>(
+    board: @mutable |pc|::Pc,
+    window: @mutable Window<'m, 'd, 's>,
+    irq: bool8,
+    budget: u64,
+    done: u64
+) -> |pc|::Advance
+    requires done < budget
+    terminates by budget - done
+    reaches none
+{
+    let reason: |cpu|::Exit = match irq && |cpu|::interrupt_ready(@board.processor) {
+        true -> {
+            let vector: u8 = |ports|::acknowledge(@mutable board.devices);
+            |cpu|::hardware_interrupt::<Window<'m, 'd, 's>, Memory::<'m, 'd, 's>>(@mutable board.processor, window, vector)
+        },
+        false -> |cpu|::step_with_code::<Window<'m,
+        'd, 's>, Memory::<'m, 'd, 's>, Code::<'m, 'd, 's>>(@mutable board.processor, window)
+    };
+    let steps: u64 = done + 1u64;
+    transition reason in |cpu|::Exit::Budget && steps < budget && !window.dirty {
+        true -> issue(board, window, irq, budget, steps),
+        false -> finish(board, window, reason, steps)
+    }
+
+    machine finish<'a, 'b, 'c>(
+        board: @mutable |pc|::Pc,
+        w: @mutable Window<'a, 'b, 'c>,
+        reason: |cpu|::Exit,
+        steps: u64
+    ) -> |pc|::Advance
+        reaches none
+    {
+        board.phase = (board.phase +% (((steps -% 1u64) & 63u64) as u8)) & 63u8;
+        let event: |pc|::Event = dispatch(board, w.hba, reason);
+        let completed: |pc|::Event = |pc|::finish_input::<Window<'a, 'b, 'c>, Memory::<'a, 'b, 'c>>(board, w, event);
+        let active: bool8 = |ahci|::interrupt(@$w.hba);
+        _ = |pic|::set_irq(@mutable board.devices.pic, |ahci|::IRQ, active);
+        |pc|::Advance { event: completed, steps: steps }
+    }
+}

@@ -1,0 +1,392 @@
+// Single implemented SATA port, 32-bit ABAR and DMA, legacy INTx.
+// Both RAM and drive storage belong to the caller. Commands complete at
+// the deterministic issue boundary. Unavailable features are not offered.
+use {osemu_ata}/ata.omg;
+use transfer.omg as dma;
+use command.omg;
+
+public const CONFIG_ADDRESS: u32 = 0x8000_1800u32;
+public const BASE: u32 = 0xfebf_0000u32;
+public const IRQ: u8 = 11u8;
+const INT_MASK: u32 = 0x6000_0023u32;
+
+public data Controller [copy] {
+    command: u32;
+    bar: u32;
+    line: u8;
+    ghc: u32;
+    pending: u32;
+    clb: u32;
+    fb: u32;
+    status: u32;
+    enable: u32;
+    cmd: u32;
+    tfd: u32;
+    control: u32;
+    ci: u32;
+    present: bool8;
+    initial: bool8;
+    failed: bool8;
+    last: u8;
+    issued: u64;
+    errors: u64;
+    read_bytes: u64;
+    written_bytes: u64;
+}
+
+public machine reset(
+    present: bool8
+) -> Controller
+    reaches none
+{
+    let state: u32 = match present {
+        true -> 0x50u32,
+        false -> 0x7fu32
+    };
+    Controller {
+        present: present,
+        bar: BASE,
+        line: IRQ,
+        ghc: 0x8000_0000u32,
+        tfd: state,
+        initial: true,
+        ..
+    }
+}
+
+public machine interrupt(
+    c: @Controller
+) -> bool8
+    reaches none
+{
+    c.pending != 0u32 && (c.ghc & 2u32) != 0u32 && (c.command & 0x400u32) == 0u32
+}
+
+machine mask(
+    offset: u8,
+    width: u8
+) -> u32
+    reaches none
+{
+    transition {
+        width == 1u8 -> 255u32,
+        width == 2u8 && (offset & 1u8) == 0u8 -> 65535u32,
+        width == 4u8 && (offset & 3u8) == 0u8 -> 0xffff_ffffu32,
+        _ -> 0u32
+    }
+}
+
+machine header(
+    c: @Controller,
+    field: u8
+) -> u32
+    reaches none
+{
+    let pending: u32 = match interrupt(c) {
+        true -> 0x0008_0000u32,
+        false -> 0u32
+    };
+    transition field {
+        0u8 -> 0x2922_8086u32,
+        4u8 -> c.command | pending,
+        8u8 -> 0x0106_0102u32,
+        36u8 -> c.bar,
+        44u8 -> 0x2922_8086u32,
+        60u8 -> 0x100u32 | (c.line as u32),
+        0x90u8 -> 0x0001_0040u32,
+        _ -> 0u32
+    }
+}
+
+public machine config_read(
+    c: @Controller,
+    offset: u8,
+    width: u8
+) -> u32
+    reaches none
+{
+    let shift: u32 = ((offset as u32) & 3u32) <<% 3u32;
+    (header(c, offset & 252u8) >>(shift & 31u32)) & mask(offset, width)
+}
+
+public machine config_write(
+    c: @mutable Controller,
+    offset: u8,
+    width: u8,
+    value: u32
+) -> bool8
+    reaches none
+{
+    let field: u8 = offset & 252u8;
+    let shift: u32 = ((offset as u32) & 3u32) <<% 3u32;
+    let bits: u32 = mask(offset, width) <<% shift;
+    let previous: u32 = header(@$c, field);
+    let next: u32 = (previous & (bits ^ 0xffff_ffffu32)) | ((value <<% shift) & bits);
+    match field {
+        4u8 -> {
+            c.command = next & 0x406u32;
+        },
+        36u8 -> {
+            c.bar = next & 0xffff_f000u32;
+        },
+        60u8 -> {
+            c.line = (next & 255u32) as u8;
+        },
+        _ -> {}
+    };
+    bits != 0u32
+}
+
+public machine claims(
+    c: @Controller,
+    address: u64
+) -> bool8
+    reaches none
+{
+    (c.command & 2u32) != 0u32 && c.bar != 0u32 && (address -% (c.bar as u64)) < 4096u64 && (address & 3u64) == 0u64
+}
+
+machine linked(
+    c: @Controller
+) -> bool8
+    reaches none
+{
+    c.present && (c.control & 15u32) == 0u32
+}
+
+public machine read(
+    c: @Controller,
+    offset: u32
+) -> u32
+    reaches none
+{
+    let up: bool8 = linked(c);
+    transition {
+        offset == 0u32 -> 0x0020_1f00u32,
+        offset == 4u32 -> c.ghc,
+        offset == 8u32 -> c.pending,
+        offset == 12u32 -> 1u32,
+        offset == 16u32 -> 0x0001_0301u32,
+        offset == 0x100u32 -> c.clb,
+        offset == 0x108u32 -> c.fb,
+        offset == 0x110u32 -> c.status,
+        offset == 0x114u32 -> c.enable,
+        offset == 0x118u32 -> c.cmd,
+        offset == 0x120u32 -> c.tfd,
+        offset == 0x124u32 && up -> 0x101u32,
+        offset == 0x124u32 -> 0xffff_ffffu32,
+        offset == 0x128u32 && up -> 0x123u32,
+        offset == 0x12cu32 -> c.control,
+        offset == 0x138u32 -> c.ci,
+        _ -> 0u32
+    }
+}
+
+machine receive(
+    c: @mutable Controller,
+    ram: @mutable [u8],
+    signature: bool8,
+    pio: bool8,
+    power: bool8
+)
+    reaches none
+{
+    let base: u64 = c.fb as u64;
+    let ready: bool8 = (c.command & 4u32) != 0u32 && (c.cmd & 16u32) != 0u32 && |dma|::fits(@ram[..], base, 256u64);
+    let flag: u32 = match signature {
+        true -> 0x34u32,
+        false -> 0x4034u32
+    };
+    let value: u32 = match signature {
+        true -> 1u32,
+        false -> 0u32
+    };
+    let amount: u32 = match power {
+        true -> 255u32,
+        false -> value
+    };
+    match ready {
+        true -> {
+            // Last PIO Data-In sector. DRQ is asserted for the data
+            // transfer and the ending status reflects its completion.
+            match pio {
+                true -> {
+                    |dma|::put(ram, base +% 32u64, 0x0058605fu32);
+                    |dma|::put(ram, base +% 36u64, 0u32);
+                    |dma|::put(ram, base +% 40u64, 0u32);
+                    |dma|::put(ram, base +% 44u64, 0x50000000u32);
+                    |dma|::put(ram, base +% 48u64, 512u32);
+                },
+                false -> {}
+            };
+            |dma|::put(ram, base +% 64u64, flag | (c.tfd <<% 16u32));
+            |dma|::put(ram, base +% 68u64, value);
+            |dma|::put(ram, base +% 72u64, 0u32);
+            |dma|::put(ram, base +% 76u64, amount);
+            |dma|::put(ram, base +% 80u64, 0u32);
+            c.initial = false;
+        },
+        false -> {
+            c.status = c.status | |command|::HBFS;
+        }
+    };
+}
+
+machine issue<'d>(
+    c: @mutable Controller,
+    ram: @mutable [u8],
+    disk: @mutable |ata|::Drive<'d>,
+    bits: u32,
+    left: u64
+)
+    requires left <= 32u64
+    terminates by left
+    reaches none
+{
+    let slot: u64 = 32u64 - left;
+    let bit: u32 = 1u32 <<% slot;
+    let run: bool8 = left > 0u64 && (bits & bit) != 0u32;
+    match run {
+        true -> {
+            let result: |command|::Result = |command|::execute(disk, ram, c.clb as u64, c.fb as u64, slot);
+            c.issued = c.issued +% 1u64;
+            c.last = result.opcode;
+            c.tfd = result.tfd;
+            c.status = c.status | result.cause;
+            match (result.cause & |command|::HBFS) == 0u32 {
+                true -> receive(c, ram, result.reset, (result.cause & |command|::PSS) != 0u32, result.power),
+                false -> {}
+            };
+            match (result.cause & (|command|::HBFS | |command|::TFES)) != 0u32 {
+                true -> {
+                    c.errors = c.errors +% 1u64;
+                    c.failed = true;
+                },
+                false -> {
+                    c.ci = c.ci & (bit ^ 0xffff_ffffu32);
+                    match {
+                        result.write -> {
+                            c.written_bytes = c.written_bytes +% result.bytes;
+                        },
+                        result.opcode != 0xecu8 -> {
+                            c.read_bytes = c.read_bytes +% result.bytes;
+                        },
+                        _ -> {}
+                    };
+                }
+            };
+        },
+        false -> {}
+    };
+    transition {
+        left == 0u64 || c.ci == 0u32 || (c.status & 0x6000_0000u32) != 0u32 -> {},
+        _ -> issue(c, ram, disk, bits, left - 1u64)
+    }
+}
+
+public machine write<'d>(
+    c: @mutable Controller,
+    ram: @mutable [u8],
+    disk: @mutable |ata|::Drive<'d>,
+    offset: u32,
+    value: u32
+)
+    reaches none
+{
+    match offset {
+        4u32 -> {
+            match (value & 1u32) != 0u32 {
+                true -> {
+                    let cmd: u32 = c.command;
+                    let bar: u32 = c.bar;
+                    let line: u8 = c.line;
+                    let present: bool8 = c.present;
+                    $c = reset(present);
+                    c.command = cmd;
+                    c.bar = bar;
+                    c.line = line;
+                },
+                false -> {
+                    c.ghc = 0x8000_0000u32 | (value & 2u32);
+                }
+            };
+        },
+        8u32 -> {
+            c.pending = c.pending & (value ^ 0xffff_ffffu32);
+        },
+        0x100u32 -> {
+            c.clb = value & 0xffff_fc00u32;
+        },
+        0x108u32 -> {
+            c.fb = value & 0xffff_ff00u32;
+        },
+        0x110u32 -> {
+            c.status = c.status & (value ^ 0xffff_ffffu32);
+        },
+        0x114u32 -> {
+            c.enable = value & INT_MASK;
+        },
+        0x118u32 -> {
+            let running: u32 = match (value & 1u32) != 0u32 {
+                true -> 0x8000u32,
+                false -> 0u32
+            };
+            let receive: u32 = match (value & 16u32) != 0u32 {
+                true -> 0x4000u32,
+                false -> 0u32
+            };
+            c.cmd = (value & 0x17u32) | running | receive;
+            match running == 0u32 {
+                true -> {
+                    c.ci = 0u32;
+                    c.failed = false;
+                },
+                false -> {}
+            };
+        },
+        0x12cu32 -> {
+            let old: u32 = c.control;
+            c.control = value & 0xfffu32;
+            match {
+                (value & 15u32) != 0u32 -> {
+                    c.tfd = 0x80u32;
+                    c.ci = 0u32;
+                    c.failed = false;
+                },
+                (old & 15u32) != 0u32 && c.present -> {
+                    c.tfd = 0x50u32;
+                    c.initial = true;
+                },
+                _ -> {}
+            };
+        },
+        0x138u32 -> {
+            c.ci = c.ci | value;
+        },
+        _ -> {}
+    };
+    let ready: bool8 = linked(@$c) && (c.cmd & 16u32) != 0u32;
+    match ready && c.initial && (c.command & 4u32) != 0u32 {
+        true -> receive(c, ram, true, false, false),
+        false -> {}
+    };
+    match ready && !c.failed && (c.cmd & 1u32) != 0u32 && c.ci != 0u32 && (c.status & 0x6000_0000u32) == 0u32 {
+        true -> {
+            let bits: u32 = c.ci;
+            match (c.command & 4u32) != 0u32 {
+                true -> issue(c, ram, disk, bits, 32u64),
+                false -> {
+                    c.status = c.status | |command|::HBFS;
+                    c.failed = true;
+                }
+            };
+        },
+        false -> {}
+    };
+    match (c.status & c.enable) != 0u32 {
+        true -> {
+            c.pending = 1u32;
+        },
+        false -> {}
+    };
+}

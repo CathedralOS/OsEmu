@@ -10,6 +10,31 @@ use {osemu_devices}/pic.omg;
 use {osemu_virtio_blk}/virtio_blk.omg as blk;
 use {omega}/language/core/collections/byte_observation.omg as b;
 use virtio.omg;
+use sata.omg;
+use {osemu_ahci}/ahci.omg;
+
+machine direct_linux_sata_probe()
+    satisfies StorageTests::run
+{
+    // Read the PCI ID, then issue a dword write and read to GHC.
+    mutable code: [u8; 8] = [0xed, 0x89, 0x0f, 0x8b, 0x07, 0xf4, 0, 0];
+    mutable memory: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable code[..] };
+    mutable board: |pc|::Pc = |pc|::direct_linux(0u64, 1024u64);
+    mutable disk: [u8; 2048];
+    mutable drive: |ata|::Drive = |ata|::attach(@mutable disk[..]);
+    mutable c: |ahci|::Controller = |ahci|::reset(true);
+    _ = |ahci|::config_write(@mutable c, 4u8, 2u8, 6u32);
+    board.pci.address = |ahci|::CONFIG_ADDRESS;
+    board.processor.gpr[1] = 2u64;
+    board.processor.gpr[2] = 0xcfcu64;
+    board.processor.gpr[7] = (|ahci|::BASE as u64) +% 4u64;
+    let pci: |pc|::Advance = |sata|::active_slice(@mutable board, @mutable memory, @mutable drive, @mutable c, 64u64);
+    expect(pci.steps == 1u64 && board.processor.gpr[0] == 0x29228086u64);
+    let write: |pc|::Advance = |sata|::active_slice(@mutable board, @mutable memory, @mutable drive, @mutable c, 64u64);
+    expect(write.steps == 1u64 && c.ghc == 0x80000002u32);
+    let read: |pc|::Advance = |sata|::active_slice(@mutable board, @mutable memory, @mutable drive, @mutable c, 64u64);
+    expect(read.steps == 2u64 && board.processor.gpr[0] == 0x80000002u64);
+}
 
 machine direct_linux_piix_probe()
     satisfies StorageTests::run

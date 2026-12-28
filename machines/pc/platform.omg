@@ -109,6 +109,28 @@ machine fetch_end(
 
 const TOP: u64 = 0x100000000u64;
 
+// All apertures in this board profile end at or below 4 GiB. High
+// memory is packed directly after the low bank. Leave the exact width
+// and end-of-backing checks to the ordinary RAM accessor.
+machine high<'m>(
+    system: @System<'m>,
+    address: u64
+) -> bool8
+    reaches none
+{
+    address >= TOP && !system.memory.mask_a20 && system.memory.ram.base == 0u64 && system.memory.ram.data_bytes.length > |physical|::LOW_END
+}
+
+machine high_access(
+    access: |bus|::BusAccess64
+) -> |bus|::BusAccess64
+    reaches none
+{
+    mutable packed: |bus|::BusAccess64 = access;
+    packed.address = access.address -% (TOP - |physical|::LOW_END);
+    packed
+}
+
 // A 32-bit HBA can reach only the complete low RAM bank. Validate
 // that span as one physical transaction before lending it to the DMA
 // engine. Never expose packed high RAM as bytes in the PCI hole.
@@ -164,6 +186,7 @@ public machine read<'m>(
     let address: u64 = access.address;
     let result: |bus|::BusReadResult64 = match {
         ordinary(system, address) -> |mem|::read(@system.memory.ram, access),
+        high(system, address) -> |mem|::read(@system.memory.ram, high_access(access)),
         address >= TOP - |flash|::MAX_SIZE && address < TOP && address >= code_base(system) -> |flash|::read(@system.memory.rom, access),
         tpm_probe(access, size) -> {
             let bits: u64 = match access.width {
@@ -229,6 +252,7 @@ public machine write<'m>(
     let address: u64 = access.address;
     let result: |bus|::BusWriteResult = match {
         ordinary(system, address) -> |mem|::write(@mutable system.memory.ram, access, value),
+        high(system, address) -> |mem|::write(@mutable system.memory.ram, high_access(access), value),
         touches(|ioapic|::BASE, address, size) -> {
             let accepted: bool8 = register(access) && access.kind == |bus|::BusAccessKind::DataWrite && |ioapic|::write(
                 @mutable system.io,
@@ -308,11 +332,11 @@ Clock<'m> satisfies |cpu|::WindowClock<System<'m>> {
     }
 }
 
-// Only used inside an active slice after advance has clipped the RAM
-// range to low memory and the first live VGA BAR. The CPU validates
-// the entire translated qword against that range on every access.
-// A20 or PCI configuration changes require port exits, ending the slice.
-LowRam<'m> satisfies |cpu|::CodeMemory<System<'m>> {
+// The range can include both banks only when no enabled VGA aperture
+// intersects low RAM. Reject the entire PCI hole here, even if a TLB
+// entry translates to a page inside the enclosing window. A20 and BAR
+// changes end the active slice before a new fetch can occur.
+BankedRam<'m> satisfies |cpu|::CodeMemory<System<'m>> {
     machine peek(
         board: @System<'m>,
         address: u64,
@@ -323,6 +347,8 @@ LowRam<'m> satisfies |cpu|::CodeMemory<System<'m>> {
         transition {
             address >= 0x100000u64 && address <= |physical|::LOW_END - 8u64 && !board.memory.mask_a20 && board.memory.ram.base == 0u64 ->
                 |pc|::fetch_word(@board.memory.ram.data_bytes[..], address, value),
+            address >= TOP && !board.memory.mask_a20 && board.memory.ram.base == 0u64 ->
+                |pc|::fetch_word(@board.memory.ram.data_bytes[..], address -% (TOP - |physical|::LOW_END), value),
             _ -> false
         }
     }
@@ -358,6 +384,7 @@ Code<'m> satisfies |cpu|::CodeMemory<System<'m>> {
         let offset: u64 = address -% (TOP -% board.memory.rom.code.length);
         let result: bool8 = match {
             ordinary(board, address) && address >= board.memory.ram.base -> |pc|::fetch_word(@board.memory.ram.data_bytes[..], ram, value),
+            high(board, address) -> |pc|::fetch_word(@board.memory.ram.data_bytes[..], address -% (TOP - |physical|::LOW_END), value),
             address >= TOP - |flash|::MAX_SIZE && address < TOP && address >= code_base(board) -> |pc|::fetch_word(board.memory.rom.code, offset, value),
             _ -> false
         };
@@ -471,6 +498,19 @@ public machine dispatch<'m>(
     result
 }
 
+public machine ram_window(
+    video: @|vga|::Controller,
+    installed: u64
+) -> u64
+    reaches none
+{
+    let end: u64 = fetch_end(video, |physical|::low_size(installed));
+    transition end == |physical|::LOW_END {
+        true -> |physical|::ram_end(installed),
+        false -> end
+    }
+}
+
 public machine advance<'m>(
     board: @mutable |pc|::Pc,
     system: @mutable System<'m>
@@ -489,7 +529,7 @@ public machine advance<'m>(
         false -> {
             board.processor.code_cache.ram_start = 0x100000u64;
             board.processor.code_cache.ram_end = match system.memory.ram.base == 0u64 && !system.memory.mask_a20 {
-                true -> fetch_end(@system.video, |physical|::low_size(system.memory.ram.data_bytes.length)),
+                true -> ram_window(@system.video, system.memory.ram.data_bytes.length),
                 false -> 0u64
             };
         }
@@ -623,12 +663,9 @@ machine issue<'m>(
             let exit: |cpu|::Exit = |cpu|::step_with_code::<System<'m>, SystemBus::<'m>, Code::<'m>>(@mutable board.processor, system);
             |cpu|::Window { reason: exit, steps: 1u64 }
         },
-        // Only the contiguous low RAM window has a shared code/data
-        // view. CODE flash, packed high RAM and PCI apertures stay
-        // on the bus for every data transaction.
-        board.processor.code_cache.ram_start == 0x100000u64 && board.processor.code_cache.ram_end <= |physical|::LOW_END ->
-            |cpu|::run_clocked_window::<System<'m>,
-        SystemBus::<'m>, LowRam::<'m>, Clock::<'m>>(@mutable board.processor, system, budget - done, true), _ -> |cpu|::run_clocked_window::<System<'m>,
+        // Only the RAM window shares a code/data view.
+        board.processor.code_cache.ram_start == 0x100000u64 -> |cpu|::run_clocked_window::<System<'m>,
+        SystemBus::<'m>, BankedRam::<'m>, Clock::<'m>>(@mutable board.processor, system, budget - done, true), _ -> |cpu|::run_clocked_window::<System<'m>,
         SystemBus::<'m>, HighCode::<'m>, Clock::<'m>>(@mutable board.processor, system, budget - done, false)
     };
     let reason: |cpu|::Exit = window.reason;

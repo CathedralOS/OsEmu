@@ -97,6 +97,31 @@ with `--ram=4096` booted through OVMF and GRUB. Linux reported
 `MemTotal: 4017724 kB` and `100000000-13fffffff : System RAM`
 in /proc/iomem.
 
+### Executing from high memory
+
+The cold CPU can fetch and load a complete qword from either bank in
+a single instruction window. The PCI hole is rejected on every such
+access. Moving a VGA BAR over low RAM clips the window at the BAR.
+Port writes end the current slice before any further cached access.
+
+The second Omega fixture copies a 34-byte loop to physical 4 GiB and
+reads the end of the high bank 16,777,216 times. It verifies the sum
+and then emits `B`. Use the same QEMU invocation as above with the new
+ROM. The CPU needs the full 4 GiB for this address map.
+
+```
+omega run --target windows_x86_64 tools/smoke-rom/build.omg -- --high-cpu > build/bank.rom
+build/reset/osemu_reset --ram=4096 < build/bank.rom
+```
+
+QEMU returned 33 and OsEmu returned 0 at retirement count 0x4000037.
+At 4095 MiB the first high-data store faulted at 0x13FFFFFF8. In a
+local before-and-after run the loop used 8.68 and 1.08 seconds of host
+CPU time respectively. A 4 GiB Alpine SATA boot to 3.1 billion attempts
+used 112.20 and 99.93 CPU seconds. Both Alpine runs emitted identical
+serial bytes, stopped at RIP 0xFFFFFFFF811767C4 and retired 0xB03B3CAA
+instructions. These measurements are specific to the test host.
+
 ## Cold firmware ACPI
 
 The profile matches the single-processor cold PC. The i440FX

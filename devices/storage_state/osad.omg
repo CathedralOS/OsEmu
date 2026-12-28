@@ -1,0 +1,178 @@
+// Internal OSAD helpers for payload.omg. Validate both channels before
+// installing any record. Scratch space is independent of arena capacity.
+use {osemu_ata}/ata.omg;
+use {osemu_ata}/sparse.omg;
+use {osemu_ata_stream}/paged.omg;
+use {osemu_ata_stream}/stream.omg;
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+
+public machine seal<'d>(
+    drive: @|ata|::Drive<'d>,
+    prefix: @mutable [u8; 2048]
+) -> bool8
+    reaches none
+{
+    |paged|::seal(@mutable prefix[..], @drive.media[..], drive.layout) in |stream|::Status::Ok
+}
+
+public machine emit<'d>(
+    drive: @|ata|::Drive<'d>,
+    prefix: @[u8; 2048],
+    out: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let d: |sparse|::Layout = drive.layout;
+    let end: u64 = |stream|::HEADER +% d.allocated *% |stream|::RECORD;
+    let ok: bool8 = d.allocated <= |stream|::MAX_PAGED_SLOTS && out.length == |stream|::padded(d.allocated) && end <= out.length && |slice|::copy_bytes_range(
+        @prefix[..],
+        out,
+        0u64,
+        0u64,
+        |stream|::HEADER
+    );
+    match ok && end <= out.length {
+        true -> |slice|::fill_bytes(@mutable out[end..], 0u8),
+        false -> {}
+    };
+    ok && pages(@drive.media[..], d, out, |stream|::HEADER, 0u64, d.allocated)
+
+    machine pages(
+        media: @[u8],
+        d: |sparse|::Layout,
+        out: @mutable [u8],
+        at: u64,
+        first: u64,
+        left: u64
+    ) -> bool8
+        terminates by left
+        reaches none
+    {
+        let r: |paged|::Record = match left > 0u64 {
+            true -> |paged|::next(media, d, first),
+            false -> |paged|::Record { .. }
+        };
+        let ok: bool8 = match r.valid && at <= out.length && out.length - at >= |stream|::RECORD {
+            true -> {
+                |b|::store_u64_le(out, at, r.page);
+                |slice|::copy_bytes_range(media, out, r.start, at +% 8u64, |sparse|::PAGE)
+            },
+            false -> false
+        };
+        transition {
+            left == 0u64 -> true,
+            !ok -> false,
+            _ -> pages(media, d, out, at +% |stream|::RECORD, r.page +% 1u64, left - 1u64)
+        }
+    }
+}
+
+public machine valid(
+    src: @[u8],
+    sectors: u64,
+    capacity: u64,
+    allocated: u64
+) -> bool8
+    reaches none
+{
+    let end: u64 = |stream|::HEADER +% allocated *% |stream|::RECORD;
+    let ok: bool8 = match src.length >= |stream|::HEADER && end <= src.length {
+        true -> {
+            mutable c: |paged|::Cursor = |paged|::begin(@src[..|stream|::HEADER], src.length, sectors, capacity, false);
+            c.status in |stream|::Status::Ok && c.layout.capacity == capacity && c.records == allocated && verify(@mutable c, src, |stream|::HEADER, allocated)
+                && |paged|::finish(@mutable c, @src[end..]) in |stream|::Status::Ok
+        },
+        false -> false
+    };
+    ok
+
+    machine verify(
+        c: @mutable |paged|::Cursor,
+        src: @[u8],
+        at: u64,
+        left: u64
+    ) -> bool8
+        terminates by left
+        reaches none
+    {
+        let end: u64 = at +% |stream|::RECORD;
+        let ok: bool8 = left > 0u64 && at < end && end <= src.length && |paged|::verify_record(c, @src[at..end]);
+        transition {
+            left == 0u64 -> true,
+            !ok -> false,
+            _ -> verify(c, src, end, left - 1u64)
+        }
+    }
+}
+
+// Called after valid() on the immutable payload. Rebuild dense slots
+// directly in the target, skipping a second full checksum pass.
+public machine install<'d>(
+    drive: @mutable |ata|::Drive<'d>,
+    src: @[u8],
+    sectors: u64,
+    capacity: u64,
+    allocated: u64
+) -> bool8
+    reaches none
+{
+    let table: u64 = |sparse|::pages(sectors) *% 4u64;
+    let need: u64 = |sparse|::required(sectors, capacity);
+    let ok: bool8 = match need != 0u64 && need <= drive.media.length && table <= drive.media.length && allocated <= capacity && capacity <= |stream|::MAX_PAGED_SLOTS
+            && src.length == |stream|::padded(allocated) {
+        true -> {
+            |slice|::fill_bytes(@mutable drive.media[..table], 0u8);
+            records(src, drive.media, table, |stream|::HEADER, table, 1u64, allocated)
+        },
+        false -> false
+    };
+    match ok {
+        true -> {
+            drive.layout = |sparse|::Layout {
+                mode: |sparse|::Mode::Sparse,
+                sectors: sectors,
+                table: table,
+                capacity: capacity,
+                allocated: allocated,
+                ..
+            };
+        },
+        false -> {}
+    };
+    ok
+
+    machine records(
+        src: @[u8],
+        out: @mutable [u8],
+        table: u64,
+        at: u64,
+        start: u64,
+        slot: u64,
+        left: u64
+    ) -> bool8
+        terminates by left
+        reaches none
+    {
+        let ok: bool8 = match left > 0u64 && at <= src.length && src.length - at >= |stream|::RECORD {
+            true -> {
+                let page: u64 = |b|::load_u64_le(src, at);
+                let index: u64 = page <<% 2u64;
+                match page < (table >> 2u64) && slot <= |stream|::MAX_PAGED_SLOTS {
+                    true -> {
+                        mutable entry: [u8; 4];
+                        |b|::store_u32_le(@mutable entry[..], 0u64, slot as u32);
+                        |slice|::copy_bytes_range(@entry[..], out, 0u64, index, 4u64) && |slice|::copy_bytes_range(src, out, at +% 8u64, start, |sparse|::PAGE)
+                    },
+                    false -> false
+                }
+            },
+            false -> false
+        };
+        transition {
+            left == 0u64 -> true,
+            !ok -> false,
+            _ -> records(src, out, table, at +% |stream|::RECORD, start +% |sparse|::PAGE, slot +% 1u64, left - 1u64)
+        }
+    }
+}

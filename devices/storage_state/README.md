@@ -39,8 +39,42 @@ the entire canonical encoding before committing the decoded fields.
 ## Saving and rebinding media
 
 Freeze the machine between CPU steps. Save the controller record
-and the following backing data together. Do all restore work on a
-private candidate machine before publishing it.
+and backing data together. Do all restore work on a private candidate
+machine before publishing it.
+
+[payload.omg](payload.omg) encodes writable media as a contiguous
+suffix with no extra prefix. Each channel contributes raw bytes, one
+complete padded [OSAD stream](../ata_stream/), or zero bytes if absent.
+The primary comes first. Neither the optical disc nor any host path is
+stored here. A diskless machine uses an empty suffix.
+
+1. Call `payload.measure(@disk)` and reject `payload.INVALID`. Allocate
+   exactly that many bytes and call `payload.save(@disk, @mutable out)`.
+   Check both save results and include the controller record and payload
+   in the enclosing checksum. Raw images rely on that checksum.
+2. On load, verify the enclosing checksum and call `payload.header(osst)`
+   on the exact 2,048-byte controller record. Require `valid`. The
+   returned `size` is the total suffix length. Its `first` and `second`
+   descriptors report `bytes` for writable backing and `length` for
+   encoded data. Check allocation limits before reserving either arena.
+   An empty sparse image can encode a 68,727,865,344-byte arena in a
+   2,048-byte header. Raw lengths are exact. Larger sparse buffers retain
+   the saved slot limit.
+3. Use `payload.validate(osst, src)` for standalone preflight. It
+   checks the total length and both sparse streams, including geometry,
+   record order, checksums and zero padding. Header inspection alone
+   only validates allocation metadata and topology.
+4. Attach fresh private slices using the topology below. Set
+   `fixed_ports` and configure the SATA controllers to match the header.
+   Call `payload.restore(@mutable disk, osst, src)`. This repeats the
+   preflight before writing either channel and reconstructs the sparse
+   indexes directly in the target arenas. Then call `storage_state.restore`
+   to validate all task files, restore any in-flight read or partial write,
+   and apply the sticky sparse exhaustion flag. Reject the candidate on
+   failure of either operation.
+
+For an enclosing format that streams the media separately, the same
+binding rules apply.
 
 - For a raw primary, copy the full `@disk.drive.media[..]` slice.
   When `disk.second in |ide|::Secondary::Disk`, the second drive

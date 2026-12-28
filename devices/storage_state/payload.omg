@@ -1,0 +1,286 @@
+// The enclosing checkpoint seals OSST and both writable images together.
+// Raw bytes or OSAD in channel order. Diskless machines append zero bytes.
+use storage_state.omg as record;
+use osad.omg;
+use {osemu_ide}/ide.omg;
+use {osemu_ata}/ata.omg;
+use {osemu_ata}/sparse.omg;
+use {osemu_atapi}/atapi.omg;
+use {osemu_ata_stream}/stream.omg;
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+
+public const INVALID: u64 = 0xffffffffffffffffu64;
+
+public data Disk [copy] {
+    valid: bool8;
+    sparse: bool8;
+    sectors: u64;
+    capacity: u64;
+    allocated: u64;
+    bytes: u64;
+    length: u64;
+}
+
+public data Layout [copy] {
+    valid: bool8;
+    first: Disk;
+    second: Disk;
+    size: u64;
+    disc_bytes: u64;
+    ide_cd: bool8;
+    fixed_ports: bool8;
+    sata: bool8;
+    sata_cd: bool8;
+    wide: bool8;
+    msi: bool8;
+}
+
+machine geometry(
+    mode: u8,
+    sectors: u64,
+    capacity: u64,
+    allocated: u64
+) -> Disk
+    reaches none
+{
+    let raw: u64 = sectors <<% 9u64;
+    let need: u64 = |sparse|::required(sectors, capacity);
+    let padded: u64 = |stream|::padded(allocated);
+    transition {
+        sectors > |sparse|::MAX_SECTORS -> Disk { .. },
+        mode == 0u8 && sectors == 0u64 && capacity == 0u64 && allocated == 0u64 -> Disk { valid: true, .. },
+        mode == 1u8 && sectors >= 4u64 && capacity == 0u64 && allocated == 0u64 -> Disk { valid: true, sectors: sectors, bytes: raw, length: raw, .. },
+        mode == 2u8 && need > 0u64 && capacity <= |stream|::MAX_PAGED_SLOTS && allocated <= capacity ->
+            Disk {
+                valid: true,
+                sparse: true,
+                sectors: sectors,
+                capacity: capacity,
+                allocated: allocated,
+                bytes: need,
+                length: padded
+            },
+        _ -> Disk { .. }
+    }
+}
+
+machine slot(
+    src: @[u8],
+    sectors: u64
+) -> Disk
+    requires src.length == 576u64
+    reaches none
+{
+    let item: Disk = geometry(src[0], sectors, |b|::load_u64_le(src, 40u64), |b|::load_u64_le(src, 48u64));
+    let ok: bool8 = item.valid && |b|::load_u64_le(src, 32u64) == sectors && (sectors > 0u64 || |stream|::zeros(src, 0u64));
+    transition ok {
+        true -> item,
+        false -> Disk { .. }
+    }
+}
+
+// Allocation query only. Restore the complete controller record with
+// storage_state.restore after binding these media.
+public machine header(
+    osst: @[u8]
+) -> Layout
+    reaches none
+{
+    transition osst.length == |record|::SIZE {
+        true -> decode(osst),
+        false -> Layout { .. }
+    }
+
+    machine decode(
+        src: @[u8]
+    ) -> Layout
+        requires src.length == 2048u64
+        reaches none
+    {
+        let first: Disk = slot(@src[256..832], |b|::load_u64_le(src, 24u64));
+        let second: Disk = slot(@src[832..1408], |b|::load_u64_le(src, 32u64));
+        let disc: u64 = |b|::load_u64_le(src, 8u64);
+        let flags: u8 = src[16] | src[17] | src[18] | src[19] | src[20] | src[21] | src[22];
+        let valid: bool8 = |b|::load_u32_le(src, 0u64) == |record|::MAGIC && |b|::load_u32_le(src, 4u64) == |record|::FORMAT && flags <= 1u8 && src[23] == 0u8
+            && |stream|::zeros(@src[40..64], 0u64) && first.valid && second.valid && (src[17] == 1u8) == (second.sectors != 0u64) && (src[19] == 0u8
+            || first.sectors != 0u64) && (src[20] == 0u8 || (src[19] == 1u8) == (first.sectors != 0u64)) && (src[22] == 0u8 || (src[19] | src[20]) != 0u8)
+            && (src[16] == 0u8 || src[20] == 0u8) && ((src[16] | src[20]) == 0u8 || second.sectors == 0u64) && (disc == 0u64 || ((src[16] | src[20]) == 1u8
+            && |atapi|::valid_media(disc)));
+        transition valid {
+            true ->
+                Layout {
+                    valid: true,
+                    first: first,
+                    second: second,
+                    size: first.length +% second.length,
+                    disc_bytes: disc,
+                    ide_cd: src[16] == 1u8,
+                    fixed_ports: src[18] == 1u8,
+                    sata: src[19] == 1u8,
+                    sata_cd: src[20] == 1u8,
+                    wide: src[21] == 1u8,
+                    msi: src[22] == 1u8
+                },
+            false -> Layout { .. }
+        }
+    }
+}
+
+machine attached<'d>(
+    drive: @|ata|::Drive<'d>
+) -> Disk
+    reaches none
+{
+    let d: |sparse|::Layout = drive.layout;
+    let mode: u8 = match {
+        d.mode in |sparse|::Mode::Sparse -> 2u8,
+        d.mode in |sparse|::Mode::Raw && drive.media.length != 0u64 -> 1u8,
+        d.mode in |sparse|::Mode::Raw -> 0u8,
+        _ -> 255u8
+    };
+    let item: Disk = geometry(mode, |ata|::sectors(drive), d.capacity, d.allocated);
+    let ok: bool8 = match item.sparse {
+        true -> drive.media.length >= item.bytes && d.table == |sparse|::pages(d.sectors) *% 4u64,
+        false -> drive.media.length == item.bytes && d.table == 0u64 && d.sectors == 0u64 && !d.exhausted
+    };
+    transition ok {
+        true -> item,
+        false -> Disk { .. }
+    }
+}
+
+machine live<'d>(
+    disk: @|ide|::Controller<'d>
+) -> Layout
+    reaches none
+{
+    let first: Disk = attached(@disk.drive);
+    let second: Disk = match disk.second in |ide|::Secondary::Disk {
+        true -> attached(@disk.second.data),
+        false -> Disk { valid: true, .. }
+    };
+    let ok: bool8 = first.valid && second.valid && (disk.second in |ide|::Secondary::Absent || (second.sectors != 0u64 && !disk.has_cd));
+    Layout {
+        valid: ok,
+        first: first,
+        second: second,
+        size: first.length +% second.length,
+        ..
+    }
+}
+
+public machine measure<'d>(
+    disk: @|ide|::Controller<'d>
+) -> u64
+    reaches none
+{
+    let h: Layout = live(disk);
+    transition h.valid {
+        true -> h.size,
+        false -> INVALID
+    }
+}
+
+public machine save<'d>(
+    disk: @|ide|::Controller<'d>,
+    out: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let h: Layout = live(disk);
+    mutable first: [u8; 2048];
+    mutable second: [u8; 2048];
+    let split: u64 = h.first.length;
+    let ok: bool8 = h.valid && out.length == h.size && (!h.first.sparse || |osad|::seal(@disk.drive, @mutable first));
+    let checked: bool8 = match ok && h.second.sparse && disk.second in |ide|::Secondary::Disk {
+        true -> |osad|::seal(@disk.second.data, @mutable second),
+        false -> ok && !h.second.sparse
+    };
+    let done: bool8 = checked && split <= out.length && emit(@disk.drive, h.first, @first, @mutable out[..split]);
+    transition done && split <= out.length && disk.second in |ide|::Secondary::Disk {
+        true -> emit(@disk.second.data, h.second, @second, @mutable out[split..]),
+        false -> done
+    }
+}
+
+machine emit<'d>(
+    drive: @|ata|::Drive<'d>,
+    d: Disk,
+    prefix: @[u8; 2048],
+    out: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    transition {
+        d.length == 0u64 -> true,
+        d.sparse -> |osad|::emit(drive, prefix, out),
+        _ -> |slice|::copy_bytes_range(@drive.media[..], out, 0u64, 0u64, d.length)
+    }
+}
+
+public machine validate(
+    osst: @[u8],
+    src: @[u8]
+) -> bool8
+    reaches none
+{
+    let h: Layout = header(osst);
+    let split: u64 = h.first.length;
+    h.valid && h.size == src.length && split <= src.length && (!h.first.sparse || |osad|::valid(
+        @src[..split],
+        h.first.sectors,
+        h.first.capacity,
+        h.first.allocated
+    )) && (!h.second.sparse || |osad|::valid(@src[split..], h.second.sectors, h.second.capacity, h.second.allocated))
+}
+
+machine fits(
+    d: Disk,
+    length: u64
+) -> bool8
+    reaches none
+{
+    length == d.bytes || (d.sparse && length > d.bytes)
+}
+
+// Attach fresh mutable slices first. Neither payload is written until
+// both channel sizes and both complete streams pass validation.
+public machine restore<'d>(
+    disk: @mutable |ide|::Controller<'d>,
+    osst: @[u8],
+    src: @[u8]
+) -> bool8
+    reaches none
+{
+    let h: Layout = header(osst);
+    let split: u64 = h.first.length;
+    let pair: bool8 = match disk.second in |ide|::Secondary::Disk {
+        true -> h.second.bytes != 0u64 && fits(h.second, disk.second.data.media.length),
+        false -> h.second.bytes == 0u64
+    };
+    let disc: bool8 = disk.has_cd == h.ide_cd && (!disk.has_cd || disk.cd.media.length == h.disc_bytes);
+    let ready: bool8 = h.valid && pair && disc && disk.fixed_ports == h.fixed_ports && fits(h.first, disk.drive.media.length);
+    let done: bool8 = ready && split <= src.length && validate(osst, src) && install(@mutable disk.drive, h.first, @src[..split]);
+    transition done && split <= src.length && disk.second in |ide|::Secondary::Disk {
+        true -> install(@mutable disk.second.data, h.second, @src[split..]),
+        false -> done
+    }
+}
+
+machine install<'d>(
+    drive: @mutable |ata|::Drive<'d>,
+    d: Disk,
+    src: @[u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match d.sparse {
+        true -> |osad|::install(drive, src, d.sectors, d.capacity, d.allocated),
+        false -> {
+            drive.layout = |sparse|::Layout { .. };
+            d.length == 0u64 || |slice|::copy_bytes_range(src, drive.media, 0u64, 0u64, d.length)
+        }
+    };
+    ok
+}

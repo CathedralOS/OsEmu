@@ -220,3 +220,14 @@ match with status 0. A normal guest exit before a match returns 1.
 Malformed plans return 2. The matcher sees echoed input, so choose
 output markers that differ from the text sent to the guest. Avoid
 secrets since arguments and console traffic are visible on the host.
+
+On the disposable live CD the following argument drove the console
+through login and checked the result. The guest reported `x86_64`,
+`3.22.2`, runlevel `default` and service `firstboot` started. The
+runner exited 0 after receiving `LIVE-42`.
+
+```
+build/reset/osemu_reset --ram=1024 \
+  $'--dialog=localhost login:\nroot\n# \nuname -m; cat /etc/alpine-release; rc-status; echo LIVE-$((7*6))\nLIVE-42' \
+  --cdrom build/live-alpine.iso "$VARS" < "$CODE"
+```

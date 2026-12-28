@@ -9,7 +9,8 @@ OVMF from a GPT disk. A [separately linked Cathedral user
 program](docs/bundle.md) also runs and returns zero. The full Cathedral
 desktop reaches its user picker through [OVMF](docs/bundle.md#cold-boot-the-desktop)
 and synthetic UEFI. Both 1024×768 frames matched QEMU byte for byte.
-Alpine runs shell commands from a [serial boot disc](docs/reset-frame.md#boot-the-alpine-initramfs-on-the-serial-console).
+The [Alpine live CD](docs/reset-frame.md#exercise-the-live-system) boots
+through OVMF and GRUB, starts OpenRC and accepts a serial login.
 Direct Linux boots also reached shells with Alpine and Ubuntu Base on
 VirtIO root disks.
 

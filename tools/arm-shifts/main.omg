@@ -9,6 +9,7 @@ use {system}/console/console.omg;
 use {system}/console/stderr.omg;
 use {system}/filesystem/filesystem.omg as fs;
 use {osemu_arm_guest}/image.omg;
+use scalar.omg;
 
 public const CASES: u64 = 3840u64;
 const START: u64 = |image|::START;
@@ -132,21 +133,30 @@ public machine main()
     let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable flag[..]);
     let end: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2u64, @mutable extra[..]);
     let products: bool8 = arg in |args|::ArgumentRead::Ok && arg.length == flag.length && |slice|::bytes_equal(@flag[..], "--products") && end in |args|::ArgumentRead::End;
-    mutable image: [u8; 184592];
-    let code: i32 = match products || arg in |args|::ArgumentRead::End {
-        true -> {
-            match products {
-                true -> generate_products(@mutable image[..]),
-                false -> generate(@mutable image[..])
-            };
+    let registers: bool8 = arg in |args|::ArgumentRead::Ok && arg.length == flag.length && |slice|::bytes_equal(@flag[..], "--register") && end in |args|::ArgumentRead::End;
+    mutable image: [u8; 509456];
+    let code: i32 = match {
+        registers -> {
+            |scalar|::generate(@mutable image[..]);
             let result: |fs|::IoResult = |console|::Console::write_stdout_bytes(@image[..]);
+            match result in |fs|::IoResult::Ok && result.count == |scalar|::SIZE {
+                true -> 0i32,
+                false -> 1i32
+            }
+        },
+        products || arg in |args|::ArgumentRead::End -> {
+            match products {
+                true -> generate_products(@mutable image[..SIZE]),
+                false -> generate(@mutable image[..SIZE])
+            };
+            let result: |fs|::IoResult = |console|::Console::write_stdout_bytes(@image[..SIZE]);
             match result in |fs|::IoResult::Ok && result.count == SIZE {
                 true -> 0i32,
                 false -> 1i32
             }
         },
-        false -> {
-            |stderr|::ErrorConsole::write_line("usage: arm_shifts [--products] >guest.Image");
+        _ -> {
+            |stderr|::ErrorConsole::write_line("usage: arm_shifts [--products | --register] >guest.Image");
             2i32
         }
     };

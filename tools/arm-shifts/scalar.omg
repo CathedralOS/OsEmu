@@ -1,0 +1,116 @@
+// Position-independent A64 scalar cases. Each row reloads three general
+// registers and NZCV, then packs X3 and NZCV into Q0 for the UART.
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {osemu_arm_guest}/image.omg;
+
+public const CASES: u64 = 7072u64;
+const ROW: u64 = 72u64;
+public const SIZE: u64 = |image|::START + CASES * ROW + 16u64;
+
+// Every W shift amount followed by every X shift amount. Within each
+// group, the low encoding bit selects inversion for logical operations.
+machine shifted(
+    index: u64,
+    logical: bool8
+) -> u64
+    reaches none
+{
+    let shift: u64 = index % 96u64;
+    let size: u64 = match shift < 32u64 {
+        true -> shift <<% 10u64,
+        false -> 0x80000000u64 | ((shift -% 32u64) <<% 10u64)
+    };
+    let group: u64 = index / 96u64;
+    let op: u64 = match logical {
+        true -> 0x0A020023u64 | ((group & 1u64) <<% 21u64) | (((group >> 1u64) & 3u64) <<% 22u64) | ((group >> 3u64) <<% 29u64),
+        false -> 0x0B020023u64 | ((group % 3u64) <<% 22u64) | ((group / 3u64) <<% 29u64)
+    };
+    op | size
+}
+
+public machine instruction(
+    i: u64
+) -> u32
+    requires i < CASES
+    reaches none
+{
+    let op: u64 = match {
+        i < 3072u64 -> shifted(i, true),
+        i < 4224u64 -> shifted(i - 3072u64, false),
+        i < 6272u64 -> {
+            // CSEL family. Low four bits enumerate NZCV.
+            let n: u64 = i - 4224u64;
+            0x1A820023u64 | ((n & 240u64) <<% 8u64) | ((n & 256u64) <<% 2u64) | ((n & 1536u64) <<% 21u64)
+        },
+        i < 6528u64 -> {
+            // MADD/MSUB with Ra = XZR, X1, X2 or X3.
+            let n: u64 = i - 6272u64;
+            let a: u64 = match n >> 6u64 {
+                0u64 -> 31u64,
+                _ -> n >> 6u64
+            };
+            0x1B020023u64 | (a <<% 10u64) | ((n & 16u64) <<% 11u64) | ((n & 32u64) <<% 26u64)
+        },
+        i < 6816u64 -> {
+            // MOVN, MOVZ and MOVK at all halfword positions.
+            let n: u64 = (i - 6528u64) >> 4u64;
+            let half: u64 = n % 6u64;
+            let pos: u64 = match half < 2u64 {
+                true -> half <<% 21u64,
+                false -> 0x80000000u64 | ((half -% 2u64) <<% 21u64)
+            };
+            let kind: u64 = match n / 6u64 {
+                0u64 -> 0x12800003u64,
+                1u64 -> 0x52800003u64,
+                _ -> 0x72800003u64
+            };
+            kind | pos | (((i *% 19573u64) & 65535u64) <<% 5u64)
+        },
+        _ -> {
+            let n: u64 = i - 6816u64;
+            0x11000023u64 | ((n & 16u64) <<% 18u64) | ((n & 224u64) <<% 24u64) | (((i *% 977u64) & 4095u64) <<% 10u64)
+        }
+    };
+    (op & 0xFFFFFFFFu64) as u32
+}
+
+public machine generate(
+    out: @mutable [u8]
+)
+    requires out.length == SIZE
+    reaches none
+{
+    |image|::frame(out, false);
+    rows(out, 0u64)
+
+    machine rows(
+        out: @mutable [u8],
+        i: u64
+    )
+        requires out.length == SIZE && i < CASES
+        terminates by CASES - i
+        reaches none
+    {
+        let at: u64 = |image|::START +% i *% ROW;
+        match at <= SIZE - ROW - 16u64 {
+            true -> {
+                |bytes|::store_u64_le(out, at, 0x5800016258000141u64);
+                |bytes|::store_u64_le(out, at + 8u64, 0x580001A458000183u64);
+                |bytes|::store_u32_le(out, at + 16u64, 0xD51B4204u32); // MSR NZCV,X4
+                |bytes|::store_u32_le(out, at + 20u64, instruction(i));
+                |bytes|::store_u64_le(out, at + 24u64, 0x4E081C60D53B4204u64); // MRS X4,NZCV and INS V0.D[0],X3
+                |bytes|::store_u32_le(out, at + 32u64, 0x4E181C80u32); // INS V0.D[1],X4
+                |bytes|::store_u32_le(out, at + 36u64, |image|::link(at + 36u64));
+                |bytes|::store_u64_le(out, at + 40u64, 0x807F0100FEFDE010u64 +% i *% 0x3CEF98435841E751u64);
+                |bytes|::store_u64_le(out, at + 48u64, 0x8000000000000001u64 +% i *% 0x9E3779B97F4A7C15u64);
+                |bytes|::store_u64_le(out, at + 56u64, 0x7FFFBBC000FF8001u64 +% i);
+                |bytes|::store_u64_le(out, at + 64u64, (i & 15u64) <<% 28u64);
+            },
+            false -> {}
+        };
+        transition i + 1u64 < CASES {
+            true -> rows(out, i + 1u64),
+            false -> {}
+        }
+    }
+}

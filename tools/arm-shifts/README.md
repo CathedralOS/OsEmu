@@ -66,3 +66,31 @@ input and a separate source register, in that order. The test covers
 all legal immediate values of these instructions in both source layouts
 using fixed operands chosen for lane boundaries, signs, carries and
 rounding. It does not exhaust all operand values.
+
+## Scalar register results and flags
+
+Run the third mode from the same directory. It emits a 509,456-byte
+program with 7,072 cases. Each case loads X1, X2, X3 and NZCV, executes
+one instruction and sends the resulting X3 and NZCV as two little-endian
+64-bit words. This includes the upper half of each W destination.
+
+| Cases | Instructions | Coverage |
+| ---: | --- | --- |
+| 3,072 | Logical shifted registers | All shifts, counts and inverted operands |
+| 1,152 | ADD/SUB shifted registers | LSL, LSR, ASR, all counts, with and without flags |
+| 2,048 | CSEL, CSINC, CSINV, CSNEG | All 16 conditions and all 16 input flag combinations |
+| 256 | MADD, MSUB | Zero, source and destination as accumulator |
+| 288 | MOVN, MOVZ, MOVK | All legal halfword positions |
+| 256 | ADD/SUB immediate | Both shifts, with and without flags |
+
+```
+./arm_shifts --register >register.Image
+emu/osemu_arm64 --raw <register.Image >register.bin
+qemu-system-aarch64 -machine virt,accel=tcg,gic-version=2 -cpu cortex-a53 -smp 1 -m 128M -nodefaults -display none -serial file:register.qemu.bin -kernel register.Image
+cmp register.bin register.qemu.bin
+shasum -a 256 register.bin register.qemu.bin
+```
+
+OsEmu and QEMU 11.0.2 emitted the same 113,152-byte stream with SHA-256
+`b9f570e7b2ec36e9a9b3bb845c74396693958bc50d91158940427fcaa18ece63`.
+OsEmu stopped at `0x4027c608` after `0x4f6c8` instructions.

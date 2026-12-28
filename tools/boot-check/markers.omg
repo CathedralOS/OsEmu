@@ -1,11 +1,12 @@
 // Cathedral fcfec051, tools/boot/qemu/stage.omg. This oracle accepts one
-// complete serial capture. Only Cold includes the two OVMF lines. No fragments,
+// complete serial capture. Cold profiles include two OVMF lines. No fragments,
 // duplicates, reordered lines or extra bytes. Require LF or CRLF even for
 // the last line so a capture cut off in the middle of a write cannot pass.
 use {omega}/language/core/collections/slice.omg;
 
 public data Profile [copy] {
     case Cold;
+    case ColdHello;
     case Full;
     case Hello;
     case Legacy;
@@ -32,6 +33,7 @@ public machine count(
 {
     transition profile {
         Profile::Cold -> 29u64,
+        Profile::ColdHello -> 31u64,
         Profile::Full -> 27u64,
         Profile::Hello -> 29u64,
         Profile::Legacy -> 15u64
@@ -46,22 +48,22 @@ public machine expected(
 {
     // The archived guest predates the four GOP and image checks and
     // ends after validating the retired mapping.
-    let slot: u64 = match profile == Profile::Legacy && index >= 4u64 {
-        true -> index +| 4u64,
-        false -> index
+    let cold: bool8 = profile == Profile::Cold || profile == Profile::ColdHello;
+    let bundle: bool8 = profile == Profile::Hello || profile == Profile::ColdHello;
+    let slot: u64 = match {
+        profile == Profile::Legacy && index >= 4u64 -> index +| 4u64,
+        cold -> index -| 2u64,
+        _ -> index
     };
     let total: u64 = count(profile);
     transition {
         index >= total -> "end of serial capture",
-        profile == Profile::Cold && index == 0u64 ->
-            "BdsDxe: loading Boot0001 \"UEFI OsEmu PIO Disk CATHEDRAL-LAB-DATA \" from PciRoot(0x0)/Pci(0x1,0x1)/Ata(Primary,Master,0x0)",
-        profile == Profile::Cold && index == 1u64 ->
-            "BdsDxe: starting Boot0001 \"UEFI OsEmu PIO Disk CATHEDRAL-LAB-DATA \" from PciRoot(0x0)/Pci(0x1,0x1)/Ata(Primary,Master,0x0)",
-        profile == Profile::Cold -> marker(index -% 2u64),
-        profile == Profile::Hello && index == 25u64 -> "Cathedral kernel: starting supplied initial program",
-        profile == Profile::Hello && index == 26u64 -> "300 dots followed by hello from a separately compiled Omega program",
-        profile == Profile::Hello && index == 27u64 -> "Cathedral kernel: initial program stopped: Returned(0)",
-        profile == Profile::Hello && index == 28u64 -> "Cathedral kernel: user bundle exited ok",
+        cold && index == 0u64 -> "BdsDxe: loading Boot0001 \"UEFI OsEmu PIO Disk CATHEDRAL-LAB-DATA \" from PciRoot(0x0)/Pci(0x1,0x1)/Ata(Primary,Master,0x0)",
+        cold && index == 1u64 -> "BdsDxe: starting Boot0001 \"UEFI OsEmu PIO Disk CATHEDRAL-LAB-DATA \" from PciRoot(0x0)/Pci(0x1,0x1)/Ata(Primary,Master,0x0)",
+        bundle && slot == 25u64 -> "Cathedral kernel: starting supplied initial program",
+        bundle && slot == 26u64 -> "300 dots followed by hello from a separately compiled Omega program",
+        bundle && slot == 27u64 -> "Cathedral kernel: initial program stopped: Returned(0)",
+        bundle && slot == 28u64 -> "Cathedral kernel: user bundle exited ok",
         _ -> marker(slot)
     }
 
@@ -194,10 +196,12 @@ public machine matches(
     reaches none
 {
     let text: @[u8] = expected(profile, index);
+    let cold: bool8 = profile == Profile::Cold || profile == Profile::ColdHello;
     transition {
-        profile == Profile::Cold && index == 0u64 -> loading(line, text, 0u64),
-        profile == Profile::Cold && index == 3u64 -> owned(line),
-        profile != Profile::Cold && index == 1u64 -> owned(line),
+        cold && index == 0u64 -> loading(line, text, 0u64),
+        cold && index == 3u64 -> owned(line),
+        !cold && index == 1u64 -> owned(line),
+        profile == Profile::ColdHello && index == 28u64 -> hello(line),
         profile == Profile::Hello && index == 26u64 -> hello(line),
         _ -> |slice|::bytes_equal(line, text)
     }

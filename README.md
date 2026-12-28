@@ -205,6 +205,20 @@ address bits to limit firmware page table construction. The same boot
 with 52 bits took `0x7e1507fe` retired instructions. The runner allows
 ten billion steps.
 
+To exercise the [separate user program](docs/bundle.md), give the ESP
+builder its bundle as well as the same kernel.
+
+```
+build/esp/osemu_esp BUNDLE.BIN < BOOTX64.EFI > build/hello.raw
+build/reset/osemu_reset OVMF_VARS.fd build/hello.raw < OVMF_CODE.fd > build/hello.serial 2> build/hello.log
+omega run --target windows_x86_64 tools/boot-check/build.omg -- --cold-hello < build/hello.serial
+```
+
+This disk (`b0c9c9979d129fd84305917a91e254f4b8081f2122c86ffcedf3a93c86b6e5e6`
+SHA-256) passed both OVMF markers and all 29 bundle stages, including
+the guest's 300 timer dots, hello message and `Returned(0)`. Debug exit
+0x10 occurred after `0x40e13a73` instructions.
+
 Unsupported instructions
 in the RAM range include two little-endian words from the corresponding
 physical address in the stop report. This preview assumes identity

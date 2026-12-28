@@ -26,6 +26,7 @@ public data Outputs<'p> {
 
 public machine resume<const Engine: |input|::Guest>(
     path: @[u8],
+    budget: |options|::Budget,
     disc: @[u8],
     flag: @[u8],
     destination: @Outputs
@@ -34,7 +35,10 @@ public machine resume<const Engine: |input|::Guest>(
     terminates?
     reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
 {
-    let source: |arena|::Source = blocks? |arena|::open(path, 0u64, |stream|::MAX_PAGED_SLOTS, false);
+    let source: |arena|::Source = match path.length == 0u64 {
+        true -> |arena|::blank(budget.gib <<% 21u64, budget.mib *% 16u64),
+        false -> blocks? |arena|::open(path, 0u64, |stream|::MAX_PAGED_SLOTS, false)
+    };
     blocks? reserve::<Engine>(disc, flag, source, destination)
 }
 
@@ -165,7 +169,16 @@ machine reserve<const Engine: |input|::Guest>(
     result
 }
 
-// Private prefix carries capacity, save mode, record count and sectors.
+// Private prefix carries capacity, save mode, source, record count and sectors.
+// On resume, a blank arena must take all of its data from the OSFC.
+public machine from_checkpoint(
+    data: @[u8]
+) -> bool8
+    reaches none
+{
+    data.length >= 16u64 && (data[3] & 64u8) != 0u8
+}
+
 machine load(
     source: |arena|::Source,
     data: @mutable [u8],
@@ -180,7 +193,11 @@ machine load(
         true -> 0x80000000u32,
         false -> 0u32
     };
-    |bytes|::store_u32_le(data, 0u64, flag | ((c.layout.capacity & 0x1fffffu64) as u32));
+    let blank: u32 = match source.opened {
+        true -> 0u32,
+        false -> 0x40000000u32
+    };
+    |bytes|::store_u32_le(data, 0u64, flag | blank | ((c.layout.capacity & 0x1fffffu64) as u32));
     |bytes|::store_u32_le(data, 4u64, (c.layout.allocated & 0x1fffffu64) as u32);
     |bytes|::store_u64_le(data, 8u64, c.layout.sectors);
     c.status

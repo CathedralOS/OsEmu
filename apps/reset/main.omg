@@ -17,6 +17,7 @@ use {osemu_pc_host}/duo.omg;
 use {osemu_vga}/vga.omg;
 use primary.omg;
 use {osemu_ata_stream}/stream.omg;
+use {osemu_ata}/sparse.omg as backing;
 use {osemu_pc_host}/disk.omg;
 use {system}/virtual_memory/pages.omg;
 use {osemu_pc}/pc.omg;
@@ -408,15 +409,21 @@ machine resume_source(
     mutable name: [u8; 4096];
     let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(first, @mutable name[..]);
     let bound: u64 = |snapshot|::MAX_IMAGE;
+    let saving: bool8 = flag.length >= 9u64 && |choice|::action(@flag[9..]).save;
+    let budget: |choice|::Budget = match arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 {
+        true -> |choice|::budget(@name[..arg.length]),
+        false -> |choice|::Budget { .. }
+    };
     let result: i32 = match {
         end < 13u64 || end > 4109u64 -> 2i32,
         arg in |args|::ArgumentRead::End -> blocks? |input|::checkpoint::<Resume>(@options[..end], bound),
         arg in |args|::ArgumentRead::Ok && arg.length > 12u64 && arg.length <= 4096u64 && |slice|::bytes_starts_with(@name[..arg.length], "--load-osad=") ->
-            blocks? resume_external(first +% 1u64, @name[12..arg.length], @options[..end], flag.length >= 9u64 && |choice|::action(@flag[9..]).save),
+            blocks? resume_external(first +% 1u64, @name[12..arg.length], budget, @options[..end], saving),
+        budget.gib != 0u64 && budget.mib != 0u64 && !budget.output -> blocks? resume_external(first +% 1u64, "", budget, @options[..end], saving),
         arg in |args|::ArgumentRead::Ok && arg.length == 7u64 && |slice|::bytes_equal(@name[..7], "--cdrom") ->
             blocks? |iso|::run::<Resume>(first +% 1u64, false, @options[..end], bound),
         _ -> {
-            |stderr|::ErrorConsole::write_line("expected --load [run options] [--load-osad=ORIGINAL.osad [--save-osad=NEW.osad]] [--cdrom ORIGINAL.iso]");
+            |stderr|::ErrorConsole::write_line("expected --load [run options] [--load-osad=ORIGINAL.osad | --sparse=GIB,MIB] [--save-osad=NEW.osad] [--cdrom ORIGINAL.iso]");
             2i32
         }
     };
@@ -426,6 +433,7 @@ machine resume_source(
 machine resume_external(
     first: u64,
     path: @[u8],
+    budget: |choice|::Budget,
     options: @[u8],
     saving: bool8
 ) -> i32
@@ -467,7 +475,7 @@ machine resume_external(
             |stderr|::ErrorConsole::write_line("expected a new --save-osad path with a checkpoint action, or --cdrom IMAGE.iso");
             2i32
         },
-        _ -> blocks? |primary|::resume::<Resume>(path, disc, options, @outputs)
+        _ -> blocks? |primary|::resume::<Resume>(path, budget, disc, options, @outputs)
     };
     result
 }
@@ -494,7 +502,7 @@ Resume satisfies |input|::Guest {
         let end: u64 = |snapshot|::FIXED +% h.code;
         let valid: bool8 = h.valid && h.ram == ram.length && h.vram == |vga|::DEFAULT_BYTES;
         let result: i32 = match {
-            h.detached != (secondary.length > 0u64) -> {
+            h.detached != (secondary.length > 0u64 && !|primary|::from_checkpoint(@secondary[..])) -> {
                 |stderr|::ErrorConsole::write_line("use --load-osad=ORIGINAL.osad only for a checkpoint with an external primary");
                 2i32
             },
@@ -855,17 +863,23 @@ machine resume_disks<'s>(
             |stderr|::ErrorConsole::write_line("OSFC needs the original --cdrom image");
             2i32
         },
-        h.detached && external.length >= 16u64 && external.length -% 16u64 == size -> {
+        layout.first.sparse && external.length >= 16u64 && external.length -% 16u64 >= size -> {
             profile.capacity = (|bytes|::load_u32_le(@external[..], 0u64) & 0x1fffffu32) as u64;
             profile.allocated = |bytes|::load_u32_le(@external[..], 4u64) as u64;
             profile.sectors = |bytes|::load_u64_le(@external[..], 8u64);
             profile.detached = (external[3] & 128u8) != 0u8;
-            let value: i32 = resume_pair(code, vars, ram, vram, @mutable external[16..], disc, plan, capture, session, image, action, layout, @mutable profile);
+            let value: i32 = match profile.sectors == layout.first.sectors && profile.capacity >= layout.first.capacity && (!h.detached || profile.capacity == layout.first.capacity) {
+                true -> resume_pair(code, vars, ram, vram, @mutable external[16..], disc, plan, capture, session, image, action, layout, @mutable profile),
+                false -> {
+                    |stderr|::ErrorConsole::write_line("expected matching disk geometry and sufficient sparse page budget");
+                    2i32
+                }
+            };
             |bytes|::store_u32_le(external, 4u64, (profile.allocated & 0x1fffffu64) as u32);
             value
         },
         h.detached || external.length != 0u64 -> {
-            |stderr|::ErrorConsole::write_line("external OSAD geometry does not match the checkpoint");
+            |stderr|::ErrorConsole::write_line("expected a matching sparse primary with at least the saved page budget");
             2i32
         },
         _ ->
@@ -1029,14 +1043,21 @@ machine start_system<'s>(
                 next: action.progress,
                 elapsed: limit
             };
-            match ready && image.length != 0u64 {
+            // Validate and restore using the original budget first. A larger
+            // arena changes only the number of slots available to future writes.
+            let expanded: bool8 = ready && (image.length == 0u64 || profile.capacity == 0u64 || |backing|::expand(
+                memory.disk.drive.media.length,
+                @mutable memory.disk.drive.layout,
+                profile.capacity
+            ));
+            match expanded && image.length != 0u64 {
                 true -> {
                     |shell|::resume(session, saved.recent);
                     |shell|::feed(session, @mutable board.devices);
                 },
                 false -> {}
             };
-            let result: i32 = match ready && base <= 0xFFFFFFFFFFFFFFFFu64 - limit {
+            let result: i32 = match expanded && base <= 0xFFFFFFFFFFFFFFFFu64 - limit {
                 true ->
                     run_cached(
                         @mutable pair,

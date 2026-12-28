@@ -66,7 +66,7 @@ checks it against the saved state and keeps edits private. Add
 `--save-osad=NEW.osad` immediately after the input disk to save a new
 pair. Omitting the output disk on a checkpoint action repacks the
 primary into the OSFC if it fits. A packed input cannot take a disk
-override. The [desktop](../../apps/desktop/#keep-a-sparse-primary-disk-outside-the-checkpoint)
+replacement disk. The [desktop](../../apps/desktop/#keep-a-sparse-primary-disk-outside-the-checkpoint)
 reads and writes the same pairs.
 
 These commands use the [APIC Alpine disc](../fw_cfg/#check-the-pci-interrupt-route-under-linux)
@@ -91,6 +91,36 @@ After dropping the guest page cache Alpine read `EXTERNAL-42` from
 the last sector on the first restore and `MORE-49` from sector 1 on
 the second. Resuming the second pair for 10,000 steps in the desktop
 and reset runner produced byte-identical OSFC and OSAD outputs.
+
+## Increase the write budget of a saved disk
+
+When loading a packed OSFC, use `--sparse=GIB,MIB` after the run
+options to reserve more space for an existing sparse primary. Both
+numbers are required. Keep the logical size unchanged and specify at
+least the old allocation budget. The runner validates and restores
+the original disk and controller before enabling the additional slots.
+No guest partition or filesystem needs resizing. Add `--save-osad`
+to split a packed input into a new pair.
+
+For example, resume a 64 GiB installer disk with a 16 GiB write budget.
+Use the saved RAM size and original disc. The one step advances the
+guest before saving. Wait for successful completion before opening
+the output disk. Its export follows the OSFC write.
+
+```
+build/reset/osemu_reset --ram=4096 --load --save-at=1 \
+  --sparse=64,16384 --save-osad=build/larger.osad --cdrom "$ISO" \
+  < build/menu.osfc > build/larger.osfc 2> build/larger.log
+```
+
+Detached inputs still require the exact original OSAD. If the packed
+state fits in 8 GiB, repack first by saving without `--save-osad`.
+In the Alpine example above, repacking and increasing the budget to
+32 GiB preserved the `MORE-49` sector after dropping caches. On the
+two-core `--ipi-tick` ROM, growing a 1 GiB primary from a 1 MiB to a
+256 MiB budget at step 30,000 produced the same pair at step 47,001
+as booting with that larger budget. Shrinking or changing the geometry
+returned 2 with empty stdout.
 
 ## Capture the installer display and both writable images
 

@@ -22,6 +22,9 @@ use {osemu_virt}/nor.omg;
 use {osemu_arm64_boot}/loader.omg;
 use {osemu_arm64_boot}/tree.omg;
 use {silicon_arm64}/cpu.omg;
+use {silicon_arm64}/tlb.omg;
+use {silicon_core}/bus.omg;
+use {osemu_profile}/histogram.omg;
 use {osemu_serial}/shell.omg;
 use {osemu_serial}/dialog.omg;
 use {osemu_serial}/pause.omg;
@@ -435,7 +438,7 @@ public machine valid_controls(
 ) -> bool8
     reaches none
 {
-    let execution: bool8 = policy.reboot || policy.progress != 0u64 || policy.steps != 0u64 || policy.pause.enabled || policy.target_mib != 0u64;
+    let execution: bool8 = policy.profile || policy.reboot || policy.progress != 0u64 || policy.steps != 0u64 || policy.pause.enabled || policy.target_mib != 0u64;
     let save: u64 = target (mode);
     let absolute: bool8 = save != 0u64 && save != DIALOG && save != STOP;
     let firmware: bool8 = uefi(mode) || uefi_load(mode);
@@ -572,6 +575,7 @@ machine usage(
     |stderr|::ErrorConsole::write_line("       --reboot after any RAM and clock options follows PSCI reset within the firmware run budget");
     |stderr|::ErrorConsole::write_line("       --acpi after any --reboot and before --map-iso enables ACPI for a fresh UEFI boot");
     |stderr|::ErrorConsole::write_line("       --steps=N sets a UEFI run budget, --progress[=N] reports progress every 100M steps by default");
+    |stderr|::ErrorConsole::write_line("       --profile samples UEFI guest PCs and reports frequent pages and instructions on stderr");
     |stderr|::ErrorConsole::write_line("       --save-on-budget also saves on exhaustion with a UEFI dialog capture or -stop");
     |stderr|::ErrorConsole::write_line("       --save-on-budget=OFFSET,PREFIX resumes a pending wait using the original plan");
     |stderr|::ErrorConsole::write_line("       osemu_arm64 [--rtc] --fb-dtb|--fb-shell=COMMAND initrd [disk] < Image");
@@ -731,6 +735,7 @@ machine staged(
                 },
                 steps: |bytes|::load_u64_le(@media[..], 32u64),
                 progress: |bytes|::load_u64_le(@media[..], 40u64),
+                profile: media[53] == 1u8,
                 ..
             };
             let prior: u64 = |bytes|::load_u32_le(@media[..], 28u64) as u64;
@@ -1346,7 +1351,15 @@ machine run_session<'a, 's>(
     };
     let outcome: Outcome = match {
         save == PROMPT && ready -> Outcome { event: |board|::Event::Continue, remaining: budget, .. },
-        policy.progress != 0u64 -> reporting(state, b, session, start, budget, save, scanout || vars_stdout, policy),
+        policy.progress != 0u64 || policy.profile -> {
+            mutable stats: |histogram|::Profile = |histogram|::Profile { .. };
+            let result: Outcome = reporting(state, b, session, start, budget, save, scanout || vars_stdout, policy, @mutable stats, policy.progress);
+            match policy.profile {
+                true -> |histogram|::report(@stats),
+                false -> {}
+            };
+            result
+        },
         _ -> execute(state, b, session, budget, save, scanout || vars_stdout, policy.reboot)
     };
     let event: |board|::Event = outcome.event;
@@ -1494,6 +1507,27 @@ public machine renew_boot_tree<'a, 's>(
     ok
 }
 
+// Read only ordinary RAM. Resolve against a copy of the instruction TLB,
+// leaving live translations and all device state untouched.
+public machine peek(
+    state: @|cpu|::Cpu,
+    ram: @[u8]
+) -> u64
+    reaches none
+{
+    mutable cache: |tlb|::State = state.cache;
+    let frame: u64 = match (state.sys.sctlr & 1u64) == 0u64 {
+        true -> state.pc & 0xfffffffffffff000u64,
+        false -> |tlb|::resolve_ram(@mutable cache, @state.sys, ram, |board|::RAM, state.pc, state.user, |bus|::BusAccessKind::InstructionFetch).frame
+    };
+    let offset: u64 = frame -% |board|::RAM +% (state.pc & 4095u64);
+    let word: u64 = match frame >= |board|::RAM && (state.pc & 3u64) == 0u64 && ram.length >= 4u64 && offset <= ram.length - 4u64 {
+        true -> |bytes|::load_u32_le(ram, offset) as u64,
+        false -> 0u64
+    };
+    word
+}
+
 // Progress reports are host diagnostics. Preserve absolute steps on
 // resume and keep guest serial input and wait state across intervals.
 machine reporting<'a, 's>(
@@ -1504,20 +1538,41 @@ machine reporting<'a, 's>(
     left: u64,
     save: u64,
     scanout: bool8,
-    policy: |drive|::Policy
+    policy: |drive|::Policy,
+    stats: @mutable |histogram|::Profile,
+    log_after: u64
 ) -> Outcome
     terminates by left
     reaches |process|::StandardOutput + |process|::StandardError
 {
-    let part: u64 = match policy.progress != 0u64 && policy.progress < left {
-        true -> policy.progress,
+    let interval: u64 = match log_after != 0u64 && log_after < left {
+        true -> log_after,
         false -> left
+    };
+    let part: u64 = match policy.profile {
+        true -> |histogram|::span(@$stats, interval),
+        false -> interval
     };
     mutable result: Outcome = execute(state, b, session, part, save, scanout, policy.reboot);
     let used: u64 = part -% result.remaining;
     result.remaining = left -% used;
     let more: bool8 = result.event in |board|::Event::Continue && !session.done && used == part && left > part;
-    match more {
+    match policy.profile && |histogram|::advance(stats, used) {
+        true -> {
+            let context: u64 = match {
+                (state.sys.sctlr & 1u64) == 0u64 -> 0u64,
+                (state.pc >> 55u64 & 1u64) != 0u64 -> state.sys.ttbr1 & 0x0000ffffffffffffu64,
+                _ -> state.sys.ttbr0 & 0x0000ffffffffffffu64
+            };
+            |histogram|::sample(stats, state.pc, context, peek(@$state, @b.ram.data_bytes[..]));
+        },
+        false -> {}
+    };
+    let delay: u64 = match used < log_after {
+        true -> log_after - used,
+        false -> policy.progress
+    };
+    match more && used == log_after && log_after != 0u64 {
         true -> {
             field("\nprogress step=0x", start +% used);
             field(" pc=0x", state.pc);
@@ -1528,7 +1583,7 @@ machine reporting<'a, 's>(
         false -> {}
     };
     transition more && used != 0u64 && used < left {
-        true -> reporting(state, b, session, start +% used, left - used, save, scanout, policy),
+        true -> reporting(state, b, session, start +% used, left - used, save, scanout, policy, stats, delay),
         false -> result
     }
 }

@@ -207,6 +207,43 @@ machine firmware_controls()
     check(|controls|::option(@mutable c, "--progress=1000000") && c.invalid);
 }
 
+machine profile_controls()
+    satisfies ArmLaunchTests::run
+{
+    mutable c: |controls|::Controls = |controls|::Controls { .. };
+    check(|controls|::option(@mutable c, "--profile") && c.policy.profile && !c.invalid);
+    check(|app|::valid_controls(c.policy, "--save-uefi-at=10000000"));
+    check(|app|::valid_controls(c.policy, "--load-uefi-dialog=login: "));
+    check(!|app|::valid_controls(c.policy, "--uefi-dtb") && !|app|::valid_controls(c.policy, "--raw"));
+    check(!|controls|::option(@mutable c, "--profile=10"));
+    check(|controls|::option(@mutable c, "--profile") && c.invalid);
+}
+
+machine profile_ram_fetch()
+    satisfies ArmLaunchTests::run
+{
+    mutable c: |cpu|::Cpu = |cpu|::create(0x40004FFCu64);
+    mutable ram: [u8; 20480];
+    |bytes|::store_u32_le(@mutable ram[..], 20476u64, 0xD503201Fu32);
+    check(|app|::peek(@c, @ram[..]) == 0xD503201Fu64);
+    check(|app|::peek(@c, @ram[..20479]) == 0u64);
+    c.pc = |board|::UART;
+    check(|app|::peek(@c, @ram[..]) == 0u64);
+    c.pc = 4092u64;
+    c.sys.sctlr = 1u64;
+    c.sys.tcr = 0x0000000280100010u64;
+    c.sys.ttbr0 = 0x40000000u64;
+    c.cache.enabled = true;
+    |bytes|::store_u64_le(@mutable ram[..], 0u64, 0x40001003u64);
+    |bytes|::store_u64_le(@mutable ram[..], 4096u64, 0x40002003u64);
+    |bytes|::store_u64_le(@mutable ram[..], 8192u64, 0x40003003u64);
+    |bytes|::store_u64_le(@mutable ram[..], 12288u64, 0x40004403u64);
+    check(|app|::peek(@c, @ram[..]) == 0xD503201Fu64);
+    check(c.cache.valid == 0u64 && c.cycles == 0u64);
+    |bytes|::store_u64_le(@mutable ram[..], 12288u64, 0u64);
+    check(|app|::peek(@c, @ram[..]) == 0u64 && c.sys.esr == 0u64);
+}
+
 machine pending_dialog()
     satisfies ArmLaunchTests::run
 {

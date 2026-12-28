@@ -1,0 +1,309 @@
+// Host diagnostics. No device callbacks, guest state, wall clock or RNG.
+// A sample is the next virtual PC at an instruction-step boundary.
+use {omega}/language/core/authority/process_authority.omg as process;
+use {system}/console/stderr.omg;
+
+public const CAPACITY: u64 = 512u64;
+public data Bin [copy] {
+    address: u64;
+    context: u64;
+    instruction: u64;
+    count: u64;
+}
+
+public data Bank {
+    bins: [Bin; 512];
+    length: u64;
+    reductions: u64;
+}
+
+public data Profile {
+    pcs: Bank;
+    pages: Bank;
+    samples: u64;
+    remaining: u64;
+    seed: u64;
+}
+
+machine due(
+    p: @Profile
+) -> u64
+    reaches none
+{
+    transition p.remaining == 0u64 {
+        true -> 65536u64,
+        false -> p.remaining
+    }
+}
+
+public machine span(
+    p: @Profile,
+    budget: u64
+) -> u64
+    reaches none
+{
+    let next: u64 = due(p);
+    transition next < budget {
+        true -> next,
+        false -> budget
+    }
+}
+
+// Use a repeatable irregular schedule to avoid becoming phase-locked
+// to a short guest loop. Preserve the offset across host progress logs.
+public machine advance(
+    p: @mutable Profile,
+    used: u64
+) -> bool8
+    reaches none
+{
+    let next: u64 = due(@$p);
+    let take: bool8 = match {
+        used > next -> false,
+        used == next -> {
+            p.seed = p.seed *% 6364136223846793005u64 +% 1442695040888963407u64;
+            p.remaining = 32768u64 +% (p.seed >> 48u64);
+            true
+        },
+        _ -> {
+            p.remaining = next - used;
+            false
+        }
+    };
+    take
+}
+
+// Misra-Gries with a compact active prefix. Every reduction consumes
+// one sample from each active key and one from a new key. For each key
+// count <= actual sampled frequency <= count + reductions, even after
+// an eviction and reinsertion. An absent key has count zero.
+machine find(
+    b: @Bank,
+    address: u64,
+    context: u64,
+    at: u64
+) -> u64
+    requires at <= CAPACITY
+    terminates by CAPACITY - at
+    reaches none
+{
+    transition {
+        at >= b.length || at >= CAPACITY -> at,
+        b.bins[at].address == address && b.bins[at].context == context -> at,
+        _ -> find(b, address, context, at + 1u64)
+    }
+}
+
+machine reduce(
+    b: @mutable Bank,
+    at: u64,
+    keep: u64
+)
+    requires at <= CAPACITY && keep <= at
+    terminates by CAPACITY - at
+    reaches none
+{
+    let retained: bool8 = at < CAPACITY && b.bins[at].count > 1u64;
+    match {
+        at == CAPACITY -> {
+            b.length = keep;
+            b.reductions = b.reductions +% 1u64;
+        },
+        retained && at < CAPACITY && keep < CAPACITY -> {
+            let current: Bin = b.bins[at];
+            b.bins[keep] = current;
+            b.bins[keep].count = current.count -% 1u64;
+        },
+        _ -> {}
+    };
+    transition {
+        at >= CAPACITY -> {},
+        retained -> reduce(b, at + 1u64, keep + 1u64),
+        _ -> reduce(b, at + 1u64, keep)
+    }
+}
+
+machine add(
+    b: @mutable Bank,
+    address: u64,
+    context: u64,
+    instruction: u64
+)
+    reaches none
+{
+    let at: u64 = find(@$b, address, context, 0u64);
+    match {
+        at >= CAPACITY -> reduce(b, 0u64, 0u64),
+        at < CAPACITY && at == b.length -> {
+            b.bins[at] = Bin {
+                address: address,
+                context: context,
+                instruction: instruction,
+                count: 1u64
+            };
+            b.length = at + 1u64;
+        },
+        _ -> {
+            b.bins[at].count = b.bins[at].count +% 1u64;
+            b.bins[at].instruction = instruction;
+        }
+    };
+}
+
+public machine sample(
+    p: @mutable Profile,
+    pc: u64,
+    context: u64,
+    instruction: u64
+)
+    reaches none
+{
+    match p.samples < 0xffffffffffffffffu64 {
+        true -> {
+            add(@mutable p.pcs, pc, context, instruction);
+            add(@mutable p.pages, pc & 0xfffffffffffff000u64, context, 0u64);
+            p.samples = p.samples + 1u64;
+        },
+        false -> {}
+    };
+}
+
+// Descending lower bound, stable insertion order for ties. CAPACITY
+// denotes the start of a ranking or its end.
+public machine ranked(
+    b: @Bank,
+    after: u64
+) -> u64
+    reaches none
+{
+    let maximum: u64 = match after < CAPACITY && after < b.length {
+        true -> b.bins[after].count,
+        false -> 0xffffffffffffffffu64
+    };
+    select(b, after, maximum, 0u64, CAPACITY, 0u64)
+
+    machine select(
+        b: @Bank,
+        after: u64,
+        maximum: u64,
+        at: u64,
+        best: u64,
+        highest: u64
+    ) -> u64
+        requires at <= CAPACITY
+        terminates by CAPACITY - at
+        reaches none
+    {
+        let count: u64 = match at < b.length && at < CAPACITY {
+            true -> b.bins[at].count,
+            false -> 0u64
+        };
+        let eligible: bool8 = count < maximum || (count == maximum && (at > after || after == CAPACITY));
+        transition {
+            at >= b.length || at >= CAPACITY -> best,
+            eligible && count > highest -> select(b, after, maximum, at + 1u64, at, count),
+            _ -> select(b, after, maximum, at + 1u64, best, highest)
+        }
+    }
+}
+
+machine number(
+    n: u64,
+    unit: u64
+)
+    requires unit > 0u64
+    terminates by unit
+    reaches |process|::StandardError
+{
+    match unit == 1u64 || n >= unit {
+        true -> |stderr|::ErrorConsole::write_byte(48i32 + ((n / unit) % 10u64) as i32),
+        false -> {}
+    };
+    transition unit >= 10u64 {
+        true -> number(n, unit / 10u64),
+        false -> {}
+    }
+}
+
+machine field(
+    label: @[u8],
+    n: u64
+)
+    reaches |process|::StandardError
+{
+    |stderr|::ErrorConsole::write(label);
+    number(n, 10000000000000000000u64);
+}
+
+machine hex(
+    label: @[u8],
+    n: u64
+)
+    reaches |process|::StandardError
+{
+    |stderr|::ErrorConsole::write(label);
+    emit("0123456789abcdef", n, 16u64)
+
+    machine emit(
+        digits: @[u8],
+        n: u64,
+        left: u64
+    )
+        requires digits.length == 16u64
+        terminates by left
+        reaches |process|::StandardError
+    {
+        let at: u64 = n >> 60u64;
+        |stderr|::ErrorConsole::write(@digits[at..at + 1u64]);
+        transition left > 1u64 {
+            true -> emit(digits, n <<% 4u64, left - 1u64),
+            false -> {}
+        }
+    }
+}
+
+machine rows(
+    b: @Bank,
+    pages: bool8,
+    after: u64,
+    left: u64
+)
+    terminates by left
+    reaches |process|::StandardError
+{
+    let at: u64 = ranked(b, after);
+    match at < CAPACITY {
+        true -> {
+            let item: Bin = b.bins[at];
+            match pages {
+                true -> hex("profile page=0x", item.address),
+                false -> {
+                    hex("profile pc=0x", item.address);
+                    hex(" word=0x", item.instruction);
+                }
+            };
+            hex(" context=0x", item.context);
+            field(" min=", item.count);
+            field(" max=", item.count +% b.reductions);
+            |stderr|::ErrorConsole::write_line("");
+        },
+        false -> {}
+    };
+    transition left > 1u64 && at < CAPACITY {
+        true -> rows(b, pages, at, left - 1u64),
+        false -> {}
+    }
+}
+
+public machine report(
+    p: @Profile
+)
+    reaches |process|::StandardError
+{
+    field("\nprofile samples=", p.samples);
+    field(" pc_error=", p.pcs.reductions);
+    field(" page_error=", p.pages.reductions);
+    |stderr|::ErrorConsole::write_line("");
+    rows(@p.pages, true, CAPACITY, 12u64);
+    rows(@p.pcs, false, CAPACITY, 12u64);
+}

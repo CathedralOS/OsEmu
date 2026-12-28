@@ -1,0 +1,53 @@
+# Sample the guest program counter
+
+`osemu_profile` collects bounded guest PC and 4 KiB page histograms for
+a command-line emulator. The sampler is independent of the CPU, memory
+and guest clock. The ARM64 firmware launcher exposes it via `--profile`.
+
+## Integrating a CPU
+
+Allocate one `histogram::Profile { .. }` per profiled run. To keep the
+ordinary execution path unchanged, select this mode before entering
+the instruction loop.
+
+1. Limit the next existing execution budget with `span(@p, budget)`.
+   The returned value is positive for every positive budget.
+2. Call `advance(@mutable p, used)` with the steps actually consumed,
+   which must not exceed that span. A short interval carries over.
+3. When it returns true, call `sample(@mutable p, pc, context, word)`
+   once with the next PC. Use a page table base or zero for `context`.
+   If an instruction cannot be observed without side effects, pass
+   zero. Do not access MMIO or modify translations to obtain a sample.
+4. Call `report(@p)` for a cumulative summary on standard error.
+
+Sampling starts at 65,536 steps. A fixed-seed linear congruential
+sequence selects subsequent intervals from 32,768 to 98,303 steps to
+avoid repeatedly sampling the same phase of short loops. The schedule
+is deterministic and independent of intervening progress reports.
+A process restart starts a fresh schedule. No histogram is serialized.
+
+## Reading the report
+
+The report lists up to 12 pages and 12 PCs in descending order of
+minimum sampled count. Ties use current bin order. Each key includes
+the supplied context. Page addresses are virtual, rounded down to
+a multiple of 4,096 bytes. `word` is the last observed instruction for
+that PC, so self-modifying code and reused addresses can share a bin.
+The samples describe instruction-step boundaries, not CPU time or
+exact dynamic instruction counts.
+
+Each bank uses the Misra–Gries algorithm with 512 bins. If a new key
+arrives when all slots are occupied, subtract one from each count,
+drop zeros and discard this sample. Each reduction accounts for 513
+observations and removes at most one observation of any key. This
+gives the reported lower and upper bounds for each key's sample count.
+Keys absent from the bank have at most `pc_error` or `page_error`
+observations. Unprinted keys outside the top 12 can still be in the
+bank. The counters fit in about 32 KiB per run.
+
+Run the deterministic schedule, tie ordering, eviction and reinsertion
+checks from the repository root.
+
+```text
+omega build --compare-tests --build-dir build/profile apps/profile/build.omg
+```

@@ -445,6 +445,27 @@ writing a checkpoint. A separate ACPI boot of the Alpine virt ISO saved
 at 22 million steps with progress every 10 million. The checkpoint
 matched `--save-uefi-at=22000000` byte for byte.
 
+### Sample guest execution
+
+Add `--profile` to a UEFI boot or restore before the target or mode.
+The [shared sampler](../../apps/profile/README.md) writes a cumulative
+list of frequently sampled pages and PCs to stderr at the end of the
+run. As with progress logs, capture stderr separately from stdout.
+
+```
+app/osemu_arm64 --profile --progress=1000000 --save-uefi-at=22000000 "$VARS" <"$ROM" >profile.osav 2>profile.log
+```
+
+The context is the low 48 bits of the active TTBR or zero before MMU
+enablement. The instruction word comes from RAM using a copy of the
+instruction TLB. Unmapped addresses, flash and MMIO report a zero
+word. No sample changes guest state or reads a device.
+
+In a 22 million step EDK2 boot all 338 samples matched with and without
+progress logging. The OSAV matched the unprofiled boot. Restoring an
+Ubuntu Server snapshot for one billion more steps gave 15,258 samples
+and the same OSAV SHA-256 as the unprofiled run.
+
 ### Optional UEFI server profiles
 
 Put `--server=1024`, `--server=2048`, `--server=3072` or `--server=4096`

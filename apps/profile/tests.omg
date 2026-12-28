@@ -1,0 +1,92 @@
+use histogram.omg as h;
+
+public trait HistogramTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine cadence_and_boundaries()
+    satisfies HistogramTests::run
+{
+    mutable p: |h|::Profile = |h|::Profile { .. };
+    check(|h|::span(@p, 0u64) == 0u64);
+    check(|h|::span(@p, 100000u64) == 65536u64);
+    check(!|h|::advance(@mutable p, 65537u64) && p.remaining == 0u64);
+    check(!|h|::advance(@mutable p, 65535u64));
+    check(|h|::span(@p, 100000u64) == 1u64 && |h|::advance(@mutable p, 1u64));
+    let first: u64 = p.remaining;
+    check(first == 32768u64 + (1442695040888963407u64 >> 48u64));
+    check(|h|::advance(@mutable p, first));
+    check(p.remaining != first && p.remaining >= 32768u64 && p.remaining < 98304u64);
+}
+
+machine pages_and_contexts()
+    satisfies HistogramTests::run
+{
+    mutable p: |h|::Profile = |h|::Profile { .. };
+    check(|h|::ranked(@p.pcs, |h|::CAPACITY) == |h|::CAPACITY);
+    |h|::sample(@mutable p, 4096u64, 42u64, 1u64);
+    |h|::sample(@mutable p, 4100u64, 42u64, 2u64);
+    |h|::sample(@mutable p, 4096u64, 41u64, 3u64);
+    |h|::sample(@mutable p, 4096u64, 42u64, 4u64);
+    |h|::sample(@mutable p, 4095u64, 42u64, 5u64);
+    check(p.samples == 5u64 && p.pcs.length == 4u64 && p.pages.length == 3u64);
+    check(p.pages.bins[0].count == 3u64 && p.pages.bins[0].address == 4096u64);
+    check(p.pcs.bins[0].count == 2u64 && p.pcs.bins[0].instruction == 4u64);
+    check(p.pcs.bins[2].context == 41u64);
+    check(|h|::ranked(@p.pcs, |h|::CAPACITY) == 0u64);
+    check(|h|::ranked(@p.pcs, 0u64) == 1u64 && |h|::ranked(@p.pcs, 1u64) == 2u64);
+    check(|h|::ranked(@p.pcs, 3u64) == |h|::CAPACITY);
+    |h|::sample(@mutable p, 4095u64, 42u64, 5u64);
+    |h|::sample(@mutable p, 4095u64, 42u64, 5u64);
+    check(|h|::ranked(@p.pcs, |h|::CAPACITY) == 3u64 && |h|::ranked(@p.pcs, 3u64) == 0u64);
+}
+
+machine reduction_and_reinsertion()
+    satisfies HistogramTests::run
+{
+    mutable p: |h|::Profile = |h|::Profile { .. };
+    fill(@mutable p, 0u64);
+    check(p.pcs.length == |h|::CAPACITY);
+    |h|::sample(@mutable p, 1u64, 0u64, 42u64);
+    |h|::sample(@mutable p, 1u64, 0u64, 42u64);
+    |h|::sample(@mutable p, 511u64, 0u64, 13u64);
+    |h|::sample(@mutable p, 512u64, 0u64, 99u64);
+    check(p.pcs.length == 2u64 && p.pcs.reductions == 1u64 && p.pages.reductions == 0u64);
+    check(p.pcs.bins[0].count == 2u64 && p.pcs.bins[0].instruction == 42u64);
+    check(p.pcs.bins[1].count == 1u64 && p.pcs.bins[1].address == 511u64);
+    |h|::sample(@mutable p, 0u64, 0u64, 7u64);
+    check(p.pcs.bins[2].count == 1u64 && p.pcs.length == 3u64);
+    check(p.pages.bins[0].count == p.samples && p.samples == 517u64);
+
+    machine fill(
+        p: @mutable |h|::Profile,
+        at: u64
+    )
+        requires at <= |h|::CAPACITY
+        terminates by |h|::CAPACITY - at
+    {
+        |h|::sample(p, at, 0u64, 0u64);
+        transition at < |h|::CAPACITY - 1u64 {
+            true -> fill(p, at + 1u64),
+            false -> {}
+        }
+    }
+}

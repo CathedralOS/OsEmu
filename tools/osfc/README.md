@@ -5,7 +5,9 @@ a [cold PC checkpoint](../../machines/cold_checkpoint/). Supply a trusted
 checkpoint path. The tool reads the saved bytes into private pages.
 It does not run the CPU, allocate guest RAM or require the original ISO.
 
-`--info` reports the CPU count and prints `primary_external=1` when
+`--info` reports the CPU count. During single-CPU firmware startup it
+prints `bootstrap=1` and `rip` is the offset within the code segment.
+It prints `primary_external=1` when
 the primary disk is [stored separately](../../apps/desktop/#keep-a-sparse-primary-disk-outside-the-checkpoint).
 In that case the displayed disk size describes the external file.
 Inspection validates the binding in the checkpoint. Restore checks

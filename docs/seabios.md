@@ -77,7 +77,7 @@ rewriting the stock ISO with its own GRUB text preserved every byte.
 
 ## Log in and resume
 
-Use Silicon `bc4b432` or later. Set the virtual RTC explicitly to
+Use Silicon `7bb92aa` or later. Set the virtual RTC explicitly to
 avoid OpenRC clock skew warnings. This run uses the private copy,
 512 MiB of RAM and the same unmodified ROM.
 
@@ -160,6 +160,34 @@ build/desktop/osemu_desktop --boot --hidden --steps=23000000 --ram=128 \
   --cdrom="$ISO" build/display.rom build/blank.fd
 ```
 
+## Resume before long mode
+
+The single-CPU runner can stop during ISOLINUX, restore the reset
+processor and hand off to the long-mode core later. Use the private
+serial ISO and combined VGA and system ROM from above.
+
+```
+build/reset/osemu_reset --ram=512 --rtc=2026-12-28 --save-at=40000000 \
+  --map-iso build/serial.iso <build/display.rom >build/mid.osfc 2>build/mid.log
+build/reset/osemu_reset --ram=512 --load --save-at=960000000 \
+  --map-iso build/serial.iso <build/mid.osfc >build/later.osfc 2>build/later.log
+build/reset/osemu_reset --ram=512 --rtc=2026-12-28 --save-at=1000000000 \
+  --map-iso build/serial.iso <build/display.rom >build/whole.osfc 2>build/whole.log
+cmp build/later.osfc build/whole.osfc
+```
+
+At step 40,000,000 ISOLINUX was loading the initramfs.
+[`osfc --info`](../tools/osfc/) reported `bootstrap=1`. Both runs
+reached Linux network initialization at step 1,000,000,000 with
+identical 77,456,464-byte checkpoints.
+
+With the stock ISO and 128 MiB, saving at the 23,000,000-step prompt
+and restoring for one step reproduced the PPM above. Continuing that
+checkpoint for 4,000,000 steps in either runner matched a cold
+27,000,000-step run byte for byte. For the desktop use
+`--hidden --steps=4000000 --save build/prompt.osfc "$ISO"` and redirect
+stdout to a new file.
+
 ## Scope
 
 The PIC can interrupt the bootstrap processor in real mode and through
@@ -169,4 +197,5 @@ initramfs. The instruction bytes at physical `0x10a73` matched the
 early FPU probe at offset `0xa73` of the disc's `boot/vmlinuz-virt`.
 The [OVMF route](reset-frame.md#exercise-the-live-system) uses GRUB.
 Legacy paging, privilege-changing protected gates and SMM remain outside
-this bootstrap profile. PC firmware checkpoints require long mode.
+this bootstrap profile. The two-core PC requires both CPUs in long mode
+to save.

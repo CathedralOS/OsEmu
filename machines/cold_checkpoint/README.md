@@ -1,7 +1,7 @@
 # Checkpoint an x86 firmware boot
 
-The Omega reset runner saves a running machine after the reset CPU has
-handed execution to the long-mode core. OSFC v1 supports 64 through
+The Omega reset and desktop runners can save a single CPU from the
+first step of firmware through the running OS. OSFC v1 supports 64 through
 16384 MiB of RAM, the reset runner's 16 MiB VGA card, PIIX and AHCI
 including MSI, raw disks and sparse primary storage. Legacy VirtIO
 block and [NVMe](../../devices/nvme/) support a raw or sparse
@@ -10,6 +10,13 @@ primary and both RAM banks. The
 adds an independent VirtIO or [Intel 82540EM](../../devices/e1000/) network adapter. Use the same
 OsEmu and Silicon builds when comparing runs.
 The guest sees no special save or resume instructions.
+
+Before handoff to the long-mode core, the embedded Silicon processor
+record uses version 2. It preserves the segment bases, CS limit, operand
+and stack widths, null segments and bootstrap EFER. Restore starts with
+an empty instruction cache. A loader expecting a long-mode CPU rejects
+this record. After handoff the CPU record uses version 1 as before.
+See the [SeaBIOS comparison](../../docs/seabios.md#resume-before-long-mode).
 
 The [two-core profile](../../docs/smp.md#resume-both-processors)
 uses bit 1 of header byte 91. Zero preserves the original layout.
@@ -88,7 +95,7 @@ of this invocation. Repeated string operations may stop between elements.
 The recorded step is cumulative. Use `--save-at` in place of `--steps`,
 serial input or a frame schedule. It sends the binary image to stdout and
 all guest text to stderr. Keep the image only for exit status zero.
-A stop before the requested step or before long mode returns status 2.
+A stop before the requested step returns status 2.
 
 ### Observe a long boot
 
@@ -124,10 +131,10 @@ left the complete checkpoint SHA-256 unchanged.
 
 ### Retry an unsupported instruction
 
-Use `--steps=N --save-stop` to capture the first unsupported long-mode
+Use `--steps=N --save-stop` to capture the first unsupported
 instruction or the end of the budget, whichever comes first. An
-unsupported instruction prints [the fetch window](../inspect/) and
-registers to stderr. The saved step counts that attempt. RIP still
+unsupported instruction prints diagnostics to stderr, including
+[the fetch window](../inspect/) in long mode. The saved step counts that attempt. RIP still
 points to the instruction and the next attempt advances device clocks
 as usual. Other early exits, including unhandled I/O and shutdown,
 do not produce an image. Exit status zero means the checkpoint was

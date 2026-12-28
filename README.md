@@ -60,7 +60,7 @@ an in-memory DHCPv4, DNS, ARP and ICMP peer. Cold PCs can use VirtIO
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `2b9d7c5` or newer for the processors and checkpoints.
+directories. Use Silicon `7bb92aa` or newer for the processors and checkpoints.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```
@@ -233,8 +233,9 @@ Place `--reboot` after `--rtc` or `--load` if present and before
 `--steps`, serial or frame options. The runner restarts firmware at
 the reset vector for each guest reset. The step budget, scheduled
 inputs and serial plan span all boots. A power-off still ends the run.
-Repeat the option on resume to keep following resets. A checkpoint
-can only be taken once the CPU has entered long mode again.
+Repeat the option on resume to keep following resets. A single CPU can
+[save during firmware startup](docs/seabios.md#resume-before-long-mode).
+With two CPUs wait for both to enter long mode again.
 
 The [board reset](machines/pc/reboot.omg) preserves RAM, video
 backing, RTC time, battery-backed CMOS, UEFI variables, disk contents

@@ -329,6 +329,7 @@ machine bit(
 // instruction. Exclude the previous aperture from the durable CPU policy.
 machine save_cpu(
     state: @|cpu|::Cpu,
+    boot: |processor|::Bootstrap,
     out: @mutable [u8]
 ) -> bool8
     reaches none
@@ -336,7 +337,7 @@ machine save_cpu(
     mutable next: |cpu|::Cpu = $state;
     next.code_cache.ram_start = 0u64;
     next.code_cache.ram_end = 0u64;
-    |processor|::save(@next, out) in |processor|::Status::Ok
+    |processor|::save_mode(@next, boot, out) in |processor|::Status::Ok
 }
 
 public machine save<'m>(
@@ -391,6 +392,24 @@ public machine save_mode<'m>(
 ) -> Status
     reaches none
 {
+    save_execution(board, system, ap, schedule, step, recent, detached, |processor|::Bootstrap { .. }, out)
+}
+
+// The external processor is the reset core on a single PC before
+// handoff, or the AP on a dual PC. Those cases are mutually exclusive.
+public machine save_execution<'m>(
+    board: @|pc|::Pc,
+    system: @|cold|::System<'m>,
+    ap: @|cpu|::Cpu,
+    schedule: |partner|::Schedule,
+    step: u64,
+    recent: u64,
+    detached: bool8,
+    startup: |processor|::Bootstrap,
+    out: @mutable [u8]
+) -> Status
+    reaches none
+{
     let timers: u64 = FIXED +% system.memory.rom.code.length +% system.memory.rom.vars.length;
     let transport: u64 = timers +% |hp|::measure(@system.timer);
     let nic: u64 = transport +% |transport|::measure(system);
@@ -426,11 +445,12 @@ public machine save_mode<'m>(
         system.memory.rom.code
     ) && board.phase < 64u8 && system.pit_shift <= 4u8 && (system.pit_group as u64) < (1u64 <<% (system.pit_shift as u64));
     let result: Status = match {
-        !ready -> Status::Machine,
+        !ready || (startup.active && dual) -> Status::Machine,
         out.length < FIXED || out.length > MAX_IMAGE || disks > out.length -> Status::Format,
         dual && (second < FIXED || start < second || start > out.length || !|partner|::save(ap, @system.cores, schedule, step, @mutable out[second..start])) ->
             Status::Cpu,
-        !save_cpu(@board.processor, @mutable out[CPU..IO]) -> Status::Cpu,
+        startup.active && !save_cpu(ap, startup, @mutable out[CPU..IO]) -> Status::Cpu,
+        !startup.active && !save_cpu(@board.processor, startup, @mutable out[CPU..IO]) -> Status::Cpu,
         !|devices|::save(@board.devices, @board.pci, @mutable out[IO..IRQ]) -> Status::Ports,
         !|apic|::save(@system.local, @system.io, @mutable out[IRQ..VGA]) -> Status::Interrupts,
         !|video|::save(@system.video, @mutable out[VGA..STORAGE]) -> Status::Display,
@@ -528,7 +548,8 @@ public machine restore_fresh<'m>(
 ) -> Status
     reaches none
 {
-    restore_candidate(board, system, src, false, false)
+    mutable boot: |processor|::Bootstrap = |processor|::Bootstrap { .. };
+    restore_candidate(board, system, src, false, false, @mutable boot)
 }
 
 // Use only with a new, zero-filled RAM allocation. The sparse records
@@ -540,7 +561,19 @@ public machine restore_zeroed<'m>(
 ) -> Status
     reaches none
 {
-    restore_candidate(board, system, src, true, false)
+    mutable boot: |processor|::Bootstrap = |processor|::Bootstrap { .. };
+    restore_candidate(board, system, src, true, false, @mutable boot)
+}
+
+public machine restore_execution<'m>(
+    board: @mutable |pc|::Pc,
+    system: @mutable |cold|::System<'m>,
+    src: @[u8],
+    startup: @mutable |processor|::Bootstrap
+) -> Status
+    reaches none
+{
+    restore_candidate(board, system, src, true, false, startup)
 }
 
 // The AP and its interrupt state are private scratch until the whole
@@ -558,8 +591,9 @@ public machine restore_scheduled<'m>(
     let h: Header = header(src);
     let valid: bool8 = h.valid && h.dual && h.partner_start <= h.ram_start && h.ram_start <= src.length && |cpu|::set_dual(@mutable board.processor, 0u8)
         && |partner|::restore(@board.processor, ap, @mutable system.cores, schedule, h.step, @src[h.partner_start..h.ram_start]);
+    mutable boot: |processor|::Bootstrap = |processor|::Bootstrap { .. };
     transition valid {
-        true -> restore_candidate(board, system, src, zeroed, true),
+        true -> restore_candidate(board, system, src, zeroed, true, @mutable boot),
         false -> Status::Cpu
     }
 }
@@ -569,7 +603,8 @@ machine restore_candidate<'m>(
     system: @mutable |cold|::System<'m>,
     src: @[u8],
     zeroed: bool8,
-    dual: bool8
+    dual: bool8,
+    startup: @mutable |processor|::Bootstrap
 ) -> Status
     reaches none
 {
@@ -603,7 +638,7 @@ machine restore_candidate<'m>(
                 // A fresh OSAD arena gains its logical geometry during payload restore.
                 !|virtio|::supported(@$system) || ((h.virtio || h.nvme) && !|virtio|::valid_task(@system.disk.drive, @src[STORAGE + 256u64..STORAGE + 832u64])) ->
                     Status::Storage,
-                _ -> registers(board, system, @src[..FIXED])
+                _ -> registers(board, system, @src[..FIXED], startup)
             };
             match status in Status::Ok {
                 true -> {
@@ -629,7 +664,8 @@ machine restore_candidate<'m>(
 machine registers<'m>(
     board: @mutable |pc|::Pc,
     system: @mutable |cold|::System<'m>,
-    src: @[u8]
+    src: @[u8],
+    startup: @mutable |processor|::Bootstrap
 ) -> Status
     requires src.length == FIXED
     reaches none
@@ -651,11 +687,12 @@ machine registers<'m>(
     mutable io: |ioapic|::Controller = |ioapic|::reset();
     mutable display: |vga|::Controller = |vga|::reset(system.vram.length);
     let target: u64 = |b|::load_u64_le(src, 104u64);
+    mutable candidate: |processor|::Bootstrap = $startup;
     let valid: bool8 = |fw_cfg|::valid_with_rom(@next.config, system.memory.rom.code) && next.phase < 64u8 && src[93] <= 4u8 && (src[94] as u64) < (1u64 <<% (src[93] as u64))
         && src[95] <= 1u8 && src[98] <= 1u8 && src[99] <= 1u8 && valid_flash(system.memory.rom.vars.length, target, src[96], src[97], src[98] == 1u8);
     let status: Status = match {
         !valid -> Status::Format,
-        !(|processor|::restore(@mutable next.processor, @src[CPU..IO]) in |processor|::Status::Ok) -> Status::Cpu,
+        !(|processor|::restore_mode(@mutable next.processor, @src[CPU..IO], @mutable candidate) in |processor|::Status::Ok) -> Status::Cpu,
         next.config.dual && |cpu|::timestamp(@next.processor) != |b|::load_u64_le(src, 16u64) -> Status::Cpu,
         !|devices|::restore(@mutable next.devices, @mutable next.pci, @src[IO..IRQ]) -> Status::Ports,
         !|apic|::restore(@mutable local, @mutable io, @src[IRQ..VGA]) -> Status::Interrupts,
@@ -663,6 +700,7 @@ machine registers<'m>(
         !|drives|::restore(@mutable system.disk, @mutable system.sata, @mutable system.optical, system.disc.length, @src[STORAGE..FIXED]) -> Status::Storage,
         _ -> {
             $board = next;
+            $startup = candidate;
             system.local = local;
             system.io = io;
             system.video = display;

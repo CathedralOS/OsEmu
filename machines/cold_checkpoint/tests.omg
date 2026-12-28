@@ -1,6 +1,7 @@
 use image.omg;
 use partner.omg;
 use {silicon_x86}/cpu.omg;
+use {silicon_x86}/checkpoint.omg as processor;
 use {omega}/language/core/collections/byte_observation.omg as b;
 use {osemu_core}/memory.omg as mem;
 use {osemu_pc}/pc.omg;
@@ -772,6 +773,50 @@ machine boot_order()
     expect(|reboot|::restart(@mutable board, @mutable s, 512u64));
     expect(board.config.boot == 10u8 && board.config.cursor == 0u64);
     expect(|reboot|::restart(@mutable board, @mutable s, 512u64) && board.config.boot == 10u8);
+}
+
+machine test_bootstrap_resume()
+    satisfies ColdTests::run
+{
+    mutable ram: [u8; 8192];
+    mutable video: [u8; 262144];
+    mutable vars: [u8; 4096];
+    mutable code: [u8; 4096];
+    mutable media: [u8; 1];
+    mutable secondary: [u8; 1];
+    mutable bytes: [u8; 24576];
+    mutable board: |pc|::Pc = |pc|::power_on();
+    mutable s: |cold|::System = |assembly|::bind(
+        |assembly|::Profile { .. },
+        @code[..],
+        @mutable vars[..],
+        @mutable ram[..],
+        @mutable video[..],
+        @mutable media[..0],
+        "",
+        @mutable secondary[..0]
+    );
+    mutable cpu: |cpu|::Cpu = board.processor;
+    cpu.cs = 0xC000u16;
+    cpu.rip = 3u64;
+    cpu.cr0 = 0x10u64;
+    cpu.cr4 = 0u64;
+    cpu.nxe = false;
+    cpu.write_protect = false;
+    let boot: |processor|::Bootstrap = |processor|::Bootstrap { active: true, cs_base: 0xC0000u64, cs_limit: 0xFFFFu64, .. };
+    let n: u64 = |image|::measure(@s);
+    match n > 0u64 && n <= bytes.length {
+        true -> {
+            expect(|image|::save_execution(@board, @s, @cpu, |partner|::Schedule { .. }, 77u64, 0u64, false, boot, @mutable bytes[..n]) in |image|::Status::Ok);
+            expect(|image|::processor_summary(@bytes[..n]).bootstrap && |image|::inspect(@bytes[..n]) in |image|::Status::Ok);
+            expect(|image|::restore_zeroed(@mutable board, @mutable s, @bytes[..n]) in |image|::Status::Cpu);
+            expect(board.processor.rip == 0u64);
+            mutable output: |processor|::Bootstrap = |processor|::Bootstrap { active: true, .. };
+            expect(|image|::restore_execution(@mutable board, @mutable s, @bytes[..n], @mutable output) in |image|::Status::Ok);
+            expect(output.cs_base == 0xC0000u64 && board.processor.rip == 3u64 && board.processor.cs == 0xC000u16);
+        },
+        false -> expect(false)
+    };
 }
 
 machine test_resume()

@@ -7,8 +7,8 @@ inputs from the same state. Each session has its own RAM, firmware variable
 store and writable disks. Keep checkpoints private.
 
 Use `--boot --smp=2` to start a [two-core PC](../../docs/smp.md).
-On resume the checkpoint supplies the topology. Both processors must
-reach long mode before saving. Both profiles can follow guest resets
+On resume the checkpoint supplies the topology. The two-core profile
+requires both processors in long mode to save. Both profiles can follow guest resets
 with `--reboot`, including [across replay](../../tools/smoke-rom/#repeat-the-ipi-exchange-across-a-warm-reset).
 
 ## Start a session
@@ -102,7 +102,7 @@ build/desktop/osemu_desktop build/alpine.osfc build/apic.iso
 
 Use `--reboot` to follow guest resets through the firmware on the same
 disks. A reset clears held input and starts a new boot with the same
-RAM and clock. Saving is available again after the CPU reaches long mode.
+RAM and clock. A single CPU can [save during startup](../../docs/seabios.md#resume-before-long-mode).
 Close the window to stop. `--steps=N` stops after N additional machine
 steps. `--save` writes a new OSFC to stdout on close or at that limit.
 Always redirect it to a **different** path. Keep the result only on exit

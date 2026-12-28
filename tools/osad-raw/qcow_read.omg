@@ -1,0 +1,299 @@
+// Import a standalone QCOW2 without following host paths. Read standard
+// L1/L2 entries in guest order and account for every referenced cluster.
+// This profile has one owner per cluster and no internal snapshots.
+use {omega}/language/core/authority/filesystem_authority.omg as access;
+use {system}/filesystem/filesystem.omg as fs;
+use {silicon_core}/binary_codec.omg as codec;
+use {osemu_ata}/sparse.omg;
+use {osemu_ata_stream}/stream.omg;
+use files.omg;
+use format.omg as raw;
+
+public const MAX_FILE: u64 = 137438953472u64;
+const OFFSET: u64 = 0x00ff_ffff_ffff_0000u64;
+const COPIED: u64 = 0x8000000000000000u64;
+
+public data Header [copy] {
+    valid: bool8;
+    v3: bool8;
+    bytes: u64;
+    size: u64;
+    entries: u64;
+    l1: u64;
+    refs: u64;
+}
+
+public machine read64(
+    data: @[u8],
+    pos: u64
+) -> u64
+    reaches none
+{
+    mutable cursor: |codec|::BinaryCursor = |codec|::BinaryCursor { offset: pos, .. };
+    let hi: u64 = |codec|::read_u32_be(@mutable cursor, data).value as u64;
+    let lo: u64 = |codec|::read_u32_be(@mutable cursor, data).value as u64;
+    (hi <<% 32u64) | lo
+}
+
+public machine parse(
+    data: @[u8],
+    size: u64
+) -> Header
+    reaches none
+{
+    let first: u64 = read64(data, 0u64);
+    let v3: bool8 = first == 0x514649fb00000003u64;
+    let bytes: u64 = read64(data, 24u64);
+    let n: u64 = (bytes +% 536870911u64) >> 29u64;
+    let l1: u64 = read64(data, 40u64);
+    let refs: u64 = read64(data, 48u64);
+    let meta: u64 = read64(data, 96u64);
+    let length: u64 = meta & 0xffffffffu64;
+    let legal: bool8 = size <= MAX_FILE && size >= 196608u64 && data.length >= 104u64 && (v3 || first == 0x514649fb00000002u64) && read64(data, 8u64) == 0u64
+        && read64(data, 16u64) == 16u64 && bytes >= 2048u64 && bytes < 0x20000000000u64 && (bytes & 511u64) == 0u64 && read64(data, 32u64) == n
+        && l1 != 0u64 && refs != 0u64 && l1 != refs && (l1 & OFFSET) == l1 && (refs & OFFSET) == refs && l1 +% n *% 8u64 <= size && refs +% 65536u64 <= size
+        && read64(data, 56u64) == 0x100000000u64 && read64(data, 64u64) == 0u64 && (!v3 || (read64(data, 72u64) == 0u64 && read64(data, 88u64) == 0u64
+        && (meta >> 32u64) == 4u64 && length >= 104u64 && length <= 65536u64 && (length & 7u64) == 0u64));
+    Header {
+        valid: legal,
+        v3: v3,
+        bytes: bytes,
+        size: size,
+        entries: n,
+        l1: l1,
+        refs: refs
+    }
+}
+
+public data Descriptor [copy] {
+    valid: bool8;
+    zero: bool8;
+    offset: u64;
+}
+
+public machine descriptor(
+    h: Header,
+    entry: u64,
+    leaf: bool8
+) -> Descriptor
+    reaches none
+{
+    let offset: u64 = entry & OFFSET;
+    let zero: bool8 = (entry & 1u64) != 0u64;
+    let allowed: bool8 = !zero || (leaf && h.v3);
+    let valid: bool8 = allowed && (entry & (OFFSET | COPIED | 1u64)) == entry && (offset != 0u64 || (entry & COPIED) == 0u64) && offset +% 65536u64 <= h.size;
+    Descriptor { valid: valid, zero: zero || offset == 0u64, offset: offset }
+}
+
+// One bit per host cluster. This bounds working memory even for a
+// mostly empty two-terabyte guest. A second owner is always rejected.
+public machine claim(
+    map: @mutable [u8],
+    offset: u64
+) -> bool8
+    reaches none
+{
+    let pos: u64 = offset >> 19u64;
+    let mask: u8 = 1u8 <<% (((offset >> 16u64) & 7u64) as u8);
+    let ok: bool8 = match (offset & 65535u64) == 0u64 && pos < map.length && (map[pos] & mask) == 0u8 {
+        true -> {
+            map[pos] = map[pos] | mask;
+            true
+        },
+        false -> false
+    };
+    ok
+}
+
+public machine verify(
+    map: @[u8],
+    block: @[u8]
+) -> bool8
+    reaches none
+{
+    transition map.length <= 4096u64 && block.length == map.length *% 16u64 {
+        true -> entries(map, block, 0u64),
+        false -> false
+    }
+
+    machine entries(
+        map: @[u8],
+        block: @[u8],
+        i: u64
+    ) -> bool8
+        requires i <= block.length
+        terminates by block.length - i
+        reaches none
+    {
+        let pos: u64 = i >> 4u64;
+        let bit: u8 = ((i >> 1u64) & 7u64) as u8;
+        transition {
+            i == block.length -> true,
+            pos >= map.length || i + 1u64 >= block.length -> false,
+            block[i] != 0u8 || block[i + 1u64] != ((map[pos] >> bit) & 1u8) -> false,
+            _ -> entries(map, block, i + 2u64)
+        }
+    }
+}
+
+data State {
+    h: Header;
+    file: |fs|::File;
+    target: |fs|::File;
+    emit: bool8;
+    capacity: u64;
+    digest: |raw|::Digest;
+    map: [u8; 262144];
+    table: [u8; 65536];
+    cluster: [u8; 65536];
+    record: [u8; 65544];
+}
+
+// A refcount block can describe another block later in the table.
+// Collect all their locations before comparing any counts.
+machine references(
+    s: @mutable State,
+    i: u64,
+    check: bool8
+) -> bool8
+    blocks?
+    requires i <= 64u64
+    terminates by 64u64 - i
+    reaches |access|::FilesystemContentRead
+{
+    let at: u64 = read64(@s.table[..], i *% 8u64);
+    let begin: u64 = i *% 4096u64;
+    let end: u64 = begin +% 4096u64;
+    let ok: bool8 = match {
+        i == 64u64 -> |stream|::zeros(@s.table[..], 512u64),
+        begin > end || end > 262144u64 -> false,
+        at == 0u64 -> |stream|::zeros(@s.map[begin..end], 0u64),
+        !check -> at < s.h.size && at +% 65536u64 <= s.h.size && claim(@mutable s.map[..], at),
+        _ -> blocks? |files|::read(s.file, @mutable s.cluster[..], at) && verify(@s.map[begin..end], @s.cluster[..])
+    };
+    transition {
+        !ok -> false,
+        i == 64u64 -> true,
+        _ -> blocks? references(s, i + 1u64, check)
+    }
+}
+
+machine copy(
+    s: @mutable State,
+    page: u64,
+    offset: u64
+) -> |stream|::Status
+    blocks?
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite
+{
+    let n: u64 = |raw|::amount(s.h.bytes, page);
+    let read: bool8 = n > 0u64 && n <= 65536u64 && blocks? |files|::read(s.file, @mutable s.record[8u64..8u64 + n], offset);
+    let at: u64 = |stream|::HEADER +% s.digest.count *% |stream|::RECORD;
+    let used: bool8 = read && n <= 65536u64 && |raw|::take(@mutable s.record[..], page, n, @mutable s.digest, s.emit);
+    let full: bool8 = s.digest.count > s.capacity;
+    let sent: bool8 = !used || !s.emit || full || blocks? |files|::write(s.target, @s.record[..], at);
+    transition {
+        !read || !sent -> |stream|::Status::Size,
+        full -> |stream|::Status::Capacity,
+        _ -> |stream|::Status::Ok
+    }
+}
+
+machine leaves(
+    s: @mutable State,
+    base: u64,
+    i: u64
+) -> |stream|::Status
+    blocks?
+    requires i < 8192u64
+    terminates by 8192u64 - i
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite
+{
+    let e: u64 = read64(@s.cluster[..], i *% 8u64);
+    let d: Descriptor = descriptor(s.h, e, true);
+    let guest: u64 = base +% i;
+    let result: |stream|::Status = match {
+        e == 0u64 -> |stream|::Status::Ok,
+        !d.valid || (guest <<% 16u64) >= s.h.bytes || (d.offset != 0u64 && !claim(@mutable s.map[..], d.offset)) -> |stream|::Status::Page,
+        d.zero -> |stream|::Status::Ok,
+        _ -> blocks? copy(s, guest, d.offset)
+    };
+    transition {
+        !(result in |stream|::Status::Ok) || i == 8191u64 -> result,
+        _ -> blocks? leaves(s, base, i + 1u64)
+    }
+}
+
+machine tables(
+    s: @mutable State,
+    i: u64
+) -> |stream|::Status
+    blocks?
+    requires i < 4096u64
+    terminates by 4096u64 - i
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite
+{
+    let e: u64 = read64(@s.table[..], i *% 8u64);
+    let d: Descriptor = descriptor(s.h, e, false);
+    let result: |stream|::Status = match {
+        e == 0u64 -> |stream|::Status::Ok,
+        !d.valid || !claim(@mutable s.map[..], d.offset) -> |stream|::Status::Page,
+        !(blocks? |files|::read(s.file, @mutable s.cluster[..], d.offset)) -> |stream|::Status::Size,
+        _ -> blocks? leaves(s, i <<% 13u64, 0u64)
+    };
+    transition {
+        !(result in |stream|::Status::Ok) || i + 1u64 >= s.h.entries || i >= 4095u64 -> result,
+        _ -> blocks? tables(s, i + 1u64)
+    }
+}
+
+public machine scan(
+    file: |fs|::File,
+    target: |fs|::File,
+    size: u64,
+    layout: @mutable |sparse|::Layout,
+    slots: u64,
+    digest: @mutable |raw|::Digest,
+    emit: bool8
+) -> |stream|::Status
+    blocks?
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite
+{
+    mutable s: State;
+    s.file = file;
+    s.target = target;
+    s.emit = emit;
+    s.digest = $digest;
+    let read: bool8 = blocks? |files|::read(file, @mutable s.table[..104], 0u64);
+    let h: Header = parse(@s.table[..104], size);
+    s.h = h;
+    match !emit {
+        true -> {
+            $layout = |raw|::layout(h.bytes, slots);
+        },
+        false -> {}
+    };
+    s.capacity = match emit {
+        true -> layout.allocated,
+        false -> layout.capacity
+    };
+    let n: u64 = h.entries *% 8u64;
+    let ok: bool8 = read && h.valid && h.bytes == layout.sectors <<% 9u64 && layout.mode in |sparse|::Mode::Sparse && n > 0u64 && n <= 32768u64
+        && claim(@mutable s.map[..], 0u64) && claim(@mutable s.map[..], h.l1) && claim(@mutable s.map[..], h.refs) && blocks? |files|::read(
+        file,
+        @mutable s.table[..n],
+        h.l1
+    );
+    let result: |stream|::Status = match ok {
+        true -> blocks? tables(@mutable s, 0u64),
+        false -> |stream|::Status::Header
+    };
+    let refs: bool8 = result in |stream|::Status::Ok && blocks? |files|::read(file, @mutable s.table[..], h.refs) && blocks? references(@mutable s, 0u64, false)
+        && blocks? references(@mutable s, 0u64, true);
+    $digest = s.digest;
+    transition {
+        !(result in |stream|::Status::Ok) -> result,
+        !refs -> |stream|::Status::Page,
+        _ -> |stream|::Status::Ok
+    }
+}

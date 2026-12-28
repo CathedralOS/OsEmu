@@ -8,6 +8,7 @@ use {osemu_ata_stream}/paged.omg;
 use format.omg as raw;
 use files.omg;
 use qcow.omg;
+use qcow_read.omg;
 
 public data Work {
     source: |fs|::File;
@@ -117,8 +118,8 @@ public machine inspect(
     w.emit = false;
     w.groups = |qcow|::Groups { .. };
     w.cow = |qcow|::Layout { .. };
-    let result: |stream|::Status = match options.to_raw {
-        true -> {
+    let result: |stream|::Status = match {
+        options.from_osad -> {
             let ok: bool8 = w.size >= 2048u64 && blocks? |files|::read(w.source, @mutable w.header[..], 0u64);
             let info: |stream|::Info = |stream|::header(@w.header[..], w.size, |stream|::MAX_PAGED_SLOTS);
             w.cursor = |paged|::begin(@w.header[..], w.size, info.sectors, info.capacity, false);
@@ -128,7 +129,11 @@ public machine inspect(
                 _ -> blocks? expand(w, info.allocated)
             }
         },
-        false -> {
+        options.qcow -> {
+            w.digest = |raw|::start(@w.header[..]);
+            blocks? |qcow_read|::scan(w.source, w.dest, w.size, @mutable w.layout, options.slots, @mutable w.digest, false)
+        },
+        _ -> {
             w.layout = |raw|::layout(w.size, options.slots);
             w.digest = |raw|::start(@w.header[..]);
             let pages: u64 = |sparse|::pages(w.layout.sectors);
@@ -138,7 +143,7 @@ public machine inspect(
             }
         }
     };
-    let status: |stream|::Status = match result in |stream|::Status::Ok && options.qcow {
+    let status: |stream|::Status = match result in |stream|::Status::Ok && options.qcow && options.from_osad {
         true -> {
             w.cow = |qcow|::layout(w.cursor.layout.sectors, w.cursor.records, w.groups.count);
             match w.cow.valid {
@@ -151,7 +156,7 @@ public machine inspect(
     status
 }
 
-machine raw_file(
+machine export_file(
     w: @mutable Work
 ) -> bool8
     blocks?
@@ -171,7 +176,8 @@ machine raw_file(
 }
 
 machine archive(
-    w: @mutable Work
+    w: @mutable Work,
+    options: |raw|::Options
 ) -> bool8
     blocks?
     reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite
@@ -181,7 +187,10 @@ machine archive(
     |stream|::write_header(@mutable w.header[..], w.layout);
     w.digest = |raw|::start(@w.header[..]);
     let pages: u64 = |sparse|::pages(w.layout.sectors);
-    let status: |stream|::Status = blocks? pack(w, 0u64, pages);
+    let status: |stream|::Status = match options.qcow {
+        true -> blocks? |qcow_read|::scan(w.source, w.dest, w.size, @mutable w.layout, options.slots, @mutable w.digest, true),
+        false -> blocks? pack(w, 0u64, pages)
+    };
     let n: u64 = |paged|::padding(before.count);
     let at: u64 = |stream|::HEADER +% before.count *% |stream|::RECORD;
     |slice|::fill_bytes(@mutable w.tail[..], 0u8);
@@ -204,13 +213,13 @@ public machine emit(
 {
     w.emit = true;
     let expected: u64 = match {
-        options.qcow -> w.cow.clusters <<% 16u64,
-        options.to_raw -> w.cursor.layout.sectors <<% 9u64,
+        options.qcow && options.from_osad -> w.cow.clusters <<% 16u64,
+        options.from_osad -> w.cursor.layout.sectors <<% 9u64,
         _ -> |stream|::padded(w.digest.count)
     };
-    let complete: bool8 = match options.to_raw {
-        true -> blocks? raw_file(w),
-        false -> blocks? archive(w)
+    let complete: bool8 = match options.from_osad {
+        true -> blocks? export_file(w),
+        false -> blocks? archive(w, options)
     };
     complete && blocks? |files|::size(w.source) == w.size && blocks? |files|::size(w.dest) == expected && blocks? |fs|::Filesystem::sync(w.dest) in |fs|::UnitResult::Ok
 }

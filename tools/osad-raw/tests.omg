@@ -1,5 +1,6 @@
 use format.omg as raw;
 use qcow.omg;
+use qcow_read.omg as reader;
 use gpt.omg;
 use fat.omg;
 use {osemu_uefi}/tables.omg as checksum;
@@ -34,9 +35,12 @@ machine check(
 machine modes()
     satisfies RawTests::run
 {
-    check(|raw|::parse("--to-qcow2").qcow && |raw|::parse("--to-qcow2").to_raw);
+    check(|raw|::parse("--to-qcow2").qcow && |raw|::parse("--to-qcow2").from_osad);
+    check(|raw|::parse("--from-qcow2").qcow && !|raw|::parse("--from-qcow2").from_osad);
+    check(|raw|::parse("--from-qcow2=65536").slots == 1048576u64 && |raw|::parse("--from-qcow2=1").slots == 16u64);
+    check(!|raw|::parse("--from-qcow2=01").valid && !|raw|::parse("--from-qcow2=65537").valid);
     check(!|raw|::parse("--to-qcow2=1").valid);
-    check(|raw|::parse("--to-raw").to_raw && |raw|::parse("--from-raw").slots == 2047u64);
+    check(|raw|::parse("--to-raw").from_osad && |raw|::parse("--from-raw").slots == 2047u64);
     check(|raw|::parse("--from-raw=1").slots == 16u64 && |raw|::parse("--from-raw=65536").slots == 1048576u64);
     check(!|raw|::parse("--from-raw=0").valid && !|raw|::parse("--from-raw=65537").valid);
     check(!|raw|::parse("--from-raw=09").valid && !|raw|::parse("--from-raw=1x").valid);
@@ -46,8 +50,8 @@ machine modes()
     check(!|raw|::parse("--check").valid && !|raw|::parse("--check-alpine=1").valid);
     let a: |raw|::Options = |raw|::parse("--check-uefi-arm64");
     let b: |raw|::Options = |raw|::parse("--check-alpine-arm64");
-    check(a.valid && a.probe && a.to_raw && a.arm64 && !a.alpine);
-    check(b.valid && b.probe && b.to_raw && b.arm64 && b.alpine);
+    check(a.valid && a.probe && a.from_osad && a.arm64 && !a.alpine);
+    check(b.valid && b.probe && b.from_osad && b.arm64 && b.alpine);
     check(!|raw|::parse("--check-alpine").arm64 && !|raw|::parse("--check-uefi-arm").valid);
 }
 
@@ -85,6 +89,54 @@ machine qcow_header()
     check(|qcow|::refcounts(@mutable buf[..], 3u64));
     check(|b|::load_u64_le(@buf[..], 0u64) == 0x0000010001000100u64 && |stream|::zeros(@buf[..], 6u64));
     check(!|qcow|::refcounts(@mutable buf[..], 57u64));
+}
+
+machine qcow_source()
+    satisfies RawTests::run
+{
+    mutable buf: [u8; 112];
+    let disk: |qcow|::Layout = |qcow|::layout(134217728u64, 0u64, 0u64);
+    check(|qcow|::header(disk, @mutable buf[..]));
+    let h: |reader|::Header = |reader|::parse(@buf[..], 262144u64);
+    check(h.valid && h.v3 && h.entries == 128u64 && h.bytes == 68719476736u64 && h.refs == 65536u64 && h.l1 == 131072u64);
+    check(!|reader|::parse(@buf[..103], 262144u64).valid && !|reader|::parse(@buf[..], 137438953473u64).valid);
+    buf[79] = 1u8;
+    check(!|reader|::parse(@buf[..], 262144u64).valid);
+    buf[79] = 0u8;
+    buf[15] = 1u8;
+    check(!|reader|::parse(@buf[..], 262144u64).valid);
+    buf[15] = 0u8;
+    buf[7] = 2u8;
+    let v2: |reader|::Header = |reader|::parse(@buf[..], 262144u64);
+    check(v2.valid && !v2.v3);
+    check(!|reader|::descriptor(v2, 1u64, true).valid && !|reader|::descriptor(h, 1u64, false).valid);
+    check(|reader|::descriptor(h, 1u64, true).valid && |reader|::descriptor(h, 1u64, true).zero);
+    check(|reader|::descriptor(h, 0x8000000000030001u64, true).zero);
+    check(!|reader|::descriptor(h, 0x4000000000030000u64, true).valid);
+    check(!|reader|::descriptor(h, 0x8000000000030002u64, true).valid);
+    check(!|reader|::descriptor(h, 262144u64, false).valid);
+    check(|reader|::descriptor(h, 0x8000000000030000u64, true).offset == 196608u64);
+}
+
+machine qcow_ownership()
+    satisfies RawTests::run
+{
+    mutable map: [u8; 2];
+    mutable refs: [u8; 32];
+    check(|reader|::claim(@mutable map[..], 0u64));
+    check(!|reader|::claim(@mutable map[..], 0u64));
+    check(!|reader|::claim(@mutable map[..], 1u64));
+    check(!|reader|::claim(@mutable map[..], 1048576u64));
+    check(|reader|::claim(@mutable map[..], 983040u64));
+    check(!|reader|::verify(@map[..], @refs[..]));
+    refs[1] = 1u8;
+    refs[31] = 1u8;
+    check(|reader|::verify(@map[..], @refs[..]));
+    refs[31] = 2u8;
+    check(!|reader|::verify(@map[..], @refs[..]));
+    refs[31] = 1u8;
+    refs[3] = 1u8;
+    check(!|reader|::verify(@map[..], @refs[..]));
 }
 
 machine table_header()

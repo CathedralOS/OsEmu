@@ -33,8 +33,11 @@ machine convert_file(
     mutable work: |convert|::Work = |convert|::Work { source: source, size: size, .. };
     let status: |stream|::Status = blocks? |convert|::inspect(@mutable work, options);
     let code: i32 = match {
-        status in |stream|::Status::Capacity && !options.to_raw -> fail("more nonzero pages than the selected OSAD budget"),
-        status in |stream|::Status::Geometry && !options.to_raw -> fail("expected a raw disk of 4 to 4294967295 whole 512-byte sectors"),
+        status in |stream|::Status::Capacity && !options.from_osad -> fail("more nonzero pages than the selected OSAD budget"),
+        options.qcow && !options.from_osad && status in |stream|::Status::Header ->
+            fail("expected standalone QCOW2 v2 or v3 with 64 KiB clusters and 16-bit refcounts"),
+        options.qcow && !options.from_osad && !(status in |stream|::Status::Ok) -> fail("unsupported or invalid QCOW2 mapping, cluster or reference count"),
+        status in |stream|::Status::Geometry && !options.from_osad -> fail("expected a raw disk of 4 to 4294967295 whole 512-byte sectors"),
         !(status in |stream|::Status::Ok) -> fail(|stream|::message(status)),
         options.probe -> {
             let d: |probe|::Disk = |probe|::Disk {
@@ -146,7 +149,7 @@ public machine main()
         valid && b.length <= 4096u64 && !options.probe && c in |args|::ArgumentRead::Ok && c.length > 0u64 && c.length <= 4096u64 ->
             blocks? run(@source[..b.length], @target [..c.length], options),
         _ ->
-            fail("usage: osad_raw --to-raw SOURCE.osad NEW.raw | --to-qcow2 SOURCE.osad NEW.qcow2 | --from-raw[=MIB] SOURCE.raw NEW.osad | --check-uefi[-arm64] SOURCE.osad | --check-alpine[-arm64] SOURCE.osad")
+            fail("usage: osad_raw --to-raw SOURCE.osad NEW.raw | --to-qcow2 SOURCE.osad NEW.qcow2 | --from-raw[=MIB] SOURCE.raw NEW.osad | --from-qcow2[=MIB] SOURCE.qcow2 NEW.osad | --check-uefi[-arm64] SOURCE.osad | --check-alpine[-arm64] SOURCE.osad")
     };
     |exit|::ProcessExit::exit_process(code);
 }

@@ -19,6 +19,8 @@ with live VGA or an [interactive COM1 console](apps/desktop/#use-a-serial-consol
 The [osfc tool](tools/osfc/) inspects checkpoints and extracts embedded disks.
 [External OSAD files](apps/desktop/#keep-a-sparse-primary-disk-outside-the-checkpoint)
 let large sparse disks grow independently of the checkpoint size limit.
+The [disk converter](tools/osad-raw/) exchanges raw and standalone
+QCOW2 images with QEMU.
 The [boot media checker](tools/boot-media/) inspects x64 and ARM64
 UEFI boot images on local installer ISOs.
 For serial guests,

@@ -52,6 +52,44 @@ The tested 8 GiB installation occupied 2,147 data clusters and
 booted to `ARMSETUP login:`. The last 1,449 serial bytes matched the
 OsEmu boot of the original OSAD.
 
+## Import from QEMU
+
+Use a stopped guest's standalone disk and select the OSAD write budget
+in MiB. The first pass validates the disk before creating the output.
+The second repeats the mapping and reference checks, compares the
+nonzero page count and fingerprint and seals the OSAD. Allocated zero
+clusters become holes.
+
+```
+build/osad/osad_raw --from-qcow2=384 build/installed.qcow2 build/returned.osad
+build/osad/osad_raw --check-alpine-arm64 build/returned.osad
+```
+
+The supported profile covers these [QCOW2](https://www.qemu.org/docs/master/interop/qcow2.html)
+features and limits.
+
+- Standalone version 2 or 3, 64 KiB clusters, standard L2 descriptors,
+  a single refcount table cluster and 16-bit reference counts.
+- One active mapping per allocated cluster. The importer checks both
+  metadata and guest data against the refcounts. The L1 entry count
+  must match the virtual disk size. Version 3 zero clusters are supported.
+- Up to 128 GiB **host file length** and the same virtual geometry and
+  page budget as raw import. A fixed 256 KiB bitmap tracks ownership.
+  A large virtual disk can have a small host file.
+- No backing files, internal snapshots, encryption, compressed clusters,
+  shared allocations, incompatible feature bits or autoclear features.
+  The importer neither follows paths from the header nor repairs a disk.
+
+QEMU 11.0.2 converted the 8 GiB installed Alpine disk to a fresh QCOW2.
+Importing it with a 384 MiB budget passed the GPT, fallback EFI loader
+and ext4 checks. A [cold ARM64 boot](../../docs/arm64-disk.md) from
+the returned OSAD reached `ARMSETUP login:` with the same 13,981 serial
+bytes as the original. Exporting it again produced 1,809 data clusters
+and passed `qemu-img check` and `qemu-img compare` against the original
+2,147-cluster disk. A backing overlay, compressed image, damaged refcount
+block and insufficient page budget each returned 2 without creating a
+destination.
+
 ## Disk contents and capacity
 
 - `--to-raw` validates the entire OSAD v1 input, including record order,

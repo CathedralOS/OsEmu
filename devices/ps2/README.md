@@ -39,6 +39,22 @@ interface tests are outside this model. Typematic, resolution and sample
 rate settings are stored. The event source supplies already sampled counts
 and explicit key repeats.
 
+The auxiliary device accepts a full byte after E8h and F3h, including
+values used during extension detection. A status request reports the
+stored settings. This follows the [QEMU PS/2 parameter handling](https://github.com/qemu/qemu/blob/master/hw/input/ps2.c).
+An Ubuntu HWE live system previously reported a failed enable after
+probing rate 66h. The following command inside the same restored
+[Casper guest](../../docs/ubuntu-iso.md) reproduced the warning before
+the fix. Afterward the rescan completed with an acknowledged F4h on
+IRQ12 and no new enable warning.
+
+```
+echo 1 > /sys/module/i8042/parameters/debug
+echo -n rescan > /sys/bus/serio/devices/serio1/drvctl
+sleep 1
+dmesg | grep -E "i8042|psmouse" | tail -1300
+```
+
 Run `omega build --compare-tests devices/ps2/build.omg` from OsEmu. Tests
 drive guest port sequences including Cathedral's input initialization.
 The controller register layout follows the IBM PS/2

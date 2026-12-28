@@ -1,0 +1,153 @@
+// Numeric guest addresses index the identity-mapped synthetic firmware
+// machine. A rejected output range must not partially update guest state.
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+use tables.omg;
+
+public const POOL: u64 = 0x120000u64;
+
+public machine readable(
+    ram: @[u8],
+    ptr: u64,
+    size: u64
+) -> bool8
+    reaches none
+{
+    ptr != 0u64 && ptr <= ram.length && size <= ram.length -% ptr
+}
+
+public machine writable(
+    ram: @[u8],
+    pool: @[u64; 16],
+    ptr: u64,
+    size: u64
+) -> bool8
+    reaches none
+{
+    let inside: bool8 = readable(ram, ptr, size);
+    let pos: u64 = ptr -% POOL;
+    let offset: u64 = pos & 4095u64;
+    let length: u64 = pool[(pos >> 12u64) & 15u64];
+    transition {
+        !inside -> false,
+        ptr >= |tables|::END || ptr +% size <= |tables|::FIRST -> true,
+        _ -> pos < 65536u64 && offset < length && size <= length -% offset
+    }
+}
+
+public machine overlaps(
+    a: u64,
+    a_size: u64,
+    b: u64,
+    b_size: u64
+) -> bool8
+    reaches none
+{
+    transition a <= b {
+        true -> b -% a < a_size,
+        false -> a -% b < b_size
+    }
+}
+
+public machine load(
+    ram: @[u8],
+    ptr: u64
+) -> u64
+    reaches none
+{
+    let value: u64 = match ptr <= ram.length && 8u64 <= ram.length - ptr {
+        true -> |bytes|::load_u64_le(ram, ptr),
+        false -> 0u64
+    };
+    value
+}
+
+public machine store(
+    ram: @mutable [u8],
+    ptr: u64,
+    value: u64
+)
+    reaches none
+{
+    match ptr <= ram.length && 8u64 <= ram.length - ptr {
+        true -> |bytes|::store_u64_le(ram, ptr, value),
+        false -> {}
+    };
+}
+
+public machine store32(
+    ram: @mutable [u8],
+    ptr: u64,
+    value: u32
+)
+    reaches none
+{
+    match ptr <= ram.length && 4u64 <= ram.length - ptr {
+        true -> |bytes|::store_u32_le(ram, ptr, value),
+        false -> {}
+    };
+}
+
+public machine guid(
+    ram: @[u8],
+    ptr: u64,
+    expected: [u8; 16]
+) -> bool8
+    reaches none
+{
+    transition ptr <= ram.length && 16u64 <= ram.length - ptr {
+        true -> |slice|::bytes_equal(@ram[ptr..ptr + 16u64], @expected[..]),
+        false -> false
+    }
+}
+
+// Count UTF-16 code units up to the first terminator, checking surrogate
+// pairs and never reading past the caller's fixed scan budget.
+public machine string_units(
+    ram: @[u8],
+    ptr: u64
+) -> u64
+    reaches none
+{
+    transition ptr != 0u64 && (ptr & 1u64) == 0u64 {
+        true -> scan(ram, ptr, 0u64, false, 65536u64),
+        false -> 65536u64
+    }
+
+    machine scan(
+        ram: @[u8],
+        ptr: u64,
+        units: u64,
+        paired: bool8,
+        remaining: u64
+    ) -> u64
+        terminates by remaining
+        reaches none
+    {
+        transition remaining > 0u64 && ptr < ram.length && ptr + 1u64 < ram.length {
+            true -> consume(ram, ptr, units, paired, remaining),
+            false -> 65536u64
+        }
+    }
+
+    machine consume(
+        ram: @[u8],
+        ptr: u64,
+        units: u64,
+        paired: bool8,
+        remaining: u64
+    ) -> u64
+        requires remaining > 0u64 && ptr < ram.length && ptr + 1u64 < ram.length
+        terminates by remaining
+        reaches none
+    {
+        let unit: u16 = (ram[ptr] as u16) | ((ram[ptr + 1u64] as u16) <<% 8u16);
+        let high: bool8 = unit >= 0xD800u16 && unit <= 0xDBFFu16;
+        let low: bool8 = unit >= 0xDC00u16 && unit <= 0xDFFFu16;
+        transition {
+            paired != low -> 65536u64,
+            unit == 0u16 -> units,
+            _ -> scan(ram, ptr + 2u64, units +% 1u64, high, remaining - 1u64)
+        }
+    }
+}

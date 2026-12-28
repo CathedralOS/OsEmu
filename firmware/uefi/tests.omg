@@ -1,0 +1,171 @@
+use tables.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+
+public trait TableTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+data Area {
+    ram: [u8; 67073];
+}
+
+machine test_efi_headers()
+    satisfies TableTests::run
+{
+    mutable a: Area = Area { .. };
+    a.ram[67072] = 0x77u8;
+    check(|tables|::install_tables(@mutable a.ram[..], 0x400000u64, 0x22BE000u64));
+    check(a.ram[67072] == 0x77u8);
+    check(|tables|::crc32("123456789") == 0xCBF4_3926u32);
+    check(|bytes|::load_u64_le(@a.ram[..], 0u64) == 0x5453_5953_2049_4249u64);
+    check(|bytes|::load_u32_le(@a.ram[..], 12u64) == 120u32);
+}
+
+machine header(
+    table: @mutable [u8],
+    signature: u64
+)
+    requires table.length >= 24u64
+    crashes? Trap
+{
+    check(|bytes|::load_u64_le(@table[..], 0u64) == signature);
+    check(|bytes|::load_u32_le(@table[..], 8u64) == 0x0002_0064u32);
+    check((|bytes|::load_u32_le(@table[..], 12u64) as u64) == table.length);
+    check(|bytes|::load_u32_le(@table[..], 20u64) == 0u32);
+    let saved: u32 = |bytes|::load_u32_le(@table[..], 16u64);
+    |bytes|::store_u32_le(table, 16u64, 0u32);
+    check(saved != 0u32 && |tables|::crc32(@table[..]) == saved);
+    |bytes|::store_u32_le(table, 16u64, saved);
+}
+
+machine word(
+    a: @Area,
+    offset: u64
+) -> u64
+    requires offset <= 67065u64
+    reaches none
+{
+    |bytes|::load_u64_le(@a.ram[..], offset)
+}
+
+machine test_installed_views()
+    satisfies TableTests::run
+{
+    mutable a: Area = Area { .. };
+    check(|tables|::install_tables(@mutable a.ram[..], 0x400000u64, 0x22BE000u64));
+    header(@mutable a.ram[0..120], 0x5453_5953_2049_4249u64);
+    header(@mutable a.ram[4096..4472], 0x5652_4553_544F_4F42u64);
+    header(@mutable a.ram[8192..8328], 0x5652_4553_544E_5552u64);
+    check(word(@a, 24u64) == 0x100200u64 && word(@a, 0x200u64) == 0x006D_0045_0073_004Fu64);
+    check(word(@a, 64u64) == |tables|::CONSOLE && word(@a, 80u64) == |tables|::CONSOLE);
+    check(word(@a, 88u64) == |tables|::RUNTIME_SERVICES && word(@a, 96u64) == |tables|::BOOT_SERVICES);
+    check(word(@a, 0x4000u64) == 0x1000u64 && word(@a, 0x4010u64) == |tables|::SYSTEM_TABLE);
+    check(word(@a, 0x4018u64) == |tables|::DEVICE_HANDLE);
+    check(word(@a, 0x4040u64) == 0x400000u64 && word(@a, 0x4048u64) == 0x22BE000u64);
+    check(word(@a, 0x4050u64) == 0x0000_0002_0000_0001u64);
+    check(word(@a, 0x5018u64) == |tables|::GOP_MODE);
+    check(word(@a, 0x5100u64) == 1u64 && word(@a, 0x5108u64) == |tables|::GOP_INFO);
+    check(word(@a, 0x5110u64) == 36u64 && word(@a, 0x5118u64) == |tables|::FRAMEBUFFER);
+    check(word(@a, 0x5120u64) == 1024u64 * 768u64 * 4u64);
+    check(word(@a, 0x5204u64) == 0x0000_0300_0000_0400u64);
+    check(word(@a, 0x520Cu64) == 1u64 && word(@a, 0x5220u64) == 1024u64);
+}
+
+machine service(
+    a: @Area,
+    offset: u64,
+    expected: |tables|::Callback
+)
+    requires offset <= 67065u64
+    crashes? Trap
+{
+    let address: u64 = word(a, offset);
+    check(|tables|::callback(address) == expected);
+    check(|tables|::target (expected) == address);
+    check(|tables|::callback(address +% 2u64) == |tables|::Callback::Unknown);
+    let at: u64 = address -% |tables|::FIRST;
+    check(at <= 67069u64 && |bytes|::load_u32_le(@a.ram[..], at) == 0xCCC3_0B0Fu32);
+}
+
+machine test_service_registry()
+    satisfies TableTests::run
+{
+    mutable a: Area = Area { .. };
+    check(|tables|::install_tables(@mutable a.ram[..], 0x400000u64, 4096u64));
+    service(@a, 4096u64 + 40u64, |tables|::Callback::AllocatePages);
+    service(@a, 4096u64 + 48u64, |tables|::Callback::FreePages);
+    service(@a, 4096u64 + 56u64, |tables|::Callback::GetMemoryMap);
+    service(@a, 4096u64 + 64u64, |tables|::Callback::AllocatePool);
+    service(@a, 4096u64 + 72u64, |tables|::Callback::FreePool);
+    service(@a, 4096u64 + 152u64, |tables|::Callback::HandleProtocol);
+    check(word(@a, 4096u64 + 160u64) == 0u64);
+    service(@a, 4096u64 + 216u64, |tables|::Callback::Exit);
+    service(@a, 4096u64 + 232u64, |tables|::Callback::ExitBootServices);
+    service(@a, 4096u64 + 248u64, |tables|::Callback::Stall);
+    service(@a, 4096u64 + 256u64, |tables|::Callback::SetWatchdogTimer);
+    service(@a, 4096u64 + 320u64, |tables|::Callback::LocateProtocol);
+    service(@a, 4096u64 + 344u64, |tables|::Callback::CalculateCrc32);
+    service(@a, 4096u64 + 352u64, |tables|::Callback::CopyMem);
+    service(@a, 4096u64 + 360u64, |tables|::Callback::SetMem);
+    service(@a, 8192u64 + 56u64, |tables|::Callback::SetVirtualAddressMap);
+    service(@a, 8192u64 + 104u64, |tables|::Callback::ResetSystem);
+    service(@a, 0x3008u64, |tables|::Callback::OutputString);
+    service(@a, 0x5000u64, |tables|::Callback::QueryMode);
+    service(@a, 0x5008u64, |tables|::Callback::SetMode);
+    check(|tables|::callback(word(@a, 0x5010u64)) == |tables|::Callback::Unsupported);
+    check(|tables|::callback(0u64) == |tables|::Callback::Unknown);
+    check(|tables|::callback(0x110110u64) == |tables|::Callback::Unknown);
+    check(|tables|::callback(|tables|::END_STUB) == |tables|::Callback::Unknown);
+}
+
+machine test_refusals()
+    satisfies TableTests::run
+{
+    mutable a: Area = Area { .. };
+    a.ram[0] = 0xA5u8;
+    check(!|tables|::install_tables(@mutable a.ram[0..67071], 0x400000u64, 4096u64));
+    check(!|tables|::install_tables(@mutable a.ram[..], 0x1FF000u64, 4096u64));
+    check(!|tables|::install_tables(@mutable a.ram[..], 0x400008u64, 4096u64));
+    check(!|tables|::install_tables(@mutable a.ram[..], 0x400000u64, 0u64));
+    check(!|tables|::install_tables(@mutable a.ram[..], 0x400000u64, 0xFFFF_FFFF_FFFF_FFFFu64));
+    check(!|tables|::install_tables(@mutable a.ram[..], 0xFCF0000u64, 0x10001u64));
+    check(!|tables|::install(@mutable a.ram[..], 0x400000u64, 4096u64));
+    check(!|tables|::retire_boot_services(@mutable a.ram[..]));
+    check(a.ram[0] == 0xA5u8 && word(@a, 0x1000u64) == 0u64);
+}
+
+data BootMemory {
+    bytes: [u8; 1115648];
+}
+
+machine test_exit_refreshes_crc()
+    satisfies TableTests::run
+{
+    mutable boot: BootMemory = BootMemory { .. };
+    check(|tables|::install_tables(@mutable boot.bytes[0x100000u64..], 0x400000u64, 4096u64));
+    let before: u32 = |bytes|::load_u32_le(@boot.bytes[..], 0x100010u64);
+    check(|tables|::retire_boot_services(@mutable boot.bytes[..]));
+    check(|bytes|::load_u64_le(@boot.bytes[..], 0x100040u64) == 0u64);
+    check(|bytes|::load_u64_le(@boot.bytes[..], 0x100060u64) == 0u64);
+    check(|bytes|::load_u64_le(@boot.bytes[..], 0x100058u64) == |tables|::RUNTIME_SERVICES);
+    check(|bytes|::load_u32_le(@boot.bytes[..], 0x100010u64) != before);
+    header(@mutable boot.bytes[0x100000u64..0x100078u64], 0x5453_5953_2049_4249u64);
+}

@@ -1,0 +1,380 @@
+// Synthetic UEFI 2.10 x64, guest physical addresses. See UEFI §§4, 9, 12.
+// The table image is data. The host dispatches an exact registered guest
+// RIP rather than interpreting any guest-supplied value as a host pointer.
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+
+public const FIRST: u64 = 0x100000u64;
+public const END: u64 = 0x200000u64;
+public const SYSTEM_TABLE: u64 = FIRST;
+public const IMAGE_HANDLE: u64 = 0x100100u64;
+public const DEVICE_HANDLE: u64 = 0x100110u64;
+public const CONSOLE_HANDLE: u64 = 0x100120u64;
+const INPUT_HANDLE: u64 = 0x100130u64;
+const VENDOR: u64 = 0x100200u64;
+public const BOOT_SERVICES: u64 = 0x101000u64;
+public const RUNTIME_SERVICES: u64 = 0x102000u64;
+public const CONSOLE: u64 = 0x103000u64;
+const TEXT_MODE: u64 = 0x103100u64;
+const INPUT: u64 = 0x103200u64;
+public const LOADED_IMAGE: u64 = 0x104000u64;
+public const GOP: u64 = 0x105000u64;
+public const GOP_MODE: u64 = 0x105100u64;
+public const GOP_INFO: u64 = 0x105200u64;
+public const FIRST_STUB: u64 = 0x110000u64;
+public const END_STUB: u64 = 0x110600u64;
+public const TABLE_BYTES: u64 = END_STUB - FIRST;
+public const FRAMEBUFFER: u64 = 0x0FD0_0000u64;
+public const FRAMEBUFFER_BYTES: u64 = 0x0030_0000u64;
+public const WIDTH: u32 = 1024u32;
+public const HEIGHT: u32 = 768u32;
+public const GOP_INFO_BYTES: u64 = 36u64;
+
+public const LOADED_IMAGE_GUID: [u8; 16] = [
+    0xA1, 0x31, 0x1B, 0x5B, 0x62, 0x95, 0xD2, 0x11, 0x8E, 0x3F, 0, 0xA0, 0xC9, 0x69, 0x72, 0x3B
+];
+public const GOP_GUID: [u8; 16] = [
+    0xDE, 0xA9, 0x42, 0x90, 0xDC, 0x23, 0x38, 0x4A, 0x96, 0xFB, 0x7A, 0xDE, 0xD0, 0x80, 0x51, 0x6A
+];
+public const FILESYSTEM_GUID: [u8; 16] = [
+    0x22, 0x5B, 0x4E, 0x96, 0x59, 0x64, 0xD2, 0x11, 0x8E, 0x39, 0, 0xA0, 0xC9, 0x69, 0x72, 0x3B
+];
+
+public data Callback [copy] {
+    case Unknown;
+    case Unsupported;
+    case OutputString;
+    case HandleProtocol;
+    case LocateProtocol;
+    case GetMemoryMap;
+    case ExitBootServices;
+    case AllocatePages;
+    case FreePages;
+    case AllocatePool;
+    case FreePool;
+    case QueryMode;
+    case SetMode;
+    case SetVirtualAddressMap;
+    case CalculateCrc32;
+    case CopyMem;
+    case SetMem;
+    case Stall;
+    case SetWatchdogTimer;
+    case Exit;
+    case ResetSystem;
+}
+
+// Boot slots 0..43 follow the 24-byte EFI_TABLE_HEADER. Runtime starts
+// at slot 48, text output at 64, GOP at 80 and text input at 88.
+// Boot slot 17 is reserved. Gaps and interiors never identify a service.
+public machine callback(
+    rip: u64
+) -> Callback
+    reaches none
+{
+    let slot: u64 = (rip -% FIRST_STUB) >> 4u64;
+    transition {
+        rip < FIRST_STUB || rip >= END_STUB || (rip & 15u64) != 0u64 || slot == 17u64 -> Callback::Unknown,
+        slot == 2u64 -> Callback::AllocatePages,
+        slot == 3u64 -> Callback::FreePages,
+        slot == 4u64 -> Callback::GetMemoryMap,
+        slot == 5u64 -> Callback::AllocatePool,
+        slot == 6u64 -> Callback::FreePool,
+        slot == 16u64 -> Callback::HandleProtocol,
+        slot == 24u64 -> Callback::Exit,
+        slot == 26u64 -> Callback::ExitBootServices,
+        slot == 28u64 -> Callback::Stall,
+        slot == 29u64 -> Callback::SetWatchdogTimer,
+        slot == 37u64 -> Callback::LocateProtocol,
+        slot == 40u64 -> Callback::CalculateCrc32,
+        slot == 41u64 -> Callback::CopyMem,
+        slot == 42u64 -> Callback::SetMem,
+        slot == 52u64 -> Callback::SetVirtualAddressMap,
+        slot == 58u64 -> Callback::ResetSystem,
+        slot == 65u64 -> Callback::OutputString,
+        slot == 80u64 -> Callback::QueryMode,
+        slot == 81u64 -> Callback::SetMode,
+        slot < 44u64 || (slot >= 48u64 && slot < 62u64) || (slot >= 64u64 && slot < 73u64) || slot == 82u64 || slot == 88u64 || slot == 89u64 ->
+            Callback::Unsupported,
+        _ -> Callback::Unknown
+    }
+}
+
+// Reflected CRC-32/ISO-HDLC. The system, boot and runtime headers are
+// checksummed over HeaderSize bytes with the CRC field initialized to zero.
+public machine crc32(
+    data: @[u8]
+) -> u32
+    reaches none
+{
+    fold(data, 0u64, 0xFFFF_FFFFu32)
+
+    machine fold(
+        data: @[u8],
+        at: u64,
+        crc: u32
+    ) -> u32
+        requires at <= data.length
+        terminates by data.length - at
+        reaches none
+    {
+        transition at == data.length {
+            true -> crc ^ 0xFFFF_FFFFu32,
+            false -> octet(data, at, crc)
+        }
+    }
+
+    machine octet(
+        data: @[u8],
+        at: u64,
+        crc: u32
+    ) -> u32
+        requires at < data.length
+        terminates by data.length - at
+        reaches none
+    {
+        let next: u32 = bits(crc ^ (data[at] as u32), 8u64);
+        fold(data, at + 1u64, next)
+    }
+
+    machine bits(
+        crc: u32,
+        count: u64
+    ) -> u32
+        terminates by count
+        reaches none
+    {
+        let mask: u32 = 0u32 -% (crc & 1u32);
+        transition count == 0u64 {
+            true -> crc,
+            false -> bits((crc >> 1u32) ^ (mask & 0xEDB8_8320u32), count - 1u64)
+        }
+    }
+}
+
+machine seal(
+    header: @mutable [u8]
+)
+    requires header.length >= 24u64
+    reaches none
+{
+    |bytes|::store_u32_le(header, 16u64, 0u32);
+    let checksum: u32 = crc32(@header[..]);
+    |bytes|::store_u32_le(header, 16u64, checksum);
+}
+
+machine finish(
+    header: @mutable [u8],
+    signature: u64
+)
+    requires header.length >= 24u64 && header.length <= 376u64
+    reaches none
+{
+    |bytes|::store_u64_le(header, 0u64, signature);
+    |bytes|::store_u32_le(header, 8u64, 0x0002_0064u32);
+    |bytes|::store_u32_le(header, 12u64, header.length as u32);
+    seal(header);
+}
+
+public machine retire_boot_services(
+    ram: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    transition ram.length >= SYSTEM_TABLE + 120u64 {
+        true -> retire(@mutable ram[SYSTEM_TABLE..SYSTEM_TABLE + 120u64]),
+        false -> false
+    }
+
+    machine retire(
+        header: @mutable [u8]
+    ) -> bool8
+        requires header.length == 120u64
+        reaches none
+    {
+        |slice|::fill_bytes(@mutable header[40u64..88u64], 0u8);
+        |bytes|::store_u64_le(header, 96u64, 0u64);
+        seal(header);
+        true
+    }
+}
+
+// Return the canonical address only for uniquely named services.
+public machine target(
+    service: Callback
+) -> u64
+    reaches none
+{
+    transition service == Callback::Unknown || service == Callback::Unsupported {
+        true -> 0u64,
+        false -> find(service, FIRST_STUB)
+    }
+
+    machine find(
+        service: Callback,
+        address: u64
+    ) -> u64
+        requires address <= END_STUB
+        terminates by END_STUB - address
+        reaches none
+    {
+        let name: Callback = callback(address);
+        transition {
+            address >= END_STUB -> 0u64,
+            name == service -> address,
+            address <= END_STUB - 16u64 -> find(service, address + 16u64),
+            _ -> 0u64
+        }
+    }
+}
+
+public machine install(
+    ram: @mutable [u8],
+    image_base: u64,
+    image_size: u64
+) -> bool8
+    reaches none
+{
+    transition ram.length >= FRAMEBUFFER + FRAMEBUFFER_BYTES {
+        true -> install_tables(@mutable ram[FIRST..END_STUB], image_base, image_size),
+        false -> false
+    }
+}
+
+// Isolated table backing begins at FIRST. All pointer fields still use
+// absolute guest addresses. No changes occur until every range is checked.
+public machine install_tables(
+    area: @mutable [u8],
+    image_base: u64,
+    image_size: u64
+) -> bool8
+    reaches none
+{
+    transition {
+        area.length < TABLE_BYTES || image_base < END || image_size == 0u64 -> false,
+        (image_base & 4095u64) != 0u64 || image_base >= FRAMEBUFFER || image_size > FRAMEBUFFER - image_base -> false,
+        _ -> write_tables(@mutable area[0u64..TABLE_BYTES], image_base, image_size)
+    }
+
+    machine write_tables(
+        area: @mutable [u8],
+        image_base: u64,
+        image_size: u64
+    ) -> bool8
+        requires area.length == TABLE_BYTES
+        reaches none
+    {
+        |slice|::fill_bytes(area, 0u8);
+        system_table(area);
+        slots(area, BOOT_SERVICES + 24u64, 0u64, 44u64);
+        slots(area, RUNTIME_SERVICES + 24u64, 48u64, 14u64);
+        finish(@mutable area[BOOT_SERVICES - FIRST..BOOT_SERVICES - FIRST + 376u64], 0x5652_4553_544F_4F42u64);
+        finish(@mutable area[RUNTIME_SERVICES - FIRST..RUNTIME_SERVICES - FIRST + 136u64], 0x5652_4553_544E_5552u64);
+        text_console(area);
+        loaded_image(@mutable area[LOADED_IMAGE - FIRST..LOADED_IMAGE - FIRST + 96u64], image_base, image_size);
+        graphics(area);
+        true
+    }
+}
+
+machine slots(
+    area: @mutable [u8],
+    field: u64,
+    slot: u64,
+    left: u64
+)
+    requires area.length == TABLE_BYTES
+    terminates by left
+    reaches none
+{
+    let stub: u64 = FIRST_STUB +% (slot <<% 4u64);
+    let at: u64 = field -% FIRST;
+    let off: u64 = stub -% FIRST;
+    let name: Callback = callback(stub);
+    match left != 0u64 && name != Callback::Unknown && at <= TABLE_BYTES - 8u64 && off <= TABLE_BYTES - 4u64 {
+        true -> {
+            |bytes|::store_u64_le(area, at, stub);
+            // UD2 catches accidental direct execution. The host may resume
+            // at RET after dispatch, or model the return itself.
+            |bytes|::store_u32_le(area, off, 0xCCC3_0B0Fu32);
+        },
+        false -> {}
+    };
+    transition left > 0u64 {
+        true -> slots(area, field +% 8u64, slot +% 1u64, left - 1u64),
+        false -> {}
+    }
+}
+
+machine system_table(
+    area: @mutable [u8]
+)
+    requires area.length == TABLE_BYTES
+    reaches none
+{
+    // NUL-terminated CHAR16 "OsEmu".
+    |bytes|::store_u64_le(area, VENDOR - FIRST, 0x006D_0045_0073_004Fu64);
+    |bytes|::store_u32_le(area, VENDOR - FIRST + 8u64, 0x75u32);
+    |bytes|::store_u64_le(area, 24u64, VENDOR);
+    |bytes|::store_u32_le(area, 32u64, 1u32);
+    |bytes|::store_u64_le(area, 40u64, INPUT_HANDLE);
+    |bytes|::store_u64_le(area, 48u64, INPUT);
+    |bytes|::store_u64_le(area, 56u64, CONSOLE_HANDLE);
+    |bytes|::store_u64_le(area, 64u64, CONSOLE);
+    |bytes|::store_u64_le(area, 72u64, CONSOLE_HANDLE);
+    |bytes|::store_u64_le(area, 80u64, CONSOLE);
+    |bytes|::store_u64_le(area, 88u64, RUNTIME_SERVICES);
+    |bytes|::store_u64_le(area, 96u64, BOOT_SERVICES);
+    finish(@mutable area[0u64..120u64], 0x5453_5953_2049_4249u64);
+}
+
+machine text_console(
+    area: @mutable [u8]
+)
+    requires area.length == TABLE_BYTES
+    reaches none
+{
+    slots(area, CONSOLE, 64u64, 9u64);
+    |bytes|::store_u64_le(area, CONSOLE - FIRST + 72u64, TEXT_MODE);
+    |bytes|::store_u32_le(area, TEXT_MODE - FIRST, 1u32);
+    |bytes|::store_u32_le(area, TEXT_MODE - FIRST + 8u64, 7u32);
+    |bytes|::store_u32_le(area, TEXT_MODE - FIRST + 20u64, 1u32);
+    slots(area, INPUT, 88u64, 2u64);
+}
+
+machine loaded_image(
+    table: @mutable [u8],
+    image_base: u64,
+    image_size: u64
+)
+    requires table.length == 96u64
+    reaches none
+{
+    |bytes|::store_u32_le(table, 0u64, 0x1000u32);
+    |bytes|::store_u64_le(table, 16u64, SYSTEM_TABLE);
+    |bytes|::store_u64_le(table, 24u64, DEVICE_HANDLE);
+    |bytes|::store_u64_le(table, 64u64, image_base);
+    |bytes|::store_u64_le(table, 72u64, image_size);
+    |bytes|::store_u32_le(table, 80u64, 1u32);
+    |bytes|::store_u32_le(table, 84u64, 2u32);
+}
+
+machine graphics(
+    area: @mutable [u8]
+)
+    requires area.length == TABLE_BYTES
+    reaches none
+{
+    slots(area, GOP, 80u64, 3u64);
+    |bytes|::store_u64_le(area, GOP - FIRST + 24u64, GOP_MODE);
+    |bytes|::store_u32_le(area, GOP_MODE - FIRST, 1u32);
+    |bytes|::store_u64_le(area, GOP_MODE - FIRST + 8u64, GOP_INFO);
+    |bytes|::store_u64_le(area, GOP_MODE - FIRST + 16u64, GOP_INFO_BYTES);
+    |bytes|::store_u64_le(area, GOP_MODE - FIRST + 24u64, FRAMEBUFFER);
+    |bytes|::store_u64_le(area, GOP_MODE - FIRST + 32u64, FRAMEBUFFER_BYTES);
+    // EFI_GRAPHICS_OUTPUT_MODE_INFORMATION v0, BGRX, one packed scanline.
+    |bytes|::store_u32_le(area, GOP_INFO - FIRST + 4u64, WIDTH);
+    |bytes|::store_u32_le(area, GOP_INFO - FIRST + 8u64, HEIGHT);
+    |bytes|::store_u32_le(area, GOP_INFO - FIRST + 12u64, 1u32);
+    |bytes|::store_u32_le(area, GOP_INFO - FIRST + 32u64, WIDTH);
+}

@@ -1,0 +1,132 @@
+// Fixed 256 MiB synthetic PC profile. Descriptor bytes describe the machine
+// layout. Only the actual argument and output ranges are accessed via RAM.
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use tables.omg;
+use guest.omg;
+
+public const DESCRIPTOR_BYTES: u64 = 48u64;
+public const MAP_BYTES: u64 = 528u64;
+public const IMAGE_BASE: u64 = 0x400000u64;
+const WRITE_BACK: u64 = 8u64;
+const RUNTIME: u64 = 0x8000_0000_0000_0008u64;
+
+public machine image_end(
+    ram: @[u8]
+) -> u64
+    reaches none
+{
+    let base: u64 = |guest|::load(ram, |tables|::LOADED_IMAGE + 64u64);
+    let size: u64 = |guest|::load(ram, |tables|::LOADED_IMAGE + 72u64);
+    let rounded: u64 = (size +% 4095u64) & 0xFFFF_FFFF_FFFF_F000u64;
+    transition {
+        base != IMAGE_BASE || size == 0u64 || size > |tables|::FRAMEBUFFER - IMAGE_BASE -> 0u64,
+        rounded >= |tables|::FRAMEBUFFER - IMAGE_BASE -> 0u64,
+        _ -> IMAGE_BASE +% rounded
+    }
+}
+
+machine descriptor(
+    buffer: @mutable [u8],
+    offset: u64,
+    kind: u64,
+    first: u64,
+    end: u64,
+    attributes: u64
+)
+    requires offset <= 480u64 && buffer.length == MAP_BYTES
+    reaches none
+{
+    |bytes|::store_u64_le(buffer, offset, kind);
+    |bytes|::store_u64_le(buffer, offset + 8u64, first);
+    |bytes|::store_u64_le(buffer, offset + 16u64, 0u64);
+    |bytes|::store_u64_le(buffer, offset + 24u64, (end -% first) >> 12u64);
+    |bytes|::store_u64_le(buffer, offset + 32u64, attributes);
+    |bytes|::store_u64_le(buffer, offset + 40u64, 0u64);
+}
+
+machine emit(
+    buffer: @mutable [u8],
+    image_limit: u64
+)
+    requires buffer.length == MAP_BYTES
+    reaches none
+{
+    descriptor(buffer, 0u64, 0u64, 0u64, |tables|::FIRST, 0u64);
+    // System table, boot table and runtime table occupy separate pages.
+    descriptor(buffer, 48u64, 6u64, |tables|::FIRST, |tables|::BOOT_SERVICES, RUNTIME);
+    descriptor(buffer, 96u64, 4u64, |tables|::BOOT_SERVICES, |tables|::RUNTIME_SERVICES, WRITE_BACK);
+    descriptor(buffer, 144u64, 6u64, |tables|::RUNTIME_SERVICES, |tables|::CONSOLE, RUNTIME);
+    // The shared callback page includes runtime stubs. Its neighbors hold
+    // boot data, the pool, bootstrap translations and sentinel return page.
+    descriptor(buffer, 192u64, 4u64, |tables|::CONSOLE, |tables|::FIRST_STUB, WRITE_BACK);
+    descriptor(buffer, 240u64, 5u64, |tables|::FIRST_STUB, |tables|::FIRST_STUB + 4096u64, RUNTIME);
+    descriptor(buffer, 288u64, 4u64, |tables|::FIRST_STUB + 4096u64, 0x300000u64, WRITE_BACK);
+    descriptor(buffer, 336u64, 2u64, 0x300000u64, IMAGE_BASE, WRITE_BACK);
+    descriptor(buffer, 384u64, 1u64, IMAGE_BASE, image_limit, WRITE_BACK);
+    descriptor(buffer, 432u64, 7u64, image_limit, |tables|::FRAMEBUFFER, WRITE_BACK);
+    descriptor(buffer, 480u64, 11u64, |tables|::FRAMEBUFFER, |tables|::FRAMEBUFFER + |tables|::FRAMEBUFFER_BYTES, 1u64);
+}
+
+public data Outcome [copy] {
+    case Complete;
+    case TooSmall;
+    case Malformed;
+}
+
+public machine publish(
+    ram: @mutable [u8],
+    pool: @[u64; 16],
+    image_limit: u64,
+    key: u64,
+    size: u64,
+    buffer: u64,
+    map_key: u64,
+    stride: u64,
+    rsp: u64
+) -> Outcome
+    reaches none
+{
+    let capacity: u64 = |guest|::load(ram, size);
+    let slot: u64 = rsp +% 40u64;
+    let version: u64 = |guest|::load(ram, slot);
+    let limit: u64 = buffer +% MAP_BYTES;
+    let ok_size: bool8 = |guest|::writable(ram, pool, size, 8u64);
+    let ok_stack: bool8 = |guest|::readable(ram, rsp, 48u64);
+    let ok_buffer: bool8 = |guest|::writable(ram, pool, buffer, MAP_BYTES);
+    let ok_extra: bool8 = |guest|::writable(ram, pool, map_key, 8u64) && |guest|::writable(ram, pool, stride, 8u64) && |guest|::writable(
+        ram,
+        pool,
+        version,
+        4u64
+    );
+    let alias: bool8 = |guest|::overlaps(size, 8u64, map_key, 8u64) || |guest|::overlaps(size, 8u64, stride, 8u64) || |guest|::overlaps(
+        size,
+        8u64,
+        version,
+        4u64
+    ) || |guest|::overlaps(map_key, 8u64, stride, 8u64) || |guest|::overlaps(map_key, 8u64, version, 4u64) || |guest|::overlaps(stride, 8u64, version, 4u64)
+        || |guest|::overlaps(buffer, MAP_BYTES, size, 8u64) || |guest|::overlaps(buffer, MAP_BYTES, map_key, 8u64) || |guest|::overlaps(
+        buffer,
+        MAP_BYTES,
+        stride,
+        8u64
+    ) || |guest|::overlaps(buffer, MAP_BYTES, version, 4u64);
+    let outcome: Outcome = match {
+        !ok_size || image_limit <= IMAGE_BASE || image_limit >= |tables|::FRAMEBUFFER -> Outcome::Malformed,
+        capacity < MAP_BYTES -> {
+            |guest|::store(ram, size, MAP_BYTES);
+            Outcome::TooSmall
+        },
+        !ok_stack || !ok_buffer || !ok_extra || alias || buffer >= limit || limit > ram.length -> Outcome::Malformed,
+        buffer <= ram.length && MAP_BYTES <= ram.length - buffer -> {
+            emit(@mutable ram[buffer..buffer + MAP_BYTES], image_limit);
+            |guest|::store(ram, size, MAP_BYTES);
+            |guest|::store(ram, map_key, key);
+            |guest|::store(ram, stride, DESCRIPTOR_BYTES);
+            |guest|::store32(ram, version, 1u32);
+            Outcome::Complete
+        },
+        _ -> Outcome::Malformed
+    };
+    outcome
+}

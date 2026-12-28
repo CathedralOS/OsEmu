@@ -1,0 +1,311 @@
+// Synthetic UEFI x64 callbacks. Registers and pointers are untrusted guest
+// numbers. The caller owns the emulated RET and any host console output.
+use {omega}/language/core/collections/slice.omg;
+use tables.omg;
+use guest.omg;
+use memory_map.omg;
+
+public const SUCCESS: u64 = 0u64;
+public const INVALID_PARAMETER: u64 = 0x8000_0000_0000_0002u64;
+public const UNSUPPORTED: u64 = 0x8000_0000_0000_0003u64;
+public const BUFFER_TOO_SMALL: u64 = 0x8000_0000_0000_0005u64;
+public const OUT_OF_RESOURCES: u64 = 0x8000_0000_0000_0009u64;
+public const NOT_FOUND: u64 = 0x8000_0000_0000_000Eu64;
+
+public data Outcome [copy] {
+    case Returned;
+    case Console;
+    case Exited;
+    case Unsupported;
+    case Malformed;
+    case AfterExit;
+}
+
+public data Result [copy] {
+    outcome: Outcome;
+    status: u64;
+    string: u64;
+    units: u64;
+}
+
+public data State [copy] {
+    exited: bool8;
+    key: u64;
+    mapped_image_end: u64;
+    pool: [u64; 16];
+}
+
+public machine start(
+) -> State
+    reaches none
+{
+    State { key: 1u64, .. }
+}
+
+machine finish(
+    outcome: Outcome,
+    status: u64
+) -> Result
+    reaches none
+{
+    Result { outcome: outcome, status: status, string: 0u64, units: 0u64 }
+}
+
+machine malformed(
+) -> Result
+    reaches none
+{
+    finish(Outcome::Malformed, INVALID_PARAMETER)
+}
+
+machine console(
+    ram: @[u8],
+    receiver: u64,
+    ptr: u64
+) -> Result
+    reaches none
+{
+    let units: u64 = |guest|::string_units(ram, ptr);
+    transition receiver == |tables|::CONSOLE && units < 65536u64 {
+        true -> Result {
+                outcome: Outcome::Console,
+                status: SUCCESS,
+                string: ptr,
+                units: units
+            },
+        false -> malformed()
+    }
+}
+
+machine protocol(
+    state: @State,
+    ram: @mutable [u8],
+    locate: bool8,
+    handle: u64,
+    guid: u64,
+    out: u64
+) -> Result
+    reaches none
+{
+    let valid: bool8 = |guest|::readable(ram, guid, 16u64) && |guest|::writable(ram, @state.pool, out, 8u64) && !|guest|::overlaps(guid, 16u64, out, 8u64);
+    let loaded: bool8 = |guest|::guid(ram, guid, |tables|::LOADED_IMAGE_GUID);
+    let graphics: bool8 = |guest|::guid(ram, guid, |tables|::GOP_GUID);
+    let found: u64 = match {
+        loaded && (locate || handle == |tables|::IMAGE_HANDLE) -> |tables|::LOADED_IMAGE,
+        graphics && (locate || handle == |tables|::CONSOLE_HANDLE) -> |tables|::GOP,
+        _ -> 0u64
+    };
+    let result: Result = match {
+        !valid || (locate && handle != 0u64) || (!locate && handle == 0u64) -> malformed(),
+        found != 0u64 -> {
+            |guest|::store(ram, out, found);
+            finish(Outcome::Returned, SUCCESS)
+        },
+        locate -> finish(Outcome::Returned, NOT_FOUND),
+        // Missing interfaces (including the optional ESP) are normal probe misses.
+        _ -> finish(Outcome::Returned, UNSUPPORTED)
+    };
+    result
+}
+
+// Sixteen fixed page-sized pool blocks within EfiBootServicesData. The pool
+// never overlaps the guest's stack, image, active page tables or firmware data.
+machine next_block(
+    pool: @[u64; 16],
+    remaining: u64
+) -> u64
+    requires remaining <= 16u64
+    terminates by remaining
+    reaches none
+{
+    let index: u64 = 16u64 - remaining;
+    transition {
+        remaining == 0u64 -> 16u64,
+        pool[index & 15u64] == 0u64 -> index,
+        _ -> next_block(pool, remaining - 1u64)
+    }
+}
+
+machine changed(
+    state: @mutable State
+)
+    reaches none
+{
+    state.key = state.key +% 1u64;
+    state.mapped_image_end = 0u64;
+}
+
+machine allocate(
+    state: @mutable State,
+    ram: @mutable [u8],
+    size: u64,
+    out: u64,
+    query_size_out: u64
+) -> Result
+    reaches none
+{
+    let slot: u64 = next_block(@state.pool, 16u64);
+    let block: u64 = |guest|::POOL +% (slot <<% 12u64);
+    let valid: bool8 = |guest|::writable(ram, @state.pool, out, 8u64);
+    let available: bool8 = |guest|::readable(ram, block, 4096u64);
+    let query: bool8 = query_size_out != 0u64;
+    let result: Result = match {
+        !valid || size == 0u64 -> malformed(),
+        slot >= 16u64 || size > 4096u64 -> finish(Outcome::Returned, OUT_OF_RESOURCES),
+        !available -> malformed(),
+        _ -> {
+            mutable info: [u8; 36];
+            let copied: bool8 = !query || (|slice|::copy_bytes_range(ram, @mutable info[..], |tables|::GOP_INFO, 0u64, 36u64) && |slice|::copy_bytes_range(
+                @info[..],
+                ram,
+                0u64,
+                block,
+                36u64
+            ));
+            match copied {
+                true -> {
+                    state.pool[slot & 15u64] = size;
+                    changed(state);
+                    |guest|::store(ram, out, block);
+                    match query {
+                        true -> |guest|::store(ram, query_size_out, |tables|::GOP_INFO_BYTES),
+                        false -> {}
+                    };
+                    finish(Outcome::Returned, SUCCESS)
+                },
+                false -> malformed()
+            }
+        }
+    };
+    result
+}
+
+machine release(
+    state: @mutable State,
+    block: u64
+) -> Result
+    reaches none
+{
+    let offset: u64 = block -% |guest|::POOL;
+    let slot: u64 = (offset >> 12u64) & 15u64;
+    let result: Result = match offset < 65536u64 && (offset & 4095u64) == 0u64 && state.pool[slot] != 0u64 {
+        true -> {
+            state.pool[slot] = 0u64;
+            changed(state);
+            finish(Outcome::Returned, SUCCESS)
+        },
+        false -> finish(Outcome::Returned, INVALID_PARAMETER)
+    };
+    result
+}
+
+machine query_mode(
+    state: @mutable State,
+    ram: @mutable [u8],
+    receiver: u64,
+    mode: u64,
+    size: u64,
+    out: u64
+) -> Result
+    reaches none
+{
+    let valid: bool8 = |guest|::writable(ram, @state.pool, size, 8u64) && !|guest|::overlaps(size, 8u64, out, 8u64);
+    transition {
+        receiver != |tables|::GOP || !valid -> malformed(),
+        (mode & 0xFFFF_FFFFu64) != 0u64 -> finish(Outcome::Returned, INVALID_PARAMETER),
+        _ -> allocate(state, ram, |tables|::GOP_INFO_BYTES, out, size)
+    }
+}
+
+machine set_mode(
+    ram: @mutable [u8],
+    receiver: u64,
+    mode: u64
+) -> Result
+    reaches none
+{
+    let end: u64 = |tables|::FRAMEBUFFER + |tables|::FRAMEBUFFER_BYTES;
+    let result: Result = match {
+        receiver != |tables|::GOP -> malformed(),
+        (mode & 0xFFFF_FFFFu64) != 0u64 -> finish(Outcome::Returned, UNSUPPORTED),
+        end <= ram.length -> {
+            |slice|::fill_bytes(@mutable ram[|tables|::FRAMEBUFFER..end], 0u8);
+            finish(Outcome::Returned, SUCCESS)
+        },
+        _ -> malformed()
+    };
+    result
+}
+
+machine get_map(
+    state: @mutable State,
+    ram: @mutable [u8],
+    size: u64,
+    buffer: u64,
+    map_key: u64,
+    stride: u64,
+    rsp: u64
+) -> Result
+    reaches none
+{
+    let limit: u64 = |memory_map|::image_end(ram);
+    let outcome: |memory_map|::Outcome = |memory_map|::publish(ram, @state.pool, limit, state.key, size, buffer, map_key, stride, rsp);
+    let result: Result = match outcome {
+        |memory_map|::Outcome::Complete -> {
+            state.mapped_image_end = limit;
+            finish(Outcome::Returned, SUCCESS)
+        },
+        |memory_map|::Outcome::TooSmall -> finish(Outcome::Returned, BUFFER_TOO_SMALL),
+        |memory_map|::Outcome::Malformed -> malformed()
+    };
+    result
+}
+
+machine exit_boot(
+    state: @mutable State,
+    ram: @mutable [u8],
+    handle: u64,
+    key: u64
+) -> Result
+    reaches none
+{
+    let limit: u64 = |memory_map|::image_end(ram);
+    let result: Result = match {
+        handle != |tables|::IMAGE_HANDLE || key != state.key || limit == 0u64 || limit != state.mapped_image_end -> finish(Outcome::Returned, INVALID_PARAMETER),
+        |tables|::retire_boot_services(ram) -> {
+            state.exited = true;
+            finish(Outcome::Exited, SUCCESS)
+        },
+        _ -> malformed()
+    };
+    result
+}
+
+public machine invoke(
+    state: @mutable State,
+    ram: @mutable [u8],
+    address: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64
+) -> Result
+    reaches none
+{
+    let service: |tables|::Callback = |tables|::callback(address);
+    transition {
+        service == |tables|::Callback::Unknown -> finish(Outcome::Unsupported, UNSUPPORTED),
+        state.exited -> finish(Outcome::AfterExit, UNSUPPORTED),
+        service == |tables|::Callback::OutputString -> console(ram, rcx, rdx),
+        service == |tables|::Callback::HandleProtocol -> protocol(state, ram, false, rcx, rdx, r8),
+        service == |tables|::Callback::LocateProtocol -> protocol(state, ram, true, rdx, rcx, r8),
+        service == |tables|::Callback::GetMemoryMap -> get_map(state, ram, rcx, rdx, r8, r9, rsp),
+        service == |tables|::Callback::ExitBootServices -> exit_boot(state, ram, rcx, rdx),
+        service == |tables|::Callback::QueryMode -> query_mode(state, ram, rcx, rdx, r8, r9),
+        service == |tables|::Callback::SetMode -> set_mode(ram, rcx, rdx),
+        service == |tables|::Callback::AllocatePool && (rcx & 0xFFFF_FFFFu64) == 4u64 -> allocate(state, ram, rdx, r8, 0u64),
+        service == |tables|::Callback::FreePool -> release(state, rcx),
+        _ -> finish(Outcome::Unsupported, UNSUPPORTED)
+    }
+}

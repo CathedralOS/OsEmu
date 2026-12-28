@@ -54,6 +54,8 @@ machine test_pc_bus_alias_priority()
     |slice|::fill_bytes(@mutable bytes[..], 0x11u8);
     mutable board: |physical|::Map = |physical|::Map {
         mask_a20: false,
+        pam_low: 0u32,
+        pam_high: 0u32,
         ram: |mem|::Ram { base: 0xFE000u64, data_bytes: @mutable bytes[..] },
         rom: |flash|::Flash { code: @rom[..], vars: @mutable vars[..], legacy: true, .. }
     };
@@ -64,8 +66,16 @@ machine test_pc_bus_alias_priority()
     expect(|physical|::write(@mutable board, alias, 0x90u64).fault_kind == |fault|::HardwareFaultKind::MmuPermissionViolation);
     expect(|physical|::write(@mutable board, span, 0x12345678u64).fault_kind != |fault|::HardwareFaultKind::None);
     expect(|physical|::read(@board, span).fault_kind != |fault|::HardwareFaultKind::None);
+    board.pam_low = 0x2000u32;
+    expect(|physical|::write(@mutable board, alias, 0xA5u64).fault_kind == |fault|::HardwareFaultKind::None);
+    expect(|physical|::read(@board, alias).value == 0x33u64);
+    board.pam_low = 0x1000u32;
+    expect(|physical|::read(@board, alias).value == 0xA5u64);
+    expect(|physical|::write(@mutable board, alias, 0x21u64).fault_kind == |fault|::HardwareFaultKind::MmuPermissionViolation);
+    expect(|physical|::read(@board, transaction(0xFFFFFFF0u64, |bus|::BusWidth::Byte8)).value == 0x33u64);
+    board.pam_low = 0u32;
     board.rom.legacy = false;
-    expect(|physical|::read(@board, alias).value == 0x11u64);
+    expect(|physical|::read(@board, alias).value == 0xA5u64);
     expect(|physical|::read(@board, span).value == 0x11111111u64);
     expect(|physical|::write(@mutable board, nv, 0x40u64).fault_kind == |fault|::HardwareFaultKind::None);
     _ = |physical|::write(@mutable board, nv, 0x51u64);
@@ -88,6 +98,8 @@ machine test_x64_rom_fetch_ram_store()
     expect(|slice|::copy_bytes_range(@code[..], @mutable rom[..], 0u64, 4080u64, 8u64));
     mutable board: |physical|::Map = |physical|::Map {
         mask_a20: false,
+        pam_low: 0u32,
+        pam_high: 0u32,
         ram: |mem|::Ram { base: 0u64, data_bytes: @mutable bytes[..] },
         rom: |flash|::Flash { code: @rom[..], vars: @mutable vars[..], legacy: true, .. }
     };
@@ -116,6 +128,8 @@ machine test_a20_wrap()
     |slice|::fill_bytes(@mutable bytes[..], 0u8);
     mutable board: |physical|::Map = |physical|::Map {
         mask_a20: true,
+        pam_low: 0u32,
+        pam_high: 0u32,
         ram: |mem|::Ram { base: 0u64, data_bytes: @mutable bytes[..] },
         rom: |flash|::Flash { code: @rom[..], vars: @mutable vars[..], legacy: true, .. }
     };

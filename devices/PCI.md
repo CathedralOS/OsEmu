@@ -38,7 +38,9 @@ Reading the counter never advances it.
 
 The timer status bit latches on each change of counter bit 23. PM1 status
 at PMBA + 0 is write-one-to-clear. PM1 enable at +2 and SCI_EN at +4 gate
-`pci.sci`. The board owns interrupt delivery. Sleep transitions, SMBus,
+`pci.sci`. The board owns interrupt delivery. `pci.until_sci_pit` reports
+the next rising edge in PIT input clocks, or zero when already asserted
+or disabled. Sleep transitions, SMBus,
 SMM, PCI interrupt routing, IDE and USB functions are outside this profile.
 
 Run `omega build --compare-tests devices/build.omg` from OsEmu. The

@@ -3,6 +3,7 @@
 use {osemu_core}/memory.omg as mem;
 use {osemu_devices}/ports.omg;
 use {osemu_devices}/pci.omg;
+use {osemu_devices}/pic.omg;
 use {osemu_fw_cfg}/fw_cfg.omg;
 use {silicon_x86}/cpu.omg;
 use {silicon_core}/bus.omg;
@@ -12,6 +13,7 @@ public data Pc {
     devices: |ports|::Devices;
     pci: |pci|::Bus;
     config: |fw_cfg|::Device;
+    phase: u8;
 }
 
 public machine start(
@@ -24,6 +26,7 @@ public machine start(
     _ = |ports|::write(@mutable devices, 0x64u16, 0xDFu8);
     Pc {
         processor: |cpu|::create(entry),
+        phase: 0u8,
         devices: devices,
         config: |fw_cfg|::Device { .. },
         pci: |pci|::Bus { .. }
@@ -40,17 +43,53 @@ public machine power_on(
     _ = |ports|::write(@mutable devices, 0x92u16, 2u8);
     Pc {
         processor: |cpu|::create(0u64),
+        phase: 0u8,
         devices: devices,
         config: |fw_cfg|::reset(256u64),
-        pci: |pci|::Bus { .. }
+        pci: |pci|::i440fx()
     }
 }
 
 public data Event {
     case Continue;
     case Reset;
+    case Debug(debug_byte: u8);
     case Transmit(byte: u8);
     case Stop(reason: |cpu|::Exit);
+}
+
+machine sync_sci(
+    pc: @mutable Pc
+)
+    reaches none
+{
+    let pending: bool8 = |pci|::sci(@pc.pci);
+    _ = |pic|::set_irq(@mutable pc.devices.pic, 9u8, pending);
+}
+
+public machine tick(
+    pc: @mutable Pc,
+    clocks: u64
+)
+    reaches none
+{
+    |ports|::tick(@mutable pc.devices, clocks);
+    |pci|::tick_pit(@mutable pc.pci, clocks);
+    sync_sci(pc)
+}
+
+// A deterministic execution rate for guests that busy-poll a hardware
+// clock. A step is one execution attempt, including one REP iteration.
+public machine active_step(
+    pc: @mutable Pc
+)
+    reaches none
+{
+    pc.phase = (pc.phase +% 1u8) & 63u8;
+    transition pc.phase == 0u8 {
+        true -> tick(pc, 1u64),
+        false -> {}
+    }
 }
 
 // Advance no further than the next timer edge or the caller's deadline.
@@ -63,13 +102,18 @@ public machine wait_for_timer(
 {
     let ready: bool8 = |cpu|::interrupt_ready(@pc.processor);
     let pending: bool8 = |ports|::interrupt(@pc.devices);
-    let edge: u64 = |ports|::next_wake(@pc.devices);
+    let timer: u64 = |ports|::next_wake(@pc.devices);
+    let sci: u64 = |pci|::until_sci_pit(@pc.pci);
+    let edge: u64 = match sci != 0u64 && (timer == 0u64 || sci < timer) && |ports|::visible(pc.devices.pic, 9u8) {
+        true -> sci,
+        false -> timer
+    };
     let elapsed: u64 = match {
         !pc.processor.halted || !ready || pending || edge == 0u64 -> 0u64,
         edge > max_ticks -> max_ticks,
         _ -> edge
     };
-    |ports|::tick(@mutable pc.devices, elapsed);
+    tick(pc, elapsed);
     elapsed
 }
 
@@ -134,12 +178,16 @@ public machine dispatch(
         reaches none
     {
         let event: Event = match {
+            pc.config.valid && port == 0x402u16 && width == 1u8 -> {
+                |cpu|::complete_in(@mutable pc.processor, width, 0xE9u32);
+                Event::Continue
+            },
             pc.config.valid && port == |fw_cfg|::DATA && width == 1u8 -> {
                 let response: |fw_cfg|::Read = |fw_cfg|::read(@mutable pc.config, port, width);
                 |cpu|::complete_in(@mutable pc.processor, width, response.value);
                 Event::Continue
             },
-            |pci|::handles(port, width) -> {
+            |pci|::claims(@pc.pci, port, width) -> {
                 let value: u32 = |pci|::read(@pc.pci, port, width);
                 |cpu|::complete_in(@mutable pc.processor, width, value);
                 Event::Continue
@@ -168,6 +216,7 @@ public machine dispatch(
         reaches none
     {
         let event: Event = match {
+            pc.config.valid && port == 0x402u16 && width == 1u8 -> Event::Debug { debug_byte: (value & 255u32) as u8 },
             pc.config.valid && (port == |fw_cfg|::SELECTOR || port == |fw_cfg|::DATA) -> {
                 let handled: bool8 = |fw_cfg|::write(@mutable pc.config, port, width, value);
                 match handled {
@@ -177,8 +226,9 @@ public machine dispatch(
                         }
                 }
             },
-            |pci|::handles(port, width) -> {
-                |pci|::write(@mutable pc.pci, port, value);
+            |pci|::claims(@pc.pci, port, width) -> {
+                |pci|::write_width(@mutable pc.pci, port, width, value);
+                sync_sci(pc);
                 Event::Continue
             },
             width == 1u8 -> {

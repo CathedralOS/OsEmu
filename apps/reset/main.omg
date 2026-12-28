@@ -53,6 +53,8 @@ machine boot(
     let map: |flash|::Layout = |flash|::layout(code.length, vars.length);
     mutable memory: |physical|::Map = |physical|::Map {
         mask_a20: false,
+        pam_low: 0u32,
+        pam_high: 0u32,
         ram: |mem|::Ram { base: 0u64, data_bytes: ram },
         rom: |flash|::Flash { code: code, vars: vars, legacy: true, .. }
     };
@@ -85,6 +87,12 @@ machine execute<'m>(
     reaches |process|::StandardOutput + |process|::StandardError
 {
     memory.mask_a20 = !|ports|::a20(@board.devices);
+    memory.pam_low = board.pci.chipset.pam_low;
+    memory.pam_high = board.pci.chipset.pam_high;
+    match left > 0u64 {
+        true -> |pc|::active_step(board),
+        false -> {}
+    };
     let event: |pc|::Event = match {
         left == 0u64 -> |pc|::Event::Stop { reason: |cpu|::Exit::Budget },
         state.long_mode -> |pc|::step_on::<|physical|::Map<'m>,
@@ -92,6 +100,7 @@ machine execute<'m>(
     };
     match event {
         |pc|::Event::Transmit { byte } -> |console|::Console::write_byte(byte as i32),
+        |pc|::Event::Debug { debug_byte } -> |stderr|::ErrorConsole::write_byte(debug_byte as i32),
         _ -> {}
     };
     let wake: bool8 = state.long_mode && event in |pc|::Event::Stop && event.reason in |cpu|::Exit::Halted && |pc|::wake_on_irq(board);

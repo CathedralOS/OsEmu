@@ -5,11 +5,14 @@ use {silicon_core}/bus.omg;
 use {silicon_core}/fault.omg;
 use {osemu_core}/memory.omg as mem;
 use {osemu_flash}/flash.omg;
+use {osemu_devices}/chipset.omg;
 
 public data Map<'mem> {
     ram: |mem|::Ram<'mem>;
     rom: |flash|::Flash<'mem>;
     mask_a20: bool8;
+    pam_low: u32;
+    pam_high: u32;
 }
 
 machine gate(
@@ -30,7 +33,10 @@ machine gate(
 // Reject these before any write until the CPU can issue split transfers.
 machine split(
     access: |bus|::BusAccess64,
-    masked: bool8
+    masked: bool8,
+    low: u32,
+    high: u32,
+    permission: u32
 ) -> bool8
     reaches none
 {
@@ -40,7 +46,29 @@ machine split(
         |bus|::BusWidth::Word32 -> 3u64,
         |bus|::BusWidth::Doubleword64 -> 7u64
     };
-    masked && (access.address & 0xFFFFFu64) +% last >= 0x100000u64
+    let chip: |chipset|::State = |chipset|::State { present: true, pam_low: low, pam_high: high, .. };
+    let start: u64 = access.address;
+    let end: u64 = start +% last;
+    let different: bool8 = (start >> 14u64) != (end >> 14u64) && ((|chipset|::attributes(@chip, start) ^ |chipset|::attributes(@chip, end)) & permission) != 0u32;
+    different || (masked && (start & 0xFFFFFu64) +% last >= 0x100000u64)
+}
+
+// On a PAM write-enable-only region a read still sees the original ROM.
+// Both directions continue to see ROM in the top-of-address-space window.
+machine shadow<'a>(
+    board: @Map<'a>,
+    address: u64,
+    permission: u32
+) -> bool8
+    reaches none
+{
+    let chip: |chipset|::State = |chipset|::State {
+        present: true,
+        pam_low: board.pam_low,
+        pam_high: board.pam_high,
+        ..
+    };
+    (|chipset|::attributes(@chip, address) & permission) != 0u32
 }
 
 public machine read<'mem>(
@@ -50,8 +78,8 @@ public machine read<'mem>(
     reaches none
 {
     let request: |bus|::BusAccess64 = gate(access, board.mask_a20);
-    let crossing: bool8 = split(access, board.mask_a20);
-    let rom: bool8 = |flash|::claims(@board.rom, request);
+    let crossing: bool8 = split(request, board.mask_a20, board.pam_low, board.pam_high, 1u32);
+    let rom: bool8 = |flash|::claims(@board.rom, request) && !shadow(board, request.address, 1u32);
     transition {
         crossing -> |bus|::fault_read64(|fault|::HardwareFaultKind::AlignmentFault, 0u64, 0u32),
         rom -> |flash|::read(@board.rom, request),
@@ -67,8 +95,8 @@ public machine write<'mem>(
     reaches none
 {
     let request: |bus|::BusAccess64 = gate(access, board.mask_a20);
-    let crossing: bool8 = split(access, board.mask_a20);
-    let rom: bool8 = |flash|::claims(@board.rom, request);
+    let crossing: bool8 = split(request, board.mask_a20, board.pam_low, board.pam_high, 2u32);
+    let rom: bool8 = |flash|::claims(@board.rom, request) && !shadow(board, request.address, 2u32);
     transition {
         crossing -> |bus|::fault_write(|fault|::HardwareFaultKind::AlignmentFault, 0u32),
         rom -> |flash|::write(@mutable board.rom, request, value),

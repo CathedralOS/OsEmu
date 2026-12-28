@@ -286,3 +286,60 @@ machine reset_machine_fw_cfg()
     _ = |pc|::step(@mutable board, @mutable ram);
     expect(board.processor.gpr[0] == 85u64);
 }
+
+machine firmware_debug_and_pm_timer()
+    satisfies PcTests::run
+{
+    mutable board: |pc|::Pc = |pc|::power_on();
+    let detected: |pc|::Event = |pc|::dispatch(@mutable board, |cpu|::Exit::In { port: 0x402u16, width: 1u8 });
+    expect(detected in |pc|::Event::Continue && board.processor.gpr[0] == 0xE9u64);
+    let debug: |pc|::Event = |pc|::dispatch(@mutable board, |cpu|::Exit::Out { port: 0x402u16, width: 1u8, value: 66u32 });
+    expect(debug in |pc|::Event::Debug && debug.debug_byte == 66u8);
+    put(@mutable board, 0xCF8u16, 4u8, 0x80000B40u32);
+    put(@mutable board, 0xCFCu16, 4u8, 0xB001u32);
+    put(@mutable board, 0xCF8u16, 4u8, 0x80000B80u32);
+    put(@mutable board, 0xCFCu16, 1u8, 1u32);
+    active(@mutable board, 63u64);
+    expect(board.phase == 63u8);
+    _ = |pc|::dispatch(@mutable board, |cpu|::Exit::In { port: 0xB008u16, width: 4u8 });
+    expect(board.processor.gpr[0] == 0u64);
+    |pc|::active_step(@mutable board);
+    _ = |pc|::dispatch(@mutable board, |cpu|::Exit::In { port: 0xB008u16, width: 4u8 });
+    expect(board.processor.gpr[0] == 2u64 && board.phase == 0u8);
+    put(@mutable board, 0xB002u16, 2u8, 1u32);
+    put(@mutable board, 0xB004u16, 2u8, 1u32);
+    board.processor.rflags = 0x202u64;
+    board.processor.halted = true;
+    expect(!|pc|::wake_on_irq(@mutable board));
+    put(@mutable board, 0x21u16, 1u8, 0xFBu32);
+    put(@mutable board, 0xA1u16, 1u8, 0xFDu32);
+    expect(|pc|::wake_on_irq(@mutable board));
+    expect(|ports|::acknowledge(@mutable board.devices) == 0x71u8);
+    _ = |pc|::dispatch(@mutable board, |cpu|::Exit::In { port: 0xB008u16, width: 4u8 });
+    expect(board.processor.gpr[0] >= 0x800000u64 && board.processor.gpr[0] <= 0x800002u64);
+
+    machine put(
+        board: @mutable |pc|::Pc,
+        port: u16,
+        width: u8,
+        value: u32
+    )
+        crashes? Trap
+    {
+        let result: |pc|::Event = |pc|::dispatch(board, |cpu|::Exit::Out { port: port, width: width, value: value });
+        expect(result in |pc|::Event::Continue);
+    }
+
+    machine active(
+        board: @mutable |pc|::Pc,
+        left: u64
+    )
+        terminates by left
+    {
+        |pc|::active_step(board);
+        transition left > 1u64 {
+            true -> active(board, left - 1u64),
+            false -> {}
+        }
+    }
+}

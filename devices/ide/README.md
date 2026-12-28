@@ -1,10 +1,17 @@
-# PIIX4 primary IDE
+# PIIX4 compatibility-mode IDE
 
 The [IDE controller](ide.omg) presents PCI device `8086:7111` at
 `00:01.1`. It uses the [ATA controller](../ata/README.md) to attach a
 writable LBA28 disk as the primary master. Supply `ide.attach` with a
 borrowed image of 4 through 2²⁸ − 1 complete 512-byte sectors. Empty,
-short and misaligned images present an empty channel.
+short and misaligned images present an empty primary channel.
+
+Use `ide.attach_cd(disk, cd)` to install the optional
+[read-only ATAPI drive](../atapi/README.md) as secondary master.
+Pass an empty mutable disk slice for an optical-only PC. The CD image
+is a shared read-only slice of complete 2048-byte sectors. An empty or
+misaligned CD image leaves the drive installed without a medium.
+`ide.attach(disk)` keeps the secondary channel empty.
 
 ## Board integration
 
@@ -24,14 +31,15 @@ programs these registers during PCI setup.
 Pass I/O cycles to `ide.read` and `ide.write`. Disabled channels, unknown
 ports and unsupported widths leave the cycle unhandled. The task and
 control registers accept bytes. The data port accepts words and dwords.
-Each dword performs two consecutive word transfers, low word first. The
-enabled secondary channel and absent primary slave return zero on probes.
-The secondary channel ignores writes and never asserts IRQ15.
+Each dword performs two consecutive word transfers, low word first.
+Short ATAPI transfers pad the end of a phase with zeroes. Empty positions
+return zero on probes and ignore writes.
 
 After each handled access, including a configuration change, drive IRQ14
-from `ide.interrupt`. Reading primary status acknowledges the interrupt.
-Reading alternate status preserves it. Disabling primary decode gates the
-interrupt and preserves the pending transfer. For SeaBIOS builds that read
+from `ide.interrupt` and IRQ15 from `ide.cd_interrupt`. Each status register
+acknowledges only its own interrupt. Reading alternate status preserves
+it. Disabling either channel gates its interrupt and preserves the
+pending transfer. For SeaBIOS builds that read
 [disk translation from CMOS](https://github.com/coreboot/seabios/blob/master/src/block.c),
 set bits 1–0 of [CMOS byte 39h](https://github.com/coreboot/seabios/blob/master/src/hw/rtc.h)
 to [1 for LBA translation](https://github.com/coreboot/seabios/blob/master/src/block.h).
@@ -41,11 +49,12 @@ to [1 for LBA translation](https://github.com/coreboot/seabios/blob/master/src/b
 This PIO-only profile leaves programming-interface bit 7 clear and exposes
 no bus-master BAR, DMA or UDMA controls. IDETIM and SIDETIM retain writable
 timing bits without introducing transfer latency. Native PCI IDE mode,
-CHS, ATAPI and host persistence are outside this implementation. See the
+CHS and host persistence are outside this implementation. See the
 [Intel PIIX4 data sheet](https://0x04.net/~mwk/doc/intel/82371ab.pdf#page=89)
 for function 1 register definitions.
 
 Run `omega build --compare-tests devices/ide/build.omg` from OsEmu.
 The tests exercise PCI enumeration and channel gating, firmware-style
 drive detection, reset, interrupt acknowledgement, mixed-width reads of
-a synthetic boot sector, bounds errors and atomic sector writes.
+a synthetic boot sector, bounds errors, atomic sector writes, optical-only
+access to a primary volume descriptor and independent IRQ14/IRQ15 delivery.

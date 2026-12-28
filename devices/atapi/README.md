@@ -1,0 +1,79 @@
+# ATAPI CD-ROM
+
+`osemu_atapi` models a read-only CD-ROM as the secondary IDE master.
+`atapi.attach(media)` borrows a caller-owned slice of 2048-byte blocks.
+The drive works with a single data track and a 32-bit logical block
+address. An empty, incomplete or oversized image leaves an identifiable
+drive without a medium. `atapi.valid_media(size)` checks those limits.
+
+Use [PIIX4 IDE](../ide/README.md) for PCI decode. A standalone board can
+route `atapi.claims(port, width)` to `atapi.read` and `atapi.write` directly.
+Sample `atapi.interrupt` after each access to update IRQ15. No host files,
+timers or memory allocation are needed.
+
+| Port | Width | Meaning |
+| --- | --- | --- |
+| 170h | 2 or 4 | Packet words, identification words or data |
+| 171h | 1 | Error on read, features on write |
+| 172h | 1 | Interrupt reason during packet I/O |
+| 173h | 1 | Sector number |
+| 174h and 175h | 1 | Byte count low and high |
+| 176h | 1 | Device selection, slave absent |
+| 177h | 1 | Status with interrupt acknowledgement, or command |
+| 376h | 1 | Alternate status without acknowledgement, or control |
+
+## Packet protocol
+
+After reset the sector count and number are 1, and the cylinder bytes
+are 14h and EBh. IDENTIFY DEVICE aborts with that signature. IDENTIFY
+PACKET DEVICE returns 256 words, including the CD-ROM type, removable
+bit, polled 12-byte packet protocol and PIO-only capabilities.
+
+Set features to zero and write the host's maximum transfer size to the
+cylinder registers before PACKET (A0h). The command sets DRQ and reason
+1. The guest writes six words without an initial IRQ, as in
+[OVMF's IDE packet path](https://github.com/tianocore/edk2/blob/master/MdeModulePkg/Bus/Ata/AtaAtapiPassThru/IdeMode.c#L1789-L1867).
+The first command byte occupies the low byte of the first word. Within
+the CDB and response, multibyte SCSI fields use big-endian order.
+
+Each data phase raises an IRQ with DRQ, reason 2 and the exact byte
+count. The implementation rounds a non-final phase down to a whole word.
+An odd final byte is followed by zero padding. A dword access finishes
+within its current phase. A zero limit permits commands without data.
+Completion clears DRQ, sets reason 3 and raises the final IRQ. Setting
+nIEN masks the output pin without discarding pending state. Software
+reset or DEVICE RESET discards partial transfers. See the
+[QEMU ATAPI transfer implementation](https://github.com/qemu/qemu/blob/master/hw/ide/atapi.c)
+for the reference byte-count behavior.
+
+## Command coverage
+
+- TEST UNIT READY, fixed-format REQUEST SENSE, standard INQUIRY and
+  supported-pages and serial-number VPD pages.
+- READ CAPACITY(10), READ(10), READ(12) and READ CD for Mode 1 user data.
+  The full block range must fit before the first data phase. A zero block
+  count produces no data.
+- READ TOC formats 0 and 1, LBA and MSF addresses, track 1 and lead-out.
+- MODE SENSE(6/10) capabilities page 2Ah used by the
+  [Linux optical driver](https://github.com/torvalds/linux/blob/master/drivers/scsi/sr.c#L761-L811),
+  a minimal GET CONFIGURATION profile list, and polled media events.
+- PREVENT/ALLOW MEDIUM REMOVAL and START STOP UNIT operate a virtual
+  tray. Closing the tray restores the same borrowed medium and raises
+  one unit attention when media is present.
+
+Packet failures report CHECK CONDITION, the sense key in the error high
+nibble and details through REQUEST SENSE. These include no medium,
+invalid fields, unsupported commands, out-of-range blocks and write
+protection. Successful REQUEST SENSE completion clears the saved sense.
+No guest write can modify the image. The profile omits DMA, overlapping
+commands, audio, raw sector headers, subchannels, multi-track media,
+drive latency and replacing the image while attached.
+
+## Verification
+
+From OsEmu run `omega build --compare-tests devices/atapi/build.omg`
+and `omega build --compare-tests devices/ide/build.omg`. The tests use
+synthetic media and real task-file transfers, including firmware-style
+packet writes, split reads, error recovery, tray events, independent IRQ
+acknowledgements and optical-only PCI decode. They do not establish
+a complete firmware or operating-system boot.

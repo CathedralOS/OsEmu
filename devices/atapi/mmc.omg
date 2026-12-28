@@ -1,0 +1,405 @@
+// Single closed data track. CDBs and metadata are in SCSI byte order.
+// A block read describes a checked source range, never a host allocation.
+use {omega}/language/core/collections/slice.omg;
+
+public data Medium [copy] {
+    locked: bool8;
+    tray_open: bool8;
+    attention: bool8;
+    change: u8;
+    sense: u8;
+    asc: u8;
+}
+
+public data Reply [copy] {
+    bytes: [u8; 64];
+    length: u64;
+    disc: bool8;
+    start: u64;
+    sense: u8;
+    asc: u8;
+}
+
+machine error(
+    key: u8,
+    code: u8
+) -> Reply
+    reaches none
+{
+    Reply { sense: key, asc: code, .. }
+}
+
+machine word(
+    hi: u8,
+    lo: u8
+) -> u64
+    reaches none
+{
+    ((hi as u64) <<% 8u64) | (lo as u64)
+}
+
+machine be32(
+    a: u8,
+    b: u8,
+    c: u8,
+    d: u8
+) -> u64
+    reaches none
+{
+    ((a as u64) <<% 24u64) | ((b as u64) <<% 16u64) | ((c as u64) <<% 8u64) | (d as u64)
+}
+
+machine store(
+    r: @mutable Reply,
+    at: u64,
+    v: u64
+)
+    requires at <= 60u64
+    reaches none
+{
+    r.bytes[at] = ((v >> 24u64) & 255u64) as u8;
+    r.bytes[at + 1u64] = ((v >> 16u64) & 255u64) as u8;
+    r.bytes[at + 2u64] = ((v >> 8u64) & 255u64) as u8;
+    r.bytes[at + 3u64] = (v & 255u64) as u8;
+}
+
+machine min(
+    full: u64,
+    allocation: u64
+) -> u64
+    reaches none
+{
+    transition allocation < full {
+        true -> allocation,
+        false -> full
+    }
+}
+
+machine inquiry(
+    c: @[u8; 12]
+) -> Reply
+    reaches none
+{
+    let allocation: u64 = word(c[3], c[4]);
+    mutable r: Reply = Reply { length: min(36u64, allocation), .. };
+    r.bytes[0] = 5u8;
+    r.bytes[1] = 0x80u8;
+    r.bytes[2] = 5u8;
+    r.bytes[3] = 2u8;
+    r.bytes[4] = 31u8;
+    _ = |slice|::copy_bytes_range("OSEMU   ATAPI CD-ROM    1.0 ", @mutable r.bytes[..], 0u64, 8u64, 28u64);
+    transition {
+        c[1] == 0u8 && c[2] == 0u8 -> r,
+        c[1] == 1u8 && c[2] == 0u8 -> pages(allocation),
+        c[1] == 1u8 && c[2] == 0x80u8 -> serial(allocation),
+        _ -> error(5u8, 0x24u8)
+    }
+
+    machine pages(
+        allocation: u64
+    ) -> Reply
+        reaches none
+    {
+        mutable page: Reply = Reply { length: min(6u64, allocation), .. };
+        page.bytes[0] = 5u8;
+        page.bytes[3] = 2u8;
+        page.bytes[5] = 0x80u8;
+        page
+    }
+
+    machine serial(
+        allocation: u64
+    ) -> Reply
+        reaches none
+    {
+        mutable page: Reply = Reply { length: min(17u64, allocation), .. };
+        page.bytes[0] = 5u8;
+        page.bytes[1] = 0x80u8;
+        page.bytes[3] = 13u8;
+        _ = |slice|::copy_bytes_range("OSEMU-CD-0001", @mutable page.bytes[..], 0u64, 4u64, 13u64);
+        page
+    }
+}
+
+machine request_sense(
+    m: @Medium,
+    c: @[u8; 12]
+) -> Reply
+    reaches none
+{
+    mutable r: Reply = Reply { length: min(18u64, c[4] as u64), .. };
+    r.bytes[0] = 0x70u8;
+    r.bytes[2] = m.sense;
+    r.bytes[7] = 10u8;
+    r.bytes[12] = m.asc;
+    r.bytes[13] = match m.asc == 0x53u8 {
+        true -> 2u8,
+        false -> 0u8
+    };
+    transition c[1] == 0u8 {
+        true -> r,
+        false -> error(5u8, 0x24u8)
+    }
+}
+
+machine capacity(
+    blocks: u64
+) -> Reply
+    reaches none
+{
+    mutable r: Reply = Reply { length: 8u64, .. };
+    store(@mutable r, 0u64, blocks -% 1u64);
+    store(@mutable r, 4u64, 2048u64);
+    r
+}
+
+machine read_blocks(
+    c: @[u8; 12],
+    blocks: u64
+) -> Reply
+    reaches none
+{
+    let lba: u64 = be32(c[2], c[3], c[4], c[5]);
+    let count: u64 = match c[0] {
+        0x28u8 -> word(c[7], c[8]),
+        0xBEu8 -> be32(0u8, c[6], c[7], c[8]),
+        _ -> be32(c[6], c[7], c[8], c[9])
+    };
+    let user_data: bool8 = (c[1] == 0u8 || c[1] == 8u8) && c[9] == 0x10u8 && c[10] == 0u8;
+    transition {
+        c[0] == 0xBEu8 && !user_data -> error(5u8, 0x24u8),
+        c[0] != 0xBEu8 && (c[1] & 0xE7u8) != 0u8 -> error(5u8, 0x24u8),
+        count == 0u64 -> Reply { .. },
+        lba >= blocks || count > blocks -% lba -> error(5u8, 0x21u8),
+        _ -> Reply { disc: true, start: lba <<% 11u64, length: count <<% 11u64, .. }
+    }
+}
+
+machine toc(
+    c: @[u8; 12],
+    blocks: u64
+) -> Reply
+    reaches none
+{
+    let allocation: u64 = word(c[7], c[8]);
+    // MMC uses byte 2. Older drivers put the format in byte 9.
+    let format: u8 = match c[2] == 0u8 {
+        true -> c[9] >> 6u8,
+        false -> c[2]
+    };
+    let msf: bool8 = (c[1] & 2u8) != 0u8;
+    let lead_only: bool8 = c[6] == 0xAAu8 && format == 0u8;
+    let short: bool8 = lead_only || format == 1u8;
+    let full: u64 = match short {
+        true -> 12u64,
+        false -> 20u64
+    };
+    mutable r: Reply = Reply { length: min(full, allocation), .. };
+    r.bytes[1] = (full - 2u64) as u8;
+    r.bytes[2] = 1u8;
+    r.bytes[3] = 1u8;
+    r.bytes[5] = 0x14u8;
+    r.bytes[6] = match lead_only {
+        true -> 0xAAu8,
+        false -> 1u8
+    };
+    let start: u64 = match msf {
+        true -> 0x200u64,
+        false -> 0u64
+    };
+    let frames: u64 = blocks +% 150u64;
+    let end: u64 = match msf {
+        true -> ((frames / 4500u64) <<% 16u64) | (((frames / 75u64) % 60u64) <<% 8u64) | (frames % 75u64),
+        false -> blocks
+    };
+    store(@mutable r, 8u64, start);
+    match {
+        lead_only -> store(@mutable r, 8u64, end),
+        !short -> {
+            r.bytes[13] = 0x14u8;
+            r.bytes[14] = 0xAAu8;
+            store(@mutable r, 16u64, end);
+        },
+        _ -> {}
+    };
+    transition {
+        format > 1u8 || (c[1] & 0xFDu8) != 0u8 -> error(5u8, 0x24u8),
+        format == 0u8 && c[6] > 1u8 && !lead_only -> error(5u8, 0x24u8),
+        format == 0u8 && msf && frames >= 1152000u64 -> error(5u8, 0x24u8),
+        _ -> r
+    }
+}
+
+// sr probes the MMC capabilities page through either MODE SENSE form.
+machine mode_sense(
+    c: @[u8; 12],
+    locked: bool8
+) -> Reply
+    reaches none
+{
+    let short: bool8 = c[0] == 0x1Au8;
+    let at: u64 = match short {
+        true -> 4u64,
+        false -> 8u64
+    };
+    let allocation: u64 = match short {
+        true -> c[4] as u64,
+        false -> word(c[7], c[8])
+    };
+    let page: u8 = c[2] & 63u8;
+    mutable r: Reply = Reply { length: min(at + 22u64, allocation), .. };
+    match short {
+        true -> {
+            r.bytes[0] = 25u8;
+            r.bytes[2] = 0x80u8;
+        },
+        false -> {
+            r.bytes[1] = 28u8;
+            r.bytes[3] = 0x80u8;
+        }
+    };
+    r.bytes[at] = 0x2Au8;
+    r.bytes[at + 1u64] = 20u8;
+    r.bytes[at + 2u64] = 3u8;
+    r.bytes[at + 6u64] = match locked {
+        true -> 0x2Bu8,
+        false -> 0x29u8
+    };
+    r.bytes[at + 9u64] = 176u8;
+    r.bytes[at + 15u64] = 176u8;
+    transition {
+        (page != 0x2Au8 && page != 0x3Fu8) || (c[2] & 0xC0u8) != 0u8 || c[3] != 0u8 -> error(5u8, 0x24u8),
+        _ -> r
+    }
+}
+
+machine configuration(
+    c: @[u8; 12],
+    loaded: bool8
+) -> Reply
+    reaches none
+{
+    let allocation: u64 = word(c[7], c[8]);
+    let profiles: bool8 = c[2] == 0u8 && c[3] == 0u8;
+    let length: u64 = match profiles {
+        true -> 16u64,
+        false -> 8u64
+    };
+    mutable r: Reply = Reply { length: min(length, allocation), .. };
+    r.bytes[3] = (length - 4u64) as u8;
+    r.bytes[7] = match loaded {
+        true -> 8u8,
+        false -> 0u8
+    };
+    r.bytes[10] = 3u8;
+    r.bytes[11] = 4u8;
+    r.bytes[13] = 8u8;
+    r.bytes[14] = match loaded {
+        true -> 1u8,
+        false -> 0u8
+    };
+    transition c[1] < 3u8 {
+        true -> r,
+        false -> error(5u8, 0x24u8)
+    }
+}
+
+machine notification(
+    m: @mutable Medium,
+    c: @[u8; 12],
+    loaded: bool8
+) -> Reply
+    reaches none
+{
+    let allocation: u64 = word(c[7], c[8]);
+    let media: bool8 = (c[4] & 16u8) != 0u8;
+    let full: u64 = match media {
+        true -> 8u64,
+        false -> 4u64
+    };
+    mutable r: Reply = Reply { length: min(full, allocation), .. };
+    r.bytes[1] = (full - 2u64) as u8;
+    r.bytes[2] = match media {
+        true -> 4u8,
+        false -> 0x80u8
+    };
+    r.bytes[3] = 16u8;
+    r.bytes[4] = m.change;
+    r.bytes[5] = match {
+        loaded -> 2u8,
+        m.tray_open -> 1u8,
+        _ -> 0u8
+    };
+    match c[1] == 1u8 && media && allocation >= 8u64 {
+        true -> {
+            m.change = 0u8;
+        },
+        false -> {}
+    };
+    transition c[1] == 1u8 {
+        true -> r,
+        false -> error(5u8, 0x24u8)
+    }
+}
+
+machine tray(
+    m: @mutable Medium,
+    value: u8,
+    blocks: u64
+) -> Reply
+    reaches none
+{
+    let eject: bool8 = value == 2u8;
+    let result: Reply = match {
+        value > 3u8 -> error(5u8, 0x24u8),
+        eject && m.locked -> error(5u8, 0x53u8),
+        (value & 2u8) != 0u8 && eject != m.tray_open -> {
+            m.tray_open = eject;
+            m.attention = !eject && blocks != 0u64;
+            m.change = match eject {
+                true -> 3u8,
+                false -> 2u8
+            };
+            Reply { .. }
+        },
+        _ -> Reply { .. }
+    };
+    result
+}
+
+public machine execute(
+    m: @mutable Medium,
+    c: @[u8; 12],
+    blocks: u64
+) -> Reply
+    reaches none
+{
+    let op: u8 = c[0];
+    let loaded: bool8 = blocks != 0u64 && !m.tray_open;
+    let result: Reply = match {
+        op == 0x03u8 -> request_sense(m, c),
+        op == 0x12u8 -> inquiry(c),
+        op == 0x4Au8 -> notification(m, c, loaded),
+        op == 0x46u8 -> configuration(c, loaded),
+        op == 0x1Au8 || op == 0x5Au8 -> mode_sense(c, m.locked),
+        op == 0x1Bu8 -> tray(m, c[4], blocks),
+        op == 0x1Eu8 && c[4] <= 1u8 -> {
+            m.locked = c[4] != 0u8;
+            Reply { .. }
+        },
+        op == 0x1Eu8 -> error(5u8, 0x24u8),
+        op == 0x2Au8 || op == 0xAAu8 -> error(7u8, 0x27u8),
+        op != 0u8 && op != 0x25u8 && op != 0x28u8 && op != 0xA8u8 && op != 0xBEu8 && op != 0x43u8 -> error(5u8, 0x20u8),
+        m.attention -> {
+            m.attention = false;
+            error(6u8, 0x28u8)
+        },
+        !loaded -> error(2u8, 0x3Au8),
+        op == 0u8 -> Reply { .. },
+        op == 0x25u8 && (c[2] | c[3] | c[4] | c[5] | c[8]) != 0u8 -> error(5u8, 0x24u8),
+        op == 0x25u8 -> capacity(blocks),
+        op == 0x43u8 -> toc(c, blocks),
+        _ -> read_blocks(c, blocks)
+    };
+    result
+}

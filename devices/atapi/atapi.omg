@@ -1,0 +1,460 @@
+// Synchronous secondary master. The task file owns no media bytes. A
+// read command must fit the borrowed image before the first DRQ phase.
+use identify.omg;
+use mmc.omg;
+
+public const IRQ: u8 = 15u8;
+public const DATA: u16 = 0x170u16;
+public const STATUS: u16 = 0x177u16;
+public const ALT_STATUS: u16 = 0x376u16;
+public const BLOCK_SIZE: u64 = 2048u64;
+const READY: u8 = 0x50u8;
+const DRQ: u8 = 0x58u8;
+const FAILED: u8 = 0x51u8;
+
+public data Phase [copy] {
+    case Idle;
+    case Identify;
+    case Packet;
+    case DataIn;
+}
+
+public data Controller [copy] {
+    control: u8;
+    features: u8;
+    count: u8;
+    sector: u8;
+    cylinder: u16;
+    head: u8;
+    status: u8;
+    error: u8;
+    irq: bool8;
+    phase: Phase;
+    packet: [u8; 12];
+    cursor: u64;
+    limit: u64;
+    remaining: u64;
+    reply: |mmc|::Reply;
+    medium: |mmc|::Medium;
+}
+
+public data Drive<'disc> {
+    controller: Controller;
+    media: @'disc [u8];
+}
+
+public data Read [copy] {
+    handled: bool8;
+    value: u32;
+}
+
+// Capacity is encoded by the last LBA in READ CAPACITY(10).
+public machine valid_media(
+    size: u64
+) -> bool8
+    reaches none
+{
+    size >= BLOCK_SIZE && size <= 0x800_0000_0000u64 && (size & 2047u64) == 0u64
+}
+
+machine reset(
+    control: u8,
+    open: bool8
+) -> Controller
+    reaches none
+{
+    let status: u8 = match (control & 4u8) != 0u8 {
+        true -> 0x80u8,
+        false -> READY
+    };
+    Controller {
+        control: control,
+        head: 0xA0u8,
+        count: 1u8,
+        sector: 1u8,
+        cylinder: 0xEB14u16,
+        status: status,
+        error: 1u8,
+        phase: Phase::Idle,
+        medium: |mmc|::Medium { tray_open: open, .. },
+        ..
+    }
+}
+
+// An empty or malformed image leaves an identifiable drive with no disc.
+public machine attach<'disc>(
+    media: @'disc [u8]
+) -> Drive<'disc>
+    reaches none
+{
+    Drive { controller: reset(0u8, false), media: media }
+}
+
+public machine interrupt<'disc>(
+    drive: @Drive<'disc>
+) -> bool8
+    reaches none
+{
+    drive.controller.irq && (drive.controller.control & 6u8) == 0u8
+}
+
+public machine claims(
+    port: u16,
+    width: u8
+) -> bool8
+    reaches none
+{
+    (port == DATA && (width == 2u8 || width == 4u8)) || (width == 1u8 && ((port > DATA && port <= STATUS) || port == ALT_STATUS))
+}
+
+machine abort(
+    t: @mutable Controller
+)
+    reaches none
+{
+    t.phase = Phase::Idle;
+    t.cursor = 0u64;
+    t.remaining = 0u64;
+    t.status = FAILED;
+    t.error = 4u8;
+    t.irq = true;
+}
+
+machine complete(
+    t: @mutable Controller
+)
+    reaches none
+{
+    // I/O and C/D set together indicate packet command completion.
+    t.phase = Phase::Idle;
+    t.status = READY;
+    t.count = 3u8;
+    t.error = 0u8;
+    t.irq = true;
+    t.remaining = 0u64;
+    match t.packet[0] == 3u8 {
+        true -> {
+            t.medium.sense = 0u8;
+            t.medium.asc = 0u8;
+        },
+        false -> {}
+    };
+}
+
+machine check_condition(
+    t: @mutable Controller,
+    key: u8,
+    asc: u8
+)
+    reaches none
+{
+    t.medium.sense = key;
+    t.medium.asc = asc;
+    t.phase = Phase::Idle;
+    t.status = FAILED;
+    t.error = key <<% 4u8;
+    t.count = 3u8;
+    t.irq = true;
+    t.remaining = 0u64;
+}
+
+machine begin(
+    t: @mutable Controller,
+    cmd: u8
+)
+    reaches none
+{
+    t.cursor = 0u64;
+    t.error = 0u8;
+    t.status = READY;
+    t.irq = true;
+    let pio: bool8 = t.count <= 1u8 || (t.count >= 8u8 && t.count <= 12u8);
+    match {
+        cmd == 0xECu8 -> {
+            // Failed ATA IDENTIFY must leave the ATAPI signature.
+            t.count = 1u8;
+            t.sector = 1u8;
+            t.cylinder = 0xEB14u16;
+            abort(t);
+        },
+        cmd == 0xA1u8 -> {
+            t.phase = Phase::Identify;
+            t.status = DRQ;
+            t.remaining = 512u64;
+        },
+        cmd == 0xA0u8 && (t.features & 3u8) == 0u8 -> {
+            // Polled packet DRQ. No interrupt until the CDB is complete.
+            t.phase = Phase::Packet;
+            t.status = DRQ;
+            t.irq = false;
+            t.count = 1u8;
+            t.limit = match t.cylinder == 0xFFFFu16 {
+                true -> 65534u64,
+                false -> t.cylinder as u64
+            };
+        },
+        cmd == 0x90u8 -> {
+            $t = reset(t.control, t.medium.tray_open);
+            t.irq = true;
+        },
+        cmd == 0xEFu8 && t.features == 3u8 && pio -> {},
+        cmd == 0xE5u8 -> {
+            t.count = 0xFFu8;
+        },
+        _ -> abort(t)
+    };
+}
+
+machine next_phase(
+    t: @mutable Controller
+)
+    reaches none
+{
+    let left: u64 = t.reply.length -% t.cursor;
+    // Non-final phases must end on a word boundary. An odd final byte is
+    // followed by one zero padding byte, excluded from the task-file count.
+    let amount: u64 = match left > t.limit {
+        true -> t.limit & 0xFFFEu64,
+        false -> left
+    };
+    match {
+        left == 0u64 -> complete(t),
+        amount == 0u64 -> check_condition(t, 5u8, 0x24u8),
+        _ -> {
+            t.status = DRQ;
+            t.phase = Phase::DataIn;
+            t.count = 2u8;
+            t.remaining = amount;
+            t.cylinder = (amount & 65535u64) as u16;
+            t.irq = true;
+        }
+    };
+}
+
+machine dispatch(
+    t: @mutable Controller,
+    blocks: u64
+)
+    reaches none
+{
+    mutable medium: |mmc|::Medium = t.medium;
+    let response: |mmc|::Reply = |mmc|::execute(@mutable medium, @t.packet, blocks);
+    t.cursor = 0u64;
+    match {
+        response.sense != 0u8 -> {
+            t.medium = medium;
+            check_condition(t, response.sense, response.asc);
+        },
+        response.length > 0u64 && (t.limit == 0u64 || (t.limit == 1u64 && response.length > 1u64)) -> check_condition(t, 5u8, 0x24u8),
+        _ -> {
+            t.medium = medium;
+            t.reply = response;
+            next_phase(t);
+        }
+    };
+}
+
+machine send(
+    t: @mutable Controller,
+    value: u32,
+    blocks: u64
+)
+    reaches none
+{
+    let at: u64 = t.cursor;
+    match t.phase == Phase::Packet && at <= 10u64 {
+        true -> {
+            t.packet[at] = (value & 255u32) as u8;
+            t.packet[at + 1u64] = ((value >> 8u32) & 255u32) as u8;
+            t.cursor = at + 2u64;
+            match t.cursor == 12u64 {
+                true -> dispatch(t, blocks),
+                false -> {}
+            };
+        },
+        false -> abort(t)
+    };
+}
+
+machine byte(
+    r: @|mmc|::Reply,
+    media: @[u8],
+    index: u64
+) -> u16
+    reaches none
+{
+    let at: u64 = r.start +% index;
+    transition {
+        index >= r.length -> 0u16,
+        r.disc && at < media.length -> media[at] as u16,
+        !r.disc && index < 64u64 -> r.bytes[index] as u16,
+        _ -> 0u16
+    }
+}
+
+machine receive(
+    t: @mutable Controller,
+    media: @[u8]
+) -> u16
+    reaches none
+{
+    let value: u16 = match {
+        t.phase == Phase::Identify && t.remaining >= 2u64 -> {
+            let result: u16 = |identify|::word(t.cursor >> 1u64);
+            t.cursor = t.cursor +% 2u64;
+            t.remaining = t.remaining -% 2u64;
+            match t.remaining == 0u64 {
+                true -> {
+                    t.phase = Phase::Idle;
+                    t.status = READY;
+                },
+                false -> {}
+            };
+            result
+        },
+        t.phase == Phase::DataIn && t.remaining > 0u64 -> {
+            let lo: u16 = byte(@t.reply, media, t.cursor);
+            let hi: u16 = byte(@t.reply, media, t.cursor +% 1u64);
+            let amount: u64 = match t.remaining == 1u64 {
+                true -> 1u64,
+                false -> 2u64
+            };
+            t.cursor = t.cursor +% amount;
+            t.remaining = t.remaining -% amount;
+            match t.remaining == 0u64 {
+                true -> next_phase(t),
+                false -> {}
+            };
+            lo | (hi <<% 8u16)
+        },
+        _ -> {
+            abort(t);
+            0xFFFFu16
+        }
+    };
+    value
+}
+
+machine register_write(
+    t: @mutable Controller,
+    port: u16,
+    value: u8
+)
+    reaches none
+{
+    match {
+        port == ALT_STATUS -> {
+            match ((value ^ t.control) & 4u8) != 0u8 {
+                true -> {
+                    $t = reset(value, t.medium.tray_open);
+                },
+                false -> {
+                    t.control = value;
+                }
+            };
+        },
+        (t.control & 4u8) != 0u8 -> {},
+        port == STATUS && value == 8u8 && (t.head & 16u8) == 0u8 -> {
+            $t = reset(t.control, t.medium.tray_open);
+        },
+        t.phase != Phase::Idle -> abort(t),
+        port == 0x176u16 -> {
+            t.head = value;
+        },
+        (t.head & 16u8) != 0u8 -> {},
+        port == 0x171u16 -> {
+            t.features = value;
+        },
+        port == 0x172u16 -> {
+            t.count = value;
+        },
+        port == 0x173u16 -> {
+            t.sector = value;
+        },
+        port == 0x174u16 -> {
+            t.cylinder = (t.cylinder & 0xFF00u16) | (value as u16);
+        },
+        port == 0x175u16 -> {
+            t.cylinder = (t.cylinder & 255u16) | ((value as u16) <<% 8u16);
+        },
+        port == STATUS -> begin(t, value),
+        _ -> {}
+    };
+}
+
+machine register_read(
+    t: @mutable Controller,
+    port: u16
+) -> u32
+    reaches none
+{
+    let value: u8 = match port {
+        0x171u16 -> t.error,
+        0x172u16 -> t.count,
+        0x173u16 -> t.sector,
+        0x174u16 -> (t.cylinder & 255u16) as u8,
+        0x175u16 -> (t.cylinder >> 8u16) as u8,
+        0x176u16 -> t.head,
+        0x177u16 -> {
+            t.irq = false;
+            t.status
+        },
+        _ -> t.status
+    };
+    value as u32
+}
+
+public machine read<'disc>(
+    drive: @mutable Drive<'disc>,
+    port: u16,
+    width: u8
+) -> Read
+    reaches none
+{
+    let handled: bool8 = claims(port, width);
+    let value: u32 = match {
+        !handled || (drive.controller.head & 16u8) != 0u8 -> 0u32,
+        port != DATA -> register_read(@mutable drive.controller, port),
+        (drive.controller.control & 4u8) != 0u8 -> 0u32,
+        _ -> {
+            // A short final word never borrows data from the next phase.
+            let wide: bool8 = width == 4u8 && drive.controller.remaining > 2u64;
+            let lo: u32 = receive(@mutable drive.controller, drive.media) as u32;
+            let hi: u32 = match wide {
+                true -> receive(@mutable drive.controller, drive.media) as u32,
+                false -> 0u32
+            };
+            lo | (hi <<% 16u32)
+        }
+    };
+    Read { handled: handled, value: value }
+}
+
+public machine write<'disc>(
+    drive: @mutable Drive<'disc>,
+    port: u16,
+    width: u8,
+    value: u32
+) -> bool8
+    reaches none
+{
+    let handled: bool8 = claims(port, width);
+    let blocks: u64 = match valid_media(drive.media.length) {
+        true -> drive.media.length >> 11u64,
+        false -> 0u64
+    };
+    match {
+        !handled -> {},
+        port != DATA -> register_write(@mutable drive.controller, port, (value & 255u32) as u8),
+        (drive.controller.head & 16u8) != 0u8 || (drive.controller.control & 4u8) != 0u8 -> {},
+        width == 4u8 && drive.controller.cursor > 8u64 -> abort(@mutable drive.controller),
+        _ -> {
+            send(@mutable drive.controller, value, blocks);
+            match width == 4u8 {
+                true -> send(@mutable drive.controller, value >> 16u32, blocks),
+                false -> {}
+            };
+        }
+    };
+    handled
+}

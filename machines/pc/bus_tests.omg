@@ -429,3 +429,42 @@ machine test_absent_tpm_discovery()
     probe.address = 0xFED45000u64;
     expect(|cold|::read(@mutable system, probe).fault_kind == |fault|::HardwareFaultKind::UnmappedRead);
 }
+
+machine test_packet_read_irq15_and_insd()
+    satisfies BusTests::run
+{
+    mutable disk: [u8; 1];
+    mutable disc: [u8; 2048];
+    disc[0] = 0x43u8;
+    disc[1] = 0x44u8;
+    disc[2] = 0x30u8;
+    disc[3] = 0x31u8;
+    mutable storage: ColdStorage = ColdStorage { .. };
+    storage.ram[0] = 0x6Du8;
+    mutable system: |cold|::System = fixture(@mutable storage);
+    system.disk = |ide|::attach_cd(@mutable disk[0..0], @disc[..]);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    send(@mutable board, @mutable system, 0xCF8u16, 4u8, 0x80000904u32);
+    send(@mutable board, @mutable system, 0xCFCu16, 2u8, 1u32);
+    send(@mutable board, @mutable system, 0xCF8u16, 4u8, 0x80000940u32);
+    send(@mutable board, @mutable system, 0xCFEu16, 2u8, 0x8000u32);
+    send(@mutable board, @mutable system, 0x174u16, 1u8, 0u32);
+    send(@mutable board, @mutable system, 0x175u16, 1u8, 8u32);
+    send(@mutable board, @mutable system, 0x177u16, 1u8, 0xA0u32);
+    // READ(10), one logical block starting at LBA zero.
+    send(@mutable board, @mutable system, 0x170u16, 4u8, 0x28u32);
+    send(@mutable board, @mutable system, 0x170u16, 4u8, 0u32);
+    expect(!|ide|::cd_interrupt(@system.disk));
+    send(@mutable board, @mutable system, 0x170u16, 4u8, 1u32);
+    |cold|::synchronize(@board, @mutable system);
+    expect(|ide|::cd_interrupt(@system.disk) && !|ide|::interrupt(@system.disk));
+    expect((system.io.asserted & 0xC000u32) == 0x8000u32);
+    let status: |pc|::Event = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::In { port: 0x177u16, width: 1u8 });
+    expect(status in |pc|::Event::Continue && board.processor.gpr[0] == 0x58u64);
+    |cold|::synchronize(@board, @mutable system);
+    expect((system.io.asserted & 0xC000u32) == 0u32);
+    board.processor.gpr[2] = 0x170u64;
+    board.processor.gpr[7] = 1024u64;
+    expect(|cold|::step(@mutable board, @mutable system) in |pc|::Event::Continue);
+    expect(|cold|::read(@mutable system, transaction(1024u64, |bus|::BusWidth::Word32)).value == 0x31304443u64);
+}

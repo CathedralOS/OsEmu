@@ -285,3 +285,73 @@ machine test_sector_commit()
         }
     }
 }
+
+machine packet<'a>(
+    ctl: @mutable |ide|::Controller<'a>,
+    a: u32,
+    b: u32,
+    c: u32
+)
+    crashes? Trap
+{
+    put(ctl, 0x171u16, 0u32);
+    put(ctl, 0x174u16, 0u32);
+    put(ctl, 0x175u16, 8u32);
+    put(ctl, 0x177u16, 0xA0u32);
+    check(get(ctl, 0x172u16) == 1u32 && !|ide|::cd_interrupt(ctl));
+    check(|ide|::write(ctl, 0x170u16, 4u8, a));
+    check(|ide|::write(ctl, 0x170u16, 4u8, b));
+    check(|ide|::write(ctl, 0x170u16, 4u8, c));
+}
+
+machine test_optical_only_read_descriptor()
+    satisfies IdeTests::run
+{
+    mutable absent: [u8; 1];
+    mutable image: [u8; 34816];
+    // At LBA 16, a primary volume descriptor begins with type, CD001, version.
+    image[32768] = 1u8;
+    image[32769] = 0x43u8;
+    image[32770] = 0x44u8;
+    image[32771] = 0x30u8;
+    image[32772] = 0x30u8;
+    image[32773] = 0x31u8;
+    image[32774] = 1u8;
+    mutable ctl: |ide|::Controller = |ide|::attach_cd(@mutable absent[0u64..0u64], @image[..]);
+    check(!|ide|::claims(@ctl, 0x177u16, 1u8));
+    enable(@mutable ctl);
+    check(get(@mutable ctl, 0x1F7u16) == 0u32);
+    check(get(@mutable ctl, 0x174u16) == 0x14u32 && get(@mutable ctl, 0x175u16) == 0xEBu32);
+    packet(@mutable ctl, 0x28u32, 0x1000u32, 1u32);
+    check(!|ide|::interrupt(@ctl) && |ide|::cd_interrupt(@ctl));
+    check(|ide|::config_write(@mutable ctl, 0x42u8, 2u8, 0u32));
+    check(!|ide|::cd_interrupt(@ctl) && !|ide|::read(@mutable ctl, 0x170u16, 4u8).handled);
+    check(|ide|::config_write(@mutable ctl, 0x42u8, 2u8, 0x8000u32));
+    check(get(@mutable ctl, 0x376u16) == 0x58u32 && |ide|::cd_interrupt(@ctl));
+    check(get(@mutable ctl, 0x177u16) == 0x58u32 && !|ide|::cd_interrupt(@ctl));
+    check(|ide|::read(@mutable ctl, 0x170u16, 4u8).value == 0x3044_4301u32);
+    check(|ide|::read(@mutable ctl, 0x170u16, 2u8).value == 0x3130u32);
+    check(|ide|::read(@mutable ctl, 0x170u16, 2u8).value == 1u32);
+}
+
+machine test_independent_primary_and_secondary_irq()
+    satisfies IdeTests::run
+{
+    mutable disk: [u8; 2048];
+    mutable cd: [u8; 4096];
+    mutable ctl: |ide|::Controller = |ide|::attach_cd(@mutable disk[..], @cd[..]);
+    enable(@mutable ctl);
+    put(@mutable ctl, 0x1F7u16, 0xECu32);
+    packet(@mutable ctl, 0x25u32, 0u32, 0u32);
+    check(|ide|::interrupt(@ctl) && |ide|::cd_interrupt(@ctl));
+    check(get(@mutable ctl, 0x1F7u16) == 0x58u32);
+    check(!|ide|::interrupt(@ctl) && |ide|::cd_interrupt(@ctl));
+    check(get(@mutable ctl, 0x177u16) == 0x58u32);
+    check(!|ide|::cd_interrupt(@ctl));
+    check(|ide|::read(@mutable ctl, 0x170u16, 4u8).value == 0x0100_0000u32);
+    check(|ide|::read(@mutable ctl, 0x1F0u16, 2u8).value == 0x40u32);
+    check(|ide|::read(@mutable ctl, 0x170u16, 4u8).value == 0x0008_0000u32);
+    check(!|ide|::interrupt(@ctl) && |ide|::cd_interrupt(@ctl));
+    check(get(@mutable ctl, 0x177u16) == 0x50u32 && !|ide|::cd_interrupt(@ctl));
+    check(get(@mutable ctl, 0x3F6u16) == 0x58u32);
+}

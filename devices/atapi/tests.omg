@@ -1,0 +1,389 @@
+use atapi.omg as cd;
+
+public trait AtapiTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine get<'a>(
+    drive: @mutable |cd|::Drive<'a>,
+    port: u16
+) -> u32
+    crashes? Trap
+{
+    let r: |cd|::Read = |cd|::read(drive, port, 1u8);
+    check(r.handled);
+    r.value
+}
+
+machine put<'a>(
+    drive: @mutable |cd|::Drive<'a>,
+    port: u16,
+    value: u32
+)
+    crashes? Trap
+{
+    check(|cd|::write(drive, port, 1u8, value))
+}
+
+machine word<'a>(
+    drive: @mutable |cd|::Drive<'a>
+) -> u32
+    crashes? Trap
+{
+    let r: |cd|::Read = |cd|::read(drive, 0x170u16, 2u8);
+    check(r.handled);
+    r.value
+}
+
+machine pair<'a>(
+    drive: @mutable |cd|::Drive<'a>
+) -> u32
+    crashes? Trap
+{
+    let r: |cd|::Read = |cd|::read(drive, 0x170u16, 4u8);
+    check(r.handled);
+    r.value
+}
+
+machine start<'a>(
+    drive: @mutable |cd|::Drive<'a>,
+    limit: u32
+)
+    crashes? Trap
+{
+    put(drive, 0x171u16, 0u32);
+    put(drive, 0x174u16, limit & 255u32);
+    put(drive, 0x175u16, limit >> 8u32);
+    put(drive, 0x177u16, 0xA0u32);
+    check(!|cd|::interrupt(drive));
+    check(get(drive, 0x376u16) == 0x58u32 && get(drive, 0x172u16) == 1u32);
+}
+
+// CDB arguments are three consecutive pairs of little-endian PIO words.
+machine packet<'a>(
+    drive: @mutable |cd|::Drive<'a>,
+    limit: u32,
+    a: u32,
+    b: u32,
+    c: u32
+)
+    crashes? Trap
+{
+    start(drive, limit);
+    check(|cd|::write(drive, 0x170u16, 4u8, a));
+    check(|cd|::write(drive, 0x170u16, 4u8, b));
+    check(!|cd|::interrupt(drive));
+    check(|cd|::write(drive, 0x170u16, 4u8, c));
+}
+
+machine signature_and_capacity()
+    satisfies AtapiTests::run
+{
+    mutable image: [u8; 4096];
+    mutable drive: |cd|::Drive = |cd|::attach(@image[..]);
+    check(get(@mutable drive, 0x172u16) == 1u32 && get(@mutable drive, 0x173u16) == 1u32);
+    check(get(@mutable drive, 0x174u16) == 0x14u32 && get(@mutable drive, 0x175u16) == 0xEBu32);
+    packet(@mutable drive, 0xFFFEu32, 0x25u32, 0u32, 0u32);
+    check(get(@mutable drive, 0x174u16) == 8u32 && get(@mutable drive, 0x175u16) == 0u32);
+    check(pair(@mutable drive) == 0x0100_0000u32);
+    check(pair(@mutable drive) == 0x0008_0000u32);
+    check(get(@mutable drive, 0x177u16) == 0x50u32);
+}
+
+machine drain<'a>(
+    drive: @mutable |cd|::Drive<'a>,
+    dwords: u64
+)
+    terminates by dwords
+    crashes? Trap
+{
+    transition dwords > 0u64 {
+        true -> take(drive, dwords),
+        false -> {}
+    }
+
+    machine take<'d>(
+        drive: @mutable |cd|::Drive<'d>,
+        dwords: u64
+    )
+        requires dwords > 0u64
+        terminates by dwords
+        crashes? Trap
+    {
+        _ = pair(drive);
+        drain(drive, dwords - 1u64)
+    }
+}
+
+machine phase<'a>(
+    drive: @mutable |cd|::Drive<'a>,
+    length: u32
+)
+    crashes? Trap
+{
+    check(get(drive, 0x376u16) == 0x58u32 && |cd|::interrupt(drive));
+    check(get(drive, 0x172u16) == 2u32);
+    check(get(drive, 0x174u16) == (length & 255u32) && get(drive, 0x175u16) == (length >> 8u32));
+    check(get(drive, 0x177u16) == 0x58u32 && !|cd|::interrupt(drive));
+}
+
+machine done<'a>(
+    drive: @mutable |cd|::Drive<'a>
+)
+    crashes? Trap
+{
+    check(get(drive, 0x172u16) == 3u32 && |cd|::interrupt(drive));
+    check(get(drive, 0x177u16) == 0x50u32 && !|cd|::interrupt(drive));
+}
+
+machine rejected<'a>(
+    drive: @mutable |cd|::Drive<'a>,
+    key: u32,
+    asc: u32
+)
+    crashes? Trap
+{
+    check(get(drive, 0x172u16) == 3u32 && |cd|::interrupt(drive));
+    check(get(drive, 0x177u16) == 0x51u32 && !|cd|::interrupt(drive));
+    check(get(drive, 0x171u16) == (key <<% 4u32));
+    packet(drive, 0xFFFEu32, 3u32, 18u32, 0u32);
+    phase(drive, 18u32);
+    check(pair(drive) == (0x70u32 | (key <<% 16u32)));
+    check(pair(drive) == 0x0A00_0000u32);
+    check(pair(drive) == 0u32);
+    check((pair(drive) & 255u32) == asc);
+    check(word(drive) == 0u32);
+    done(drive)
+}
+
+machine firmware_identify_inquiry_and_unit_ready()
+    satisfies AtapiTests::run
+{
+    mutable image: [u8; 2048];
+    mutable d: |cd|::Drive = |cd|::attach(@image[..]);
+    put(@mutable d, 0x176u16, 0xB0u32);
+    check(get(@mutable d, 0x177u16) == 0u32);
+    put(@mutable d, 0x176u16, 0xA0u32);
+    put(@mutable d, 0x174u16, 0u32);
+    put(@mutable d, 0x175u16, 0u32);
+    put(@mutable d, 0x177u16, 0xECu32);
+    check(get(@mutable d, 0x177u16) == 0x51u32 && get(@mutable d, 0x171u16) == 4u32);
+    check(get(@mutable d, 0x174u16) == 0x14u32 && get(@mutable d, 0x175u16) == 0xEBu32);
+    put(@mutable d, 0x177u16, 0xA1u32);
+    check(|cd|::interrupt(@d) && get(@mutable d, 0x177u16) == 0x58u32);
+    check(word(@mutable d) == 0x85C0u32);
+    drain(@mutable d, 13u64);
+    check(word(@mutable d) == 0x4F73u32);
+    drain(@mutable d, 10u64);
+    check(word(@mutable d) == 0u32 && word(@mutable d) == 0x0A00u32);
+    drain(@mutable d, 103u64);
+    check(!|cd|::interrupt(@d) && get(@mutable d, 0x177u16) == 0x50u32);
+    put(@mutable d, 0x171u16, 3u32);
+    put(@mutable d, 0x172u16, 0x0Cu32);
+    put(@mutable d, 0x177u16, 0xEFu32);
+    check(get(@mutable d, 0x177u16) == 0x50u32);
+    packet(@mutable d, 0u32, 0u32, 0u32, 0u32);
+    done(@mutable d);
+    // EDK2 sends the twelve CDB bytes as six PIO words.
+    start(@mutable d, 0xFFFEu32);
+    check(|cd|::write(@mutable d, 0x170u16, 2u8, 0x12u32));
+    check(|cd|::write(@mutable d, 0x170u16, 2u8, 0u32));
+    check(|cd|::write(@mutable d, 0x170u16, 2u8, 96u32));
+    check(|cd|::write(@mutable d, 0x170u16, 2u8, 0u32));
+    check(|cd|::write(@mutable d, 0x170u16, 2u8, 0u32));
+    check(!|cd|::interrupt(@d));
+    check(|cd|::write(@mutable d, 0x170u16, 2u8, 0u32));
+    phase(@mutable d, 36u32);
+    check(pair(@mutable d) == 0x0205_8005u32 && pair(@mutable d) == 31u32);
+    check(pair(@mutable d) == 0x4D45_534Fu32);
+    drain(@mutable d, 6u64);
+    done(@mutable d)
+}
+
+machine pio_read10_across_blocks_and_read12()
+    satisfies AtapiTests::run
+{
+    mutable image: [u8; 6144];
+    image[2048] = 0x11u8;
+    image[2049] = 0x22u8;
+    image[4095] = 0xAAu8;
+    image[4096] = 0xBBu8;
+    image[6143] = 0xCCu8;
+    mutable d: |cd|::Drive = |cd|::attach(@image[..]);
+    packet(@mutable d, 2048u32, 0x28u32, 0x100u32, 2u32);
+    phase(@mutable d, 2048u32);
+    check(pair(@mutable d) == 0x2211u32);
+    drain(@mutable d, 510u64);
+    check(!|cd|::interrupt(@d) && pair(@mutable d) == 0xAA00_0000u32);
+    phase(@mutable d, 2048u32);
+    check(pair(@mutable d) == 0xBBu32);
+    drain(@mutable d, 510u64);
+    check(pair(@mutable d) == 0xCC00_0000u32);
+    done(@mutable d);
+    packet(@mutable d, 0xFFFFu32, 0xA8u32, 0x200u32, 0x100u32);
+    phase(@mutable d, 2048u32);
+    check(word(@mutable d) == 0xBBu32);
+    drain(@mutable d, 511u64);
+    check(word(@mutable d) == 0xCC00u32);
+    done(@mutable d);
+    packet(@mutable d, 2048u32, 0x28u32, 0u32, 0u32);
+    done(@mutable d)
+}
+
+machine toc_lba_msf_and_multisession()
+    satisfies AtapiTests::run
+{
+    mutable image: [u8; 6144];
+    mutable d: |cd|::Drive = |cd|::attach(@image[..]);
+    packet(@mutable d, 64u32, 0x43u32, 0u32, 64u32);
+    phase(@mutable d, 20u32);
+    check(pair(@mutable d) == 0x0101_1200u32);
+    check(pair(@mutable d) == 0x0001_1400u32 && pair(@mutable d) == 0u32);
+    check(pair(@mutable d) == 0x00AA_1400u32 && pair(@mutable d) == 0x0300_0000u32);
+    done(@mutable d);
+    packet(@mutable d, 64u32, 0x0243u32, 0x00AA_0000u32, 64u32);
+    phase(@mutable d, 12u32);
+    check(pair(@mutable d) == 0x0101_0A00u32);
+    check(pair(@mutable d) == 0x00AA_1400u32 && pair(@mutable d) == 0x0302_0000u32);
+    done(@mutable d);
+    packet(@mutable d, 64u32, 0x0001_0043u32, 0u32, 64u32);
+    phase(@mutable d, 12u32);
+    check(pair(@mutable d) == 0x0101_0A00u32 && pair(@mutable d) == 0x0001_1400u32 && pair(@mutable d) == 0u32);
+    done(@mutable d)
+}
+
+machine no_media_and_bad_requests()
+    satisfies AtapiTests::run
+{
+    check(!|cd|::valid_media(0u64) && !|cd|::valid_media(2049u64));
+    check(|cd|::valid_media(2048u64) && |cd|::valid_media(0x800_0000_0000u64));
+    check(!|cd|::valid_media(0x800_0000_0800u64));
+    mutable image: [u8; 4096];
+    mutable empty: |cd|::Drive = |cd|::attach(@image[0u64..2049u64]);
+    packet(@mutable empty, 0u32, 0u32, 0u32, 0u32);
+    rejected(@mutable empty, 2u32, 0x3Au32);
+    packet(@mutable empty, 18u32, 3u32, 18u32, 0u32);
+    check(pair(@mutable empty) == 0x70u32);
+    drain(@mutable empty, 3u64);
+    _ = word(@mutable empty);
+    done(@mutable empty);
+    mutable d: |cd|::Drive = |cd|::attach(@image[..]);
+    packet(@mutable d, 2048u32, 0x28u32, 0x100u32, 2u32);
+    rejected(@mutable d, 5u32, 0x21u32);
+    packet(@mutable d, 2048u32, 0xA8u32, 0xFFFF_0000u32, 0x0000_FFFFu32);
+    rejected(@mutable d, 5u32, 0x21u32);
+    packet(@mutable d, 2048u32, 0x2Au32, 0u32, 1u32);
+    rejected(@mutable d, 7u32, 0x27u32);
+    packet(@mutable d, 2048u32, 0xFFu32, 0u32, 0u32);
+    rejected(@mutable d, 5u32, 0x20u32);
+    packet(@mutable d, 0u32, 0x25u32, 0u32, 0u32);
+    rejected(@mutable d, 5u32, 0x24u32)
+}
+
+machine irq_mask_and_odd_byte_limit()
+    satisfies AtapiTests::run
+{
+    mutable d: |cd|::Drive = |cd|::attach("");
+    put(@mutable d, 0x376u16, 2u32);
+    packet(@mutable d, 5u32, 0x12u32, 7u32, 0u32);
+    check(!|cd|::interrupt(@d) && get(@mutable d, 0x376u16) == 0x58u32);
+    put(@mutable d, 0x376u16, 0u32);
+    phase(@mutable d, 4u32);
+    check(pair(@mutable d) == 0x0205_8005u32);
+    phase(@mutable d, 3u32);
+    check(word(@mutable d) == 31u32);
+    check(word(@mutable d) == 0u32);
+    done(@mutable d);
+    packet(@mutable d, 2u32, 0x12u32, 5u32, 0u32);
+    phase(@mutable d, 2u32);
+    check(pair(@mutable d) == 0x8005u32);
+    phase(@mutable d, 2u32);
+    check(word(@mutable d) == 0x0205u32);
+    phase(@mutable d, 1u32);
+    check(word(@mutable d) == 31u32);
+    done(@mutable d)
+}
+
+machine reset_partial_packet_and_wrong_width()
+    satisfies AtapiTests::run
+{
+    mutable image: [u8; 2048];
+    mutable d: |cd|::Drive = |cd|::attach(@image[..]);
+    check(!|cd|::read(@mutable d, 0x170u16, 1u8).handled);
+    check(!|cd|::read(@mutable d, 0x377u16, 1u8).handled);
+    check(!|cd|::write(@mutable d, 0x177u16, 2u8, 0xECu32));
+    check(!|cd|::write(@mutable d, 0x1F0u16, 2u8, 0u32));
+    start(@mutable d, 16u32);
+    check(|cd|::write(@mutable d, 0x170u16, 2u8, 0x12u32));
+    put(@mutable d, 0x376u16, 4u32);
+    check(get(@mutable d, 0x376u16) == 0x80u32 && !|cd|::interrupt(@d));
+    put(@mutable d, 0x376u16, 0u32);
+    check(get(@mutable d, 0x174u16) == 0x14u32 && get(@mutable d, 0x175u16) == 0xEBu32);
+    packet(@mutable d, 2048u32, 0x28u32, 0u32, 1u32);
+    phase(@mutable d, 2048u32);
+    _ = word(@mutable d);
+    put(@mutable d, 0x177u16, 8u32);
+    check(get(@mutable d, 0x376u16) == 0x50u32 && !|cd|::interrupt(@d));
+    put(@mutable d, 0x171u16, 1u32);
+    put(@mutable d, 0x177u16, 0xA0u32);
+    check(get(@mutable d, 0x177u16) == 0x51u32 && get(@mutable d, 0x171u16) == 4u32);
+    packet(@mutable d, 0u32, 0u32, 0u32, 0u32);
+    done(@mutable d)
+}
+
+machine capabilities_and_tray()
+    satisfies AtapiTests::run
+{
+    mutable image: [u8; 2048];
+    mutable d: |cd|::Drive = |cd|::attach(@image[..]);
+    packet(@mutable d, 128u32, 0x002A_005Au32, 0u32, 128u32);
+    phase(@mutable d, 30u32);
+    check(pair(@mutable d) == 0x8000_1C00u32 && pair(@mutable d) == 0u32);
+    check(pair(@mutable d) == 0x0003_142Au32);
+    drain(@mutable d, 4u64);
+    _ = word(@mutable d);
+    done(@mutable d);
+    packet(@mutable d, 16u32, 0x46u32, 0u32, 16u32);
+    phase(@mutable d, 16u32);
+    check(pair(@mutable d) == 0x0C00_0000u32 && pair(@mutable d) == 0x0800_0000u32);
+    drain(@mutable d, 2u64);
+    done(@mutable d);
+    packet(@mutable d, 0u32, 0x1Eu32, 1u32, 0u32);
+    done(@mutable d);
+    packet(@mutable d, 0u32, 0x1Bu32, 2u32, 0u32);
+    rejected(@mutable d, 5u32, 0x53u32);
+    packet(@mutable d, 0u32, 0x1Eu32, 0u32, 0u32);
+    done(@mutable d);
+    packet(@mutable d, 0u32, 0x1Bu32, 2u32, 0u32);
+    done(@mutable d);
+    packet(@mutable d, 8u32, 0x014Au32, 16u32, 8u32);
+    phase(@mutable d, 8u32);
+    check(pair(@mutable d) == 0x1004_0600u32 && pair(@mutable d) == 0x0103u32);
+    done(@mutable d);
+    packet(@mutable d, 0u32, 0u32, 0u32, 0u32);
+    rejected(@mutable d, 2u32, 0x3Au32);
+    packet(@mutable d, 0u32, 0x1Bu32, 3u32, 0u32);
+    done(@mutable d);
+    packet(@mutable d, 0u32, 0u32, 0u32, 0u32);
+    rejected(@mutable d, 6u32, 0x28u32);
+    packet(@mutable d, 0u32, 0u32, 0u32, 0u32);
+    done(@mutable d)
+}

@@ -7,17 +7,26 @@ preserves leading spaces and empty rows, removes trailing spaces and
 suppresses concealed cells and terminal control sequences.
 
 Run from the OsEmu checkout. Capture guest UART bytes separately from the
-emulator stop report or a QEMU monitor. To inspect an intermediate screen,
-end the input at the corresponding byte in the transcript.
+emulator stop report or a QEMU monitor. Use `--until=MARKER` before the
+optional dimensions to render an intermediate screen. The marker is 1–128
+literal bytes on the wire, including any control sequences. The reader
+stops at the first match and includes the matching bytes in the page.
+If EOF arrives first, the command exits with status 2 and no page output.
 
 ```
 omega run tools/terminal/build.omg < guest.serial
 omega run tools/terminal/build.omg -- 80x25 < ver.serial
 omega build --build-dir build/terminal tools/terminal/build.omg
 build/terminal/terminal_grid 100x40 < guest.serial
+build/terminal/terminal_grid '--until=Shell> ' 80x25 < edk.serial
+build/terminal/terminal_grid $'--until=\x1b[10;19H\x1b[?25h' < subiquity.serial
 omega build --compare-tests tools/terminal/core/build.omg
 omega build --compare-tests tools/terminal/build.omg
 ```
+
+The last example uses Bash or Zsh quoting for Subiquity's cursor move
+and cursor show sequence at the language chooser. This compares the same
+screen even when two machines emit different amounts of boot output.
 
 ## Embedding the parser
 

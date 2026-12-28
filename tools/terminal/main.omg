@@ -1,6 +1,8 @@
 use {osemu_terminal}/grid.omg;
 use {osemu_terminal}/terminal.omg;
 use {osemu_terminal}/plain.omg;
+use {osemu_serial}/dialog.omg;
+use {omega}/language/core/collections/slice.omg;
 use {omega}/language/core/authority/process_authority.omg as process;
 use {omega}/language/core/process/process_exit.omg as exit;
 use {system}/arguments/arguments.omg as args;
@@ -74,10 +76,46 @@ machine render<'a>(
     }
 }
 
+// Return the consumed prefix including the first literal match, or zero.
+// Retain the observer through split reads, including split CSI sequences.
+public machine prefix(
+    observer: @mutable |dialog|::State,
+    marker: @[u8],
+    data_bytes: @[u8]
+) -> u64
+    reaches none
+{
+    observer.end = marker.length;
+    transition marker.length > 0u64 && marker.length <= 128u64 {
+        true -> scan(observer, marker, data_bytes, 0u64),
+        false -> 0u64
+    }
+
+    machine scan(
+        observer: @mutable |dialog|::State,
+        marker: @[u8],
+        data_bytes: @[u8],
+        pos: u64
+    ) -> u64
+        requires pos <= data_bytes.length
+        terminates by data_bytes.length - pos
+        reaches none
+    {
+        let hit: bool8 = pos < data_bytes.length && |dialog|::observe(observer, marker, data_bytes[pos]);
+        transition {
+            pos == data_bytes.length -> 0u64,
+            hit -> pos +% 1u64,
+            _ -> scan(observer, marker, data_bytes, pos + 1u64)
+        }
+    }
+}
+
 machine ingest<'a>(
     p: @mutable |terminal|::Parser,
     s: @mutable |grid|::Screen<'a>,
-    buffer: @mutable [u8]
+    buffer: @mutable [u8],
+    observer: @mutable |dialog|::State,
+    marker: @[u8]
 ) -> i32
     blocks?
     terminates?
@@ -88,13 +126,23 @@ machine ingest<'a>(
         true -> read.count,
         false -> 0u64
     };
-    match count > 0u64 && count <= buffer.length {
-        true -> |terminal|::feed(p, s, @buffer[..count]),
-        false -> |terminal|::finish(p, s)
+    let end: u64 = match count > 0u64 && count <= buffer.length {
+        true -> prefix(observer, marker, @buffer[..count]),
+        false -> 0u64
+    };
+    match {
+        end > 0u64 && end <= count && count <= buffer.length -> |terminal|::feed(p, s, @buffer[..end]),
+        count > 0u64 && count <= buffer.length -> |terminal|::feed(p, s, @buffer[..count]),
+        _ -> {}
+    };
+    match count == 0u64 || end != 0u64 {
+        true -> |terminal|::finish(p, s),
+        false -> {}
     };
     transition {
         !(read in |fs|::IoResult::Ok) || count > buffer.length -> error("cannot read terminal transcript"),
-        count > 0u64 -> blocks? ingest(p, s, buffer),
+        count == 0u64 && marker.length != 0u64 -> error("terminal marker missing from transcript"),
+        count > 0u64 && end == 0u64 -> blocks? ingest(p, s, buffer, observer, marker),
         s.rows > 0u64 -> render(@$s, buffer, 0u64),
         _ -> error("invalid terminal dimensions")
     }
@@ -105,21 +153,33 @@ public machine main()
     terminates?
     reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |exit|::ProcessExit
 {
-    mutable arg: [u8; 16];
+    mutable arg: [u8; 136];
+    mutable size: [u8; 16];
     mutable buffer: [u8; 4096];
     mutable cells: [|grid|::Cell; 20480];
     let first: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable arg[..]);
-    let extra: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2u64, @mutable buffer[..]);
+    let second: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2u64, @mutable size[..]);
+    let extra: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(3u64, @mutable buffer[..]);
+    let marker: @[u8] = match first in |args|::ArgumentRead::Ok && first.length > 8u64 && first.length <= 136u64 && |slice|::bytes_starts_with(
+            @arg[..first.length],
+            "--until="
+        ) {
+        true -> @arg[8u64..first.length],
+        false -> ""
+    };
     let dims: Size = match {
-        first in |args|::ArgumentRead::End -> Size { cols: 80u64, rows: 24u64 },
+        marker.length > 0u64 && second in |args|::ArgumentRead::Ok && second.length <= 16u64 -> parse(@size[..second.length]),
+        !(second in |args|::ArgumentRead::End) -> Size { .. },
+        first in |args|::ArgumentRead::End || marker.length > 0u64 -> Size { cols: 80u64, rows: 24u64 },
         first in |args|::ArgumentRead::Ok && first.length <= 16u64 -> parse(@arg[..first.length]),
         _ -> Size { .. }
     };
     mutable screen: |grid|::Screen = |grid|::create(@mutable cells[..], dims.cols, dims.rows);
     mutable parser: |terminal|::Parser = |terminal|::Parser { .. };
+    mutable observer: |dialog|::State = |dialog|::State { .. };
     let code: i32 = match screen.rows != 0u64 && extra in |args|::ArgumentRead::End {
-        true -> blocks? ingest(@mutable parser, @mutable screen, @mutable buffer[..]),
-        false -> error("usage: terminal_grid [COLSxROWS] < serial.log  (default 80x24, maximum 160x64)")
+        true -> blocks? ingest(@mutable parser, @mutable screen, @mutable buffer[..], @mutable observer, marker),
+        false -> error("usage: terminal_grid [--until=MARKER] [COLSxROWS] < serial.log  (1..128 marker bytes, default 80x24, maximum 160x64)")
     };
     |exit|::ProcessExit::exit_process(code);
 }

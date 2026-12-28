@@ -60,7 +60,7 @@ an in-memory DHCPv4, DNS, ARP and ICMP peer. Cold PCs can use VirtIO
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `484dbe7` or newer for the processors and checkpoints.
+directories. Use Silicon `fba53d0` or newer for the processors and checkpoints.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```
@@ -359,7 +359,8 @@ a fresh Homebrew QEMU 11.0.2 `edk2-i386-vars.fd` template and
 messages for Boot0001 on the primary IDE master followed by all 27
 kernel stages. OsEmu reported 168 MiB owned memory, eight timer wakes,
 a Ring-3 syscall and fault, then debug exit 0x10 at retirement count
-`0x3c1e5bc7` with a fresh writable variable store and the
+`0x39c8692b` with a fresh writable variable store, local APIC enabled
+from reset and the
 [SMBIOS inventory](devices/fw_cfg/#smbios-inventory).
 The raw disk SHA-256 was
 `b7d29c8d335b26d9345faee981e800d51cc52a2b86242ac0d1658c52e717f92e`.

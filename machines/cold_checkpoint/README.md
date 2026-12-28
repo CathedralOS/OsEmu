@@ -13,7 +13,9 @@ The guest sees no special save or resume instructions.
 
 Before handoff to the long-mode core, the embedded Silicon processor
 record uses version 2. It preserves the segment bases, CS limit, operand
-and stack widths, null segments and bootstrap EFER. Restore starts with
+and stack widths, null segments and bootstrap EFER. A new PC reports
+the local APIC from reset. Earlier startup images that had it disabled
+keep that setting until the long-mode handoff. Restore starts with
 an empty instruction cache. A loader expecting a long-mode CPU rejects
 this record. After handoff the CPU record uses version 1 as before.
 See the [SeaBIOS comparison](../../docs/seabios.md#resume-before-long-mode).

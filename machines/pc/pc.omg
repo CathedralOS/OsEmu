@@ -114,15 +114,47 @@ public data Advance {
     steps: u64;
 }
 
-// Only for this RAM bus. All CPU exits except Budget end the sequence.
-// Tick before issuing and stop before the next tick. Any pending PIC line
-// forces single steps even with IF clear or an interrupt shadow, since an
-// instruction here can make the line serviceable on the following attempt.
+public data Issued {
+    reason: |cpu|::Exit;
+    steps: u64;
+}
+
 public machine active_slice<'m>(
     pc: @mutable Pc,
     ram: @mutable |mem|::Ram<'m>,
     limit: u64
 ) -> Advance
+    requires limit > 0u64
+    reaches none
+{
+    let issued: Issued = active_issue(pc, ram, limit);
+    let event: Event = dispatch(pc, issued.reason);
+    finish_slice(pc, ram, event, issued.steps)
+}
+
+// A storage adapter dispatches the last exit before completing a latched
+// input. Each INS iteration therefore consumes exactly one port response.
+public machine finish_slice<'m>(
+    pc: @mutable Pc,
+    ram: @mutable |mem|::Ram<'m>,
+    event: Event,
+    steps: u64
+) -> Advance
+    reaches none
+{
+    let final_event: Event = finish_input::<|mem|::Ram<'m>, |mem|::RamBus::<'m>>(pc, ram, event);
+    Advance { event: final_event, steps: steps }
+}
+
+// Only for this RAM bus. All CPU exits except Budget end the sequence.
+// Tick before issuing and stop before the next tick. Any pending PIC line
+// forces single steps even with IF clear or an interrupt shadow, since an
+// instruction here can make the line serviceable on the following attempt.
+public machine active_issue<'m>(
+    pc: @mutable Pc,
+    ram: @mutable |mem|::Ram<'m>,
+    limit: u64
+) -> Issued
     requires limit > 0u64
     reaches none
 {
@@ -138,12 +170,12 @@ public machine active_slice<'m>(
     machine single<'a>(
         pc: @mutable Pc,
         ram: @mutable |mem|::Ram<'a>
-    ) -> Advance
+    ) -> Issued
         ensures result.steps == 1u64
         reaches none
     {
-        let event: Event = step(pc, ram);
-        Advance { event: event, steps: 1u64 }
+        let reason: |cpu|::Exit = issue::<|mem|::Ram<'a>, |mem|::RamBus::<'a>>(pc, ram);
+        Issued { reason: reason, steps: 1u64 }
     }
 
     machine batch<'a>(
@@ -151,7 +183,7 @@ public machine active_slice<'m>(
         ram: @mutable |mem|::Ram<'a>,
         budget: u64,
         done: u64
-    ) -> Advance
+    ) -> Issued
         requires done < budget
         ensures result.steps > 0u64 && result.steps <= budget
         terminates by budget - done
@@ -163,24 +195,21 @@ public machine active_slice<'m>(
         let steps: u64 = done + 1u64;
         transition {
             reason in |cpu|::Exit::Budget && steps < budget -> batch(pc, ram, budget, steps),
-            _ -> finish(pc, ram, reason, steps)
+            _ -> finish(pc, reason, steps)
         }
     }
 
-    machine finish<'a>(
+    machine finish(
         pc: @mutable Pc,
-        ram: @mutable |mem|::Ram<'a>,
         reason: |cpu|::Exit,
         steps: u64
-    ) -> Advance
+    ) -> Issued
         requires steps > 0u64
         ensures result.steps == steps
         reaches none
     {
         pc.phase = (pc.phase +% (((steps - 1u64) & 63u64) as u8)) & 63u8;
-        let event: Event = dispatch(pc, reason);
-        let final_event: Event = finish_input::<|mem|::Ram<'a>, |mem|::RamBus::<'a>>(pc, ram, event);
-        Advance { event: final_event, steps: steps }
+        Issued { reason: reason, steps: steps }
     }
 }
 

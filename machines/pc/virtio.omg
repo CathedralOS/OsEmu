@@ -15,11 +15,36 @@ public machine step<'m, 'd>(
     reaches none
 {
     let reason: |cpu|::Exit = |pc|::issue::<|mem|::Ram<'m>, |mem|::RamBus::<'m>>(board, ram);
-    let event: |pc|::Event = match ram.base == 0u64 {
+    let event: |pc|::Event = route(board, ram, disk, reason);
+    |pc|::finish_input::<|mem|::Ram<'m>, |mem|::RamBus::<'m>>(board, ram, event)
+}
+
+public machine active_slice<'m, 'd>(
+    board: @mutable |pc|::Pc,
+    ram: @mutable |mem|::Ram<'m>,
+    disk: @mutable |blk|::Drive<'d>,
+    limit: u64
+) -> |pc|::Advance
+    requires limit > 0u64
+    reaches none
+{
+    let issued: |pc|::Issued = |pc|::active_issue(board, ram, limit);
+    let event: |pc|::Event = route(board, ram, disk, issued.reason);
+    |pc|::finish_slice(board, ram, event, issued.steps)
+}
+
+machine route<'m, 'd>(
+    board: @mutable |pc|::Pc,
+    ram: @mutable |mem|::Ram<'m>,
+    disk: @mutable |blk|::Drive<'d>,
+    reason: |cpu|::Exit
+) -> |pc|::Event
+    reaches none
+{
+    transition ram.base == 0u64 {
         true -> dispatch(board, ram.data_bytes, disk, reason),
         false -> |pc|::dispatch(board, reason)
-    };
-    |pc|::finish_input::<|mem|::Ram<'m>, |mem|::RamBus::<'m>>(board, ram, event)
+    }
 }
 
 public machine dispatch<'d>(

@@ -30,6 +30,29 @@ machine direct_linux_piix_probe()
     expect(board.processor.gpr[0] == 0x12378086u64);
 }
 
+machine active_piix_input_stops_each_iteration()
+    satisfies StorageTests::run
+{
+    mutable code: [u8; 12] = [0x90, 0xF3, 0x6D, 0xF4, 0, 0, 0, 0, 0, 0, 0, 0];
+    mutable memory: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable code[..] };
+    mutable board: |pc|::Pc = |pc|::direct_linux(0u64, 1024u64);
+    mutable disk: [u8; 2048];
+    mutable ctl: |ide|::Controller = |ide|::attach(@mutable disk[..]);
+    |piix|::ready(@mutable ctl);
+    board.pci.address = 0x80000900u32;
+    board.processor.gpr[1] = 2u64;
+    board.processor.gpr[2] = 0xCFCu64;
+    board.processor.gpr[7] = 4u64;
+    let first: |pc|::Advance = |piix|::active_slice(@mutable board, @mutable memory, @mutable ctl, 64u64);
+    expect(first.steps == 2u64 && first.event in |pc|::Event::Continue && board.processor.rip == 1u64);
+    expect(|b|::load_u32_le(@memory.data_bytes[..], 4u64) == 0x71118086u32 && |b|::load_u32_le(@memory.data_bytes[..], 8u64) == 0u32);
+    board.pci.address = 0x80000000u32;
+    let last: |pc|::Advance = |piix|::active_slice(@mutable board, @mutable memory, @mutable ctl, 64u64);
+    expect(last.steps == 1u64 && last.event in |pc|::Event::Continue && board.processor.rip == 3u64);
+    expect(|b|::load_u32_le(@memory.data_bytes[..], 8u64) == 0x12378086u32);
+    expect(board.phase == 3u8 && board.processor.retired == 2u64 && !board.processor.ins.pending);
+}
+
 public trait StorageTests {
     machine run()
         crashes? Trap;
@@ -288,12 +311,20 @@ machine direct_virtio_read_and_irq()
     |b|::store_u64_le(@mutable bytes[..], 0x1028u64, 0x0000_0002_0000_0001u64);
     bytes[0x1802] = 1u8;
     bytes[0x3100] = 255u8;
-    put(@mutable board, @mutable bytes[..], @mutable drive, 0xC010u16, 2u8, 0u32);
-    expect(bytes[0x3100] == 0u8 && bytes[0x41FE] == 0x55u8 && bytes[0x41FF] == 0xAAu8);
-    expect((|pic|::asserted(@board.devices.pic) & 0x800u32) != 0u32);
-    bytes[0] = 0xECu8;
-    board.processor.gpr[2] = 0xC013u64;
+    // XOR EAX,EAX / OUT DX,AX / IN AL,DX. Notification must finish
+    // DMA and assert IRQ11 before the guest can read the ISR.
+    bytes[0] = 0x31u8;
+    bytes[1] = 0xC0u8;
+    bytes[2] = 0x66u8;
+    bytes[3] = 0xEFu8;
+    bytes[4] = 0xECu8;
+    board.processor.gpr[2] = 0xC010u64;
     mutable memory: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable bytes[..] };
+    let notify: |pc|::Advance = |virtio|::active_slice(@mutable board, @mutable memory, @mutable drive, 16u64);
+    expect(notify.steps == 2u64 && notify.event in |pc|::Event::Continue && board.processor.rip == 4u64);
+    expect(memory.data_bytes[0x3100] == 0u8 && memory.data_bytes[0x41FE] == 0x55u8 && memory.data_bytes[0x41FF] == 0xAAu8);
+    expect((|pic|::asserted(@board.devices.pic) & 0x800u32) != 0u32);
+    board.processor.gpr[2] = 0xC013u64;
     expect(|virtio|::step(@mutable board, @mutable memory, @mutable drive) in |pc|::Event::Continue);
     expect((board.processor.gpr[0] & 255u64) == 1u64);
     expect((|pic|::asserted(@board.devices.pic) & 0x800u32) == 0u32);

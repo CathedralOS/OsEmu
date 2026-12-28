@@ -357,28 +357,25 @@ machine execute<'a, 's, 'd, 'v>(
     terminates by left
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
-    // A step checkpoint may fall anywhere in a timer period. Console
-    // injection and storage adapters keep their per-attempt callbacks.
+    // A step checkpoint may fall anywhere in a timer period. Keep console
+    // injection on single steps. Storage returns at every port access.
     let done: u64 = BUDGET - left;
     let limit: u64 = match plan.save && plan.step > done && plan.step <= BUDGET {
         true -> plan.step - done,
         false -> left
     };
+    let span: u64 = match console.active {
+        true -> 1u64,
+        false -> limit
+    };
     let progress: |pc|::Advance = match {
-        left == 0u64 -> |pc|::Advance {
+        left == 0u64 || span == 0u64 -> |pc|::Advance {
                 steps: 0u64,
                 event: |pc|::Event::Stop { reason: |cpu|::Exit::Budget }
             },
-        limit > 0u64 && !console.active && plan.media in |flags|::Storage::None -> |pc|::active_slice(board, ram, limit),
-        _ -> {
-            |pc|::active_step(board);
-            let one: |pc|::Event = match plan.media {
-                |flags|::Storage::None -> |pc|::step(board, ram),
-                |flags|::Storage::Virtio -> |virtio|::step(board, ram, drive),
-                _ -> |piix|::step(board, ram, disk)
-            };
-            |pc|::Advance { steps: 1u64, event: one }
-        }
+        plan.media in |flags|::Storage::None -> |pc|::active_slice(board, ram, span),
+        plan.media in |flags|::Storage::Virtio -> |virtio|::active_slice(board, ram, drive, span),
+        _ -> |piix|::active_slice(board, ram, disk, span)
     };
     let steps: u64 = progress.steps;
     let event: |pc|::Event = progress.event;

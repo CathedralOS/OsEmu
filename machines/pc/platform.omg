@@ -452,6 +452,16 @@ public machine dispatch<'m>(
     let address: u32 = board.pci.address;
     let result: |pc|::Event = match reason {
         |cpu|::Exit::In { port, width } -> {
+            // ports.read briefly drops both i8042 pins when it consumes
+            // a byte. Mirror that edge here before the next synchronize
+            // samples a queued successor from the same device.
+            match port == 0x60u16 && width == 1u8 {
+                true -> {
+                    _ = |ioapic|::set_irq(@mutable system.io, 1u8, false);
+                    _ = |ioapic|::set_irq(@mutable system.io, 12u8, false);
+                },
+                false -> {}
+            };
             let reply: |vga|::Read = match {
                 (system.sata.present || system.optical.present) && |piix|::selected(address, |ahci|::CONFIG_ADDRESS, port, width) ->
                     |vga|::Read {

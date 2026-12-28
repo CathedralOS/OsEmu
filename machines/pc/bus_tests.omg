@@ -496,6 +496,50 @@ machine send<'m>(
     expect(event in |pc|::Event::Continue);
 }
 
+machine i8042_response(
+    board: @mutable |pc|::Pc,
+    system: @mutable |cold|::System,
+    vector: u8,
+    expected: u64
+)
+    crashes? Trap
+{
+    |cold|::synchronize(@$board, system);
+    expect(|lapic|::acknowledge(@mutable system.local) == vector);
+    // Reading status cannot consume or retrigger the data interrupt.
+    _ = |cold|::dispatch(board, system, |cpu|::Exit::In { port: 0x64u16, width: 1u8 });
+    |cold|::synchronize(@$board, system);
+    expect((board.processor.gpr[0] & 1u64) != 0u64 && system.local.requested == 0u8);
+    _ = |cold|::dispatch(board, system, |cpu|::Exit::In { port: 0x60u16, width: 1u8 });
+    expect((board.processor.gpr[0] & 255u64) == expected);
+    write_mmio(system, 0xFEE000B0u64, 0u64);
+}
+
+machine test_i8042_multi_byte_irq_edges()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    write_mmio(@mutable system, 0xFEE000F0u64, 0x1FFu64);
+    write_mmio(@mutable system, 0xFEC00000u64, 0x12u64);
+    write_mmio(@mutable system, 0xFEC00010u64, 0x41u64);
+    write_mmio(@mutable system, 0xFEC00000u64, 0x28u64);
+    write_mmio(@mutable system, 0xFEC00010u64, 0x4Cu64);
+    send(@mutable board, @mutable system, 0x64u16, 1u8, 0x60u32);
+    send(@mutable board, @mutable system, 0x60u16, 1u8, 3u32);
+    send(@mutable board, @mutable system, 0x60u16, 1u8, 0xF2u32);
+    i8042_response(@mutable board, @mutable system, 0x41u8, 0xFAu64);
+    i8042_response(@mutable board, @mutable system, 0x41u8, 0xABu64);
+    i8042_response(@mutable board, @mutable system, 0x41u8, 0x83u64);
+    send(@mutable board, @mutable system, 0x64u16, 1u8, 0xD4u32);
+    send(@mutable board, @mutable system, 0x60u16, 1u8, 0xF2u32);
+    i8042_response(@mutable board, @mutable system, 0x4Cu8, 0xFAu64);
+    i8042_response(@mutable board, @mutable system, 0x4Cu8, 0u64);
+    |cold|::synchronize(@board, @mutable system);
+    expect(system.local.requested == 0u8 && (system.io.asserted & 0x1002u32) == 0u32);
+}
+
 machine test_pci_framebuffer()
     satisfies BusTests::run
 {

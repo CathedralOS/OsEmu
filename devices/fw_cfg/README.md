@@ -159,8 +159,11 @@ only its interrupt. Compare QEMU's [i8042](https://github.com/qemu/qemu/blob/mas
 On an Alpine cold boot with I/O APIC routing, Linux enumerated all
 four IDs under `/sys/bus/acpi/devices`. The serial log identified
 the controller by both PNP IDs and registered ttyS0 and rtc0. The guest
-reported interrupts on both i8042 lines and COM1. Windows enumeration
-is still unverified.
+reported interrupts on both i8042 lines and COM1. A data read drops the
+I/O APIC input before a queued byte can assert it again. Without that
+edge the keyboard probe blocked shutdown in `wait_for_device_probe`.
+With it, Alpine registered the translated set 2 keyboard and powered
+off through S5. Windows enumeration is still unverified.
 
 PCI0.`_CRS` uses fixed [address descriptors](https://uefi.org/specs/ACPI/6.5/06_Device_Configuration.html#address-space-resource-descriptors)
 for buses 00–FF, the I/O space outside CF8–CFF, the legacy VGA window

@@ -220,7 +220,9 @@ The [cold PC bus](machines/pc/platform.omg) routes xAPIC MMIO and a
 The [I/O APIC](devices/ioapic/) sees the external ISA lines alongside
 the legacy PIC, with IRQ0 on GSI2. The local APIC shares its priority
 with CR8 and accepts level and edge events. HLT compares the local
-deadline with enabled PIT, RTC and ACPI timer interrupts.
+deadline with enabled PIT, RTC, [HPET](devices/hpet/) and ACPI
+timer interrupts. The [ACPI tables](devices/fw_cfg/#cold-firmware-acpi)
+advertise the 64-bit HPET counter and its three comparators.
 Cold boots also expose CMPXCHG16B, LAHF/SAHF and PREFETCHW.
 To advertise SSE3, SSSE3, SSE4.1, SSE4.2 and POPCNT, put
 `--cpu=x86-64-v2` after optional RAM sizing and before the controller

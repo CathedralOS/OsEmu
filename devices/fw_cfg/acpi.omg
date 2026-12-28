@@ -2,6 +2,8 @@
 // offsets into etc/acpi/tables until firmware runs etc/table-loader.
 // Each item is an immutable byte stream. Reading it needs no guest RAM,
 // host allocator or per-machine copy of the firmware data.
+use {osemu_hpet}/hpet.omg;
+
 public const FACS: u64 = 0u64;
 public const DSDT: u64 = 464u64;
 public const DSDT_SIZE: u64 = 36u64 + 81u64 + 112u64 + 20u64 + 174u64 + 12u64;
@@ -10,8 +12,10 @@ public const FADT_SIZE: u64 = 116u64;
 public const MADT: u64 = 320u64;
 public const MADT_SIZE: u64 = 44u64 + 8u64 + 12u64 + 10u64 + 10u64;
 public const RSDT: u64 = 416u64;
-public const RSDT_SIZE: u64 = 36u64 + 8u64;
-public const TABLES_SIZE: u64 = DSDT + DSDT_SIZE;
+public const RSDT_SIZE: u64 = 36u64 + 12u64;
+public const HPET: u64 = 912u64;
+public const HPET_SIZE: u64 = 56u64;
+public const TABLES_SIZE: u64 = HPET + HPET_SIZE;
 public const RSDP_SIZE: u64 = 20u64;
 
 public machine little(
@@ -345,6 +349,22 @@ machine madt(
     }
 }
 
+// IA-PC HPET 1.0a section 3.2.4. The block ID and system memory
+// address come directly from the device the board maps.
+machine event_timer(
+    at: u64
+) -> u8
+    reaches none
+{
+    transition {
+        at < 36u64 -> header("HPET", HPET_SIZE, at),
+        at < 40u64 -> little(|hpet|::ID, at -% 36u64),
+        at >= 44u64 && at < 52u64 -> little(|hpet|::BASE, at -% 44u64),
+        at == 53u64 -> 128u8,
+        _ -> 0u8
+    }
+}
+
 public machine tables(
     ram: u64,
     at: u64
@@ -358,8 +378,10 @@ public machine tables(
         at < RSDT -> madt(at -% MADT),
         at < RSDT + 36u64 -> header("RSDT", RSDT_SIZE, at -% RSDT),
         at < RSDT + 40u64 -> little(FADT, at -% (RSDT + 36u64)),
-        at < DSDT -> little(MADT, at -% (RSDT + 40u64)),
-        at < TABLES_SIZE -> dsdt(ram, at -% DSDT),
+        at < RSDT + 44u64 -> little(MADT, at -% (RSDT + 40u64)),
+        at < DSDT -> little(HPET, at -% (RSDT + 44u64)),
+        at < DSDT + DSDT_SIZE -> dsdt(ram, at -% DSDT),
+        at >= HPET && at < TABLES_SIZE -> event_timer(at -% HPET),
         _ -> 0u8
     }
 }

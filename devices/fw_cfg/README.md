@@ -22,8 +22,8 @@ programmed I/O.
 | 0005h, 000Fh | Boot CPU count and APIC ID limit, both 1 |
 | 0019h | Big-endian count and six 64-byte file records |
 | 0020h | `etc/e820`, two or three packed little-endian address ranges |
-| 0021h | `etc/acpi/tables`, 899 bytes of relocatable ACPI data |
-| 0022h | `etc/table-loader`, twelve 128-byte linker commands |
+| 0021h | `etc/acpi/tables`, 968 bytes of relocatable ACPI data |
+| 0022h | `etc/table-loader`, fourteen 128-byte linker commands |
 | 0023h | `etc/acpi/rsdp`, 20-byte revision 0 root pointer |
 | 0024h | `etc/smbios/smbios-anchor`, 24-byte SMBIOS 3.0 entry point |
 | 0025h | `etc/smbios/smbios-tables`, 309 or 342 bytes of structures |
@@ -139,8 +139,25 @@ OVMF discovers tables from the pointer targets and builds its own root tables.
 | 000h | FACS | 64-byte control structure without a checksum |
 | 0C0h | FADT (`FACP`) | SCI 9, PM1 events at B000h, control at B004h, 24-bit timer at B008h |
 | 140h | MADT (`APIC`) | Local APIC 0 at FEE00000h, I/O APIC 0 at FEC00000h, legacy PIC pair |
-| 1A0h | RSDT | Pointers to FADT and MADT |
+| 1A0h | RSDT | Pointers to FADT, MADT and HPET |
 | 1D0h | DSDT | Processor 0, PCI bus 0, PCI root windows, ISA bridge, slot 3 INTA, PIIX4 PM at 00:01.3 and root `_S5` |
+| 390h | HPET | Timer block 0 at FED00000h with a minimum periodic interval of 128 ticks |
+
+The [HPET table](https://github.com/tianocore/edk2/blob/master/MdePkg/Include/IndustryStandard/HighPrecisionEventTimerTable.h)
+uses the [timer device](../hpet/)'s block ID and base address. Alpine
+found ID 80862201h and registered the clocksource. In a shell with
+procfs and sysfs mounted, select it with the following commands.
+
+```
+c=/sys/devices/system/clocksource/clocksource0
+cat "$c/available_clocksource"
+echo hpet > "$c/current_clocksource"
+cat "$c/current_clocksource"
+```
+
+With 512 MiB, x86-64-v2, AHCI optical MSI and 1024 CPU clocks per PIT
+clock, the guest still reported `hpet` after OSFC restore. A one-second
+sleep advanced /proc/uptime from 0.81 to 1.82 seconds.
 
 Under PCI0, ISA0 names the bridge at 00:01.0. Its children use
 [I/O and IRQ resource descriptors](https://uefi.org/specs/ACPI/6.5/06_Device_Configuration.html#small-resource-data-types).

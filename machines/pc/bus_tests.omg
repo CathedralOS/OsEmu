@@ -13,6 +13,7 @@ use {osemu_lapic}/lapic.omg;
 use {osemu_lapic}/cluster.omg;
 use {osemu_hpet}/hpet.omg;
 use {osemu_uhci}/uhci.omg;
+use {osemu_hda}/hda.omg;
 use {osemu_ioapic}/ioapic.omg;
 use {osemu_devices}/pic.omg;
 use {osemu_vga}/vga.omg;
@@ -240,6 +241,8 @@ machine fixture<'f>(
         virtio: |cold|::block_adapter(false),
         network: |net|::cold(false),
         usb: |uhci|::cold(false),
+        audio: |hda|::cold(false),
+        audio_dirty: false,
         local: |lapic|::reset(),
         timer: |hpet|::Hpet { .. },
         io: |ioapic|::reset(),
@@ -943,6 +946,33 @@ machine test_i8042_multi_byte_irq_edges()
     i8042_response(@mutable board, @mutable system, 0x4Cu8, 0u64);
     |cold|::synchronize(@board, @mutable system);
     expect(system.local.requested == 0u8 && (system.io.asserted & 0x1002u32) == 0u32);
+}
+
+machine sound_irq()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    send(@mutable board, @mutable system, 0xcf8u16, 4u8, |hda|::CONFIG_ADDRESS);
+    _ = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::In { port: 0xcfcu16, width: 4u8 });
+    expect(board.processor.gpr[0] == 0xffffffffu64 && !board.config.audio);
+    system.audio = |hda|::attach();
+    _ = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::In { port: 0xcfcu16, width: 4u8 });
+    expect(board.processor.gpr[0] == 0x26688086u64 && board.config.audio);
+    send(@mutable board, @mutable system, 0xcf8u16, 4u8, |hda|::CONFIG_ADDRESS + 4u32);
+    send(@mutable board, @mutable system, 0xcfcu16, 2u8, 6u32);
+    write_mmio(@mutable system, 0xfebe0008u64, 1u64);
+    write_mmio(@mutable system, 0xfebe0020u64, 0xc0000001u64);
+    write_mmio(@mutable system, 0xfebe000cu64, 1u64);
+    expect(system.audio_dirty);
+    _ = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::Budget);
+    |cold|::synchronize(@board, @mutable system);
+    expect((system.io.asserted & 128u32) != 0u32 && !system.audio_dirty);
+    write_mmio(@mutable system, 0xfebe000cu64, 65537u64);
+    _ = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::Budget);
+    |cold|::synchronize(@board, @mutable system);
+    expect((system.io.asserted & 128u32) == 0u32);
 }
 
 machine test_pci_usb_irq_and_halt()

@@ -15,6 +15,8 @@ Unused functions and disabled configuration cycles read as all ones.
 Unused fields of present functions read as zero. The cold machine adds
 [PIIX4 IDE](ide/) at 00:01.1 and [standard VGA](vga/) at 00:02.0, with
 framebuffer and register BARs on the display adapter.
+With `--hda` the [Intel HD Audio controller](hda/) occupies 00:05.0
+and routes INTA to GSI 7. Its memory BAR is programmable via CF8/CFC.
 The legacy CPU-presence bitmap at AF00h reports one bit per local APIC
 ID. Reads through `pci.read_topology` return 1 for the single-core
 profile or 3 for [two cores](../docs/smp.md). The board passes the

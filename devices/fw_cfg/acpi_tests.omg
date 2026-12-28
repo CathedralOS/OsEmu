@@ -156,7 +156,7 @@ machine relocate(
         crashes? Trap
     {
         let target: u32 = |bytes|::load_u32_le(dst, offset);
-        expect(target < 1032u32 || (offset == 448u64 && (target == 1032u32 || target == 1048u32 || target == 1064u32)));
+        expect(target < 1032u32 || (offset == 448u64 && (target == 1032u32 || target == 1048u32 || target == 1064u32 || target == 1080u32)));
         |bytes|::store_u32_le(dst, offset, base +% target);
     }
 }
@@ -198,7 +198,7 @@ machine checksum(
 
 data Image {
     rsdp: [u8; 20];
-    tables: [u8; 1172];
+    tables: [u8; 1188];
 }
 
 machine load(
@@ -246,8 +246,25 @@ machine firmware(
 )
     crashes? Trap
 {
+    profile(image, base, network, dual, tablet, serial, timer_aml, false)
+}
+
+machine profile(
+    image: @mutable Image,
+    base: u32,
+    network: bool8,
+    dual: bool8,
+    tablet: bool8,
+    serial: bool8,
+    timer_aml: bool8,
+    audio: bool8
+)
+    crashes? Trap
+{
     mutable d: |cfg|::Device = |cfg|::reset(256u64);
     expect(d.timer_aml);
+    expect(!d.audio);
+    d.audio = audio;
     d.timer_aml = timer_aml;
     d.network = network;
     d.dual = dual;
@@ -268,7 +285,11 @@ machine firmware(
     };
     |util|::select_item(@mutable d, 0x21u32);
     fetch(@mutable d, @mutable image.tables[..], 0u64);
-    eof(@mutable d, length +% names +% extra);
+    let sound: u64 = match audio {
+        true -> 16u64,
+        false -> 0u64
+    };
+    eof(@mutable d, length +% names +% extra +% sound);
     |util|::select_item(@mutable d, 0x23u32);
     fetch(@mutable d, @mutable image.rsdp[..], 0u64);
     eof(@mutable d, 20u64);
@@ -580,6 +601,24 @@ machine tablet_irq_and_timer()
     table(@image.tables[1008..1064], "HPET");
     timer_resources(@image.tables[937..1001], @image.tables[1008..1064]);
     expect(|bytes|::load_u32_le(@image.tables[..], 460u64) == 0xBFFF_F3F0u32);
+}
+
+machine sound_routing()
+    satisfies AcpiTests::run
+{
+    mutable image: Image = Image { .. };
+    profile(@mutable image, 0x200000u32, false, false, false, false, true, true);
+    table(@image.tables[464..975], "DSDT");
+    expect(image.tables[699] == 26u8 && image.tables[700] == 2u8);
+    expect(|bytes|::load_u32_le(@image.tables[..], 717u64) == 0x0005ffffu32 && image.tables[721] == 0u8 && image.tables[724] == 7u8);
+    table(@image.tables[992..1048], "HPET");
+    profile(@mutable image, 0x200000u32, true, true, true, true, true, true);
+    table(@image.tables[464..1013], "DSDT");
+    expect(image.tables[712] == 51u8 && image.tables[713] == 4u8 && image.tables[737] == 10u8 && image.tables[750] == 5u8);
+    expect(|bytes|::load_u32_le(@image.tables[..], 755u64) == 0x0005ffffu32 && image.tables[759] == 0u8 && image.tables[762] == 7u8);
+    table(@image.tables[1024..1080], "HPET");
+    timer_resources(@image.tables[949..1013], @image.tables[1024..1080]);
+    table(@image.tables[1080..1188], "SPCR");
 }
 
 machine inspect_routes(

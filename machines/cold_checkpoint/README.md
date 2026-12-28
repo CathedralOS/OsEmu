@@ -31,7 +31,7 @@ Restore the pair together on a fresh board. Single-CPU loaders reject
 this extension. Host input and presentation state remain external.
 
 Bit 2 of byte 91 adds the [UHCI tablet](../../devices/uhci/)'s
-80-byte device record after Ethernet and before the second CPU or RAM.
+80-byte device record after Ethernet and before any audio or CPU extension.
 This preserves controller registers, USB frame phase, partially read
 descriptors, the guest's configured device address and any pending
 report. The frame list, transfer descriptors and queue heads live
@@ -56,6 +56,14 @@ the DSDT increases the ACPI table file by 64 bytes. The flag also
 selects the corresponding relocation and checksum records. Older
 images keep the original firmware stream, even when saved during
 a partial read or rebooted after restore.
+
+Bit 6 adds a 224-byte [Intel HD Audio](../../devices/hda/) record
+after USB and before the second CPU or RAM. It saves ring pointers,
+codec controls, DMA progress, fractional clocks and the output digest.
+DMA-visible buffers stay in the guest RAM image. Restore checks the
+controller shape and validates the record before applying it. The
+firmware selector uses the longer ACPI file when this bit is set.
+Profiles without HDA retain their existing layout.
 
 The checkpoint contains RAM, video memory, firmware CODE, writable VARS
 and, by default, private copies of all attached hard disks.

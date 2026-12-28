@@ -395,6 +395,7 @@ machine dsdt(
     network: bool8,
     dual: bool8,
     tablet: bool8,
+    audio: bool8,
     size: u64,
     index: u64
 ) -> u8
@@ -509,9 +510,19 @@ machine dsdt(
         true -> 261u64,
         false -> 249u64
     };
-    let start: u64 = match tablet {
+    let sound: [u8; 12] = [0x12, 11, 4, 0x0C, 0xFF, 0xFF, 5, 0, 0, 0, 0x0A, 7];
+    let sound_at: u64 = match tablet {
         true -> usb_at +% 13u64,
         false -> usb_at
+    };
+    let start: u64 = match audio {
+        true -> sound_at +% 12u64,
+        false -> sound_at
+    };
+    let routes_count: u8 = match {
+        network && tablet -> 3u8,
+        network || tablet -> 2u8,
+        _ -> 1u8
     };
     let added: u64 = start -% 249u64;
     let scope: u64 = 366u64 +% added;
@@ -534,11 +545,12 @@ machine dsdt(
         at < 117u64 -> literal(@aml[..], at -% 36u64),
         at < 229u64 -> resources(ram, at -% 117u64),
         at == 235u64 -> ((14u64 +% added) & 255u64) as u8,
-        at == 236u64 && network && tablet -> 3u8,
-        at == 236u64 && (network || tablet) -> 2u8,
+        at == 236u64 && audio -> routes_count +% 1u8,
+        at == 236u64 -> routes_count,
         at < 249u64 -> literal(@routes[..], at -% 229u64),
         at < usb_at -> literal(@nic[..], at -% 249u64),
-        at < start -> literal(@usb[..], at -% usb_at),
+        at < sound_at -> literal(@usb[..], at -% usb_at),
+        at < start -> literal(@sound[..], at -% sound_at),
         at < start +% 174u64 -> isa(at -% start),
         at < start +% 186u64 -> literal(@off[..], at -% start -% 174u64),
         _ -> timer_device(at -% start -% 186u64)
@@ -731,8 +743,55 @@ public machine firmware(
 ) -> u8
     reaches none
 {
-    let size: u64 = placement(routed_length(network, dual, tablet), timer_aml);
-    let timer: u64 = placement(timer_offset(dual, tablet), timer_aml);
+    profile(ram, at, network, dual, tablet, serial, pm, timer_aml, false)
+}
+
+public machine placed_timer(
+    dual: bool8,
+    tablet: bool8,
+    timer_aml: bool8,
+    audio: bool8
+) -> u64
+    reaches none
+{
+    let base: u64 = placement(timer_offset(dual, tablet), timer_aml);
+    transition audio {
+        true -> base +% 16u64,
+        false -> base
+    }
+}
+
+public machine placed_dsdt(
+    network: bool8,
+    dual: bool8,
+    tablet: bool8,
+    timer_aml: bool8,
+    audio: bool8
+) -> u64
+    reaches none
+{
+    let base: u64 = placement(routed_length(network, dual, tablet), timer_aml);
+    transition audio {
+        true -> base +% 12u64,
+        false -> base
+    }
+}
+
+public machine profile(
+    ram: u64,
+    at: u64,
+    network: bool8,
+    dual: bool8,
+    tablet: bool8,
+    serial: bool8,
+    pm: u64,
+    timer_aml: bool8,
+    audio: bool8
+) -> u8
+    reaches none
+{
+    let size: u64 = placed_dsdt(network, dual, tablet, timer_aml, audio);
+    let timer: u64 = placed_timer(dual, tablet, timer_aml, audio);
     let base: u64 = root(serial);
     transition {
         at < 4u64 -> literal("FACS", at),
@@ -744,7 +803,7 @@ public machine firmware(
         at < RSDT + 40u64 -> little(FADT, at -% (RSDT + 36u64)),
         at < RSDT + 44u64 -> little(MADT, at -% (RSDT + 40u64)),
         at < DSDT -> little(timer, at -% (RSDT + 44u64)),
-        at < DSDT +% size -> dsdt(ram, network, dual, tablet, size, at -% DSDT),
+        at < DSDT +% size -> dsdt(ram, network, dual, tablet, audio, size, at -% DSDT),
         at >= timer && at < timer +% HPET_SIZE -> event_timer(at -% timer),
         serial && at >= timer +% HPET_SIZE && at < timer +% HPET_SIZE +% SPCR_SIZE -> spcr(at -% timer -% HPET_SIZE),
         _ -> 0u8

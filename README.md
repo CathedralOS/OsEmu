@@ -306,6 +306,10 @@ To describe COM1 to the guest, add [`--spcr`](devices/fw_cfg/#advertise-com1-for
 after the optional `--net` or `--e1000` and before VARS and clock options.
 For two processors on a cold boot, put [`--smp=2`](docs/smp.md) before
 `--progress` or `--steps`.
+For [Intel HD Audio](devices/hda/), put `--hda` after the optional
+`--smp=2`, `--tablet` and `--usb-kbd` options and before `--progress`
+or `--steps`. The [cold Linux playback test](tools/hda-probe/) uses
+ALSA and checks the PCM output without opening host speakers.
 The [I/O APIC](devices/ioapic/) sees the external ISA lines alongside
 the legacy PIC, with IRQ0 on GSI2. The local APIC shares its priority
 with CR8 and accepts level and edge events. HLT compares the local

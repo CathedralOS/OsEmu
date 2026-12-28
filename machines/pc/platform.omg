@@ -11,6 +11,7 @@ use {osemu_lapic}/cluster.omg;
 use {osemu_msi}/msi.omg;
 use {osemu_hpet}/hpet.omg;
 use {osemu_uhci}/uhci.omg;
+use {osemu_hda}/hda.omg;
 use {osemu_ioapic}/ioapic.omg;
 use {osemu_devices}/pit.omg;
 use {osemu_vga}/vga.omg;
@@ -34,6 +35,8 @@ use {omega}/language/core/collections/slice.omg;
 public data System<'mem> {
     network: |net|::Link;
     usb: |uhci|::Device;
+    audio: |hda|::Device;
+    audio_dirty: bool8;
     virtio: |blk|::Controller;
     disk: |ide|::Controller<'mem>;
     sata: |ahci|::Controller;
@@ -205,6 +208,17 @@ machine sata_limit<'m>(
     }
 }
 
+machine sound_bar<'m>(
+    system: @System<'m>,
+    access: |bus|::BusAccess64
+) -> bool8
+    reaches none
+{
+    let bar: u64 = system.audio.bar as u64;
+    bar >= 0x100000u64 && bar >= |physical|::low_size(system.memory.ram.data_bytes.length) && bar <= TOP - |flash|::MAX_SIZE - 16384u64 && system.memory.ram.base == 0u64
+        && |hda|::claims(@system.audio, access.address)
+}
+
 machine ethernet_bar<'m>(
     system: @System<'m>,
     access: |bus|::BusAccess64
@@ -325,6 +339,10 @@ public machine read<'m>(
                 false -> |bus|::fault_read64(|fault|::HardwareFaultKind::UnmappedRead, 0u64, 0u32)
             }
         },
+        system.audio.present && access.kind == |bus|::BusAccessKind::DataRead && sound_bar(system, access) -> {
+            let offset: u32 = (address & 16383u64) as u32;
+            |bus|::ok_read64(|hda|::read(@system.audio, offset, size) as u64, 0u32)
+        },
         system.network.wired.present && access.kind == |bus|::BusAccessKind::DataRead && ethernet_bar(system, access) -> {
             let offset: u32 = (address & 131071u64) as u32;
             match offset == 0xc0u32 {
@@ -416,6 +434,23 @@ public machine write<'m>(
         |vga|::claims(@system.video, address, size) -> {
             let accepted: bool8 = |vga|::memory_write(@mutable system.video, system.vram, address, size, value);
             match accepted {
+                true -> |bus|::ok_write(0u32),
+                false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
+            }
+        },
+        system.audio.present && access.kind == |bus|::BusAccessKind::DataWrite && sound_bar(system, access) -> {
+            settle(system);
+            system.audio_dirty = true;
+            let offset: u32 = (address & 16383u64) as u32;
+            let low: u64 = |physical|::low_size(system.memory.ram.data_bytes.length);
+            let written: bool8 = low <= system.memory.ram.data_bytes.length && |hda|::write(
+                @mutable system.audio,
+                @mutable system.memory.ram.data_bytes[..low],
+                offset,
+                size,
+                (value & 0xffffffffu64) as u32
+            );
+            match written {
                 true -> |bus|::ok_write(0u32),
                 false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
             }
@@ -767,6 +802,14 @@ public machine dispatch<'m>(
     let handled: bool8 = attached && |virtio|::cold(board, system.memory.ram.data_bytes, @mutable system.disk.drive, @mutable system.virtio, reason);
     board.config.network = system.network.device.bar != 0u32 || system.network.wired.present;
     board.config.tablet = system.usb.bar != 0u32;
+    board.config.audio = system.audio.present;
+    match system.audio_dirty {
+        true -> {
+            system.audio_dirty = false;
+            _ = |pic|::set_irq(@mutable board.devices.pic, |hda|::IRQ, |hda|::interrupt(@system.audio));
+        },
+        false -> {}
+    };
     let ethernet: bool8 = !handled && board.config.network && system.memory.ram.base == 0u64 && |net|::handle(
         board,
         system.memory.ram.data_bytes,
@@ -813,6 +856,11 @@ machine legacy<'m>(
                     let result: |fw_cfg|::Read = |fw_cfg|::read_with_rom(@mutable board.config, port, width, board.pci.chipset.pm_base, system.memory.rom.code);
                     |vga|::Read { handled: result.handled, value: result.value }
                 },
+                system.audio.present && |piix|::selected(address, |hda|::CONFIG_ADDRESS, port, width) ->
+                    |vga|::Read {
+                        handled: true,
+                        value: |hda|::config_read(@system.audio, |piix|::offset(address, port), width)
+                    },
                 system.usb.bar != 0u32 && |piix|::selected(address, |uhci|::CONFIG_ADDRESS, port, width) ->
                     |vga|::Read {
                         handled: true,
@@ -854,6 +902,18 @@ machine legacy<'m>(
         },
         |cpu|::Exit::Out { port, width, value } -> {
             let handled: bool8 = match {
+                system.audio.present && |piix|::selected(address, |hda|::CONFIG_ADDRESS, port, width) -> {
+                    let low: u64 = |physical|::low_size(system.memory.ram.data_bytes.length);
+                    let ok: bool8 = system.memory.ram.base == 0u64 && low <= system.memory.ram.data_bytes.length && |hda|::config_write(
+                        @mutable system.audio,
+                        @mutable system.memory.ram.data_bytes[..low],
+                        |piix|::offset(address, port),
+                        width,
+                        value
+                    );
+                    _ = |pic|::set_irq(@mutable board.devices.pic, |hda|::IRQ, |hda|::interrupt(@system.audio));
+                    ok
+                },
                 system.usb.bar != 0u32 && |piix|::selected(address, |uhci|::CONFIG_ADDRESS, port, width) ->
                     |uhci|::config_write(@mutable system.usb, |piix|::offset(address, port), width, value),
                 system.usb.bar != 0u32 && |uhci|::claims(@system.usb, port, width) -> |uhci|::write(@mutable system.usb, port, width, value),
@@ -1109,6 +1169,19 @@ machine tick<'m>(
 {
     |pc|::tick(board, pit);
     |vga|::tick_pit(@mutable system.video, pit);
+    match (system.audio.gctl & 1u32) != 0u32 && pit > 0u64 {
+        true -> {
+            let low: u64 = |physical|::low_size(system.memory.ram.data_bytes.length);
+            match system.memory.ram.base == 0u64 && low <= system.memory.ram.data_bytes.length {
+                true -> {
+                    _ = |hda|::advance(@mutable system.audio, @mutable system.memory.ram.data_bytes[..low], pit);
+                },
+                false -> {}
+            };
+            _ = |pic|::set_irq(@mutable board.devices.pic, |hda|::IRQ, |hda|::interrupt(@system.audio));
+        },
+        false -> {}
+    };
     match (system.usb.host.command & 1u16) != 0u16 && pit > 0u64 {
         true -> {
             let low: u64 = |physical|::low_size(system.memory.ram.data_bytes.length);
@@ -1364,7 +1437,7 @@ machine issue<'m>(
     // for synchronization before the next attempt, even with IF clear.
     let boundary: bool8 = system.timer.enabled && |hpet|::boundary(@system.timer, system.pit_shift);
     transition {
-        reason in |cpu|::Exit::Budget && steps < budget && !interrupt && !boundary && !system.sata_dirty && !system.network.resample && system.io.ready == 0u32 && board.processor.cr8_writes == writes && system.cores.signal in |cluster|::Signal::None ->
+        reason in |cpu|::Exit::Budget && steps < budget && !interrupt && !boundary && !system.sata_dirty && !system.audio_dirty && !system.network.resample && system.io.ready == 0u32 && board.processor.cr8_writes == writes && system.cores.signal in |cluster|::Signal::None ->
             issue(board, system, pic, budget, steps, extra),
         _ -> finish(board, system, reason, writes, steps, ticks)
     }
@@ -1491,7 +1564,8 @@ public machine wake<'m>(
                 true -> |pc|::pic_deadline(board),
                 false -> 0u64
             };
-            let edge: u64 = first(first(timer, rtc), first(serial, first(usb, first(sci, pic))));
+            let audio: u64 = |hda|::deadline(@system.audio);
+            let edge: u64 = first(first(timer, rtc), first(serial, first(first(audio, usb), first(sci, pic))));
             let clocks: u64 = match edge == 0u64 {
                 true -> deadline,
                 false -> first(deadline, edge *% ratio -% phase)
@@ -1510,7 +1584,8 @@ public machine wake<'m>(
             };
             // An idle poll may NAK. Leave HLT set and allow another
             // scheduler turn instead of dropping a later wake source.
-            (usb != 0u64 && pit == usb) || (ready.nmi && system.local.nmi_pending) || (ready.irq && (|ports|::interrupt(@board.devices) || |lapic|::pending(@system.local)))
+            (audio != 0u64 && pit == audio) || (usb != 0u64 && pit == usb) || (ready.nmi && system.local.nmi_pending) || (ready.irq && (|ports|::interrupt(@board.devices)
+                || |lapic|::pending(@system.local)))
         }
     };
     elapsed

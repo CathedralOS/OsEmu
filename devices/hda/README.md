@@ -7,6 +7,14 @@ The codec supports 48 kHz, signed 16-bit little-endian PCM, per-channel
 mute, output pin enable and D0/D3 power. The guest can issue immediate
 commands or use the 256-entry command and response rings.
 
+For the reset runner, put `--hda` after any SMP and USB options and
+before step limits. The [desktop](../../apps/desktop/) accepts
+`--boot --hda`. The cold machine wires 00:05.0 INTA to IRQ7 and
+adds a matching [ACPI route](../fw_cfg/#cold-firmware-acpi).
+Without this flag, the controller and route are absent. On resume
+omit `--hda`. The stored topology selects the device and
+`osfc --info` prints `audio=hda` when present.
+
 ## Embedding
 
 Call `hda.cold(enabled)` once at machine reset. Route configuration cycles

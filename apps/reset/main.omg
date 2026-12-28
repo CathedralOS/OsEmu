@@ -192,9 +192,16 @@ public machine main()
     mutable input_arg: [u8; 9];
     let input_kind: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(keys, @mutable input_arg[..]);
     let keyboard: bool8 = input_kind in |args|::ArgumentRead::Ok && input_kind.length == 9u64 && |slice|::bytes_equal(@input_arg[..], "--usb-kbd");
-    let observation: u64 = match keyboard {
+    let sound: u64 = match keyboard {
         true -> keys +% 1u64,
         false -> keys
+    };
+    mutable audio_arg: [u8; 5];
+    let audio_kind: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(sound, @mutable audio_arg[..]);
+    let audio: bool8 = audio_kind in |args|::ArgumentRead::Ok && audio_kind.length == 5u64 && |slice|::bytes_equal(@audio_arg[..], "--hda");
+    let observation: u64 = match audio {
+        true -> sound +% 1u64,
+        false -> sound
     };
     mutable cadence: [u8; 4096];
     let option: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(observation, @mutable cadence[..]);
@@ -257,6 +264,12 @@ public machine main()
         true -> serial_table | 2u8,
         false -> serial_table
     };
+    match audio {
+        true -> {
+            flag[9] = flag[9] | 4u8;
+        },
+        false -> {}
+    };
     flag[10] = match {
         pause.resume -> 2u8,
         pause.enabled -> 1u8,
@@ -311,6 +324,10 @@ public machine main()
         },
         keyboard && !tablet -> {
             |stderr|::ErrorConsole::write_line("use --usb-kbd immediately after --tablet on a fresh boot");
+            2i32
+        },
+        audio && load -> {
+            |stderr|::ErrorConsole::write_line("use --hda on a fresh boot. --load restores the audio profile");
             2i32
         },
         tablet && load -> {
@@ -863,6 +880,7 @@ machine boot_media(
     action.spcr = payload.length >= 10u64 && (payload[9] & 1u8) != 0u8;
     action.dual = payload.length >= 9u64 && (payload[8] & 128u8) != 0u8;
     action.tablet = (payload.length >= 9u64 && (payload[8] & 64u8) != 0u8) || |snapshot|::header(image).tablet;
+    action.audio = (payload.length >= 10u64 && (payload[9] & 4u8) != 0u8) || |snapshot|::header(image).audio;
     action.keyboard = (payload.length >= 9u64 && (payload[8] & 32u8) != 0u8) || |snapshot|::header(image).keyboard;
     action.progress = match payload.length >= 9u64 {
         true -> |choice|::period(payload[8]),
@@ -1151,6 +1169,7 @@ machine start_system<'s>(
         e1000: action.e1000,
         tablet: action.tablet,
         keyboard: action.keyboard,
+        audio: action.audio,
         sata: profile.sata,
         optical: profile.optical,
         msi: profile.msi,
@@ -1309,6 +1328,24 @@ machine start_system<'s>(
                     |diag|::number(memory.disk.master.first.errors +% memory.disk.master.second.errors);
                     |stderr|::ErrorConsole::write(" timing=");
                     |diag|::number(memory.disk.master.timing as u64);
+                    |stderr|::ErrorConsole::write_line("");
+                },
+                false -> {}
+            };
+            match memory.audio.present {
+                true -> {
+                    |stderr|::ErrorConsole::write("Intel HD Audio verbs=");
+                    |diag|::number(memory.audio.engine.verbs);
+                    |stderr|::ErrorConsole::write(" ring-errors=");
+                    |diag|::number(memory.audio.engine.faults);
+                    |stderr|::ErrorConsole::write(" frames=");
+                    |diag|::number(memory.audio.frames);
+                    |stderr|::ErrorConsole::write(" nonzero=");
+                    |diag|::number(memory.audio.nonzero);
+                    |stderr|::ErrorConsole::write(" dma-errors=");
+                    |diag|::number(memory.audio.failures);
+                    |stderr|::ErrorConsole::write(" digest=");
+                    |diag|::number(memory.audio.digest);
                     |stderr|::ErrorConsole::write_line("");
                 },
                 false -> {}

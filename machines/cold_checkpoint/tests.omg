@@ -19,6 +19,7 @@ use {osemu_lapic}/lapic.omg;
 use {osemu_lapic}/cluster.omg;
 use {osemu_hpet}/hpet.omg;
 use {osemu_uhci}/uhci.omg;
+use {osemu_hda}/hda.omg;
 use {osemu_ioapic}/ioapic.omg;
 use {osemu_vga}/vga.omg;
 use {silicon_core}/binary_codec.omg as codec;
@@ -489,6 +490,62 @@ machine two_cpus()
     expect(|image|::save_scheduled(@board, @s, @ap, part, 151u64, 0u64, @mutable bytes[..]) in |image|::Status::Cpu);
 }
 
+machine audio_checkpoint()
+    satisfies ColdTests::run
+{
+    mutable ram: [u8; 32768];
+    mutable video: [u8; 262144];
+    mutable vars: [u8; 4096];
+    mutable code: [u8; 4096];
+    mutable media: [u8; 2048];
+    mutable secondary: [u8; 1];
+    mutable bytes: [u8; 16984];
+    mutable board: |pc|::Pc = |pc|::power_on();
+    let profile: |assembly|::Profile = |assembly|::Profile { network: true, virtio: true, tablet: true, audio: true, .. };
+    mutable s: |cold|::System = |assembly|::bind(
+        profile,
+        @code[..],
+        @mutable vars[..],
+        @mutable ram[..],
+        @mutable video[..],
+        @mutable media[..],
+        "",
+        @mutable secondary[..0]
+    );
+    s.audio.gctl = 1u32;
+    s.audio.wall = 400u32;
+    s.audio.fraction = 2000u64;
+    s.audio.frames = 26u64;
+    s.usb.host.number = 67u16;
+    board.config.network = true;
+    board.config.tablet = true;
+    board.config.audio = true;
+    board.config.spcr = true;
+    board.config.selector = 0x21u16;
+    board.config.cursor = 1172u64;
+    expect(|image|::measure(@s) == bytes.length);
+    expect(|image|::save_serial(@board, @s, 302u64, 0u64, @mutable bytes[..]) in |image|::Status::Ok);
+    let h: |image|::Header = |image|::header(@bytes[..]);
+    expect(h.audio && h.audio_start == 14712u64 && h.partner_start == 14936u64 && h.ram_start == 14936u64 && bytes[91] == 116u8);
+    expect(|image|::inspect(@bytes[..]) in |image|::Status::Ok);
+    s.audio = |hda|::cold(false);
+    expect(|image|::restore_fresh(@mutable board, @mutable s, @bytes[..]) in |image|::Status::Machine);
+    s.audio = |hda|::attach();
+    s.usb.host.number = 3u16;
+    board.config.audio = false;
+    let hash: u64 = |b|::load_u64_le(@bytes[..], 0u64);
+    bytes[14935] = 1u8;
+    let altered: u64 = |codec|::fnv1a_hash_bytes(@bytes[8..]);
+    |b|::store_u64_le(@mutable bytes[..], 0u64, altered);
+    expect(!(|image|::inspect(@bytes[..]) in |image|::Status::Ok));
+    expect(|image|::restore_fresh(@mutable board, @mutable s, @bytes[..]) in |image|::Status::Machine);
+    expect(!board.config.audio && s.audio.wall == 0u32 && s.usb.host.number == 3u16);
+    bytes[14935] = 0u8;
+    |b|::store_u64_le(@mutable bytes[..], 0u64, hash);
+    expect(|image|::restore_fresh(@mutable board, @mutable s, @bytes[..]) in |image|::Status::Ok);
+    expect(board.config.audio && s.audio.wall == 400u32 && s.audio.fraction == 2000u64 && s.audio.frames == 26u64 && s.usb.host.number == 67u16);
+}
+
 machine test_tablet_checkpoint()
     satisfies ColdTests::run
 {
@@ -846,6 +903,8 @@ machine test_resume()
         virtio: |cold|::block_adapter(false),
         network: |net|::cold(false),
         usb: |uhci|::cold(false),
+        audio: |hda|::cold(false),
+        audio_dirty: false,
         pit_edge: true,
         pit_shift: 4u8,
         pit_group: 11u8,

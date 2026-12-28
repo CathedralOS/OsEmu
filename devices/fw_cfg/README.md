@@ -437,12 +437,18 @@ stay fixed. Omitting the option preserves the original table stream.
 
 With the [UHCI tablet](../uhci/), PCI slot 1 INTD routes to GSI 5.
 That option adds 13 bytes to the DSDT and moves HPET another 16 bytes,
-independently of the second processor and network options. The largest
-combination has a 537-byte DSDT and 1,064 bytes in `etc/acpi/tables`
+independently of the second processor and network options. Together,
+these options give a 537-byte DSDT and 1,064 bytes in `etc/acpi/tables`
 before the optional 108-byte SPCR.
 Alpine bound `uhci_hcd` on 00:01.2 and reported line 5 as IO-APIC
 fasteoi. Firmware loader tests relocate and verify checksums for both
 the tablet alone and the combined profile.
+
+With [HD Audio](../hda/), slot 5 INTA routes to GSI 7. The route
+adds 12 bytes to the DSDT and moves HPET and the optional SPCR another
+16 bytes. With dual CPUs, networking, USB and audio the DSDT occupies
+549 bytes. The complete table file with SPCR occupies 1,188 bytes.
+Linux 6.12.51 reported IO-APIC 7-fasteoi for `snd_hda_intel`.
 
 The PIT uses GSI 2 for ISA IRQ0. IRQ9 uses GSI 9 with active-high level
 triggering. The PM ports assume the

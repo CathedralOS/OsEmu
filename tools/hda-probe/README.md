@@ -26,3 +26,42 @@ omega build --target linux_x86_64 --build-dir build/hda-guest tools/hda-probe/bu
 omega build --compare-tests --build-dir build/hda-host tools/hda-probe/pack/build.omg
 build/hda-host/hda_disk <build/hda-guest/hda_probe >build/hda.raw
 ```
+
+## Cold OVMF test
+
+Build the [Alpine 3.22.2 serial disc](../../docs/reset-frame.md#boot-the-alpine-initramfs-on-the-serial-console)
+as `build/apic.iso`, removing `noapic nosmp` from the GRUB command line.
+Use the matching OVMF firmware pair for `CODE` and `VARS`.
+Keep the disc unchanged across both commands. The first run boots
+from optical media, mounts Alpine's module image, reads the small ELF
+from the SATA disk and runs the test. All shell input goes to the
+guest's initramfs. The second run opens a new stream from the saved
+shell and powers down.
+
+```
+omega build --build-dir build/reset apps/reset/build.omg
+build/reset/osemu_reset --ram=512 --ahci-cd-msi --hda --steps=8000000000 \
+  '--save-shell=b=/bin/busybox; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b mount -t devtmpfs devtmpfs /dev; $b modprobe sr_mod; $b modprobe isofs; $b modprobe loop; $b modprobe squashfs; $b mkdir /cd /mod; $b mount -r -t iso9660 /dev/sr0 /cd; $b mount -t squashfs -o loop,ro /cd/boot/modloop-virt /mod; $b mount -o bind /mod/modules /lib/modules; $b modprobe sd_mod; $b dd if=/dev/sda of=/probe bs=512 count=128; $b chmod 755 /probe; $b modprobe snd_hda_intel; echo HDA-$?; $b modprobe snd_hda_codec_generic; $b sleep 1; $b cat /proc/asound/cards /proc/asound/pcm; /probe 3<>/dev/snd/pcmC0D0p 4<>/dev/snd/controlC0; echo AUDIO-$?; $b cat /proc/interrupts' \
+  --map-iso build/apic.iso "$VARS" build/hda.raw <"$CODE" >build/hda.osfc 2>build/hda.log
+build/reset/osemu_reset --ram=512 --load \
+  '--shell=/probe 3<>/dev/snd/pcmC0D0p 4<>/dev/snd/controlC0; echo RESUME-$?; /bin/busybox poweroff -fn' \
+  --map-iso build/apic.iso <build/hda.osfc >build/hda.serial 2>build/hda-resume.log
+```
+
+Linux 6.12.51-0-virt reported `HDA Intel at 0x81000000 irq 7`,
+`Generic Analog : playback 1` and 38 IO-APIC deliveries to
+`snd_hda_intel:card0`. The first log included `HDA-0` and `AUDIO-0`.
+The resumed serial output included `RESUME-0` and a clean ACPI power
+off. Both runs reported zero ring and DMA errors.
+
+| Point | Frames fetched | Nonzero frames | Output digest |
+| --- | ---: | ---: | --- |
+| First probe, before OSFC save | 4,098 | 1 | `fd8ad815db5fdb29` |
+| Second probe, after restore | 8,196 | 2 | `43b0e1abe9fdd968` |
+
+The cyclic engine consumed two more silent frames before each guest
+stop. The test's two cold runs saved byte-identical 158,076,200-byte
+checkpoints at step 3,257,270,481. `osfc --info` reported
+`audio=hda`. Different firmware or guest builds can change the frame
+count at stop. The [controller tests](../../devices/hda/) additionally
+resume a stream mid-period, with an outstanding completion interrupt.

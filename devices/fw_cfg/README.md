@@ -20,11 +20,13 @@ programmed I/O.
 | 0003h | RAM size in bytes |
 | 0004h | Headless flag |
 | 0005h, 000Fh | Boot CPU count and APIC ID limit, both 1 |
-| 0019h | Big-endian count and four 64-byte file records |
+| 0019h | Big-endian count and six 64-byte file records |
 | 0020h | `etc/e820`, two or three packed little-endian address ranges |
 | 0021h | `etc/acpi/tables`, 713 bytes of relocatable ACPI data |
 | 0022h | `etc/table-loader`, twelve 128-byte linker commands |
 | 0023h | `etc/acpi/rsdp`, 20-byte revision 0 root pointer |
+| 0024h | `etc/smbios/smbios-anchor`, 24-byte SMBIOS 3.0 entry point |
+| 0025h | `etc/smbios/smbios-tables`, 309 or 342 bytes of structures |
 
 The first E820 range describes low RAM starting at address zero.
 The second reserves the top 8 MiB below 4 GiB for flash. The optional
@@ -33,6 +35,37 @@ firmware input map. OVMF derives low memory from the contiguous run at
 zero and makes its own reservations for the legacy window and loaded
 images. See the [fw_cfg specification](https://www.qemu.org/docs/master/specs/fw_cfg.html)
 and [OVMF low-memory detection](https://github.com/tianocore/edk2/blob/master/OvmfPkg/Library/PlatformInitLib/MemDetect.c#L163-L186).
+
+## SMBIOS inventory
+
+The [version detector](https://github.com/tianocore/edk2/blob/master/OvmfPkg/Library/SmbiosVersionLib/DetectSmbiosVersionLib.c)
+checks the anchor against the table size.
+[OVMF](https://github.com/tianocore/edk2/blob/master/OvmfPkg/SmbiosPlatformDxe/SmbiosPlatformDxe.c)
+installs the structures, adds its own BIOS record and publishes the
+final addresses. The [wire layouts](https://github.com/qemu/qemu/blob/master/include/hw/firmware/smbios.h)
+describe a single virtual PC with no assigned serial number or UUID.
+
+| Type | Contents |
+| --- | --- |
+| 1, 2, 3 | CathedralOS OsEmu PC, i440FX board and desktop enclosure |
+| 4 | One core and thread, matching the reset CPU signature and APIC feature bits |
+| 16, 17 | One populated slot, 16 GiB maximum, configured MiB installed |
+| 19 | One inclusive KiB range per RAM bank, excluding the PCI hole |
+| 127 | End of the input structures |
+
+With the [APIC ISO](#check-the-pci-interrupt-route-under-linux) as
+`$ISO`, verify the final inventory inside the guest.
+
+```
+build/reset/osemu_reset --ram=4096 --ahci-cd \
+  '--shell=b=/bin/busybox; $b mount -t sysfs sysfs /sys; $b cat /sys/class/dmi/id/sys_vendor /sys/class/dmi/id/product_name /sys/class/dmi/id/board_name; $b hexdump -C /sys/firmware/dmi/tables/DMI' \
+  --cdrom "$ISO" "$VARS" < "$CODE"
+```
+
+Linux reported `SMBIOS 3.0.0 present`, `CathedralOS OsEmu PC/i440FX`
+and one of one slots populated. The 423-byte DMI table contained both
+type 19 records with KiB ranges 0–0x2FFFFF and 0x400000–0x4FFFFF,
+followed by the EDK II BIOS record and the end marker.
 
 ## High memory
 

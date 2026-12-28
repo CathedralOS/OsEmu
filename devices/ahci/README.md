@@ -59,8 +59,9 @@ With the 64 MiB ESP whose SHA-256 is
 `b7d29c8d335b26d9345faee981e800d51cc52a2b86242ac0d1658c52e717f92e`,
 OVMF chose `Pci(0x3,0x0)/Sata(0x0,0xFFFF,0x0)`. The checker verified
 both firmware lines and all 27 Cathedral markers through the ring-3
-fault test. With [PCI interrupt routing in ACPI](../fw_cfg/#cold-firmware-acpi),
-the guest exited at `0x3b58be89` retired instructions with a fresh
+fault test. With [PCI interrupt routing in ACPI](../fw_cfg/#cold-firmware-acpi)
+and the [SMBIOS inventory](../fw_cfg/#smbios-inventory),
+the guest exited at `0x3b68cb7e` retired instructions with a fresh
 [writable flash store](../../firmware/flash/). The controller recorded
 72 commands, zero errors and no writes to the ESP. The original
 `--cold` checker requires the PIIX path and rejects this transcript.

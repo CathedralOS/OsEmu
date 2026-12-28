@@ -2,6 +2,7 @@
 // RAM via etc/e820 and performs its own legacy hole and image reservations.
 use acpi.omg;
 use linker.omg;
+use smbios.omg;
 
 public const SELECTOR: u16 = 0x510u16;
 public const DATA: u16 = 0x511u16;
@@ -10,7 +11,9 @@ public const E820: u16 = 0x20u16;
 public const TABLES: u16 = 0x21u16;
 public const LOADER: u16 = 0x22u16;
 public const RSDP: u16 = 0x23u16;
-const DIRECTORY_BYTES: u64 = 4u64 + 4u64 * 64u64;
+public const SMBIOS_ANCHOR: u16 = 0x24u16;
+public const SMBIOS_TABLES: u16 = 0x25u16;
+const DIRECTORY_BYTES: u64 = 4u64 + 6u64 * 64u64;
 const ROM_BASE: u64 = 0xFF80_0000u64;
 const ROM_SIZE: u64 = 0x0080_0000u64;
 const E820_BYTES: u64 = 40u64;
@@ -98,6 +101,8 @@ machine size(
         key == TABLES -> |acpi|::TABLES_SIZE,
         key == LOADER -> |linker|::SIZE,
         key == RSDP -> |acpi|::RSDP_SIZE,
+        key == SMBIOS_ANCHOR -> |smbios|::ANCHOR_SIZE,
+        key == SMBIOS_TABLES -> |smbios|::size(high),
         _ -> 0u64
     }
 }
@@ -111,19 +116,21 @@ machine directory(
     reaches none
 {
     let index: u64 = at -% 4u64;
-    let key: u16 = E820 +% (((index >> 6u64) & 3u64) as u16);
+    let key: u16 = E820 +% (((index >> 6u64) & 7u64) as u16);
     let field: u64 = index & 63u64;
     let length: u64 = size(key, high);
     let name: u64 = field -% 8u64;
     transition {
-        at == 3u64 -> 4u8,
+        at == 3u64 -> 6u8,
         at < 4u64 || at >= DIRECTORY_BYTES -> 0u8,
         field < 4u64 -> |acpi|::little(length, 3u64 -% field),
         field < 6u64 -> |acpi|::little(key as u64, 5u64 -% field),
         key == E820 -> |acpi|::literal("etc/e820", name),
         key == TABLES -> |acpi|::literal("etc/acpi/tables", name),
         key == LOADER -> |acpi|::literal("etc/table-loader", name),
-        _ -> |acpi|::literal("etc/acpi/rsdp", name)
+        key == RSDP -> |acpi|::literal("etc/acpi/rsdp", name),
+        key == SMBIOS_ANCHOR -> |acpi|::literal("etc/smbios/smbios-anchor", name),
+        _ -> |acpi|::literal("etc/smbios/smbios-tables", name)
     }
 }
 
@@ -170,6 +177,8 @@ machine item(
         key == TABLES -> |acpi|::tables(low, at),
         key == LOADER -> |linker|::byte(at),
         key == RSDP -> |acpi|::rsdp(at),
+        key == SMBIOS_ANCHOR -> |smbios|::anchor(device.high_bytes, at),
+        key == SMBIOS_TABLES -> |smbios|::tables(device.ram_bytes, device.high_bytes, at),
         _ -> 0u8
     }
 }

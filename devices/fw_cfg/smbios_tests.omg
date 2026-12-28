@@ -1,0 +1,67 @@
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+use fw_cfg.omg as cfg;
+use tests.omg as util;
+use acpi_tests.omg as wire;
+
+public trait SmbiosTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine read(
+    mib: u64,
+    out: @mutable [u8]
+)
+    crashes? Trap
+{
+    mutable d: |cfg|::Device = |cfg|::split_ram(mib);
+    mutable entry: [u8; 24];
+    |util|::select_item(@mutable d, 0x24u32);
+    |wire|::fetch(@mutable d, @mutable entry[..], 0u64);
+    |util|::expect(|slice|::bytes_equal(@entry[..5], "_SM3_") && |wire|::sum(@entry[..], 24u64, 0u8) == 0u8);
+    |util|::expect(entry[6] == 24u8 && entry[7] == 3u8 && entry[10] == 1u8);
+    |util|::expect(|bytes|::load_u32_le(@entry[..], 12u64) as u64 == out.length);
+    |util|::expect(|util|::byte(@mutable d) == 0u64 && d.cursor == 24u64);
+    |util|::select_item(@mutable d, 0x25u32);
+    |wire|::fetch(@mutable d, out, 0u64);
+    |util|::expect(|util|::byte(@mutable d) == 0u64 && d.cursor == out.length);
+}
+
+machine identity_and_cpu()
+    satisfies SmbiosTests::run
+{
+    mutable data: [u8; 309];
+    read(256u64, @mutable data[..]);
+    |util|::expect(data[0] == 1u8 && data[1] == 27u8 && data[4] == 1u8 && data[5] == 2u8);
+    |util|::expect(|slice|::bytes_equal(@data[27..53], "CathedralOS\0OsEmu PC\01.0\0\0"));
+    |util|::expect(data[53] == 2u8 && data[54] == 15u8 && data[65] == data[91]);
+    |util|::expect(|slice|::bytes_equal(@data[68..88], "CathedralOS\0i440FX\0\0"));
+    |util|::expect(data[88] == 3u8 && data[89] == 22u8 && data[91] == 3u8);
+    |util|::expect(|slice|::bytes_equal(@data[110..123], "CathedralOS\0\0"));
+    |util|::expect(data[123] == 4u8 && data[124] == 48u8 && data[158] == 1u8 && data[160] == 1u8);
+    |util|::expect(|bytes|::load_u32_le(@data[..], 131u64) == 0x600u32);
+    |util|::expect(|bytes|::load_u32_le(@data[..], 135u64) == 0x07818379u32);
+    |util|::expect(|slice|::bytes_equal(@data[171..198], "CPU0\0Silicon\0OsEmu x86-64\0\0"));
+    |util|::expect(data[198] == 16u8 && data[199] == 23u8 && data[211] == 1u8);
+    |util|::expect(|bytes|::load_u32_le(@data[..], 205u64) == 16777216u32);
+    |util|::expect(data[223] == 17u8 && data[228] == data[201] && data[235] == 0u8 && data[236] == 1u8);
+    |util|::expect(|slice|::bytes_equal(@data[263..270], "DIMM0\0\0"));
+    |util|::expect(data[270] == 19u8 && data[283] == 16u8 && data[303] == 127u8);
+    |util|::expect(|bytes|::load_u32_le(@data[..], 278u64) == 262143u32);
+}
+
+machine split_memory()
+    satisfies SmbiosTests::run
+{
+    mutable data: [u8; 342];
+    read(4097u64, @mutable data[..]);
+    |util|::expect(data[235] == 1u8 && data[236] == 16u8);
+    |util|::expect(data[270] == 19u8 && data[303] == 19u8 && data[272] != data[305]);
+    |util|::expect(data[283] == 16u8 && data[316] == 16u8);
+    |util|::expect(|bytes|::load_u32_le(@data[..], 274u64) == 0u32);
+    |util|::expect(|bytes|::load_u32_le(@data[..], 278u64) == 3145727u32);
+    |util|::expect(|bytes|::load_u32_le(@data[..], 307u64) == 4194304u32);
+    |util|::expect(|bytes|::load_u32_le(@data[..], 311u64) == 5243903u32);
+    |util|::expect(data[336] == 127u8 && data[337] == 4u8 && data[340] == 0u8 && data[341] == 0u8);
+}

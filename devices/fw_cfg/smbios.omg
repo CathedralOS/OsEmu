@@ -1,0 +1,192 @@
+// SMBIOS 3.0 input for SmbiosPlatformDxe. Firmware supplies its own
+// type 0 and builds the final entry point at its chosen physical address.
+use acpi.omg as wire;
+
+public const ANCHOR_SIZE: u64 = 24u64;
+// Each offset includes the previous formatted section and string set.
+const BOARD: u64 = 27u64 + 26u64;
+const CHASSIS: u64 = BOARD + 15u64 + 20u64;
+const CPU: u64 = CHASSIS + 22u64 + 13u64;
+const ARRAY: u64 = CPU + 48u64 + 27u64;
+const DIMM: u64 = ARRAY + 23u64 + 2u64;
+const MAP: u64 = DIMM + 40u64 + 7u64;
+const RANGE: u64 = 31u64 + 2u64;
+
+public machine size(
+    high: u64
+) -> u64
+    reaches none
+{
+    transition high == 0u64 {
+        true -> MAP + RANGE + 6u64,
+        false -> MAP + 2u64 * RANGE + 6u64
+    }
+}
+
+public machine anchor(
+    high: u64,
+    at: u64
+) -> u8
+    reaches none
+{
+    let length: u64 = size(high);
+    // Sum of "_SM3_", length, version 3.0, DocRev 0 and revision 1.
+    let sum: u8 = 173u8 +% (length & 255u64) as u8 +% |wire|::little(length, 1u64);
+    transition {
+        at < 5u64 -> |wire|::literal("_SM3_", at),
+        at == 5u64 -> 0u8 -% sum,
+        at == 6u64 -> 24u8,
+        at == 7u64 -> 3u8,
+        at == 10u64 -> 1u8,
+        at >= 12u64 && at < 16u64 -> |wire|::little(length, at -% 12u64),
+        _ -> 0u8
+    }
+}
+
+machine system(
+    at: u64
+) -> u8
+    reaches none
+{
+    // Leave the per-instance UUID and serial unspecified. Clones of
+    // this hardware profile must not all claim the same unique ID.
+    transition {
+        at == 0u64 || at == 3u64 || at == 4u64 -> 1u8,
+        at == 1u64 -> 27u8,
+        at == 5u64 -> 2u8,
+        at == 6u64 -> 3u8,
+        at == 24u64 -> 6u8,
+        _ -> |wire|::literal("CathedralOS\0OsEmu PC\01.0\0\0", at -% 27u64)
+    }
+}
+
+machine board(
+    at: u64
+) -> u8
+    reaches none
+{
+    transition {
+        at == 0u64 || at == 3u64 || at == 5u64 -> 2u8,
+        at == 1u64 -> 15u8,
+        at == 4u64 || at == 9u64 -> 1u8,
+        at == 12u64 -> 3u8, // chassis handle 0300h
+        at == 13u64 -> 10u8,
+        _ -> |wire|::literal("CathedralOS\0i440FX\0\0", at -% 15u64)
+    }
+}
+
+machine chassis(
+    at: u64
+) -> u8
+    reaches none
+{
+    transition {
+        at == 0u64 || at == 3u64 || at == 5u64 -> 3u8,
+        at == 1u64 -> 22u8,
+        at == 4u64 -> 1u8,
+        at >= 9u64 && at <= 12u64 -> 2u8,
+        _ -> |wire|::literal("CathedralOS\0\0", at -% 22u64)
+    }
+}
+
+machine processor(
+    at: u64
+) -> u8
+    reaches none
+{
+    transition {
+        at == 0u64 || at == 3u64 || at == 38u64 -> 4u8,
+        at == 1u64 -> 48u8,
+        at == 4u64 || (at >= 35u64 && at <= 37u64) -> 1u8,
+        at == 5u64 || at == 16u64 -> 3u8,
+        at == 6u64 || at == 7u64 || at == 25u64 || at == 40u64 -> 2u8,
+        // CPUID leaf 1, EAX and EDX with the cold PC's local APIC.
+        at >= 8u64 && at < 16u64 -> |wire|::little(0x0781837900000600u64, at -% 8u64),
+        at == 24u64 -> 0x41u8,
+        at >= 26u64 && at < 32u64 -> 255u8,
+        at == 42u64 || at == 44u64 || at == 46u64 -> 1u8,
+        _ -> |wire|::literal("CPU0\0Silicon\0OsEmu x86-64\0\0", at -% 48u64)
+    }
+}
+
+machine array(
+    at: u64
+) -> u8
+    reaches none
+{
+    transition {
+        at == 0u64 || at == 3u64 -> 16u8,
+        at == 1u64 -> 23u8,
+        at >= 4u64 && at <= 6u64 -> 3u8,
+        at == 10u64 || at == 13u64 -> 1u8, // up to 16 GiB in KiB, one slot
+        at == 11u64 -> 254u8,
+        at == 12u64 -> 255u8,
+        _ -> 0u8
+    }
+}
+
+machine dimm(
+    ram: u64,
+    at: u64
+) -> u8
+    reaches none
+{
+    transition {
+        at == 0u64 || at == 3u64 -> 17u8,
+        at == 1u64 -> 40u8,
+        at == 5u64 -> 16u8,
+        at == 6u64 -> 254u8,
+        at == 7u64 -> 255u8,
+        at == 8u64 || at == 10u64 -> 64u8,
+        at == 12u64 || at == 13u64 -> |wire|::little(ram >> 20u64, at -% 12u64),
+        at == 14u64 -> 9u8,
+        at == 16u64 -> 1u8,
+        at == 18u64 -> 18u8,
+        at == 19u64 -> 128u8,
+        _ -> |wire|::literal("DIMM0\0\0", at -% 40u64)
+    }
+}
+
+machine mapping(
+    index: u8,
+    base: u64,
+    bytes: u64,
+    at: u64
+) -> u8
+    reaches none
+{
+    // Inclusive addresses in KiB. Both ranges point at the same array.
+    transition {
+        at == 0u64 || at == 3u64 -> 19u8,
+        at == 1u64 -> 31u8,
+        at == 2u64 -> index,
+        at >= 4u64 && at < 8u64 -> |wire|::little(base >> 10u64, at -% 4u64),
+        at >= 8u64 && at < 12u64 -> |wire|::little((base +% bytes -% 1u64) >> 10u64, at -% 8u64),
+        at == 13u64 -> 16u8,
+        at == 14u64 -> 1u8,
+        _ -> 0u8
+    }
+}
+
+public machine tables(
+    ram: u64,
+    high: u64,
+    at: u64
+) -> u8
+    reaches none
+{
+    let end: u64 = size(high) -% 6u64;
+    transition {
+        at < BOARD -> system(at),
+        at < CHASSIS -> board(at -% BOARD),
+        at < CPU -> chassis(at -% CHASSIS),
+        at < ARRAY -> processor(at -% CPU),
+        at < DIMM -> array(at -% ARRAY),
+        at < MAP -> dimm(ram, at -% DIMM),
+        at < MAP + RANGE -> mapping(0u8, 0u64, ram -% high, at -% MAP),
+        at < end -> mapping(1u8, 0x100000000u64, high, at -% (MAP + RANGE)),
+        at == end || at == end +% 3u64 -> 127u8,
+        at == end +% 1u64 -> 4u8,
+        _ -> 0u8
+    }
+}

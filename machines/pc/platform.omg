@@ -6,6 +6,8 @@ use {silicon_x86}/cpu.omg;
 use {silicon_x86}/code_cache.omg;
 use {osemu_devices}/ports.omg;
 use {osemu_lapic}/lapic.omg;
+use {osemu_lapic}/cluster.omg;
+use {osemu_msi}/msi.omg;
 use {osemu_hpet}/hpet.omg;
 use {osemu_ioapic}/ioapic.omg;
 use {osemu_devices}/pit.omg;
@@ -35,6 +37,7 @@ public data System<'mem> {
     video: |vga|::Controller;
     vram: @'mem mutable [u8];
     local: |lapic|::Local;
+    cores: |cluster|::Pair;
     timer: |hpet|::Hpet;
     io: |ioapic|::Controller;
     pit_edge: bool8;
@@ -230,7 +233,7 @@ public machine read<'m>(
         touches(|lapic|::BASE, address, size) -> {
             settle(system);
             let reply: |lapic|::Read = match register(access) && access.kind == |bus|::BusAccessKind::DataRead {
-                true -> |lapic|::read(@system.local, (address & 4095u64) as u16),
+                true -> |cluster|::read(@system.cores, @system.local, (address & 4095u64) as u16),
                 false -> |lapic|::Read { .. }
             };
             match reply.handled {
@@ -292,7 +295,8 @@ public machine write<'m>(
         touches(|lapic|::BASE, address, size) -> {
             settle(system);
             let vector: u8 = system.local.servicing;
-            let accepted: bool8 = register(access) && access.kind == |bus|::BusAccessKind::DataWrite && |lapic|::write(
+            let accepted: bool8 = register(access) && access.kind == |bus|::BusAccessKind::DataWrite && |cluster|::write(
+                @mutable system.cores,
                 @mutable system.local,
                 (address & 4095u64) as u16,
                 (value & 0xFFFFFFFFu64) as u32
@@ -643,20 +647,48 @@ machine legacy<'m>(
             system.sata_dirty = false;
             let active: bool8 = |ahci|::interrupt(@system.sata);
             _ = |pic|::set_irq(@mutable board.devices.pic, |ahci|::IRQ, active);
-            let vector: u8 = |ahci|::poll_msi(@mutable system.sata, system.local.ldr, system.local.dfr);
-            match {
-                vector == 0u8 -> {},
-                |lapic|::receive(@mutable system.local, vector, false) -> {
-                    system.sata.messages = system.sata.messages +% 1u64;
+            interrupt_storage(@mutable system.sata, @mutable system.local, @mutable system.cores);
+        },
+        false -> {}
+    };
+    result
+}
+
+// Consume a single edge, regardless of the number of recipients. The
+// capability validates the message before the LAPICs arbitrate priority.
+machine interrupt_storage(
+    c: @mutable |ahci|::Controller,
+    local: @mutable |lapic|::Local,
+    cores: @mutable |cluster|::Pair
+)
+    reaches none
+{
+    let asserted: bool8 = c.pending != 0u32 && (c.ghc & 2u32) != 0u32;
+    let edge: bool8 = |msi|::edge(@mutable c.msi, (c.command & 4u32) != 0u32, asserted);
+    match edge {
+        true -> {
+            let a: u8 = |msi|::vector(@c.msi, cores.active, local.ldr, local.dfr);
+            let b: u8 = match cores.dual {
+                true -> |msi|::vector(@c.msi, cores.active ^ 1u8, cores.peer.ldr, cores.peer.dfr),
+                false -> 0u8
+            };
+            let mask: u8 = match {
+                a != 0u8 && b != 0u8 -> |cluster|::targets(@$cores, @$local, 255u8, c.msi.message & 0x100u32),
+                a != 0u8 -> 1u8,
+                b != 0u8 -> 2u8,
+                _ -> 0u8
+            };
+            match |cluster|::offer(cores, local, mask, a | b, false) {
+                true -> {
+                    c.messages = c.messages +% 1u64;
                 },
-                _ -> {
-                    system.sata.refused = system.sata.refused +% 1u64;
+                false -> {
+                    c.refused = c.refused +% 1u64;
                 }
             };
         },
         false -> {}
     };
-    result
 }
 
 public machine ram_window(
@@ -783,12 +815,12 @@ public machine synchronize<'m>(
         true -> {
             system.pit_edge = board.devices.pit_edge;
             _ = |ioapic|::set_irq(@mutable system.io, 2u8, true);
-            _ = |ioapic|::service(@mutable system.io, @mutable system.local);
+            _ = |ioapic|::service_pair(@mutable system.io, @mutable system.local, @mutable system.cores);
             _ = |ioapic|::set_irq(@mutable system.io, 2u8, false);
         },
         false -> {}
     };
-    _ = |ioapic|::service(@mutable system.io, @mutable system.local);
+    _ = |ioapic|::service_pair(@mutable system.io, @mutable system.local, @mutable system.cores);
     match system.timer.pulses != 0u8 {
         true -> {
             system.timer.pulses = 0u8;
@@ -827,7 +859,7 @@ public machine step<'m>(
     reaches none
 {
     synchronize(board, system);
-    let pic: bool8 = |ports|::interrupt(@board.devices);
+    let pic: bool8 = system.cores.active == 0u8 && |ports|::interrupt(@board.devices);
     mutable empty: [|code_cache|::Entry; 1];
     let result: |pc|::Advance = issue(board, system, pic, 1u64, 0u64, @mutable empty[..0]);
     result.event
@@ -942,7 +974,7 @@ machine issue<'m>(
     // for synchronization before the next attempt, even with IF clear.
     let boundary: bool8 = system.timer.enabled && |hpet|::boundary(@system.timer, system.pit_shift);
     transition {
-        reason in |cpu|::Exit::Budget && steps < budget && !interrupt && !boundary && !system.sata_dirty && system.io.ready == 0u32 && board.processor.cr8_writes == writes ->
+        reason in |cpu|::Exit::Budget && steps < budget && !interrupt && !boundary && !system.sata_dirty && system.io.ready == 0u32 && board.processor.cr8_writes == writes && system.cores.signal in |cluster|::Signal::None ->
             issue(board, system, pic, budget, steps, extra),
         _ -> finish(board, system, reason, writes, steps, ticks)
     }

@@ -10,6 +10,7 @@ use net.omg;
 use reboot.omg;
 use pc.omg;
 use {osemu_lapic}/lapic.omg;
+use {osemu_lapic}/cluster.omg;
 use {osemu_hpet}/hpet.omg;
 use {osemu_ioapic}/ioapic.omg;
 use {osemu_devices}/pic.omg;
@@ -217,6 +218,7 @@ machine fixture<'f>(
         pit_shift: 0u8,
         pit_group: 0u8,
         deferred: 0u64,
+        cores: |cluster|::Pair { .. },
         video: |vga|::reset(0x40000u64),
         vram: @mutable storage.video[..],
         memory: |physical|::Map {
@@ -1512,4 +1514,39 @@ machine test_packet_read_irq15_and_insd()
     board.processor.gpr[7] = 1024u64;
     expect(|cold|::step(@mutable board, @mutable system) in |pc|::Event::Continue);
     expect(|cold|::read(@mutable system, transaction(1024u64, |bus|::BusWidth::Word32)).value == 0x31304443u64);
+}
+
+machine dual_interrupt_ownership()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    system.cores = |cluster|::create();
+    write_mmio(@mutable system, 0xfee00310u64, 0x01000000u64);
+    write_mmio(@mutable system, 0xfee00300u64, 0xc500u64);
+    expect(|cluster|::take(@mutable system.cores, @mutable system.local) in |cluster|::Signal::Init);
+    write_mmio(@mutable system, 0xfee00300u64, 0x4606u64);
+    let signal: |cluster|::Signal = |cluster|::take(@mutable system.cores, @mutable system.local);
+    expect(signal in |cluster|::Signal::Startup && signal.vector == 6u8);
+    expect(|cluster|::select_cpu(@mutable system.cores, @mutable system.local, 1u8));
+    mutable access: |bus|::BusAccess64 = transaction(0xfee00020u64, |bus|::BusWidth::Word32);
+    access.kind = |bus|::BusAccessKind::DataRead;
+    expect(|cold|::read(@mutable system, access).value == 0x01000000u64);
+    write_mmio(@mutable system, 0xfee000f0u64, 0x1ffu64);
+    expect(|cluster|::select_cpu(@mutable system.cores, @mutable system.local, 0u8));
+    write_mmio(@mutable system, 0xfee000f0u64, 0x1ffu64);
+    system.sata = |ahci|::reset(true);
+    |ahci|::offer_msi(@mutable system.sata);
+    system.sata.command = 6u32;
+    system.sata.msi.enabled = true;
+    system.sata.msi.address = 0xfee01000u32;
+    system.sata.msi.message = 0x48u32;
+    system.sata.ghc = 0x80000002u32;
+    system.sata.pending = 1u32;
+    system.sata_dirty = true;
+    _ = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::Budget);
+    expect(system.sata.messages == 1u64 && system.sata.refused == 0u64);
+    expect(system.local.requested == 0u8 && system.cores.peer.requested == 0x48u8);
+    expect(!|reboot|::restart(@mutable board, @mutable system, 256u64));
 }

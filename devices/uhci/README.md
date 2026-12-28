@@ -55,3 +55,48 @@ of [USB HID 1.11](https://www.usb.org/sites/default/files/documents/hid1_11.pdf)
 Run `omega build --compare-tests devices/uhci/build.omg` for native and
 Psi coverage of enumeration, polling, clock phase, checkpoint recovery,
 DMA bounds, reclamation, retries, interrupts and malformed requests.
+
+## Read pointer reports from Linux
+
+This cold boot used the [Alpine 3.22.2 serial CD with APIC interrupts](../fw_cfg/#check-the-pci-interrupt-route-under-linux)
+and Homebrew's OVMF pair on macOS arm64. The initramfs includes UHCI
+and HID modules. Boot to its BusyBox shell, load the drivers, then stop
+at a marker immediately before a blocking read of `/dev/hidraw0`.
+Use fresh output paths. The first wait string includes the space after
+the prompt. Keep both literal line breaks in the dialog argument.
+
+```
+FW=/opt/homebrew/share/qemu
+CODE="$FW/edk2-x86_64-code.fd"
+VARS="$FW/edk2-i386-vars.fd"
+PROMPT='~ # '
+build/reset/osemu_reset --ram=512 --cpu=x86-64-v2 --tablet \
+  --progress --steps=5000000000 \
+  "--save-dialog=$PROMPT"'
+b=/bin/busybox; $b mkdir -p /proc /sys /dev; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b mount -t devtmpfs devtmpfs /dev; $b modprobe uhci-hcd; $b modprobe usbhid; $b modprobe hid-generic; $b sleep 2; $b ls -l /dev/hidraw0; $b cat /proc/bus/input/devices; echo HIDRAW-$((6*7)); $b dd if=/dev/hidraw0 bs=6 count=3 | $b hexdump -C; $b grep uhci /proc/interrupts
+HIDRAW-42' --cdrom build/apic.iso "$VARS" < "$CODE" \
+  > build/hid.osfc 2> build/hidboot.log
+build/reset/osemu_reset --ram=512 --load \
+  '--save-at=120000000,20000000:point:4660:258:1:-2,40000000:point:32767:0:0:1,60000000:point:111:222:2:0' \
+  --cdrom build/apic.iso < build/hid.osfc \
+  > build/point.osfc 2> build/point.log
+```
+
+OVMF selected configuration 1 after reading the 34-byte configuration
+descriptor. Linux 6.12.51-0-virt reported `OsEmu USB Tablet` on
+`0000:00:01.2`, `hidraw0`, `REL=900` and `ABS=3`. The 159,212,992-byte
+checkpoint restored its USB profile automatically. In `point.log`
+Linux reported 29 interrupts on GSI 5 and returned three six-byte reports.
+
+| Guest bytes in order | X | Y | Buttons | Wheel |
+| --- | ---: | ---: | --- | ---: |
+| `01 34 12 02 01 fe` | 4660 | 258 | Left | −2 |
+| `00 ff 7f 00 00 01` | 32767 | 0 | Released | +1 |
+| `02 6f 00 de 00 00` | 111 | 222 | Right | 0 |
+
+The second capture stopped at step `0xade26e2f`. Starting from the
+same image, the headless schedule, desktop OSIN recording and desktop
+replay all produced a 159,225,304-byte checkpoint with SHA-256
+`ca5ae0cdfd1f046d4c4043cd58d5ee20170e152ac55d7b515b1d07b0a4c21b7b`.
+The counts and digest are from this run. Scheduled input offsets are
+relative to the resume point.

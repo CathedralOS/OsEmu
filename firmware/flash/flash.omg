@@ -2,6 +2,7 @@
 // A board must call claims before RAM when the low ISA alias is enabled.
 // The caller owns both images and decides whether to persist VARS.
 use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
 use {silicon_core}/bus.omg;
 use {silicon_core}/fault.omg;
 
@@ -112,11 +113,24 @@ public machine read<'mem>(
     let map: Layout = layout(flash.code.length, flash.vars.length);
     let count: u64 = width(access.width);
     let end: u64 = access.address +% count;
+    let offset: u64 = access.address -% map.code_base;
     transition {
         !map.valid || end <= access.address || count > 8u64 -> fault_read(access.kind),
+        count == 8u64 && offset < flash.code.length && flash.code.length - offset >= 8u64 -> code_word(flash.code, offset),
         access.address >= map.vars_base && end <= TOP -> collect(flash, map, access.address, count, 0u64, access.kind),
         flash.legacy && access.address >= map.legacy_base && end <= ISA_TOP -> collect(flash, map, TOP - ISA_TOP +% access.address, count, 0u64, access.kind),
         _ -> fault_read(access.kind)
+    }
+
+    machine code_word(
+        code: @[u8],
+        offset: u64
+    ) -> |bus|::BusReadResult64
+        requires offset < code.length && code.length - offset >= 8u64
+        reaches none
+    {
+        let value: u64 = |bytes|::load_u64_le(code, offset);
+        |bus|::ok_read64(value, 0u32)
     }
 
     // Assemble from the high byte downward. A single unaligned read or

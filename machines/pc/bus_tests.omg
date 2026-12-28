@@ -183,6 +183,51 @@ machine fixture<'f>(
     }
 }
 
+machine test_high_code_window()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    storage.rom[1] = 0xB8u8;
+    storage.rom[2] = 0x78u8;
+    storage.rom[3] = 0x56u8;
+    storage.rom[4] = 0x34u8;
+    storage.rom[5] = 0x12u8;
+    storage.rom[6] = 0x90u8;
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    board.processor.rip = 0xFFFFF001u64;
+    board.processor.code_cache.enabled = true;
+    mutable access: |bus|::BusAccess64 = transaction(board.processor.rip, |bus|::BusWidth::Doubleword64);
+    access.kind = |bus|::BusAccessKind::InstructionFetch;
+    |cold|::advance(@mutable board, @mutable system);
+    expect(board.processor.code_cache.ram_start == 0xFFFFF000u64 && board.processor.code_cache.ram_end == 0x100000000u64);
+    expect(|cold|::read(@mutable system, access).value == 0x9012345678B8u64);
+    expect(|cold|::step(@mutable board, @mutable system) in |pc|::Event::Continue);
+    expect(board.processor.gpr[0] == 0x12345678u64 && board.processor.rip == 0xFFFFF006u64);
+    // Neither of the two movable VGA BARs may be treated as immutable CODE.
+    board.processor.rip = access.address;
+    system.video.command = 2u32;
+    system.video.mmio = 0xFFFFF000u64;
+    |cold|::advance(@mutable board, @mutable system);
+    expect(board.processor.code_cache.ram_start >= board.processor.code_cache.ram_end);
+    expect(|cold|::read(@mutable system, access).fault_kind != |fault|::HardwareFaultKind::None);
+    _ = |cold|::step(@mutable board, @mutable system);
+    expect(board.processor.rip == access.address && board.processor.retired == 1u64);
+    system.video.mmio = 0u64;
+    system.video.framebuffer = 0xFFFC0000u64;
+    |cold|::advance(@mutable board, @mutable system);
+    expect(board.processor.code_cache.ram_start >= board.processor.code_cache.ram_end);
+    expect(|cold|::read(@mutable system, access).fault_kind != |fault|::HardwareFaultKind::None);
+    system.video.command = 0u32;
+    |cold|::advance(@mutable board, @mutable system);
+    expect(board.processor.code_cache.ram_start == 0xFFFFF000u64);
+    send(@mutable board, @mutable system, 0x92u16, 1u8, 0u32);
+    send(@mutable board, @mutable system, 0x64u16, 1u8, 0xDDu32);
+    |cold|::advance(@mutable board, @mutable system);
+    expect(board.processor.code_cache.ram_start >= board.processor.code_cache.ram_end);
+    expect(|cold|::read(@mutable system, access).fault_kind != |fault|::HardwareFaultKind::None);
+}
+
 machine test_local_timer_subclock_wakeup()
     satisfies BusTests::run
 {

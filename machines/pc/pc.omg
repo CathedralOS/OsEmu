@@ -212,6 +212,59 @@ RamCode<'m> satisfies |cpu|::CodeMemory<|mem|::Ram<'m>> {
             _ -> false
         }
     }
+
+    machine poke(
+        board: @mutable |mem|::Ram<'m>,
+        address: u64,
+        width: u8,
+        value: u64
+    ) -> bool8
+        reaches none
+    {
+        let offset: u64 = address -% board.base;
+        transition {
+            address >= board.base && address <= 0xFFFFFFFFFFFFFFF8u64 -> store_word(board.data_bytes, offset, width, value),
+            _ -> false
+        }
+    }
+}
+
+public machine store_word(
+    data_bytes: @mutable [u8],
+    offset: u64,
+    width: u8,
+    value: u64
+) -> bool8
+    reaches none
+{
+    transition offset < data_bytes.length && data_bytes.length - offset >= 8u64 && offset + 1u64 < data_bytes.length {
+        true -> put(data_bytes, offset, width, value),
+        false -> false
+    }
+
+    machine put(
+        data_bytes: @mutable [u8],
+        index: u64,
+        width: u8,
+        value: u64
+    ) -> bool8
+        requires index < data_bytes.length && data_bytes.length - index >= 8u64 && index + 1u64 < data_bytes.length
+        reaches none
+    {
+        match width {
+            8u8 -> |bytes|::store_u64_le(data_bytes, index, value),
+            4u8 -> |bytes|::store_u32_le(data_bytes, index, (value & 0xFFFF_FFFFu64) as u32),
+            2u8 -> {
+                data_bytes[index] = (value & 255u64) as u8;
+                data_bytes[index + 1u64] = ((value >> 8u64) & 255u64) as u8;
+            },
+            1u8 -> {
+                data_bytes[index] = (value & 255u64) as u8;
+            },
+            _ -> {}
+        };
+        width == 8u8 || width == 4u8 || width == 2u8 || width == 1u8
+    }
 }
 
 public machine fetch_word(

@@ -334,6 +334,40 @@ machine test_low_window_bar_remap()
     expect(resumed.steps == 2u64 && board.processor.gpr[0] == 0xABCDu64 && board.processor.retired == 8u64);
 }
 
+machine test_low_store_bar_remap()
+    satisfies BusTests::run
+{
+    mutable low: LowPages = LowPages { .. };
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    system.memory.ram = |mem|::Ram { base: 0u64, data_bytes: @mutable low.ram[..] };
+    mutable board: |pc|::Pc = |pc|::power_on();
+    // Warm MOV [rsi],ax and JMP back. The VGA register BAR then
+    // replaces the write target while the CPU write TLB remains warm.
+    write_mmio(@mutable system, 0u64, 0x1003u64);
+    write_mmio(@mutable system, 0x1000u64, 0x83u64);
+    write_mmio(@mutable system, 0x100000u64, 0xEB068966u64);
+    write_mmio(@mutable system, 0x100004u64, 0xFBu64);
+    board.processor.rip = 0x100000u64;
+    board.processor.gpr[6] = 0x101502u64;
+    board.processor.gpr[0] = 0xABCDu64;
+    board.processor.paged = true;
+    board.processor.code_cache.enabled = true;
+    |cpu|::set_tlb(@mutable board.processor, true);
+    let target: |bus|::BusAccess64 = transaction(0x101502u64, |bus|::BusWidth::Halfword16);
+    let warm: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 4u64);
+    expect(warm.steps == 4u64 && |cold|::read(@mutable system, target).value == 0xABCDu64);
+    send(@mutable board, @mutable system, 0xCF8u16, 4u8, 0x80001018u32);
+    send(@mutable board, @mutable system, 0xCFCu16, 4u8, 0x101000u32);
+    send(@mutable board, @mutable system, 0xCF8u16, 4u8, 0x80001004u32);
+    send(@mutable board, @mutable system, 0xCFCu16, 2u8, 2u32);
+    board.processor.gpr[0] = 800u64;
+    let changed: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 2u64);
+    expect(changed.steps == 2u64 && system.video.display.width == 800u16 && board.processor.code_cache.ram_end == 0x101000u64);
+    send(@mutable board, @mutable system, 0xCFCu16, 2u8, 0u32);
+    expect(|cold|::read(@mutable system, target).value == 0xABCDu64);
+}
+
 machine split_bank_window()
     satisfies BusTests::run
 {

@@ -1,0 +1,296 @@
+// Legacy PCI transport, no MSI-X capability. A single synchronous split
+// queue uses guest physical byte addresses. The caller owns RAM and disk.
+use media.omg;
+use queue.omg;
+use ring.omg;
+
+public const CONFIG_ADDRESS: u32 = 0x8000_1800u32;
+public const BASE: u16 = 0xC000u16;
+public const IRQ: u8 = 11u8;
+public const QUEUE_SIZE: u64 = |ring|::SIZE;
+const FEATURES: u32 = 0x246u32; // SIZE_MAX, SEG_MAX, BLK_SIZE, FLUSH
+
+public data Controller [copy] {
+    command: u32;
+    bar: u32;
+    line: u8;
+    features: u32;
+    selector: u16;
+    status: u8;
+    ring: |queue|::State;
+}
+
+public data Drive<'disk> {
+    controller: Controller;
+    image: |media|::Image<'disk>;
+}
+
+public data Read [copy] {
+    handled: bool8;
+    value: u32;
+}
+
+public machine valid_media(
+    size: u64
+) -> bool8
+    reaches none
+{
+    |media|::valid(size)
+}
+
+public machine attach<'disk>(
+    disk: @'disk mutable [u8],
+    read_only: bool8
+) -> Drive<'disk>
+    reaches none
+{
+    Drive {
+        controller: Controller { bar: (BASE as u32) | 1u32, line: IRQ, .. },
+        image: |media|::Image { storage: disk, read_only: read_only }
+    }
+}
+
+public machine interrupt<'disk>(
+    drive: @Drive<'disk>
+) -> bool8
+    reaches none
+{
+    drive.controller.ring.isr != 0u8 && (drive.controller.command & 0x400u32) == 0u32
+}
+
+machine lane(
+    offset: u8,
+    width: u8
+) -> bool8
+    reaches none
+{
+    width == 1u8 || (width == 2u8 && (offset & 1u8) == 0u8) || (width == 4u8 && (offset & 3u8) == 0u8)
+}
+
+machine mask(
+    width: u8
+) -> u32
+    reaches none
+{
+    transition width {
+        1u8 -> 255u32,
+        2u8 -> 65535u32,
+        _ -> 0xFFFF_FFFFu32
+    }
+}
+
+machine header(
+    c: @Controller,
+    field: u8
+) -> u32
+    reaches none
+{
+    let pending: u32 = match c.ring.isr != 0u8 && (c.command & 0x400u32) == 0u32 {
+        true -> 0x0008_0000u32,
+        false -> 0u32
+    };
+    transition field {
+        0u8 -> 0x1001_1AF4u32,
+        4u8 -> c.command | pending,
+        8u8 -> 0x0100_0000u32,
+        16u8 -> c.bar,
+        44u8 -> 0x0002_1AF4u32,
+        60u8 -> 0x100u32 | (c.line as u32),
+        _ -> 0u32
+    }
+}
+
+public machine config_read<'disk>(
+    drive: @Drive<'disk>,
+    offset: u8,
+    width: u8
+) -> u32
+    reaches none
+{
+    let valid: bool8 = valid_media(drive.image.storage.length) && lane(offset, width);
+    let shift: u32 = ((offset as u32) & 3u32) <<% 3u32;
+    let bits: u32 = mask(width);
+    let value: u32 = header(@drive.controller, offset & 252u8);
+    transition valid {
+        true -> (value >>(shift & 31u32)) & bits,
+        false -> bits
+    }
+}
+
+public machine config_write<'disk>(
+    drive: @mutable Drive<'disk>,
+    offset: u8,
+    width: u8,
+    value: u32
+) -> bool8
+    reaches none
+{
+    let valid: bool8 = valid_media(drive.image.storage.length) && lane(offset, width);
+    let field: u8 = offset & 252u8;
+    let shift: u32 = ((offset as u32) & 3u32) <<% 3u32;
+    let bits: u32 = mask(width) <<% shift;
+    let previous: u32 = header(@drive.controller, field);
+    let next: u32 = (previous & (bits ^ 0xFFFF_FFFFu32)) | ((value <<% shift) & bits);
+    match {
+        !valid -> {},
+        field == 4u8 -> {
+            drive.controller.command = next & 0x405u32;
+        },
+        field == 16u8 -> {
+            drive.controller.bar = (next & 0xFFFF_FFC0u32) | 1u32;
+        },
+        field == 60u8 -> {
+            drive.controller.line = (next & 255u32) as u8;
+        },
+        _ -> {}
+    };
+    valid
+}
+
+machine base(
+    c: @Controller
+) -> u32
+    reaches none
+{
+    c.bar & 0xFFFF_FFC0u32
+}
+
+public machine claims<'disk>(
+    drive: @Drive<'disk>,
+    port: u16,
+    width: u8
+) -> bool8
+    reaches none
+{
+    let start: u32 = base(@drive.controller);
+    let offset: u32 = (port as u32) -% start;
+    valid_media(drive.image.storage.length) && (drive.controller.command & 1u32) != 0u32 && start != 0u32 && offset < 64u32 && lane(
+        (offset & 63u32) as u8,
+        width
+    )
+}
+
+machine offered(
+    read_only: bool8
+) -> u32
+    reaches none
+{
+    transition read_only {
+        true -> FEATURES | 32u32,
+        false -> FEATURES
+    }
+}
+
+machine reg(
+    c: @Controller,
+    feature_bits: u32,
+    sectors: u64,
+    field: u8
+) -> u32
+    reaches none
+{
+    let size: u32 = match c.selector == 0u16 {
+        true -> |ring|::SIZE as u32,
+        false -> 0u32
+    };
+    transition {
+        field == 0u8 -> feature_bits,
+        field == 4u8 -> c.features,
+        field == 8u8 && c.selector == 0u16 -> c.ring.pfn,
+        field == 12u8 -> size | ((c.selector as u32) <<% 16u32),
+        field == 16u8 -> ((c.status as u32) <<% 16u32) | ((c.ring.isr as u32) <<% 24u32),
+        field == 20u8 -> (sectors & 0xFFFF_FFFFu64) as u32,
+        field == 24u8 -> (sectors >> 32u64) as u32,
+        field == 28u8 -> |ring|::SEGMENT_MAX_BYTES as u32,
+        field == 32u8 -> (|ring|::SIZE - 2u64) as u32,
+        field == 40u8 -> 512u32,
+        _ -> 0u32
+    }
+}
+
+public machine read<'disk>(
+    drive: @mutable Drive<'disk>,
+    port: u16,
+    width: u8
+) -> Read
+    reaches none
+{
+    let handled: bool8 = claims(drive, port, width);
+    let at: u8 = (((port as u32) -% base(@drive.controller)) & 63u32) as u8;
+    let features: u32 = offered(drive.image.read_only);
+    let value: u32 = reg(@drive.controller, features, drive.image.storage.length >> 9u64, at & 252u8);
+    let shift: u32 = ((at as u32) & 3u32) <<% 3u32;
+    let result: u32 = (value >>(shift & 31u32)) & mask(width);
+    match handled && at <= 19u8 && at +% width > 19u8 {
+        true -> {
+            drive.controller.ring.isr = 0u8;
+        },
+        false -> {}
+    };
+    transition handled {
+        true -> Read { handled: true, value: result },
+        false -> Read { .. }
+    }
+}
+
+machine status(
+    c: @mutable Controller,
+    value: u8
+)
+    reaches none
+{
+    match {
+        value == 0u8 -> {
+            $c = Controller { command: c.command, bar: c.bar, line: c.line, .. };
+        },
+        !c.ring.broken -> {
+            c.status = value & 0x8Fu8;
+        },
+        _ -> {}
+    };
+}
+
+public machine write<'disk>(
+    drive: @mutable Drive<'disk>,
+    ram: @mutable [u8],
+    port: u16,
+    width: u8,
+    value: u32
+) -> bool8
+    reaches none
+{
+    let handled: bool8 = claims(drive, port, width);
+    let at: u32 = (port as u32) -% base(@drive.controller);
+    let features: u32 = offered(drive.image.read_only);
+    let ready: bool8 = (drive.controller.status & 0xC7u8) == 7u8 && (drive.controller.command & 4u32) != 0u32;
+    match {
+        !handled -> {},
+        at == 18u32 && width == 1u8 -> status(@mutable drive.controller, (value & 255u32) as u8),
+        drive.controller.ring.broken -> {},
+        at == 4u32 && width == 4u8 -> {
+            drive.controller.features = value & features;
+        },
+        at == 14u32 && width == 2u8 -> {
+            drive.controller.selector = (value & 65535u32) as u16;
+        },
+        at == 8u32 && width == 4u8 && drive.controller.selector == 0u16 -> {
+            drive.controller.ring = |queue|::State { pfn: value, .. };
+            match value != 0u32 && !|ring|::contains (ram.length, (value as u64) <<% 12u64, |ring|::BYTES) {
+                true -> |queue|::fail(@mutable drive.controller.ring),
+                false -> {}
+            };
+        },
+        at == 16u32 && width == 2u8 && (value & 65535u32) == 0u32 && ready -> {
+            let flush: bool8 = (drive.controller.features & 0x200u32) != 0u32;
+            |queue|::notify(@mutable drive.controller.ring, ram, @mutable drive.image, flush);
+        },
+        _ -> {}
+    };
+    match drive.controller.ring.broken {
+        true -> {
+            drive.controller.status = drive.controller.status | 0x40u8;
+        },
+        false -> {}
+    };
+    handled
+}

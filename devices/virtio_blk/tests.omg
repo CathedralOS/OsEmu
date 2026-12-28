@@ -1,0 +1,374 @@
+use media.omg;
+use virtio_blk.omg as blk;
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+
+public trait VirtioBlkTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine borrowed_images()
+    satisfies VirtioBlkTests::run
+{
+    mutable storage: [u8; 512];
+    mutable ram: [u8; 512];
+    ram[0] = 79u8;
+    mutable disk: |media|::Image = |media|::Image { storage: @mutable storage[..], read_only: true };
+    check(!|media|::transfer(@mutable disk, @mutable ram[..], true, 0u64, 0u64, 512u64));
+    check(disk.storage[0] == 0u8);
+    disk.read_only = false;
+    check(|media|::transfer(@mutable disk, @mutable ram[..], true, 0u64, 0u64, 512u64));
+    check(|media|::transfer(@mutable disk, @mutable ram[..], false, 0u64, 32u64, 1u64));
+    check(ram[32] == 79u8);
+}
+
+machine put<'d>(
+    d: @mutable |blk|::Drive<'d>,
+    ram: @mutable [u8],
+    offset: u16,
+    width: u8,
+    value: u32
+)
+    crashes? Trap
+{
+    check(|blk|::write(d, ram, 0xC000u16 +% offset, width, value))
+}
+
+machine get<'d>(
+    d: @mutable |blk|::Drive<'d>,
+    offset: u16,
+    width: u8
+) -> u32
+    crashes? Trap
+{
+    let r: |blk|::Read = |blk|::read(d, 0xC000u16 +% offset, width);
+    check(r.handled);
+    r.value
+}
+
+machine setup<'d>(
+    d: @mutable |blk|::Drive<'d>,
+    ram: @mutable [u8]
+)
+    crashes? Trap
+{
+    check(|blk|::config_write(d, 4u8, 2u8, 5u32));
+    put(d, ram, 18u16, 1u8, 0u32);
+    put(d, ram, 18u16, 1u8, 1u32);
+    put(d, ram, 18u16, 1u8, 3u32);
+    let features: u32 = get(d, 0u16, 4u8);
+    put(d, ram, 4u16, 4u8, features);
+    put(d, ram, 14u16, 2u8, 0u32);
+    check(get(d, 12u16, 2u8) == 128u32 && get(d, 8u16, 4u8) == 0u32);
+    put(d, ram, 8u16, 4u8, 1u32);
+    put(d, ram, 18u16, 1u8, 7u32);
+    check(get(d, 18u16, 1u8) == 7u32);
+}
+
+machine desc(
+    ram: @mutable [u8],
+    index: u64,
+    address: u64,
+    length: u32,
+    flags: u32,
+    next: u32
+)
+    requires ram.length == 32768u64 && index < 128u64
+    reaches none
+{
+    let at: u64 = 0x1000u64 + index * 16u64;
+    |b|::store_u64_le(ram, at, address);
+    |b|::store_u32_le(ram, at + 8u64, length);
+    |b|::store_u32_le(ram, at + 12u64, flags | (next <<% 16u32));
+}
+
+machine request(
+    ram: @mutable [u8],
+    op: u32,
+    sector: u64,
+    length: u32,
+    direction: u32
+)
+    requires ram.length == 32768u64
+    reaches none
+{
+    // Descriptor 0 = 16-byte header, 1 = data, 2 = one status byte.
+    desc(ram, 0u64, 0x3000u64, 16u32, 1u32, 1u32);
+    desc(ram, 1u64, 0x4000u64, length, 1u32 | direction, 2u32);
+    desc(ram, 2u64, 0x3100u64, 1u32, 2u32, 0u32);
+    |b|::store_u32_le(ram, 0x3000u64, op);
+    |b|::store_u64_le(ram, 0x3008u64, sector);
+    ram[0x3100] = 0xFFu8;
+    |b|::store_u32_le(ram, 0x1800u64, 0x0001_0000u32);
+    |b|::store_u32_le(ram, 0x1804u64, 0u32);
+}
+
+machine read_boot_sector()
+    satisfies VirtioBlkTests::run
+{
+    mutable disk: [u8; 2048];
+    mutable ram: [u8; 32768];
+    disk[0] = 0xEBu8;
+    disk[510] = 0x55u8;
+    disk[511] = 0xAAu8;
+    mutable d: |blk|::Drive = |blk|::attach(@mutable disk[..], true);
+    setup(@mutable d, @mutable ram[..]);
+    request(@mutable ram[..], 0u32, 0u64, 512u32, 2u32);
+    put(@mutable d, @mutable ram[..], 16u16, 2u8, 0u32);
+    check(ram[0x3100] == 0u8 && ram[0x4000] == 0xEBu8 && ram[0x41FE] == 0x55u8 && ram[0x41FF] == 0xAAu8);
+    check(d.image.storage.length >= 512u64 && |slice|::bytes_equal(@ram[0x4000u64..0x4200u64], @d.image.storage[0u64..512u64]));
+    check(|b|::load_u32_le(@ram[..], 0x2000u64) == 0x10000u32);
+    check(|b|::load_u32_le(@ram[..], 0x2004u64) == 0u32);
+    check(|b|::load_u32_le(@ram[..], 0x2008u64) == 513u32);
+    check(|blk|::interrupt(@d) && get(@mutable d, 19u16, 1u8) == 1u32);
+    check(!|blk|::interrupt(@d) && get(@mutable d, 19u16, 1u8) == 0u32);
+    put(@mutable d, @mutable ram[..], 16u16, 2u8, 0u32);
+    check(!|blk|::interrupt(@d) && d.controller.ring.sequence == 1u16);
+}
+
+machine pci_probe_and_feature_negotiation()
+    satisfies VirtioBlkTests::run
+{
+    mutable storage: [u8; 2048];
+    mutable ram: [u8; 32768];
+    mutable d: |blk|::Drive = |blk|::attach(@mutable storage[..], true);
+    check(!|blk|::claims(@d, 0xC000u16, 4u8));
+    check(|blk|::config_read(@d, 0u8, 4u8) == 0x1001_1AF4u32);
+    check(|blk|::config_read(@d, 8u8, 4u8) == 0x0100_0000u32);
+    check(|blk|::config_read(@d, 44u8, 4u8) == 0x0002_1AF4u32);
+    check(|blk|::config_read(@d, 60u8, 2u8) == 0x010Bu32);
+    check(|blk|::config_read(@d, 16u8, 4u8) == 0xC001u32);
+    check(!|blk|::config_write(@mutable d, 17u8, 2u8, 0u32));
+    check(|blk|::config_write(@mutable d, 16u8, 4u8, 0xFFFF_FFFFu32));
+    check(|blk|::config_read(@d, 16u8, 4u8) == 0xFFFF_FFC1u32);
+    check(|blk|::config_write(@mutable d, 16u8, 4u8, 0xD03Fu32));
+    check(|blk|::config_write(@mutable d, 4u8, 1u8, 1u32));
+    check(!|blk|::claims(@d, 0xC000u16, 4u8));
+    check(|blk|::read(@mutable d, 0xD000u16, 4u8).value == 0x266u32);
+    check(!|blk|::claims(@d, 0xD001u16, 2u8) && !|blk|::claims(@d, 0xD040u16, 1u8));
+    check(|blk|::config_write(@mutable d, 16u8, 4u8, 0xC001u32));
+    setup(@mutable d, @mutable ram[..]);
+    check(get(@mutable d, 4u16, 4u8) == 0x266u32);
+    check(get(@mutable d, 20u16, 1u8) == 4u32 && get(@mutable d, 24u16, 4u8) == 0u32);
+    check(get(@mutable d, 28u16, 4u8) == 65536u32 && get(@mutable d, 32u16, 4u8) == 126u32);
+    check(get(@mutable d, 40u16, 4u8) == 512u32);
+    put(@mutable d, @mutable ram[..], 14u16, 2u8, 1u32);
+    check(get(@mutable d, 12u16, 2u8) == 0u32 && get(@mutable d, 8u16, 4u8) == 0u32);
+    put(@mutable d, @mutable ram[..], 14u16, 2u8, 0u32);
+    check(get(@mutable d, 8u16, 4u8) == 1u32);
+    put(@mutable d, @mutable ram[..], 18u16, 1u8, 0u32);
+    check(get(@mutable d, 4u16, 4u8) == 0u32 && get(@mutable d, 8u16, 4u8) == 0u32);
+    check(get(@mutable d, 18u16, 1u8) == 0u32 && !|blk|::interrupt(@d));
+    mutable bad: [u8; 513];
+    mutable invalid: |blk|::Drive = |blk|::attach(@mutable bad[..], false);
+    check(|blk|::config_read(@invalid, 0u8, 4u8) == 0xFFFF_FFFFu32);
+    check(!|blk|::config_write(@mutable invalid, 4u8, 2u8, 5u32));
+    check(!|blk|::write(@mutable invalid, @mutable ram[..], 0xC012u16, 1u8, 7u32));
+}
+
+machine scatter_write_and_read_back()
+    satisfies VirtioBlkTests::run
+{
+    mutable storage: [u8; 1536];
+    mutable ram: [u8; 32768];
+    mutable d: |blk|::Drive = |blk|::attach(@mutable storage[..], false);
+    setup(@mutable d, @mutable ram[..]);
+    check(get(@mutable d, 0u16, 4u8) == 0x246u32);
+    request(@mutable ram[..], 1u32, 1u64, 300u32, 0u32);
+    desc(@mutable ram[..], 1u64, 0x4000u64, 300u32, 1u32, 3u32);
+    desc(@mutable ram[..], 3u64, 0x5200u64, 724u32, 1u32, 2u32);
+    |slice|::fill_bytes(@mutable ram[0x4000u64..0x412Cu64], 0xA5u8);
+    |slice|::fill_bytes(@mutable ram[0x5200u64..0x54D4u64], 0x5Au8);
+    put(@mutable d, @mutable ram[..], 16u16, 2u8, 0u32);
+    check(ram[0x3100] == 0u8 && |b|::load_u32_le(@ram[..], 0x2008u64) == 1u32);
+    check(d.image.storage.length == 1536u64 && d.image.storage[511] == 0u8 && d.image.storage[512] == 0xA5u8 && d.image.storage[811] == 0xA5u8
+        && d.image.storage[812] == 0x5Au8 && d.image.storage[1535] == 0x5Au8);
+    _ = get(@mutable d, 19u16, 1u8);
+    // Reuse the released head with a different scatter layout.
+    request(@mutable ram[..], 0u32, 1u64, 1024u32, 2u32);
+    desc(@mutable ram[..], 1u64, 0x6000u64, 1024u32, 3u32, 2u32);
+    ram[0x1802] = 2u8;
+    put(@mutable d, @mutable ram[..], 16u16, 2u8, 0u32);
+    check(ram[0x3100] == 0u8 && |b|::load_u32_le(@ram[..], 0x2010u64) == 1025u32);
+    check(ram[0x6000] == 0xA5u8 && ram[0x612B] == 0xA5u8 && ram[0x612C] == 0x5Au8 && ram[0x63FF] == 0x5Au8);
+}
+
+machine flush_and_get_id_batch()
+    satisfies VirtioBlkTests::run
+{
+    mutable storage: [u8; 1024];
+    mutable ram: [u8; 32768];
+    mutable d: |blk|::Drive = |blk|::attach(@mutable storage[..], false);
+    setup(@mutable d, @mutable ram[..]);
+    request(@mutable ram[..], 8u32, 0u64, 20u32, 2u32);
+    desc(@mutable ram[..], 4u64, 0x3200u64, 16u32, 1u32, 5u32);
+    desc(@mutable ram[..], 5u64, 0x3300u64, 1u32, 2u32, 0u32);
+    ram[0x3200] = 4u8;
+    ram[0x3300] = 0xFFu8;
+    ram[0x1800] = 1u8; // NO_INTERRUPT
+    ram[0x1802] = 2u8;
+    ram[0x1806] = 4u8;
+    put(@mutable d, @mutable ram[..], 16u16, 2u8, 0u32);
+    check(!|blk|::interrupt(@d) && get(@mutable d, 19u16, 1u8) == 0u32);
+    check(ram[0x3100] == 0u8 && ram[0x3300] == 0u8);
+    check(|slice|::bytes_equal(@ram[0x4000u64..0x4014u64], "OSEMU-VIRTIO-BLK-001"));
+    check(|b|::load_u32_le(@ram[..], 0x2000u64) == 0x20000u32);
+    check(|b|::load_u32_le(@ram[..], 0x2008u64) == 21u32);
+    check(|b|::load_u32_le(@ram[..], 0x200Cu64) == 4u32 && |b|::load_u32_le(@ram[..], 0x2010u64) == 1u32);
+}
+
+machine request_errors_do_not_touch_payload()
+    satisfies VirtioBlkTests::run
+{
+    mutable storage: [u8; 1024];
+    mutable ram: [u8; 32768];
+    |slice|::fill_bytes(@mutable storage[..], 0x42u8);
+    |slice|::fill_bytes(@mutable ram[0x4000u64..0x4400u64], 0xA5u8);
+    mutable d: |blk|::Drive = |blk|::attach(@mutable storage[..], true);
+    setup(@mutable d, @mutable ram[..]);
+    request(@mutable ram[..], 1u32, 0u64, 512u32, 0u32);
+    put(@mutable d, @mutable ram[..], 16u16, 2u8, 0u32);
+    check(ram[0x3100] == 1u8 && d.image.storage.length == 1024u64 && d.image.storage[0] == 0x42u8);
+    request(@mutable ram[..], 0u32, 1u64, 1024u32, 2u32);
+    ram[0x1802] = 2u8;
+    put(@mutable d, @mutable ram[..], 16u16, 2u8, 0u32);
+    check(ram[0x3100] == 1u8 && ram[0x4000] == 0xA5u8 && ram[0x43FF] == 0xA5u8);
+    request(@mutable ram[..], 0u32, 0x8000_0000_0000_0000u64, 512u32, 2u32);
+    ram[0x1802] = 3u8;
+    put(@mutable d, @mutable ram[..], 16u16, 2u8, 0u32);
+    check(ram[0x3100] == 1u8 && ram[0x4000] == 0xA5u8);
+    request(@mutable ram[..], 0u32, 0u64, 511u32, 2u32);
+    ram[0x1802] = 4u8;
+    put(@mutable d, @mutable ram[..], 16u16, 2u8, 0u32);
+    check(ram[0x3100] == 1u8 && ram[0x4000] == 0xA5u8);
+    request(@mutable ram[..], 0u32, 0u64, 512u32, 0u32);
+    ram[0x1802] = 5u8;
+    put(@mutable d, @mutable ram[..], 16u16, 2u8, 0u32);
+    check(ram[0x3100] == 1u8 && ram[0x4000] == 0xA5u8);
+    request(@mutable ram[..], 13u32, 0u64, 512u32, 0u32);
+    ram[0x1802] = 6u8;
+    put(@mutable d, @mutable ram[..], 16u16, 2u8, 0u32);
+    check(ram[0x3100] == 2u8 && ram[0x4000] == 0xA5u8);
+    check(d.controller.ring.sequence == 6u16 && get(@mutable d, 18u16, 1u8) == 7u32);
+    check(|b|::load_u32_le(@ram[..], 0x2030u64) == 1u32);
+}
+
+machine malformed(
+    address: u64,
+    length: u32,
+    flags: u32,
+    next: u32
+)
+    crashes? Trap
+{
+    mutable storage: [u8; 1024];
+    mutable ram: [u8; 32768];
+    mutable d: |blk|::Drive = |blk|::attach(@mutable storage[..], false);
+    setup(@mutable d, @mutable ram[..]);
+    request(@mutable ram[..], 1u32, 0u64, 512u32, 0u32);
+    ram[0x4000] = 0xA5u8;
+    desc(@mutable ram[..], 1u64, 0x4000u64, 512u32, 1u32, 3u32);
+    desc(@mutable ram[..], 3u64, address, length, flags, next);
+    put(@mutable d, @mutable ram[..], 16u16, 2u8, 0u32);
+    check(d.controller.ring.broken && get(@mutable d, 18u16, 1u8) == 0x47u32);
+    check(|blk|::interrupt(@d) && get(@mutable d, 19u16, 1u8) == 2u32);
+    check(d.image.storage.length == 1024u64 && d.image.storage[0] == 0u8);
+    check(ram[0x3100] == 0xFFu8 && ram[0x4000] == 0xA5u8 && ram[0x2002] == 0u8);
+    // Fresh activation after a device reset must make progress again.
+    setup(@mutable d, @mutable ram[..]);
+    request(@mutable ram[..], 1u32, 0u64, 512u32, 0u32);
+    put(@mutable d, @mutable ram[..], 16u16, 2u8, 0u32);
+    check(ram[0x3100] == 0u8 && d.image.storage.length == 1024u64 && d.image.storage[0] == 0xA5u8);
+}
+
+machine malformed_tail_is_atomic()
+    satisfies VirtioBlkTests::run
+{
+    malformed(0x7F00u64, 512u32, 1u32, 2u32);
+    malformed(0xFFFF_FFFF_FFFF_FF00u64, 512u32, 1u32, 2u32);
+    malformed(0x2000u64, 512u32, 1u32, 2u32); // Used ring alias
+    malformed(0x3100u64, 512u32, 1u32, 2u32); // Status alias
+    malformed(0x5000u64, 512u32, 1u32, 1u32); // Cycle
+    malformed(0x5000u64, 512u32, 1u32, 128u32);
+    malformed(0x5000u64, 512u32, 4u32, 0u32); // Indirect descriptor
+    malformed(0x5000u64, 1u32, 0u32, 0u32); // Read-only status
+}
+
+machine queue_bounds_and_mastering()
+    satisfies VirtioBlkTests::run
+{
+    mutable disk: [u8; 512];
+    mutable ram: [u8; 32768];
+    mutable d: |blk|::Drive = |blk|::attach(@mutable disk[..], false);
+    setup(@mutable d, @mutable ram[..]);
+    request(@mutable ram[..], 0u32, 0u64, 512u32, 2u32);
+    check(|blk|::config_write(@mutable d, 4u8, 2u8, 1u32));
+    put(@mutable d, @mutable ram[..], 16u16, 2u8, 0u32);
+    check(ram[0x3100] == 0xFFu8 && !|blk|::interrupt(@d));
+    check(|blk|::config_write(@mutable d, 4u8, 2u8, 0x405u32));
+    put(@mutable d, @mutable ram[..], 16u16, 2u8, 0u32);
+    check(ram[0x3100] == 0u8 && !|blk|::interrupt(@d));
+    check(|blk|::config_write(@mutable d, 4u8, 2u8, 5u32));
+    check(|blk|::interrupt(@d) && get(@mutable d, 19u16, 1u8) == 1u32);
+    put(@mutable d, @mutable ram[..], 8u16, 4u8, 7u32);
+    check(d.controller.ring.broken && get(@mutable d, 19u16, 1u8) == 2u32);
+    setup(@mutable d, @mutable ram[..]);
+    ram[0x1802] = 129u8;
+    put(@mutable d, @mutable ram[..], 16u16, 2u8, 0u32);
+    check(d.controller.ring.broken && d.controller.ring.sequence == 0u16);
+}
+
+machine queue_index_wraps()
+    satisfies VirtioBlkTests::run
+{
+    mutable disk: [u8; 512];
+    mutable ram: [u8; 32768];
+    mutable d: |blk|::Drive = |blk|::attach(@mutable disk[..], false);
+    setup(@mutable d, @mutable ram[..]);
+    request(@mutable ram[..], 0u32, 0u64, 512u32, 2u32);
+    d.controller.ring.sequence = 65535u16;
+    ram[0x1802] = 0u8;
+    ram[0x2002] = 0xFFu8;
+    ram[0x2003] = 0xFFu8;
+    ram[0x1804] = 0xFFu8; // Only slot 127 is live before rollover.
+    put(@mutable d, @mutable ram[..], 16u16, 2u8, 0u32);
+    check(ram[0x3100] == 0u8 && ram[0x2002] == 0u8 && ram[0x2003] == 0u8);
+    check(d.controller.ring.sequence == 0u16 && |b|::load_u32_le(@ram[..], 0x2400u64) == 513u32);
+    request(@mutable ram[..], 0u32, 0u64, 512u32, 2u32);
+    put(@mutable d, @mutable ram[..], 16u16, 2u8, 0u32);
+    check(d.controller.ring.sequence == 1u16 && |b|::load_u32_le(@ram[..], 0x2008u64) == 513u32);
+}
+
+machine repeated_inflight_head()
+    satisfies VirtioBlkTests::run
+{
+    mutable storage: [u8; 512];
+    mutable ram: [u8; 32768];
+    mutable d: |blk|::Drive = |blk|::attach(@mutable storage[..], true);
+    setup(@mutable d, @mutable ram[..]);
+    request(@mutable ram[..], 0u32, 0u64, 512u32, 2u32);
+    ram[0x1802] = 2u8;
+    put(@mutable d, @mutable ram[..], 16u16, 2u8, 0u32);
+    // The first request completed. The second attempts to reuse its
+    // descriptors before the driver could have reclaimed them.
+    check(ram[0x3100] == 0u8 && ram[0x2002] == 1u8 && d.controller.ring.broken);
+    check(get(@mutable d, 19u16, 1u8) == 3u32);
+}

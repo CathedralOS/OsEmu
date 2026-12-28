@@ -1,0 +1,302 @@
+// One legacy queue with 128 direct descriptors. The available ring starts
+// after the descriptors, the used ring at the next 4096-byte boundary.
+// Addresses in this module refer to guest physical RAM starting at zero.
+public const SIZE: u64 = 128u64;
+public const AVAIL: u64 = 2048u64;
+public const USED: u64 = 4096u64;
+public const BYTES: u64 = USED + 6u64 + SIZE * 8u64;
+public const SEGMENT_MAX_BYTES: u64 = 65536u64;
+
+public machine contains(
+    size: u64,
+    at: u64,
+    length: u64
+) -> bool8
+    reaches none
+{
+    at <= size && length <= size -% at
+}
+
+machine octet(
+    ram: @[u8],
+    at: u64
+) -> u64
+    reaches none
+{
+    transition at < ram.length {
+        true -> ram[at] as u64,
+        false -> 0u64
+    }
+}
+
+public machine word(
+    ram: @[u8],
+    at: u64
+) -> u64
+    reaches none
+{
+    octet(ram, at) | (octet(ram, at +% 1u64) <<% 8u64)
+}
+
+machine dword(
+    ram: @[u8],
+    at: u64
+) -> u64
+    reaches none
+{
+    word(ram, at) | (word(ram, at +% 2u64) <<% 16u64)
+}
+
+machine qword(
+    ram: @[u8],
+    at: u64
+) -> u64
+    reaches none
+{
+    dword(ram, at) | (dword(ram, at +% 4u64) <<% 32u64)
+}
+
+machine put(
+    ram: @mutable [u8],
+    at: u64,
+    value: u64
+)
+    reaches none
+{
+    match at < ram.length {
+        true -> {
+            ram[at] = (value & 255u64) as u8;
+        },
+        false -> {}
+    };
+}
+
+machine put_word(
+    ram: @mutable [u8],
+    at: u64,
+    value: u64
+)
+    reaches none
+{
+    put(ram, at, value);
+    put(ram, at +% 1u64, value >> 8u64);
+}
+
+machine put_dword(
+    ram: @mutable [u8],
+    at: u64,
+    value: u64
+)
+    reaches none
+{
+    put_word(ram, at, value);
+    put_word(ram, at +% 2u64, value >> 16u64);
+}
+
+public data Descriptor [copy] {
+    address: u64;
+    length: u64;
+    flags: u64;
+    next: u64;
+}
+
+public machine descriptor(
+    ram: @[u8],
+    base: u64,
+    index: u64
+) -> Descriptor
+    reaches none
+{
+    let at: u64 = base +% index *% 16u64;
+    Descriptor {
+        address: qword(ram, at),
+        length: dword(ram, at +% 8u64),
+        flags: word(ram, at +% 12u64),
+        next: word(ram, at +% 14u64)
+    }
+}
+
+machine outside(
+    d: Descriptor,
+    start: u64,
+    length: u64
+) -> bool8
+    reaches none
+{
+    d.address >= start +% length || d.address +% d.length <= start
+}
+
+machine usable(
+    d: Descriptor,
+    base: u64,
+    length: u64
+) -> bool8
+    reaches none
+{
+    d.flags <= 3u64 && d.length != 0u64 && d.length <= SEGMENT_MAX_BYTES && contains (length, d.address, d.length) && outside(d, base, BYTES)
+}
+
+public data Request [copy] {
+    valid: bool8;
+    bad_direction: bool8;
+    operation: u64;
+    sector: u64;
+    first: u64;
+    segments: u64;
+    length: u64;
+    status: u64;
+}
+
+// A bad structural address must never cause a write through an unchecked
+// status pointer. Validate the entire chain before exposing any payload.
+public machine inspect(
+    ram: @[u8],
+    base: u64,
+    head: u64,
+    seen: @mutable [u8; 128]
+) -> Request
+    reaches none
+{
+    transition head < SIZE && seen[head] == 0u8 {
+        true -> begin(ram, base, head, seen),
+        false -> Request { .. }
+    }
+
+    machine begin(
+        ram: @[u8],
+        base: u64,
+        head: u64,
+        seen: @mutable [u8; 128]
+    ) -> Request
+        requires head < SIZE
+        reaches none
+    {
+        let h: Descriptor = descriptor(ram, base, head);
+        let ok: bool8 = usable(h, base, ram.length) && h.flags == 1u64 && h.length == 16u64;
+        mutable r: Request = Request { .. };
+        match ok {
+            true -> {
+                seen[head] = 1u8;
+                r.operation = dword(ram, h.address);
+                r.sector = qword(ram, h.address +% 8u64);
+                r.first = h.next;
+                walk(ram, base, h.address, h.next, SIZE - 1u64, @mutable r, seen);
+            },
+            false -> {}
+        };
+        let separate: bool8 = r.valid && disjoint(ram, base, r.first, r.segments, r.status);
+        r.valid = separate;
+        r
+    }
+
+    machine walk(
+        ram: @[u8],
+        base: u64,
+        header: u64,
+        index: u64,
+        left: u64,
+        r: @mutable Request,
+        seen: @mutable [u8; 128]
+    )
+        terminates by left
+        reaches none
+    {
+        // A descriptor can belong to only one outstanding request. This
+        // also catches cycles and bounds the work of an entire dispatch.
+        transition left == 0u64 || index >= SIZE || seen[index] != 0u8 {
+            true -> {},
+            false -> visit(ram, base, header, index, left, r, seen)
+        }
+    }
+
+    machine visit(
+        ram: @[u8],
+        base: u64,
+        header: u64,
+        index: u64,
+        left: u64,
+        r: @mutable Request,
+        seen: @mutable [u8; 128]
+    )
+        requires left > 0u64 && index < SIZE
+        terminates by left
+        reaches none
+    {
+        seen[index] = 1u8;
+        let d: Descriptor = descriptor(ram, base, index);
+        let ok: bool8 = usable(d, base, ram.length) && outside(d, header, 16u64);
+        let tail: bool8 = (d.flags & 1u64) == 0u64;
+        match {
+            !ok -> {},
+            tail -> {
+                r.valid = d.flags == 2u64 && d.length == 1u64;
+                r.status = d.address;
+            },
+            _ -> {
+                let writable: bool8 = (d.flags & 2u64) != 0u64;
+                let read: bool8 = r.operation == 0u64 || r.operation == 8u64;
+                r.bad_direction = r.bad_direction || read != writable;
+                r.segments = r.segments +% 1u64;
+                r.length = r.length +% d.length;
+            }
+        };
+        transition ok && !tail {
+            true -> walk(ram, base, header, d.next, left - 1u64, r, seen),
+            false -> {}
+        }
+    }
+
+    machine disjoint(
+        ram: @[u8],
+        base: u64,
+        index: u64,
+        left: u64,
+        status: u64
+    ) -> bool8
+        terminates by left
+        reaches none
+    {
+        transition left == 0u64 {
+            true -> true,
+            false -> check_status(ram, base, index, left, status)
+        }
+    }
+
+    machine check_status(
+        ram: @[u8],
+        base: u64,
+        index: u64,
+        left: u64,
+        status: u64
+    ) -> bool8
+        requires left > 0u64
+        terminates by left
+        reaches none
+    {
+        let d: Descriptor = descriptor(ram, base, index);
+        let ok: bool8 = outside(d, status, 1u64);
+        transition ok {
+            true -> disjoint(ram, base, d.next, left - 1u64, status),
+            false -> false
+        }
+    }
+}
+
+public machine publish(
+    ram: @mutable [u8],
+    base: u64,
+    seq: u16,
+    head: u64,
+    status: u64,
+    result: u8,
+    written: u64
+)
+    reaches none
+{
+    let pos: u64 = base +% USED +% 4u64 +% (((seq as u64) & 127u64) <<% 3u64);
+    // Publish the index last. Used length includes the status byte.
+    put(ram, status, result as u64);
+    put_dword(ram, pos, head);
+    put_dword(ram, pos +% 4u64, written +% 1u64);
+    put_word(ram, base +% USED +% 2u64, (seq as u64) +% 1u64);
+}

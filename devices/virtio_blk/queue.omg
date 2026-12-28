@@ -1,0 +1,191 @@
+use {omega}/language/core/collections/slice.omg;
+use media.omg;
+use ring.omg;
+
+public data State [copy] {
+    pfn: u32;
+    sequence: u16;
+    isr: u8;
+    broken: bool8;
+}
+
+const OK: u8 = 0u8;
+const IO_ERROR: u8 = 1u8;
+const UNSUPPORTED: u8 = 2u8;
+
+public machine fail(
+    q: @mutable State
+)
+    reaches none
+{
+    q.broken = true;
+    q.isr = q.isr | 2u8;
+}
+
+machine result(
+    request: |ring|::Request,
+    capacity: u64,
+    read_only: bool8,
+    flush: bool8
+) -> u8
+    reaches none
+{
+    let count: u64 = request.length >> 9u64;
+    let op: u64 = request.operation;
+    transition {
+        op != 0u64 && op != 1u64 && op != 4u64 && op != 8u64 -> UNSUPPORTED,
+        op == 4u64 && !flush -> UNSUPPORTED,
+        request.bad_direction -> IO_ERROR,
+        op == 4u64 && request.length == 0u64 -> OK,
+        op == 4u64 -> IO_ERROR,
+        op == 8u64 && request.length == 20u64 -> OK,
+        op == 8u64 -> IO_ERROR,
+        op == 1u64 && read_only -> IO_ERROR,
+        count == 0u64 || (request.length & 511u64) != 0u64 -> IO_ERROR,
+        request.sector >= capacity || count > capacity -% request.sector -> IO_ERROR,
+        _ -> OK
+    }
+}
+
+// The linked descriptors are stable during this synchronous transfer:
+// every payload was checked to exclude the entire queue metadata region.
+machine copy<'disk>(
+    image: @mutable |media|::Image<'disk>,
+    ram: @mutable [u8],
+    base: u64,
+    op: u64,
+    index: u64,
+    offset: u64,
+    remaining: u64
+) -> bool8
+    terminates by remaining
+    reaches none
+{
+    transition remaining == 0u64 {
+        true -> true,
+        false -> segment(image, ram, base, op, index, offset, remaining)
+    }
+
+    machine segment<'a>(
+        image: @mutable |media|::Image<'a>,
+        ram: @mutable [u8],
+        base: u64,
+        op: u64,
+        index: u64,
+        offset: u64,
+        remaining: u64
+    ) -> bool8
+        requires remaining > 0u64
+        terminates by remaining
+        reaches none
+    {
+        let d: |ring|::Descriptor = |ring|::descriptor(ram, base, index);
+        let ok: bool8 = match op == 8u64 {
+            true -> |slice|::copy_bytes_range("OSEMU-VIRTIO-BLK-001", ram, offset, d.address, d.length),
+            false -> |media|::transfer(image, ram, op == 1u64, offset, d.address, d.length)
+        };
+        transition ok {
+            true -> copy(image, ram, base, op, d.next, offset +% d.length, remaining - 1u64),
+            false -> false
+        }
+    }
+}
+
+public machine notify<'disk>(
+    q: @mutable State,
+    ram: @mutable [u8],
+    image: @mutable |media|::Image<'disk>,
+    flush: bool8
+)
+    reaches none
+{
+    let base: u64 = (q.pfn as u64) <<% 12u64;
+    let valid: bool8 = |ring|::contains (ram.length, base, |ring|::BYTES);
+    transition {
+        q.broken || q.pfn == 0u32 -> {},
+        !valid -> fail(q),
+        _ -> available(q, ram, image, base, flush)
+    }
+
+    machine available<'a>(
+        q: @mutable State,
+        ram: @mutable [u8],
+        image: @mutable |media|::Image<'a>,
+        base: u64,
+        flush: bool8
+    )
+        reaches none
+    {
+        let flags: u64 = |ring|::word(ram, base +% |ring|::AVAIL);
+        let end: u64 = |ring|::word(ram, base +% |ring|::AVAIL +% 2u64);
+        let count: u64 = (end -% (q.sequence as u64)) & 0xFFFFu64;
+        mutable seen: [u8; 128];
+        |slice|::fill_bytes(@mutable seen[..], 0u8);
+        transition count > |ring|::SIZE {
+            true -> fail(q),
+            false -> service(q, ram, image, base, flush, (flags & 1u64) == 0u64, count, @mutable seen)
+        }
+    }
+
+    machine service<'a>(
+        q: @mutable State,
+        ram: @mutable [u8],
+        image: @mutable |media|::Image<'a>,
+        base: u64,
+        flush: bool8,
+        interrupt: bool8,
+        left: u64,
+        seen: @mutable [u8; 128]
+    )
+        terminates by left
+        reaches none
+    {
+        transition left == 0u64 || q.broken {
+            true -> {},
+            false -> issue(q, ram, image, base, flush, interrupt, left, seen)
+        }
+    }
+
+    machine issue<'a>(
+        q: @mutable State,
+        ram: @mutable [u8],
+        image: @mutable |media|::Image<'a>,
+        base: u64,
+        flush: bool8,
+        interrupt: bool8,
+        left: u64,
+        seen: @mutable [u8; 128]
+    )
+        requires left > 0u64
+        terminates by left
+        reaches none
+    {
+        let slot: u64 = ((q.sequence as u64) & 127u64) <<% 1u64;
+        let head: u64 = |ring|::word(ram, base +% |ring|::AVAIL +% 4u64 +% slot);
+        let request: |ring|::Request = |ring|::inspect(ram, base, head, seen);
+        let status: u8 = result(request, image.storage.length >> 9u64, image.read_only, flush);
+        let offset: u64 = match request.operation == 8u64 {
+            true -> 0u64,
+            false -> request.sector <<% 9u64
+        };
+        let done: bool8 = request.valid && (status != OK || copy(image, ram, base, request.operation, request.first, offset, request.segments));
+        match done {
+            true -> {
+                let written: u64 = match status == OK && (request.operation == 0u64 || request.operation == 8u64) {
+                    true -> request.length,
+                    false -> 0u64
+                };
+                |ring|::publish(ram, base, q.sequence, head, request.status, status, written);
+                q.sequence = q.sequence +% 1u16;
+                match interrupt {
+                    true -> {
+                        q.isr = q.isr | 1u8;
+                    },
+                    false -> {}
+                };
+            },
+            false -> fail(q)
+        };
+        service(q, ram, image, base, flush, interrupt, left - 1u64, seen)
+    }
+}

@@ -39,6 +39,31 @@ With Alpine 3.22.2 and BusyBox 1.37.0 the guest acquired `192.0.2.2`
 for 86,400 seconds, installed the local /24 route and received both
 ping replies. The peer delivered five frames with zero misses.
 
+### Carry the lease across a cold-boot checkpoint
+
+Prepare the [serial Alpine live ISO](reset-frame.md) and use a fresh
+AHCI disk. Here the live guest already has the DHCP script's dependencies.
+
+```
+omega build --build-dir build/reset apps/reset/build.omg
+build/reset/osemu_reset --ram=1024 --cpu=x86-64-v2 --ahci-cd-msi --net \
+  --tsc-per-pit=1024 --rtc=2026-12-28 --steps=30000000000 \
+  $'--save-dialog=localhost login:\nroot\n# \nmodprobe virtio_net; ip link set eth0 up; udhcpc -i eth0 -n -q -t 3; echo DHCP-$?; ip -4 addr show dev eth0; ip route; ping -c 2 -W 2 192.0.2.1; echo PING-$?; echo LIVE-$((3*44))\nLIVE-132' \
+  --sparse=64,256 --map-iso build/live-alpine.iso /opt/homebrew/share/qemu/edk2-i386-vars.fd \
+  </opt/homebrew/share/qemu/edk2-x86_64-code.fd >build/live-net.osfc 2>build/live-net.log
+build/reset/osemu_reset --ram=1024 --load --steps=300000000 \
+  $'--send=ip -4 addr show dev eth0; ping -c 2 -W 2 192.0.2.1; echo REPLY-$?; echo END-$((9*19))\nEND-171' \
+  --map-iso build/live-alpine.iso <build/live-net.osfc
+```
+
+Linux `6.12.51-0-virt` reported `DHCP-0`, `192.0.2.2/24` and `PING-0`
+before capture. After restore it still had the same address and reported
+`REPLY-0` without a new DHCP request. Both runs received two replies.
+The NIC counters advanced from 8 TX and 5 RX to 13 TX and 7 RX, with
+zero missed replies throughout.
+
+### DHCP behavior
+
 The [DHCP responder](../machines/pc/dhcp.omg) uses the
 [DHCPv4 message format](https://www.rfc-editor.org/rfc/rfc2131#section-4.3.1)
 and [options](https://www.rfc-editor.org/rfc/rfc2132#section-9).

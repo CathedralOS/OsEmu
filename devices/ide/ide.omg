@@ -1,0 +1,228 @@
+// PIIX4 IDE function 00:01.1, compatibility mode PIO. The existing ATA
+// task file supplies the primary master. No secondary device is installed.
+use {osemu_ata}/ata.omg;
+
+public const CONFIG_ADDRESS: u32 = 0x8000_0900u32;
+public const IRQ: u8 = 14u8;
+public const DATA: u16 = 0x1F0u16;
+public const STATUS: u16 = 0x1F7u16;
+public const ALT_STATUS: u16 = 0x3F6u16;
+
+public data Controller<'disk> {
+    drive: |ata|::Drive<'disk>;
+    command: u32;
+    timing: u32;
+    slave_timing: u32;
+}
+
+public data Read [copy] {
+    handled: bool8;
+    value: u32;
+}
+
+public machine attach<'disk>(
+    media: @'disk mutable [u8]
+) -> Controller<'disk>
+    reaches none
+{
+    Controller {
+        drive: |ata|::attach(media),
+        command: 0u32,
+        timing: 0u32,
+        slave_timing: 0u32
+    }
+}
+
+machine lane(
+    offset: u8,
+    width: u8
+) -> bool8
+    reaches none
+{
+    width == 1u8 || (width == 2u8 && (offset & 1u8) == 0u8) || (width == 4u8 && (offset & 3u8) == 0u8)
+}
+
+machine mask(
+    width: u8
+) -> u32
+    reaches none
+{
+    transition width {
+        1u8 -> 255u32,
+        2u8 -> 65535u32,
+        _ -> 0xFFFF_FFFFu32
+    }
+}
+
+machine header<'disk>(
+    ctl: @Controller<'disk>,
+    offset: u8
+) -> u32
+    reaches none
+{
+    // The PIO profile intentionally leaves the DMA programming-interface
+    // bit clear and omits BAR4, the bus-master command and UDMA registers.
+    transition offset {
+        0u8 -> 0x7111_8086u32,
+        4u8 -> 0x0280_0000u32 | ctl.command,
+        8u8 -> 0x0101_0000u32,
+        0x40u8 -> ctl.timing,
+        0x44u8 -> ctl.slave_timing,
+        _ -> 0u32
+    }
+}
+
+public machine config_read<'disk>(
+    ctl: @Controller<'disk>,
+    offset: u8,
+    width: u8
+) -> u32
+    reaches none
+{
+    let valid: bool8 = lane(offset, width);
+    let value: u32 = header(ctl, offset & 252u8);
+    let bits: u32 = mask(width);
+    let shift: u32 = ((offset as u32) & 3u32) *% 8u32;
+    transition valid {
+        true -> (value >>(shift & 31u32)) & bits,
+        false -> bits
+    }
+}
+
+public machine config_write<'disk>(
+    ctl: @mutable Controller<'disk>,
+    offset: u8,
+    width: u8,
+    value: u32
+) -> bool8
+    reaches none
+{
+    let valid: bool8 = lane(offset, width);
+    let field: u8 = offset & 252u8;
+    let previous: u32 = header(ctl, field);
+    let shift: u32 = ((offset as u32) & 3u32) *% 8u32;
+    let bits: u32 = mask(width) <<% shift;
+    let merged: u32 = (previous & (bits ^ 0xFFFF_FFFFu32)) | ((value <<% shift) & bits);
+    match {
+        !valid -> {},
+        field == 4u8 -> {
+            ctl.command = merged & 1u32;
+        },
+        field == 0x40u8 -> {
+            // IDETIM[11:10] are reserved on each channel.
+            ctl.timing = merged & 0xF3FF_F3FFu32;
+        },
+        field == 0x44u8 -> {
+            ctl.slave_timing = merged & 255u32;
+        },
+        _ -> {}
+    };
+    valid
+}
+
+machine enabled<'disk>(
+    ctl: @Controller<'disk>,
+    decode: u32
+) -> bool8
+    reaches none
+{
+    (ctl.command & 1u32) != 0u32 && (ctl.timing & decode) != 0u32
+}
+
+const PRIMARY_ENABLE: u32 = 0x8000u32;
+const SECONDARY_ENABLE: u32 = 0x8000_0000u32;
+
+public machine interrupt<'disk>(
+    ctl: @Controller<'disk>
+) -> bool8
+    reaches none
+{
+    enabled(ctl, PRIMARY_ENABLE) && |ata|::interrupt(@ctl.drive)
+}
+
+data Target [copy] {
+    case Unclaimed;
+    case Empty;
+    case Pair;
+    case Single(translated: u16);
+}
+
+// Only the command and control blocks belong to IDE. In particular, do
+// not swallow the diskette controller's adjacent 3F7h status port.
+machine decode<'disk>(
+    ctl: @Controller<'disk>,
+    port: u16,
+    width: u8
+) -> Target
+    reaches none
+{
+    let data: bool8 = (port == DATA || port == |ata|::DATA) && (width == 2u8 || width == 4u8);
+    let primary: bool8 = (port >= DATA && port <= STATUS) || port == ALT_STATUS;
+    let secondary: bool8 = (port >= |ata|::DATA && port <= |ata|::STATUS) || port == |ata|::ALT_STATUS;
+    let task: bool8 = width == 1u8 && port != DATA && port != |ata|::DATA;
+    let first: bool8 = primary && enabled(ctl, PRIMARY_ENABLE);
+    let second: bool8 = secondary && enabled(ctl, SECONDARY_ENABLE);
+    transition {
+        !data && !task -> Target::Unclaimed,
+        second -> Target::Empty,
+        !first -> Target::Unclaimed,
+        width == 4u8 -> Target::Pair,
+        port == ALT_STATUS -> Target::Single { translated: |ata|::ALT_STATUS },
+        _ -> Target::Single { translated: |ata|::DATA +% (port -% DATA) }
+    }
+}
+
+public machine claims<'disk>(
+    ctl: @Controller<'disk>,
+    port: u16,
+    width: u8
+) -> bool8
+    reaches none
+{
+    let target: Target = decode(ctl, port, width);
+    !(target in Target::Unclaimed)
+}
+
+public machine read<'disk>(
+    ctl: @mutable Controller<'disk>,
+    port: u16,
+    width: u8
+) -> Read
+    reaches none
+{
+    let reply: Read = match decode(ctl, port, width) {
+        Target::Unclaimed -> Read { .. },
+        Target::Empty -> Read { handled: true, value: 0u32 },
+        Target::Pair -> {
+            // PIIX4 converts a dword into two consecutive ATA data cycles.
+            let lo: |ata|::Read = |ata|::read(@mutable ctl.drive, |ata|::DATA, 2u8);
+            let hi: |ata|::Read = |ata|::read(@mutable ctl.drive, |ata|::DATA, 2u8);
+            Read { handled: true, value: lo.value | (hi.value <<% 16u32) }
+        },
+        Target::Single { translated } -> {
+            let data: |ata|::Read = |ata|::read(@mutable ctl.drive, translated, width);
+            Read { handled: data.handled, value: data.value }
+        }
+    };
+    reply
+}
+
+public machine write<'disk>(
+    ctl: @mutable Controller<'disk>,
+    port: u16,
+    width: u8,
+    value: u32
+) -> bool8
+    reaches none
+{
+    let handled: bool8 = match decode(ctl, port, width) {
+        Target::Unclaimed -> false,
+        Target::Empty -> true,
+        Target::Pair -> {
+            _ = |ata|::write(@mutable ctl.drive, |ata|::DATA, 2u8, value & 65535u32);
+            |ata|::write(@mutable ctl.drive, |ata|::DATA, 2u8, value >> 16u32)
+        },
+        Target::Single { translated } -> |ata|::write(@mutable ctl.drive, translated, width, value)
+    };
+    handled
+}

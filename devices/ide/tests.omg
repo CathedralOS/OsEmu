@@ -1,0 +1,287 @@
+use ide.omg;
+
+public trait IdeTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine enable<'a>(
+    ctl: @mutable |ide|::Controller<'a>
+)
+    crashes? Trap
+{
+    check(|ide|::config_write(ctl, 0x40u8, 2u8, 0x8000u32));
+    check(|ide|::config_write(ctl, 0x42u8, 2u8, 0x8000u32));
+    check(|ide|::config_write(ctl, 0x04u8, 2u8, 1u32));
+}
+
+machine put<'a>(
+    ctl: @mutable |ide|::Controller<'a>,
+    port: u16,
+    value: u32
+)
+    crashes? Trap
+{
+    check(|ide|::write(ctl, port, 1u8, value))
+}
+
+machine get<'a>(
+    ctl: @mutable |ide|::Controller<'a>,
+    port: u16
+) -> u32
+    crashes? Trap
+{
+    let reply: |ide|::Read = |ide|::read(ctl, port, 1u8);
+    check(reply.handled);
+    reply.value
+}
+
+machine test_configuration()
+    satisfies IdeTests::run
+{
+    mutable media: [u8; 2048];
+    mutable ctl: |ide|::Controller = |ide|::attach(@mutable media[..]);
+    check(|ide|::config_read(@ctl, 0u8, 4u8) == 0x7111_8086u32);
+    check(|ide|::config_read(@ctl, 2u8, 2u8) == 0x7111u32);
+    check(|ide|::config_read(@ctl, 4u8, 4u8) == 0x0280_0000u32);
+    check(|ide|::config_read(@ctl, 8u8, 4u8) == 0x0101_0000u32);
+    check(|ide|::config_write(@mutable ctl, 0u8, 4u8, 0xFFFF_FFFFu32));
+    check(|ide|::config_read(@ctl, 0u8, 4u8) == 0x7111_8086u32);
+    check(|ide|::config_write(@mutable ctl, 0x20u8, 4u8, 0xFFFF_FFFFu32));
+    check(|ide|::config_read(@ctl, 0x20u8, 4u8) == 0u32);
+    check(!|ide|::config_write(@mutable ctl, 0x41u8, 2u8, 0xFFFFu32));
+    check(|ide|::config_read(@ctl, 0x41u8, 2u8) == 0xFFFFu32);
+    check(|ide|::config_read(@ctl, 0x40u8, 4u8) == 0u32);
+    check(|ide|::config_write(@mutable ctl, 0x40u8, 4u8, 0xFFFF_FFFFu32));
+    check(|ide|::config_write(@mutable ctl, 0x41u8, 1u8, 0x55AAu32));
+    check(|ide|::config_read(@ctl, 0x40u8, 4u8) == 0xF3FF_A2FFu32);
+    check(|ide|::config_write(@mutable ctl, 0x44u8, 4u8, 0x1234_5678u32));
+    check(|ide|::config_read(@ctl, 0x44u8, 4u8) == 0x78u32);
+    check(|ide|::config_write(@mutable ctl, 4u8, 4u8, 0xFFFF_FFFFu32));
+    check(|ide|::config_read(@ctl, 4u8, 4u8) == 0x0280_0001u32);
+}
+
+machine test_decode()
+    satisfies IdeTests::run
+{
+    mutable media: [u8; 2048];
+    mutable ctl: |ide|::Controller = |ide|::attach(@mutable media[..]);
+    check(!|ide|::read(@mutable ctl, 0x1F7u16, 1u8).handled);
+    check(|ide|::config_write(@mutable ctl, 0x43u8, 1u8, 0x80u32));
+    check(!|ide|::read(@mutable ctl, 0x177u16, 1u8).handled);
+    check(|ide|::config_write(@mutable ctl, 4u8, 1u8, 1u32));
+    check(get(@mutable ctl, 0x177u16) == 0u32);
+    check(!|ide|::write(@mutable ctl, 0x1F7u16, 1u8, 0xECu32));
+    check(!|ide|::interrupt(@ctl));
+    check(|ide|::config_write(@mutable ctl, 0x40u8, 4u8, 0x8000u32));
+    check(!|ide|::read(@mutable ctl, 0x376u16, 1u8).handled);
+    check(get(@mutable ctl, 0x3F6u16) == 0x50u32);
+    check(!|ide|::read(@mutable ctl, 0x1F0u16, 1u8).handled);
+    check(!|ide|::write(@mutable ctl, 0x1F7u16, 2u8, 0xECu32));
+    check(!|ide|::claims(@ctl, 0x3F7u16, 1u8));
+    check(!|ide|::claims(@ctl, 0x1F8u16, 1u8));
+    check(!|ide|::claims(@ctl, 0x3F6u16, 4u8));
+    check(!|ide|::interrupt(@ctl));
+}
+
+machine test_probe_and_irq()
+    satisfies IdeTests::run
+{
+    mutable media: [u8; 2048];
+    mutable ctl: |ide|::Controller = |ide|::attach(@mutable media[..]);
+    enable(@mutable ctl);
+    // BIOS probes the task file before reset and IDENTIFY PACKET DEVICE.
+    put(@mutable ctl, 0x1F6u16, 0xA0u32);
+    put(@mutable ctl, 0x1F2u16, 0x55u32);
+    put(@mutable ctl, 0x1F3u16, 0xAAu32);
+    check(get(@mutable ctl, 0x1F2u16) == 0x55u32 && get(@mutable ctl, 0x1F3u16) == 0xAAu32);
+    put(@mutable ctl, 0x3F6u16, 6u32);
+    check(get(@mutable ctl, 0x3F6u16) == 0x80u32);
+    put(@mutable ctl, 0x3F6u16, 2u32);
+    check(get(@mutable ctl, 0x1F2u16) == 1u32 && get(@mutable ctl, 0x1F3u16) == 1u32);
+    put(@mutable ctl, 0x1F7u16, 0xA1u32);
+    check(get(@mutable ctl, 0x1F7u16) == 0x51u32 && get(@mutable ctl, 0x1F1u16) == 4u32);
+    put(@mutable ctl, 0x1F7u16, 0xECu32);
+    check(get(@mutable ctl, 0x3F6u16) == 0x58u32 && !|ide|::interrupt(@ctl));
+    put(@mutable ctl, 0x3F6u16, 0u32);
+    check(|ide|::interrupt(@ctl));
+    check(|ide|::config_write(@mutable ctl, 4u8, 2u8, 0u32));
+    check(!|ide|::interrupt(@ctl) && !|ide|::read(@mutable ctl, 0x1F7u16, 1u8).handled);
+    check(|ide|::config_write(@mutable ctl, 4u8, 2u8, 1u32));
+    check(|ide|::interrupt(@ctl));
+    check(get(@mutable ctl, 0x3F6u16) == 0x58u32 && |ide|::interrupt(@ctl));
+    check(get(@mutable ctl, 0x1F7u16) == 0x58u32 && !|ide|::interrupt(@ctl));
+    identify(@mutable ctl, 256u64);
+    check(get(@mutable ctl, 0x1F7u16) == 0x50u32);
+
+    machine identify<'a>(
+        ctl: @mutable |ide|::Controller<'a>,
+        left: u64
+    )
+        requires left > 0u64 && left <= 256u64
+        terminates by left
+        crashes? Trap
+    {
+        let reply: |ide|::Read = |ide|::read(ctl, 0x1F0u16, 2u8);
+        check(reply.handled);
+        match 256u64 - left {
+            0u64 -> check(reply.value == 0x40u32),
+            49u64 -> check(reply.value == 0x200u32),
+            60u64 -> check(reply.value == 4u32),
+            _ -> {}
+        };
+        transition left > 1u64 {
+            true -> identify(ctl, left - 1u64),
+            false -> {}
+        }
+    }
+}
+
+machine test_empty_positions()
+    satisfies IdeTests::run
+{
+    mutable media: [u8; 2048];
+    mutable ctl: |ide|::Controller = |ide|::attach(@mutable media[..]);
+    enable(@mutable ctl);
+    put(@mutable ctl, 0x1F6u16, 0xB0u32);
+    put(@mutable ctl, 0x1F2u16, 0x55u32);
+    put(@mutable ctl, 0x1F7u16, 0xECu32);
+    check(get(@mutable ctl, 0x1F2u16) == 0u32);
+    check(get(@mutable ctl, 0x1F7u16) == 0u32 && get(@mutable ctl, 0x3F6u16) == 0u32);
+    check(!|ide|::interrupt(@ctl));
+    put(@mutable ctl, 0x1F6u16, 0xA0u32);
+    check(get(@mutable ctl, 0x1F2u16) == 1u32);
+    put(@mutable ctl, 0x1F7u16, 0xECu32);
+    check(|ide|::interrupt(@ctl));
+    // Secondary selects, software reset and status must leave the
+    // primary task, IRQ and data cursor untouched.
+    put(@mutable ctl, 0x176u16, 0xA0u32);
+    put(@mutable ctl, 0x376u16, 4u32);
+    put(@mutable ctl, 0x177u16, 0xECu32);
+    check(get(@mutable ctl, 0x177u16) == 0u32 && get(@mutable ctl, 0x376u16) == 0u32);
+    let secondary: |ide|::Read = |ide|::read(@mutable ctl, 0x170u16, 4u8);
+    check(secondary.handled && secondary.value == 0u32 && |ide|::interrupt(@ctl));
+    check(|ide|::read(@mutable ctl, 0x1F0u16, 2u8).value == 0x40u32);
+    mutable missing: [u8; 1];
+    mutable empty: |ide|::Controller = |ide|::attach(@mutable missing[0u64..0u64]);
+    enable(@mutable empty);
+    put(@mutable empty, 0x1F7u16, 0xECu32);
+    check(get(@mutable empty, 0x1F7u16) == 0u32 && !|ide|::interrupt(@empty));
+}
+
+machine command<'a>(
+    ctl: @mutable |ide|::Controller<'a>,
+    sector: u32,
+    op: u32
+)
+    crashes? Trap
+{
+    put(ctl, 0x1F6u16, 0xE0u32);
+    put(ctl, 0x1F2u16, 1u32);
+    put(ctl, 0x1F3u16, sector);
+    put(ctl, 0x1F4u16, 0u32);
+    put(ctl, 0x1F5u16, 0u32);
+    put(ctl, 0x1F7u16, op);
+}
+
+machine test_read_boot_sector()
+    satisfies IdeTests::run
+{
+    mutable media: [u8; 2048];
+    media[0] = 0xFAu8;
+    media[1] = 0x31u8;
+    media[2] = 0xC0u8;
+    media[3] = 0xF4u8;
+    media[510] = 0x55u8;
+    media[511] = 0xAAu8;
+    mutable ctl: |ide|::Controller = |ide|::attach(@mutable media[..]);
+    enable(@mutable ctl);
+    command(@mutable ctl, 0u32, 0x20u32);
+    check(|ide|::interrupt(@ctl));
+    check(get(@mutable ctl, 0x1F7u16) == 0x58u32);
+    let first: |ide|::Read = |ide|::read(@mutable ctl, 0x1F0u16, 4u8);
+    check(first.handled && first.value == 0xF4C0_31FAu32);
+    check(|ide|::config_write(@mutable ctl, 0x41u8, 1u8, 0u32));
+    check(!|ide|::read(@mutable ctl, 0x1F0u16, 4u8).handled);
+    check(|ide|::config_write(@mutable ctl, 0x41u8, 1u8, 0x80u32));
+    skip(@mutable ctl, 126u64);
+    check(|ide|::read(@mutable ctl, 0x1F0u16, 2u8).value == 0u32);
+    check(|ide|::read(@mutable ctl, 0x1F0u16, 2u8).value == 0xAA55u32);
+    check(get(@mutable ctl, 0x1F7u16) == 0x50u32 && get(@mutable ctl, 0x1F2u16) == 0u32);
+    check(!|ide|::interrupt(@ctl));
+    command(@mutable ctl, 4u32, 0x20u32);
+    check(get(@mutable ctl, 0x1F7u16) == 0x51u32 && get(@mutable ctl, 0x1F1u16) == 0x10u32);
+
+    machine skip<'a>(
+        ctl: @mutable |ide|::Controller<'a>,
+        left: u64
+    )
+        requires left > 0u64
+        terminates by left
+        crashes? Trap
+    {
+        let reply: |ide|::Read = |ide|::read(ctl, 0x1F0u16, 4u8);
+        check(reply.handled && reply.value == 0u32);
+        transition left > 1u64 {
+            true -> skip(ctl, left - 1u64),
+            false -> {}
+        }
+    }
+}
+
+machine test_sector_commit()
+    satisfies IdeTests::run
+{
+    mutable media: [u8; 2048];
+    mutable ctl: |ide|::Controller = |ide|::attach(@mutable media[..]);
+    enable(@mutable ctl);
+    command(@mutable ctl, 3u32, 0x30u32);
+    check(|ide|::write(@mutable ctl, 0x1F0u16, 4u8, 0x1234_5678u32));
+    put(@mutable ctl, 0x3F6u16, 4u32);
+    put(@mutable ctl, 0x3F6u16, 0u32);
+    command(@mutable ctl, 3u32, 0x20u32);
+    check(|ide|::read(@mutable ctl, 0x1F0u16, 4u8).value == 0u32);
+    put(@mutable ctl, 0x3F6u16, 4u32);
+    put(@mutable ctl, 0x3F6u16, 0u32);
+    command(@mutable ctl, 3u32, 0x30u32);
+    fill(@mutable ctl, 127u64);
+    check(!|ide|::interrupt(@ctl));
+    check(|ide|::write(@mutable ctl, 0x1F0u16, 4u8, 0xC0DE_FEEDu32));
+    check(|ide|::interrupt(@ctl) && get(@mutable ctl, 0x1F7u16) == 0x50u32);
+    put(@mutable ctl, 0x1F7u16, 0xE7u32);
+    check(get(@mutable ctl, 0x1F7u16) == 0x50u32);
+    check(media[1535] == 0u8 && media[1536] == 0x78u8 && media[1539] == 0x12u8);
+    check(media[2044] == 0xEDu8 && media[2045] == 0xFEu8 && media[2046] == 0xDEu8 && media[2047] == 0xC0u8);
+
+    machine fill<'a>(
+        ctl: @mutable |ide|::Controller<'a>,
+        left: u64
+    )
+        requires left > 0u64
+        terminates by left
+        crashes? Trap
+    {
+        check(|ide|::write(ctl, 0x1F0u16, 4u8, 0x1234_5678u32));
+        transition left > 1u64 {
+            true -> fill(ctl, left - 1u64),
+            false -> {}
+        }
+    }
+}

@@ -74,6 +74,7 @@ machine output(
 {
     transition {
         counter.mode == 0u8 -> counter.expired,
+        counter.mode == 4u8 -> counter.period == 0u64 || counter.expired || counter.phase != counter.period,
         counter.period == 0u64 || !gate -> true,
         counter.mode == 2u8 -> counter.phase != counter.period -% 1u64,
         _ -> counter.phase < ((counter.period +% 1u64) >> 1u64)
@@ -148,7 +149,7 @@ machine configure(
             latch(counter, gate, 0x10u8);
             true
         },
-        (value & 1u8) != 0u8 || (mode != 0u8 && mode != 2u8 && mode != 3u8) -> false,
+        (value & 1u8) != 0u8 || (mode != 0u8 && mode != 2u8 && mode != 3u8 && mode != 4u8) -> false,
         _ -> {
             $counter = idle(value & 0x3Fu8, mode);
             true
@@ -185,7 +186,7 @@ machine program(
                 0x20u8 -> high,
                 _ -> high | (counter.low as u64)
             };
-            let valid: bool8 = counter.mode == 0u8 || raw != 1u64;
+            let valid: bool8 = counter.mode == 0u8 || counter.mode == 4u8 || raw != 1u64;
             match valid {
                 true -> {
                     counter.reload = match raw == 0u64 {
@@ -193,7 +194,7 @@ machine program(
                         false -> raw
                     };
                     counter.null_count = true;
-                    counter.load_next = counter.period == 0u64 || counter.mode == 0u8 || counter.load_next;
+                    counter.load_next = counter.period == 0u64 || counter.mode == 0u8 || counter.mode == 4u8 || counter.load_next;
                     counter.expired = false;
                     counter.write_high = false;
                 },
@@ -268,7 +269,7 @@ public machine write(
         port == 0x41u16 -> program(@mutable timer.refresh, value),
         port == 0x42u16 -> program(@mutable timer.speaker, value),
         port == 0x61u16 -> {
-            match !gate && (value & 1u8) != 0u8 && timer.speaker.mode != 0u8 && timer.speaker.reload != 0u64 {
+            match !gate && (value & 1u8) != 0u8 && (timer.speaker.mode == 2u8 || timer.speaker.mode == 3u8) && timer.speaker.reload != 0u64 {
                 true -> {
                     timer.speaker.load_next = true;
                 },
@@ -331,7 +332,7 @@ machine advance(
     reaches none
 {
     mutable clocks: u64 = elapsed;
-    match counter.load_next && clocks > 0u64 && (gate || counter.mode == 0u8) {
+    match counter.load_next && clocks > 0u64 && (gate || counter.mode == 0u8 || counter.mode == 4u8) {
         true -> {
             counter.period = counter.reload;
             counter.phase = 0u64;
@@ -344,10 +345,19 @@ machine advance(
     let period: u64 = counter.period;
     let edge: bool8 = match {
         !gate || clocks == 0u64 || period == 0u64 -> false,
-        counter.mode == 0u8 -> {
-            let fired: bool8 = !counter.expired && clocks >= period -% counter.phase;
+        counter.mode == 0u8 || counter.mode == 4u8 -> {
+            // A mode 4 strobe drives OUT low at zero for one clock. Only
+            // the following rising edge requests IRQ0, once per load.
+            let strobe: u64 = match counter.mode == 4u8 {
+                true -> 1u64,
+                false -> 0u64
+            };
+            let fired: bool8 = !counter.expired && clocks >= period +% strobe -% counter.phase;
             counter.expired = counter.expired || fired;
-            counter.phase = (counter.phase +% clocks) & 0xFFFFu64;
+            counter.phase = match counter.expired {
+                true -> (counter.phase +% clocks) & 0xFFFFu64,
+                false -> counter.phase +% clocks
+            };
             fired
         },
         counter.null_count && counter.reload > 0u64 -> {
@@ -404,8 +414,10 @@ public machine until_irq0(
     let counter: @Counter = @timer.system;
     let half: u64 = (counter.period +% 1u64) >> 1u64;
     transition {
+        counter.load_next && counter.mode == 4u8 -> 2u64 +% counter.reload,
         counter.load_next -> 1u64 +% counter.reload,
         counter.period == 0u64 || counter.expired -> 0u64,
+        counter.mode == 4u8 -> counter.period +% 1u64 -% counter.phase,
         counter.null_count && counter.mode == 3u8 && counter.phase < half -> (half -% counter.phase) +% (counter.reload >> 1u64),
         _ -> counter.period -% counter.phase
     }

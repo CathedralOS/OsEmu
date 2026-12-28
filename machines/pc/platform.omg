@@ -1134,10 +1134,16 @@ machine first(
     }
 }
 
+data Wake [copy] {
+    irq: bool8;
+    nmi: bool8;
+}
+
 // Probe copies of both controllers so a blocked vector cannot cause
 // HLT to stop before an independent timer can actually interrupt.
 machine routed<'m>(
     system: @System<'m>,
+    ready: Wake,
     pin: u8,
     clocks: u64
 ) -> u64
@@ -1147,7 +1153,7 @@ machine routed<'m>(
     mutable local: |lapic|::Local = system.local;
     _ = |ioapic|::set_irq(@mutable io, pin, true);
     let sent: bool8 = |ioapic|::service(@mutable io, @mutable local);
-    let deliver: bool8 = sent && |lapic|::pending(@local);
+    let deliver: bool8 = sent && ((ready.nmi && local.nmi_pending) || (ready.irq && |lapic|::pending(@local)));
     transition deliver {
         true -> clocks,
         false -> 0u64
@@ -1156,6 +1162,7 @@ machine routed<'m>(
 
 machine comparator<'m>(
     system: @System<'m>,
+    ready: Wake,
     index: u8
 ) -> u64
     reaches none
@@ -1163,7 +1170,7 @@ machine comparator<'m>(
     let clocks: u64 = |hpet|::cycles(@system.timer, index as u64, system.pit_shift);
     transition clocks == 0u64 {
         true -> 0u64,
-        false -> routed(system, 20u8 +% index, clocks)
+        false -> routed(system, ready, 20u8 +% index, clocks)
     }
 }
 
@@ -1176,39 +1183,57 @@ public machine wake<'m>(
     reaches none
 {
     synchronize(board, system);
-    let nmi: bool8 = system.local.nmi_pending && |cpu|::nmi_ready(@board.processor);
-    let ready: bool8 = board.processor.halted && (nmi || |cpu|::interrupt_ready(@board.processor));
-    let pending: bool8 = nmi || |lapic|::pending(@system.local) || |ports|::interrupt(@board.devices);
-    let elapsed: bool8 = match ready && !pending {
-        false -> ready && pending,
+    let ready: Wake = Wake {
+        irq: |cpu|::interrupt_ready(@board.processor),
+        nmi: |cpu|::nmi_ready(@board.processor)
+    };
+    let idle: bool8 = board.processor.halted && (ready.irq || ready.nmi);
+    let pending: bool8 = (ready.nmi && system.local.nmi_pending) || (ready.irq && (|lapic|::pending(@system.local) || |ports|::interrupt(@board.devices)));
+    let elapsed: bool8 = match idle && !pending {
+        false -> idle && pending,
         true -> {
             let hp: u64 = match system.timer.enabled {
-                true -> first(comparator(system, 0u8), first(comparator(system, 1u8), comparator(system, 2u8))),
+                true -> first(comparator(system, ready, 0u8), first(comparator(system, ready, 1u8), comparator(system, ready, 2u8))),
                 false -> 0u64
             };
-            let deadline: u64 = first(|lapic|::until_timer(@system.local), hp);
+            let deadline: u64 = match ready.irq {
+                true -> first(|lapic|::until_timer(@system.local), hp),
+                false -> hp
+            };
             let phase: u64 = elapsed(@$board, @$system);
             let ratio: u64 = period(@$system);
-            let timer: u64 = routed(system, 2u8, |pit|::until_irq0(@board.devices.pit));
-            let rtc: u64 = routed(system, 8u8, |ports|::rtc_deadline(@board.devices));
-            let sci: u64 = routed(system, 9u8, |pc|::sci_deadline(board));
-            let serial: u64 = routed(system, 4u8, |ports|::serial_deadline(@board.devices));
-            let usb: u64 = |uhci|::deadline(@system.usb);
-            let edge: u64 = first(first(timer, rtc), first(serial, first(usb, first(sci, |pc|::pic_deadline(board)))));
+            let timer: u64 = routed(system, ready, 2u8, |pit|::until_irq0(@board.devices.pit));
+            let rtc: u64 = routed(system, ready, 8u8, |ports|::rtc_deadline(@board.devices));
+            let sci: u64 = routed(system, ready, 9u8, |pc|::sci_deadline(board));
+            let serial: u64 = routed(system, ready, 4u8, |ports|::serial_deadline(@board.devices));
+            let usb: u64 = match ready.irq {
+                true -> |uhci|::deadline(@system.usb),
+                false -> routed(system, ready, |uhci|::IRQ, |uhci|::deadline(@system.usb))
+            };
+            let pic: u64 = match ready.irq {
+                true -> |pc|::pic_deadline(board),
+                false -> 0u64
+            };
+            let edge: u64 = first(first(timer, rtc), first(serial, first(usb, first(sci, pic))));
             let clocks: u64 = match edge == 0u64 {
                 true -> deadline,
                 false -> first(deadline, edge *% ratio -% phase)
             };
             let pit: u64 = (clocks +% phase) / ratio;
-            board.processor.tsc_offset = board.processor.tsc_offset +% clocks;
-            tick(board, system, pit);
-            set_elapsed(board, system, (clocks +% phase) & (ratio -% 1u64));
-            |lapic|::tick(@mutable system.local, clocks);
-            |hpet|::advance(@mutable system.timer, clocks, system.pit_shift);
-            synchronize(board, system);
+            match clocks != 0u64 {
+                true -> {
+                    board.processor.tsc_offset = board.processor.tsc_offset +% clocks;
+                    tick(board, system, pit);
+                    set_elapsed(board, system, (clocks +% phase) & (ratio -% 1u64));
+                    |lapic|::tick(@mutable system.local, clocks);
+                    |hpet|::advance(@mutable system.timer, clocks, system.pit_shift);
+                    synchronize(board, system);
+                },
+                false -> {}
+            };
             // An idle poll may NAK. Leave HLT set and allow another
             // scheduler turn instead of dropping a later wake source.
-            (usb != 0u64 && pit == usb) || |ports|::interrupt(@board.devices) || |lapic|::pending(@system.local)
+            (usb != 0u64 && pit == usb) || (ready.nmi && system.local.nmi_pending) || (ready.irq && (|ports|::interrupt(@board.devices) || |lapic|::pending(@system.local)))
         }
     };
     elapsed

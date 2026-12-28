@@ -551,6 +551,38 @@ machine test_hpet_wake_and_clear()
     expect(system.io.asserted == 0u32 && system.timer.status == 0u8 && !|lapic|::pending(@system.local));
 }
 
+machine test_hpet_nmi_wake()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    write_mmio(@mutable system, 0xfee000f0u64, 0x1ffu64);
+    write_mmio(@mutable system, 0xfec00000u64, 0x38u64);
+    write_mmio(@mutable system, 0xfec00010u64, 0x50u64);
+    write_mmio(@mutable system, 0xfec00000u64, 0x3cu64);
+    write_mmio(@mutable system, 0xfec00010u64, 0x400u64);
+    write_mmio(@mutable system, 0xfed00100u64, 0x2804u64);
+    write_mmio(@mutable system, 0xfed00108u64, 1u64);
+    write_mmio(@mutable system, 0xfed00140u64, 0x2c04u64);
+    write_mmio(@mutable system, 0xfed00148u64, 13u64);
+    write_mmio(@mutable system, 0xfed00010u64, 1u64);
+    system.pit_shift = 4u8;
+    board.processor.halted = true;
+    board.processor.nmi_blocked = true;
+    expect(!|cold|::wake(@mutable board, @mutable system));
+    expect(|cpu|::timestamp(@board.processor) == 0u64 && system.timer.counter == 0u64);
+    board.processor.nmi_blocked = false;
+    // A maskable comparator expires first. With IF clear the core
+    // waits for the NMI edge and preserves the earlier LAPIC request.
+    expect(|cold|::wake(@mutable board, @mutable system));
+    expect(|cpu|::timestamp(@board.processor) == 1110u64 && system.timer.counter == 13u64 && system.timer.phase == 8u64);
+    expect(system.local.nmi_pending && system.local.requested == 0x50u8 && system.local.servicing == 0u8);
+    let nmi: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 64u64);
+    expect(nmi.steps == 1u64 && nmi.event in |pc|::Event::Stop && nmi.event.reason in |cpu|::Exit::Interrupt && nmi.event.reason.vector == 2u8);
+    expect(!board.processor.halted && !system.local.nmi_pending && board.processor.nmi_blocked && system.local.requested == 0x50u8);
+}
+
 machine test_hpet_cached_expiry()
     satisfies BusTests::run
 {
@@ -1202,6 +1234,27 @@ machine test_ioapic_wakes_masked_isa_timer()
     expect(|lapic|::acknowledge(@mutable system.local) == 0x41u8);
     write_mmio(@mutable system, 0xFEE000B0u64, 0u64);
     expect(!|cold|::wake(@mutable board, @mutable system));
+}
+
+machine test_ioapic_pit_nmi()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    write_mmio(@mutable system, 0xfec00000u64, 0x14u64);
+    write_mmio(@mutable system, 0xfec00010u64, 0x400u64);
+    send(@mutable board, @mutable system, 0x43u16, 1u8, 0x30u32);
+    send(@mutable board, @mutable system, 0x40u16, 1u8, 3u32);
+    send(@mutable board, @mutable system, 0x40u16, 1u8, 0u32);
+    board.devices.pic.primary.pending = 2u8;
+    board.devices.pic.primary.mask = 0xfdu8;
+    board.processor.halted = true;
+    board.phase = 15u8;
+    expect(|cold|::wake(@mutable board, @mutable system));
+    expect(|cpu|::timestamp(@board.processor) == 241u64 && board.processor.retired == 0u64);
+    expect(system.local.nmi_pending && !|lapic|::pending(@system.local) && board.phase == 0u8);
+    expect((board.devices.pic.primary.pending & 2u8) != 0u8);
 }
 
 machine test_ioapic_level_eoi()

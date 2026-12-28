@@ -62,6 +62,32 @@ public machine reset(
     }
 }
 
+machine nonmaskable(
+    entry: u32
+) -> bool8
+    reaches none
+{
+    (entry & 0x700u32) == 0x400u32
+}
+
+machine supported(
+    entry: u32
+) -> bool8
+    reaches none
+{
+    (entry & MASK) != 0u32 || nonmaskable(entry) || ((entry & 0x600u32) == 0u32 && (entry & 255u32) >= 16u32)
+}
+
+// An unmasked NMI route acts as edge triggered, even if the programmed
+// trigger bit reads back as level. Masked routes can hold remote IRR.
+machine level_triggered(
+    entry: u32
+) -> bool8
+    reaches none
+{
+    (entry & LEVEL) != 0u32 && ((entry & MASK) != 0u32 || !nonmaskable(entry))
+}
+
 public machine valid(
     io: @Controller
 ) -> bool8
@@ -80,11 +106,12 @@ public machine valid(
         let route: u32 = io.route[slot];
         let bit: u32 = 1u32 <<% (slot as u32);
         let blocked: bool8 = (route & (MASK | REMOTE)) != 0u32;
-        let level: bool8 = (route & LEVEL) != 0u32;
+        let level: bool8 = level_triggered(route);
+        let valid: bool8 = supported(route);
         let ready: bool8 = (io.ready & bit) != 0u32;
         transition {
             (route & (WRITABLE | REMOTE)) != route || (!level && (route & REMOTE) != 0u32) -> false,
-            (route & MASK) == 0u32 && ((route & 0x600u32) != 0u32 || (route & 255u32) < 16u32) -> false,
+            !valid -> false,
             blocked && ready -> false,
             !blocked && level && ready != ((io.asserted & bit) != 0u32) -> false,
             slot < 23u64 -> routes(io, slot + 1u64),
@@ -156,13 +183,12 @@ machine configure(
     requires slot < 24u64
     reaches none
 {
-    let mode: u32 = (value >> 8u32) & 7u32;
-    let accepted: bool8 = (value & MASK) != 0u32 || (mode <= 1u32 && (value & 255u32) >= 16u32);
+    let accepted: bool8 = supported(value);
     let bit: u32 = 1u32 <<% (slot as u32);
     let old: u32 = io.route[slot];
     // Read-only delivery status is always idle. Remote IRR survives
     // masking, and an explicit switch to edge mode clears it.
-    let remote: u32 = match (value & LEVEL) != 0u32 {
+    let remote: u32 = match level_triggered(value) {
         true -> old & REMOTE,
         false -> 0u32
     };
@@ -180,10 +206,10 @@ machine configure(
                 (entry & (MASK | REMOTE)) != 0u32 -> {
                     io.ready = io.ready & (bit ^ 0xFFFF_FFFFu32);
                 },
-                (entry & LEVEL) != 0u32 -> {
+                level_triggered(entry) -> {
                     io.ready = (io.ready & (bit ^ 0xFFFF_FFFFu32)) | (io.asserted & bit);
                 },
-                (old & LEVEL) != 0u32 -> {
+                level_triggered(old) -> {
                     io.ready = io.ready & (bit ^ 0xFFFF_FFFFu32);
                 },
                 _ -> {}
@@ -246,7 +272,7 @@ machine sample(
     };
     io.ready = match {
         (entry & (MASK | REMOTE)) != 0u32 -> io.ready & clear,
-        (entry & LEVEL) != 0u32 -> (io.ready & clear) | (io.asserted & bit),
+        level_triggered(entry) -> (io.ready & clear) | (io.asserted & bit),
         rising -> io.ready | bit,
         _ -> io.ready
     };
@@ -293,12 +319,16 @@ public machine service_pair(
         let active: bool8 = (io.ready & bit) != 0u32;
         let entry: u32 = io.route[slot];
         let vector: u8 = (entry & 255u32) as u8;
-        let level: bool8 = (entry & LEVEL) != 0u32;
+        let level: bool8 = level_triggered(entry);
         let mask: u8 = match active {
             true -> |cluster|::targets(@$pair, @$local, io.destination[slot], entry),
             false -> 0u8
         };
-        let accepted: bool8 = mask != 0u8 && |cluster|::offer(pair, local, mask, vector, level);
+        let accepted: bool8 = match {
+            mask == 0u8 -> false,
+            nonmaskable(entry) -> |cluster|::offer_nmi(pair, local, mask),
+            _ -> |cluster|::offer(pair, local, mask, vector, level)
+        };
         match {
             accepted && level -> {
                 io.route[slot] = entry | REMOTE;

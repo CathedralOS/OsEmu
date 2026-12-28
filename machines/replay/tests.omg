@@ -1,4 +1,5 @@
 use wire.omg;
+use inputs.omg;
 use events.omg;
 use replay.omg as engine;
 use {osemu_core}/memory.omg as mem;
@@ -10,6 +11,70 @@ use {omega}/language/core/collections/slice.omg;
 public trait ReplayTests {
     machine run()
         crashes? Trap;
+}
+
+machine journal()
+    satisfies ReplayTests::run
+{
+    mutable buf: [u8; 152];
+    mutable log: |inputs|::Log = |inputs|::Log { buffer: @mutable buf[..], recording: true, step: 5u64, .. };
+    |inputs|::append(@mutable log, |wire|::key(0u64, 0x1cu8, false, true));
+    |inputs|::append(@mutable log, |wire|::mouse(0u64, -4i32, 5i32, 24u8));
+    log.step = 9u64;
+    |inputs|::append(@mutable log, |wire|::key(0u64, 0x1cu8, false, false));
+    let plan: |inputs|::Plan = |inputs|::Plan {
+        start: 42u64,
+        expected: 74u64,
+        verify: true,
+        reboot: true,
+        limit: 9u64,
+        count: log.cursor,
+        ..
+    };
+    expect(!log.failed && log.cursor == 3u64 && |inputs|::seal(log.buffer, plan) == 152u64);
+    expect(!|inputs|::inspect(@log.buffer[..], 42u64, 8u64).valid);
+    expect(!|inputs|::inspect(@log.buffer[..], 41u64, 9u64).valid);
+    expect(!(|wire|::inspect(@log.buffer[..], 9u64).status in |wire|::Status::Ok));
+    let checked: |inputs|::Plan = |inputs|::inspect(@log.buffer[..], 42u64, 9u64);
+    expect(checked.valid && checked.verify && checked.reboot && checked.expected == 74u64 && checked.limit == 9u64);
+    log.plan = checked;
+    log.cursor = 0u64;
+    log.recording = false;
+    mutable board: |pc|::Pc = |pc|::power_on();
+    board.devices.input.configuration = 3u8;
+    board.devices.input.pointer.id = 4u8;
+    board.devices.input.pointer.reporting = true;
+    expect(|inputs|::deliver(@mutable log, @mutable board, 0u64) && |inputs|::budget(@log, 9u64) == 5u64);
+    expect(|inputs|::deliver(@mutable log, @mutable board, 5u64) && log.cursor == 2u64);
+    expect(board.devices.input.queue.count == 5u64 && board.devices.input.pointer.buttons == 24u8);
+    expect(|inputs|::budget(@log, 9u64) == 4u64);
+    expect(|inputs|::deliver(@mutable log, @mutable board, 9u64) && log.cursor == 3u64 && board.devices.input.queue.count == 7u64);
+}
+
+machine invalid_journal()
+    satisfies ReplayTests::run
+{
+    mutable buf: [u8; 120];
+    let p: |inputs|::Plan = |inputs|::Plan { limit: 5u64, count: 2u64, .. };
+    expect(!|inputs|::inspect("", 0u64, 10u64).valid);
+    expect(|wire|::put(@mutable buf[..], 0u64, |wire|::key(4u64, 0x1cu8, false, true)));
+    expect(|wire|::put(@mutable buf[..], 1u64, |wire|::receive(3u64, 33u8)));
+    expect(|inputs|::seal(@mutable buf[..], p) == 120u64 && !|inputs|::inspect(@buf[..], 0u64, 5u64).valid);
+    expect(|wire|::put(@mutable buf[..], 1u64, |wire|::Event { kind: |wire|::SEND, step: 5u64,.. }));
+    expect(|inputs|::seal(@mutable buf[..], p) == 120u64 && !|inputs|::inspect(@buf[..], 0u64, 5u64).valid);
+    expect(|wire|::put(@mutable buf[..], 1u64, |wire|::receive(5u64, 33u8)));
+    expect(|inputs|::seal(@mutable buf[..], p) == 120u64 && |inputs|::inspect(@buf[..], 0u64, 5u64).valid);
+    buf[24] = 3u8;
+    expect(!|inputs|::inspect(@buf[..], 0u64, 5u64).valid);
+    expect(|inputs|::seal(@mutable buf[..119], p) == 0u64);
+    mutable log: |inputs|::Log = |inputs|::Log {
+        buffer: @mutable buf[..],
+        plan: |inputs|::Plan { valid: true, limit: 5u64, count: 2u64, .. },
+        ..
+    };
+    mutable board: |pc|::Pc = |pc|::power_on();
+    board.devices.input.configuration = 0x10u8;
+    expect(!|inputs|::deliver(@mutable log, @mutable board, 3u64) && log.cursor == 0u64);
 }
 
 machine guest_stops()
@@ -266,7 +331,7 @@ machine invalid_event_or_order()
     expect(!|wire|::put(@mutable trace[..], 2u64, stop));
     expect(!|wire|::put(@mutable trace[..], 0xFFFF_FFFF_FFFF_FFFFu64, stop));
     expect(!|wire|::put(@mutable trace[..], 0u64, |wire|::Event { kind: 8u8,.. }));
-    expect(!|wire|::put(@mutable trace[..], 0u64, |wire|::mouse(0u64, 1i32, 1i32, 8u8)));
+    expect(!|wire|::put(@mutable trace[..], 0u64, |wire|::mouse(0u64, 1i32, 1i32, 32u8)));
     expect(!|wire|::put(@mutable trace[..], 0u64, |wire|::key(0u64, 0u8, false, false)));
     expect(!|wire|::put(@mutable trace[..], 0u64, |wire|::Event { kind: |wire|::STOP, tag: |wire|::OUTPUT_PORT, arg: 0xF4u64,.. }));
     expect(|wire|::put(@mutable trace[..], 0u64, |wire|::receive(1u64, 1u8)));

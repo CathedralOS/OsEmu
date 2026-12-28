@@ -112,7 +112,8 @@ controller refuses an event the log identifies the step.
 - `STEP:key:SCAN:EXTENDED:PRESSED` uses decimal set 2 scan codes and
   two flags of 0 or 1.
 - `STEP:mouse:DX:DY:BUTTONS` accepts relative movements from -255
-  through 255, positive Y up, with a three-bit button mask.
+  through 255, positive Y up. The button mask has three bits by default.
+  Explorer mode also accepts bits 3 and 4 for the side buttons.
 - `STEP:wheel:DZ:BUTTONS` accepts a signed vertical delta from -7 to 7.
   A nonzero delta requires a guest that negotiated a wheel. Explorer
   guests also accept side buttons in mask bits 3 and 4. For example

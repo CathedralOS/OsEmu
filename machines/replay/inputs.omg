@@ -1,0 +1,203 @@
+// OSIN is a PC input journal relative to an OSFC checkpoint. Records
+// share the replay event encoding and CRC, with a distinct header and
+// terminal check. Close-time key releases can occur at the last step.
+use {omega}/language/core/collections/byte_observation.omg as b;
+use wire.omg as w;
+use events.omg;
+use {osemu_pc}/pc.omg;
+
+const MAGIC: u32 = 0x4e49_534fu32;
+const VERSION: u32 = 0x0020_0001u32;
+public const MAX_BYTES: u64 = |w|::HEADER + |w|::MAX_EVENTS * |w|::WIDTH;
+
+public data Plan [copy] {
+    valid: bool8;
+    start: u64;
+    count: u64;
+    limit: u64;
+    reboot: bool8;
+    verify: bool8;
+    expected: u64;
+}
+
+public data Log<'a> {
+    buffer: @'a mutable [u8];
+    plan: Plan;
+    cursor: u64;
+    recording: bool8;
+    failed: bool8;
+    step: u64;
+}
+
+public machine append<'a>(
+    log: @mutable Log<'a>,
+    event: |w|::Event
+)
+    reaches none
+{
+    mutable item: |w|::Event = event;
+    item.step = log.step;
+    match log.recording && !log.failed {
+        true -> {
+            let ok: bool8 = |w|::input(item) && log.cursor < |w|::MAX_EVENTS - 1u64 && |w|::put(log.buffer, log.cursor, item);
+            log.failed = !ok;
+            log.cursor = log.cursor +% 1u64;
+        },
+        false -> {}
+    };
+}
+
+public machine seal(
+    data: @mutable [u8],
+    plan: Plan
+) -> u64
+    reaches none
+{
+    let verify: u32 = match plan.verify {
+        true -> 1u32,
+        false -> 0u32
+    };
+    let flags: u32 = match plan.reboot {
+        true -> verify | 2u32,
+        false -> verify
+    };
+    let check: |w|::Event = |w|::Event {
+        kind: |w|::CHECK,
+        step: plan.limit,
+        detail: flags,
+        arg: plan.expected,
+        ..
+    };
+    let end: u64 = |w|::HEADER +% (plan.count +% 1u64) *% |w|::WIDTH;
+    let ok: bool8 = (plan.verify || plan.expected == 0u64) && |w|::put(data, plan.count, check);
+    let result: u64 = match ok && plan.count < |w|::MAX_EVENTS && end >= 56u64 && end <= data.length {
+        true -> {
+            |b|::store_u32_le(data, 0u64, MAGIC);
+            |b|::store_u32_le(data, 4u64, VERSION);
+            |b|::store_u32_le(data, 8u64, plan.count as u32);
+            |b|::store_u64_le(data, 16u64, plan.start);
+            let crc: u32 = |w|::checksum(@data[..end]);
+            |b|::store_u32_le(data, 12u64, crc);
+            end
+        },
+        false -> 0u64
+    };
+    result
+}
+
+public machine inspect(
+    data: @[u8],
+    start: u64,
+    limit: u64
+) -> Plan
+    reaches none
+{
+    transition data.length >= 56u64 && data.length <= MAX_BYTES {
+        true -> parse(data, start, limit),
+        false -> Plan { .. }
+    }
+}
+
+machine parse(
+    data: @[u8],
+    start: u64,
+    limit: u64
+) -> Plan
+    requires data.length >= 56u64
+    reaches none
+{
+    let count: u64 = |b|::load_u32_le(data, 8u64) as u64;
+    let expected: u64 = |w|::HEADER +% (count +% 1u64) *% |w|::WIDTH;
+    let header: bool8 = count < |w|::MAX_EVENTS && data.length == expected && |b|::load_u32_le(data, 0u64) == MAGIC && |b|::load_u32_le(data, 4u64) == VERSION
+        && |b|::load_u64_le(data, 16u64) == start && |b|::load_u32_le(data, 12u64) == |w|::checksum(data);
+    let end: |w|::Event = |w|::get(data, count);
+    let verify: bool8 = (end.detail & 1u32) != 0u32;
+    let valid: bool8 = header && end.kind == |w|::CHECK && end.tag == 0u8 && end.detail <= 3u32 && end.rip == 0u64 && (verify || end.arg == 0u64)
+        && end.step <= limit && ordered(data, count, end.step);
+    transition valid {
+        true -> Plan {
+                valid: true,
+                start: start,
+                count: count,
+                limit: end.step,
+                reboot: (end.detail & 2u32) != 0u32,
+                verify: verify,
+                expected: end.arg
+            },
+        false -> Plan { .. }
+    }
+
+    machine ordered(
+        data: @[u8],
+        left: u64,
+        upper: u64
+    ) -> bool8
+        terminates by left
+        reaches none
+    {
+        let e: |w|::Event = |w|::get(data, left -% 1u64);
+        let ok: bool8 = e.step <= upper && |w|::input(e) && |w|::valid(e);
+        transition {
+            left == 0u64 -> true,
+            !ok -> false,
+            _ -> ordered(data, left - 1u64, e.step)
+        }
+    }
+}
+
+// Apply all events at this boundary before another CPU attempt. Never
+// consume a refused input. The cursor reports the first missing event.
+public machine deliver<'a>(
+    log: @mutable Log<'a>,
+    board: @mutable |pc|::Pc,
+    step: u64
+) -> bool8
+    reaches none
+{
+    log.step = step;
+    let count: u64 = log.plan.count;
+    transition {
+        !log.plan.valid || log.recording -> !log.failed,
+        log.cursor > count || step > log.plan.limit -> false,
+        _ -> due(log, board, count - log.cursor)
+    }
+
+    machine due<'b>(
+        log: @mutable Log<'b>,
+        board: @mutable |pc|::Pc,
+        left: u64
+    ) -> bool8
+        terminates by left
+        reaches none
+    {
+        let e: |w|::Event = |w|::get(@log.buffer[..], log.cursor);
+        let sent: bool8 = left != 0u64 && e.step == log.step && |events|::inject(board, e);
+        match sent {
+            true -> {
+                log.cursor = log.cursor +% 1u64;
+            },
+            false -> {}
+        };
+        transition {
+            left == 0u64 || e.step > log.step -> true,
+            !sent -> false,
+            _ -> due(log, board, left - 1u64)
+        }
+    }
+}
+
+public machine budget<'a>(
+    log: @Log<'a>,
+    left: u64
+) -> u64
+    reaches none
+{
+    let next: u64 = match log.plan.valid && !log.recording && log.cursor < log.plan.count {
+        true -> |w|::get(@log.buffer[..], log.cursor).step -% log.step,
+        false -> left
+    };
+    transition next < left {
+        true -> next,
+        false -> left
+    }
+}

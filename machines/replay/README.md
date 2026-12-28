@@ -94,7 +94,7 @@ unless that step already emitted output or stopped.
 | --- | --- | --- | --- |
 | 1 Receive | COM1 byte | 0 | 0 |
 | 2 Key | Scan code | Bit 0 make, bit 1 extended | 0 |
-| 3 Mouse | Three button bits | X + 2³¹ | Y + 2³¹ |
+| 3 Mouse | Five button bits | X + 2³¹ | Y + 2³¹ |
 | 4 Send | COM1 byte | Register fingerprint | Retired |
 | 5 Debug | Debug byte | Register fingerprint | Retired |
 | 6 Check | 0 | Register fingerprint | Retired |
@@ -120,6 +120,30 @@ the state and multiply by 16777619 modulo 2³².
 Budget records use the number of attempts as the timestamp, immediately
 before the next unexecuted instruction. Every other stop uses the step
 that produced it.
+
+## Checkpoint input journals
+
+[inputs.omg](inputs.omg) records a session relative to an existing
+[OSFC checkpoint](../cold_checkpoint/). Only accepted inputs go in the
+journal. The starting OSFC checksum identifies the initial machine.
+The optional final OSFC checksum covers RAM, disks, CPU and devices.
+Keep journals private. They can include typed passwords.
+
+OSIN v1 uses the same 24-byte header and 32-byte records as OSRP, with
+magic `OSIN`, an input count excluding the terminal record, and the
+starting OSFC checksum in place of the interval. Input steps count
+attempts since restore. Equal timestamps preserve delivery order. Mouse
+buttons 3 and 4 require Explorer mode. The terminal record has kind 6
+and the total steps. Its tag and RIP are zero. Detail bit 0 enables a
+final checksum in the argument and bit 1 enables guest reboots. All
+other bits and unused fields are zero. A release on close can share the
+terminal timestamp. The journal fits at most 1,048,575 inputs.
+
+Call `inspect` with the initial checksum and an independent step ceiling
+before playback. On each boundary, `deliver` applies due inputs and
+`budget` bounds the next execution slice. A refusal leaves the cursor
+at that event. Verify the final machine separately. CRC and checkpoint
+checksums only detect accidental changes. Use trusted files.
 
 ## Verification
 

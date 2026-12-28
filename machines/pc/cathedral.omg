@@ -1,0 +1,43 @@
+// Independent direct-entry fixture for the 43 bytes emitted by Cathedral's
+// build_user_smoke_space in source/kernel/boot/uefi/lab/memory/mapping/
+// wx_activation.omg at fcfec05182eb4f98b3d646d950f62b2b2030bed8.
+// It exercises the user task only. The tests own the two interrupt replies.
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+use pc.omg;
+
+public const USER_RIP: u64 = 0x0000_0080_0000_0000u64;
+public const USER_RSP: u64 = 0x0000_0080_0030_0FF8u64;
+public const FAULT_ADDRESS: u64 = 0x0000_0080_0040_0000u64;
+
+public machine user_task(
+    ram: @mutable [u8]
+) -> |pc|::Pc
+    requires ram.length >= 0x8000u64
+    reaches none
+{
+    |slice|::fill_bytes(@mutable ram[0x1000u64..0x8000u64], 0u8);
+    // PML4[1] points to the user tree. Read-only executable code and
+    // writable NX stack occupy separate PTs. PD[2] remains absent.
+    |bytes|::store_u64_le(ram, 0x1008u64, 0x2007u64);
+    |bytes|::store_u64_le(ram, 0x2000u64, 0x3007u64);
+    |bytes|::store_u64_le(ram, 0x3000u64, 0x4007u64);
+    |bytes|::store_u64_le(ram, 0x3008u64, 0x5007u64);
+    |bytes|::store_u64_le(ram, 0x4000u64, 0x6005u64);
+    |bytes|::store_u64_le(ram, 0x5800u64, 0x8000_0000_0000_7007u64);
+    // mov rax,1 / mov rdi,1234h / int 80h / mov rbx,rax
+    // mov rax,2 / int 80h / movabs rax,FAULT_ADDRESS / mov rax,[rax] / jmp $
+    |bytes|::store_u64_le(ram, 0x6000u64, 0x4800000001c0c748u64);
+    |bytes|::store_u64_le(ram, 0x6008u64, 0x80cd00001234c7c7u64);
+    |bytes|::store_u64_le(ram, 0x6010u64, 0x0002c0c748c38948u64);
+    |bytes|::store_u64_le(ram, 0x6018u64, 0x0000b84880cd0000u64);
+    |bytes|::store_u64_le(ram, 0x6020u64, 0x8b48000000800040u64);
+    |bytes|::store_u64_le(ram, 0x6028u64, 0x9090909090feeb00u64);
+    mutable board: |pc|::Pc = |pc|::start(USER_RIP);
+    board.processor.cpl = 3u8;
+    board.processor.gpr[4u64] = USER_RSP;
+    board.processor.rflags = 0x202u64;
+    board.processor.paged = true;
+    board.processor.cr3 = 0x1000u64;
+    board
+}

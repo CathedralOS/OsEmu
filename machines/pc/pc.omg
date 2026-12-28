@@ -1,0 +1,121 @@
+// Direct long-mode entry. The CPU and device state can be saved separately
+// from the caller's RAM. Host I/O is deliberately outside this package.
+use {osemu_core}/memory.omg as mem;
+use {osemu_devices}/ports.omg;
+use {silicon_x86}/cpu.omg;
+
+public data Pc {
+    processor: |cpu|::Cpu;
+    devices: |ports|::Devices;
+}
+
+public machine start(
+    entry: u64
+) -> Pc
+    reaches none
+{
+    Pc { processor: |cpu|::create(entry), devices: |ports|::reset() }
+}
+
+public data Event {
+    case Continue;
+    case Transmit(byte: u8);
+    case Stop(reason: |cpu|::Exit);
+}
+
+// Each call issues at most one instruction. Unmapped I/O exits stay visible
+// to the owner, which can attach another device or stop the session.
+public machine step<'mem>(
+    pc: @mutable Pc,
+    ram: @mutable |mem|::Ram<'mem>
+) -> Event
+    reaches none
+{
+    let reason: |cpu|::Exit = |cpu|::run::<|mem|::Ram<'mem>, |mem|::RamBus::<'mem>>(@mutable pc.processor, ram, 1u64);
+    transition reason {
+        |cpu|::Exit::Budget -> Event::Continue,
+        |cpu|::Exit::In { port, width } -> input(pc, port, width),
+        |cpu|::Exit::Out { port, width, value } -> output(pc, port, width, value),
+        _ -> Event::Stop { reason: reason }
+    }
+
+    machine input(
+        pc: @mutable Pc,
+        port: u16,
+        width: u8
+    ) -> Event
+        reaches none
+    {
+        let event: Event = match width == 1u8 {
+            true -> {
+                let response: |ports|::Read = |ports|::read(@mutable pc.devices, port);
+                match response.handled {
+                    true -> {
+                        |cpu|::complete_in(@mutable pc.processor, width, response.value as u32);
+                        Event::Continue
+                    },
+                    false -> Event::Stop { reason: |cpu|::Exit::In { port: port, width: width } }
+                }
+            },
+            false -> Event::Stop { reason: |cpu|::Exit::In { port: port, width: width } }
+        };
+        event
+    }
+
+    machine output(
+        pc: @mutable Pc,
+        port: u16,
+        width: u8,
+        value: u32
+    ) -> Event
+        reaches none
+    {
+        let event: Event = match width == 1u8 {
+            true -> {
+                let response: |ports|::Write = |ports|::write(@mutable pc.devices, port, (value & 255u32) as u8);
+                match {
+                    !response.handled -> Event::Stop {
+                            reason: |cpu|::Exit::Out { port: port, width: width, value: value }
+                        },
+                    response.transmitted -> Event::Transmit { byte: response.value },
+                    _ -> Event::Continue
+                }
+            },
+            false -> Event::Stop {
+                    reason: |cpu|::Exit::Out { port: port, width: width, value: value }
+                }
+        };
+        event
+    }
+}
+
+// Stop on the first externally observable event, or after exactly budget steps.
+public machine run<'mem>(
+    pc: @mutable Pc,
+    ram: @mutable |mem|::Ram<'mem>,
+    budget: u64
+) -> Event
+    terminates by budget
+    reaches none
+{
+    transition budget == 0u64 {
+        true -> Event::Stop { reason: |cpu|::Exit::Budget },
+        false -> issue(pc, ram, budget)
+    }
+
+    machine issue<'a>(
+        pc: @mutable Pc,
+        ram: @mutable |mem|::Ram<'a>,
+        budget: u64
+    ) -> Event
+        terminates by budget
+        requires budget > 0u64
+        reaches none
+    {
+        let event: Event = step(pc, ram);
+        transition event {
+            Event::Continue -> run(pc, ram, budget - 1u64),
+            _ -> event
+        }
+    }
+}

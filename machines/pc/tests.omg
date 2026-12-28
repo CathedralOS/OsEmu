@@ -1,0 +1,106 @@
+use cathedral.omg;
+use {osemu_core}/memory.omg as mem;
+use {silicon_x86}/cpu.omg;
+use pc.omg;
+
+public trait PcTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine expect(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+data Scratch {
+    bytes: [u8; 32768];
+}
+
+machine serial_poll_and_halt()
+    satisfies PcTests::run
+{
+    // mov edx,3fdh / in al,dx / test al,20h / jz poll
+    // mov edx,3f8h / mov al,41h / out dx,al / hlt
+    mutable code: [u8; 19] = [
+        0xBAu8, 0xFDu8, 3u8, 0u8, 0u8, 0xECu8, 0xA8u8, 0x20u8, 0x74u8, 0xFBu8, 0xBAu8, 0xF8u8, 3u8, 0u8, 0u8, 0xB0u8, 65u8, 0xEEu8, 0xF4u8
+    ];
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable code[..] };
+    mutable board: |pc|::Pc = |pc|::start(0u64);
+    let first: |pc|::Event = |pc|::run(@mutable board, @mutable ram, 7u64);
+    expect(first in |pc|::Event::Transmit && first.byte == 65u8);
+    expect(board.processor.retired == 7u64 && board.processor.rip == 18u64);
+    let last: |pc|::Event = |pc|::run(@mutable board, @mutable ram, 1u64);
+    expect(last in |pc|::Event::Stop && last.reason in |cpu|::Exit::Halted);
+}
+
+machine yield_and_resume_loop()
+    satisfies PcTests::run
+{
+    mutable code: [u8; 2] = [0xEBu8, 0xFEu8];
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable code[..] };
+    mutable board: |pc|::Pc = |pc|::start(0u64);
+    _ = |pc|::run(@mutable board, @mutable ram, 0u64);
+    expect(board.processor.retired == 0u64);
+    _ = |pc|::run(@mutable board, @mutable ram, 3u64);
+    let last: |pc|::Event = |pc|::run(@mutable board, @mutable ram, 2u64);
+    expect(last in |pc|::Event::Stop && last.reason in |cpu|::Exit::Budget);
+    expect(board.processor.retired == 5u64 && board.processor.rip == 0u64);
+}
+
+machine cathedral_user_task_interrupts_and_precise_fault()
+    satisfies PcTests::run
+{
+    mutable storage: Scratch = Scratch { .. };
+    mutable board: |pc|::Pc = |cathedral|::user_task(@mutable storage.bytes[..]);
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable storage.bytes[..] };
+    let first: |pc|::Event = |pc|::run(@mutable board, @mutable ram, 8u64);
+    expect(first in |pc|::Event::Stop && first.reason in |cpu|::Exit::Interrupt && first.reason.vector == 128u8);
+    expect(board.processor.rip == |cathedral|::USER_RIP + 16u64);
+    expect(board.processor.gpr[0u64] == 1u64 && board.processor.gpr[7u64] == 0x1234u64);
+    board.processor.gpr[0u64] = 0x5678u64;
+    let second: |pc|::Event = |pc|::run(@mutable board, @mutable ram, 8u64);
+    expect(second in |pc|::Event::Stop && second.reason in |cpu|::Exit::Interrupt && second.reason.vector == 128u8);
+    expect(board.processor.rip == |cathedral|::USER_RIP + 28u64);
+    expect(board.processor.gpr[0u64] == 2u64 && board.processor.gpr[3u64] == 0x5678u64);
+    let fault: |pc|::Event = |pc|::run(@mutable board, @mutable ram, 8u64);
+    expect(fault in |pc|::Event::Stop && fault.reason in |cpu|::Exit::PageFault && fault.reason.error == 4u32 && fault.reason.address == |cathedral|::FAULT_ADDRESS);
+    expect(board.processor.rip == |cathedral|::USER_RIP + 38u64 && board.processor.cr2 == |cathedral|::FAULT_ADDRESS);
+    expect(board.processor.gpr[0u64] == |cathedral|::FAULT_ADDRESS && board.processor.gpr[4u64] == |cathedral|::USER_RSP);
+    expect(board.processor.retired == 7u64);
+}
+
+machine unknown_io_and_incomplete_fetch_stop()
+    satisfies PcTests::run
+{
+    mutable code: [u8; 3] = [0xE4u8, 0xFFu8, 0xB8u8];
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable code[..] };
+    mutable board: |pc|::Pc = |pc|::start(0u64);
+    let port: |pc|::Event = |pc|::run(@mutable board, @mutable ram, 8u64);
+    expect(port in |pc|::Event::Stop && port.reason in |cpu|::Exit::In && port.reason.port == 255u16);
+    expect(board.processor.gpr[0u64] == 0u64);
+    |cpu|::complete_in(@mutable board.processor, 1u8, 10u32);
+    let fault: |pc|::Event = |pc|::run(@mutable board, @mutable ram, 8u64);
+    let stopped: bool8 = match fault {
+        |pc|::Event::Stop { reason } ->
+            match reason {
+                |cpu|::Exit::BusFault { address } -> address == 3u64,
+                _ -> false
+            },
+        _ -> false
+    };
+    expect(stopped);
+    expect(board.processor.rip == 2u64 && board.processor.gpr[0u64] == 10u64);
+}

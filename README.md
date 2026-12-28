@@ -157,7 +157,9 @@ copy is volatile and never changes the original file. The [physical bus](machine
 maps flash above RAM and aliases the last 128 KiB of code into the ISA
 window. It combines the i8042 and port 92h A20 gates. Masked transactions
 spanning an A20 discontinuity currently fault. Firmware can query memory
-and processor count via [fw_cfg](devices/fw_cfg/).
+and processor count via [fw_cfg](devices/fw_cfg/). This profile has no
+TPM. Supervisor data probes inside the [TIS window](https://www.qemu.org/docs/master/specs/tpm.html)
+read all ones. The bus still rejects writes and instruction fetches.
 
 The [cold PC bus](machines/pc/platform.omg) routes xAPIC MMIO and a
 [PCI VGA adapter](devices/vga/) with 16 MiB of video memory at 00:02.0.
@@ -174,7 +176,7 @@ primary IDE channel. This is an independent check of the disk image.
 The Homebrew QEMU 11.0.2 EDK2 x64 CODE and i386 VARS pair reached long
 mode at `0xfffff773`, decompressed its firmware volume and loaded
 `PlatformPei.efi`. Repeated INSB reads on fw_cfg port 511h then let
-the firmware proceed to `CpuMpPei.efi`. OVMF initialization and disk boot
+the firmware proceed through `CpuMpPei.efi` to `Tcg2ConfigPei.efi`. OVMF initialization and disk boot
 remain in progress. This path has no synthetic EFI services.
 
 ## Run an x64 EFI application
@@ -236,6 +238,15 @@ Positive Y moves up. Mouse button bit 0 is left. Flags are 0 or 1.
 The example moves right and down, presses and releases the left button,
 then presses and releases Enter. A disabled or full PS/2 device can
 refuse a packet. The runner reports the exact step in that case.
+In the six-process session the click incremented App One to 1 and
+Enter incremented it to 2. Cathedral's independent checker verified
+the entire captured frame, including the focused app and pointer.
+
+```
+"$BIN/runner/omega-program" --verify-session-ppm build/click.ppm \
+  "$CATHEDRAL/source/platform/libraries/bitmap-font/font.hex" build/click.png \
+  2,0,0 0,0,0 - - - 120,200 424,184 0 READY 'APP ONE'
+```
 
 By default, guest text and COM1 go to stdout. Callback statuses and CPU stops go to
 stderr. Exit 0 means EFI success, a Cathedral kernel success signal or a
@@ -287,7 +298,7 @@ and the reset runner advance the PIT once per 64 active steps.
 This is a deterministic rate for polling and clock calibration.
 
 The optional `--shell=COMMAND` mode adds `rdinit=/bin/sh` to the guest
-command line. It waits for the Alpine BusyBox prompt `~ # `, sends one
+command line. It waits for a root prompt (`~ # `, `/ # ` or `# `), sends one
 line via the emulated COM1 receive FIFO, and stops on the next matching
 prompt. A prompt match does not verify the command's exit status. The
 normal netboot path leaves the init program and serial input alone.

@@ -25,6 +25,17 @@ public data System<'mem> {
     pit_edge: bool8;
 }
 
+// This profile has no TPM. TIS discovery sees undriven data throughout
+// its five localities. Never source instructions from an absent device.
+machine tpm_probe(
+    access: |bus|::BusAccess64,
+    size: u8
+) -> bool8
+    reaches none
+{
+    access.address >= 0xFED40000u64 && access.address <= 0xFED45000u64 - (size as u64) && access.kind == |bus|::BusAccessKind::DataRead && access.privilege == |bus|::BusPrivilege::Supervisor
+}
+
 machine width_bytes(
     width: |bus|::BusWidth
 ) -> u8
@@ -78,6 +89,20 @@ public machine read<'m>(
     let address: u64 = access.address;
     let result: |bus|::BusReadResult64 = match {
         ordinary(system, address) -> |mem|::read(@system.memory.ram, access),
+        tpm_probe(access, size) -> {
+            let bits: u64 = match access.width {
+                |bus|::BusWidth::Byte8 -> 255u64,
+                |bus|::BusWidth::Halfword16 -> 0xFFFFu64,
+                |bus|::BusWidth::Word32 -> 0xFFFFFFFFu64,
+                |bus|::BusWidth::Doubleword64 -> 0xFFFFFFFFFFFFFFFFu64
+            };
+            |bus|::BusReadResult64 {
+                value: bits,
+                open_bus: true,
+                fault_kind: |fault|::HardwareFaultKind::None,
+                wait_cycles: 0u32
+            }
+        },
         touches(|ioapic|::BASE, address, size) -> {
             let reply: |ioapic|::Read = match register(access) && access.kind == |bus|::BusAccessKind::DataRead {
                 true -> |ioapic|::read(@system.io, (address & 4095u64) as u16),

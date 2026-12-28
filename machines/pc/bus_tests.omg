@@ -406,3 +406,26 @@ machine test_extended_ram_bar_priority()
     |cold|::advance(@mutable board, @mutable system);
     expect(board.processor.code_cache.ram_end == 0u64);
 }
+
+machine test_absent_tpm_discovery()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable probe: |bus|::BusAccess64 = transaction(0xFED40000u64, |bus|::BusWidth::Byte8);
+    probe.kind = |bus|::BusAccessKind::DataRead;
+    let result: |bus|::BusReadResult64 = |cold|::read(@mutable system, probe);
+    expect(result.fault_kind == |fault|::HardwareFaultKind::None && result.open_bus && result.value == 255u64);
+    probe.width = |bus|::BusWidth::Word32;
+    probe.address = 0xFED44FFCu64;
+    expect(|cold|::read(@mutable system, probe).value == 0xFFFFFFFFu64);
+    probe.kind = |bus|::BusAccessKind::InstructionFetch;
+    expect(|cold|::read(@mutable system, probe).fault_kind == |fault|::HardwareFaultKind::UnmappedInstructionFetch);
+    probe.kind = |bus|::BusAccessKind::DataWrite;
+    expect(|cold|::write(@mutable system, probe, 0u64).fault_kind == |fault|::HardwareFaultKind::UnmappedWrite);
+    probe.kind = |bus|::BusAccessKind::DataRead;
+    probe.address = 0xFED44FFDu64;
+    expect(|cold|::read(@mutable system, probe).fault_kind == |fault|::HardwareFaultKind::UnmappedRead);
+    probe.address = 0xFED45000u64;
+    expect(|cold|::read(@mutable system, probe).fault_kind == |fault|::HardwareFaultKind::UnmappedRead);
+}

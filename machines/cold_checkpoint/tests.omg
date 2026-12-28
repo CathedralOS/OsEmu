@@ -280,6 +280,12 @@ machine test_nvme_resume()
     expect(|image|::restore_fresh(@mutable board, @mutable system, @bytes[..]) in |image|::Status::Ok);
     expect(system.express.async_pending && system.express.async_cid == 42u32 && system.express.admin.head == 1u32);
     expect(system.disk.drive.media.length == 2048u64 && system.disk.drive.media[2047] == 42u8);
+    // A pre-PCIe machine keeps its original capability list on reboot.
+    bytes[14552 + 19] = 0u8;
+    let legacy: u64 = |codec|::fnv1a_hash_bytes(@bytes[8..]);
+    |b|::store_u64_le(@mutable bytes[..], 0u64, legacy);
+    expect(|image|::restore_fresh(@mutable board, @mutable system, @bytes[..]) in |image|::Status::Ok && !system.express.endpoint);
+    expect(|reboot|::restart(@mutable board, @mutable system, 256u64) && !system.express.endpoint && system.express.msi.present);
     system.virtio = |cold|::block_adapter(true);
     expect(|image|::measure(@system) == 0u64);
 }
@@ -313,6 +319,8 @@ machine test_nvme_msix_resume()
     system.express.msix.entries[1].address = 0xfee00000u32;
     system.express.msix.entries[1].message = 0x42u32;
     system.express.messages = 3u64;
+    system.express.device_control = 0x2100u32;
+    system.express.d3hot = true;
     expect(|image|::measure(@system) == bytes.length);
     expect(|image|::save(@board, @system, 16u64, @mutable bytes[..]) in |image|::Status::Ok);
     let h: |image|::Header = |image|::header(@bytes[..]);
@@ -324,6 +332,7 @@ machine test_nvme_msix_resume()
     system.express.msix.present = true;
     expect(|image|::restore_fresh(@mutable board, @mutable system, @bytes[..]) in |image|::Status::Ok);
     expect(system.express.msix.enabled && system.express.msix.pending == 2u32 && system.express.messages == 3u64);
+    expect(system.express.endpoint && system.express.d3hot && system.express.device_control == 0x2100u32);
     expect(system.express.msix.entries[1].message == 0x42u32 && system.express.msix.entries[1].masked);
     bytes[14552 + 308] = 8u8;
     let sum: u64 = |codec|::fnv1a_hash_bytes(@bytes[8..]);

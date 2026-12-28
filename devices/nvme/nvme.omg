@@ -16,6 +16,7 @@ public machine reset(
 {
     |s|::Device {
         present: true,
+        endpoint: true,
         bar: BASE,
         line: IRQ,
         msi: |msi|::Capability { present: msi, .. },
@@ -38,7 +39,7 @@ public machine pending(
 ) -> bool8
     reaches none
 {
-    d.present && d.mask == 0u32 && (active(d.admin) || active(d.first) || active(d.second))
+    d.present && !d.d3hot && d.mask == 0u32 && (active(d.admin) || active(d.first) || active(d.second))
 
     machine active(
         q: |s|::Queue
@@ -65,7 +66,7 @@ public machine take_msix(
 ) -> |msi|::Capability
     reaches none
 {
-    |msix|::take(@mutable d.msix, index, (d.command & 4u32) != 0u32)
+    |msix|::take(@mutable d.msix, index, !d.d3hot && (d.command & 4u32) != 0u32)
 }
 
 public machine poll_msi(
@@ -144,11 +145,16 @@ machine header(
         true -> 0x0008_0000u32,
         false -> 0u32
     };
-    let pointer: u32 = match d.msi.present || d.msix.present {
-        true -> 0x50u32,
+    let pointer: u32 = match {
+        d.msi.present || d.msix.present -> 0x50u32,
+        d.endpoint -> 0x80u32,
+        _ -> 0u32
+    };
+    let next_cap: u32 = match d.endpoint && pointer == 0x50u32 {
+        true -> 0x8000u32,
         false -> 0u32
     };
-    let cap: u32 = match d.msi.present || d.msix.present {
+    let cap: u32 = match pointer != 0u32 {
         true -> 0x0010_0000u32,
         false -> 0u32
     };
@@ -164,8 +170,8 @@ machine header(
         60u8 -> 0x100u32 | (d.line as u32),
         0x50u8 ->
             match d.msix.present {
-                true -> |msix|::control(@d.msix),
-                false -> |msi|::read(@d.msi, 0u8)
+                true -> |msix|::control(@d.msix) | next_cap,
+                false -> |msi|::read(@d.msi, 0u8) | next_cap
             },
         0x54u8 ->
             match d.msix.present {
@@ -178,9 +184,100 @@ machine header(
                 false -> |msi|::read(@d.msi, 8u8)
             },
         0x5cu8 -> |msi|::read(@d.msi, 12u8),
-        _ -> 0u32
+        _ -> endpoint(d, field)
     };
     result
+}
+
+// Configuration space remains accessible in D3hot.
+machine endpoint(
+    d: @|s|::Device,
+    field: u8
+) -> u32
+    reaches none
+{
+    transition {
+        !d.endpoint -> 0u32,
+        // PM 1.2, D0 and D3hot only. No_Soft_Reset is read-only.
+        field == 0x60u8 -> 0x00030001u32,
+        field == 0x64u8 && d.d3hot -> 11u32,
+        field == 0x64u8 -> 8u32,
+        // Endpoint v2. Next capability is PM at 60h. FLR, role-based
+        // error reporting and extended tags. Fixed 128-byte payload.
+        field == 0x80u8 -> 0x00026010u32,
+        field == 0x84u8 -> 0x10008020u32,
+        field == 0x88u8 -> d.device_control,
+        // Gen1 x1. No ASPM or transaction delays.
+        field == 0x8cu8 -> 0x11u32,
+        field == 0x90u8 -> 0x00110000u32 | d.link_control,
+        _ -> 0u32
+    }
+}
+
+machine function_reset(
+    d: @mutable |s|::Device
+)
+    reaches none
+{
+    // Reset the function and all queue ownership. Keep lifetime
+    // media statistics and diagnostics. The caller owns the namespace.
+    mutable clean: |s|::Device = match d.msix.present {
+        true -> reset_msix(),
+        false -> reset(d.msi.present)
+    };
+    clean.bar = 0u64;
+    clean.line = 0u8;
+    clean.issued = d.issued;
+    clean.errors = d.errors;
+    clean.read_bytes = d.read_bytes;
+    clean.written_bytes = d.written_bytes;
+    clean.flushes = d.flushes;
+    clean.high_transfers = d.high_transfers;
+    clean.messages = d.messages;
+    clean.refused = d.refused;
+    clean.error_qid = d.error_qid;
+    clean.error_cid = d.error_cid;
+    clean.error_op = d.error_op;
+    clean.error_code = d.error_code;
+    clean.error_ns = d.error_ns;
+    clean.error_dw10 = d.error_dw10;
+    clean.error_dw11 = d.error_dw11;
+    $d = clean;
+}
+
+machine endpoint_write(
+    d: @mutable |s|::Device,
+    field: u8,
+    value: u32
+)
+    reaches none
+{
+    let power: u32 = value & 3u32;
+    match {
+        !d.endpoint -> {},
+        field == 0x64u8 && (power == 0u32 || power == 3u32) -> {
+            d.d3hot = power == 3u32;
+            match d.d3hot {
+                true -> {
+                    d.msi.asserted = false;
+                },
+                false -> {}
+            };
+        },
+        d.d3hot -> {},
+        field == 0x88u8 && (value & 0x8000u32) != 0u32 -> function_reset(d),
+        field == 0x88u8 -> {
+            let mrrs: u32 = match (value & 0x7000u32) <= 0x5000u32 {
+                true -> value & 0x7000u32,
+                false -> d.device_control & 0x7000u32
+            };
+            d.device_control = mrrs | (value & 0x091fu32);
+        },
+        field == 0x90u8 -> {
+            d.link_control = value & 0x40u32;
+        },
+        _ -> {}
+    };
 }
 
 public machine config_read(
@@ -235,7 +332,7 @@ public machine config_write(
         0x54u8 -> |msi|::write(@mutable d.msi, 4u8, next),
         0x58u8 -> |msi|::write(@mutable d.msi, 8u8, next),
         0x5cu8 -> |msi|::write(@mutable d.msi, 12u8, next),
-        _ -> {}
+        _ -> endpoint_write(d, field, next)
     };
     d.present && bits != 0u32
 }
@@ -246,10 +343,22 @@ public machine claims(
 ) -> bool8
     reaches none
 {
-    d.present && (d.command & 2u32) != 0u32 && d.bar != 0u64 && address -% d.bar < 16384u64 && (address & 3u64) == 0u64
+    d.present && !d.d3hot && (d.command & 2u32) != 0u32 && d.bar != 0u64 && address -% d.bar < 16384u64 && (address & 3u64) == 0u64
 }
 
 public machine read(
+    d: @|s|::Device,
+    offset: u32
+) -> u32
+    reaches none
+{
+    transition d.d3hot {
+        true -> 0xffffffffu32,
+        false -> registers(d, offset)
+    }
+}
+
+machine registers(
     d: @|s|::Device,
     offset: u32
 ) -> u32
@@ -336,7 +445,7 @@ public machine write<'a, const Map: |prp|::Translate>(
     reaches none
 {
     match {
-        !d.present || (d.command & 2u32) == 0u32 -> {},
+        !d.present || d.d3hot || (d.command & 2u32) == 0u32 -> {},
         offset >= |msix|::TABLE -> |msix|::write(@mutable d.msix, offset, value),
         d.msix.enabled && (offset == 12u32 || offset == 16u32) -> {},
         offset == 12u32 -> {

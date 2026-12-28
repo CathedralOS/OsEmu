@@ -202,7 +202,7 @@ machine msix_table_and_pending()
     mutable media: [u8; 8192];
     mutable disk: |ata|::Drive = |ata|::attach(@mutable media[..]);
     mutable d: |s|::Device = |n|::reset_msix();
-    check(|n|::config_read(@d, 52u8, 1u8) == 0x50u32 && |n|::config_read(@d, 0x50u8, 4u8) == 0x20011u32);
+    check(|n|::config_read(@d, 52u8, 1u8) == 0x50u32 && |n|::config_read(@d, 0x50u8, 4u8) == 0x28011u32);
     check(|n|::config_read(@d, 0x54u8, 4u8) == 8192u32 && |n|::config_read(@d, 0x58u8, 4u8) == 12288u32);
     wr(@mutable d, @mutable disk, @mutable ram[..], 8192u32, 0xfee00000u32);
     check(|n|::read(@d, 8192u32) == 0u32 && |n|::read(@d, 8204u32) == 1u32);
@@ -210,7 +210,7 @@ machine msix_table_and_pending()
     wr(@mutable d, @mutable disk, @mutable ram[..], 8192u32, 0xfee00003u32);
     wr(@mutable d, @mutable disk, @mutable ram[..], 8200u32, 0x43u32);
     check(|n|::read(@d, 8192u32) == 0xfee00000u32 && |n|::read(@d, 8200u32) == 0x43u32);
-    check(|n|::config_write(@mutable d, 0x53u8, 1u8, 255u32) && |n|::config_read(@d, 0x50u8, 4u8) == 0xc0020011u32);
+    check(|n|::config_write(@mutable d, 0x53u8, 1u8, 255u32) && |n|::config_read(@d, 0x50u8, 4u8) == 0xc0028011u32);
     wr(@mutable d, @mutable disk, @mutable ram[..], 12u32, 1u32);
     check(|n|::read(@d, 12u32) == 0u32);
     entry(@mutable ram[..], 0x1000u64, 0x10006u32, 0u32, 0x5000u64, 1u32, 0u32, 0u32);
@@ -449,7 +449,7 @@ machine checkpoint_full_ring()
     check(!|checkpoint|::restore::<mapping>(@mutable target, @bytes[..], 65536u64, 0x4040u64));
     bytes[19] = 1u8;
     check(!|checkpoint|::restore::<mapping>(@mutable target, @bytes[..], 65536u64, 32768u64));
-    bytes[19] = 0u8;
+    bytes[19] = 128u8;
     bytes[225] = 0x20u8;
     check(!|checkpoint|::restore::<mapping>(@mutable target, @bytes[..], 65536u64, 32768u64));
     bytes[225] = 0x40u8;
@@ -690,6 +690,99 @@ machine configure<'a>(
     entry(ram, 0x1080u64, 0x30001u32, 0u32, 0x4000u64, 0x30001u32, 0x10001u32, 0u32);
     wr(d, disk, ram, 4096u32, 3u32);
     wr(d, disk, ram, 4100u32, 3u32);
+}
+
+machine pci_power_and_capabilities()
+    satisfies NvmeTests::run
+{
+    mutable d: |s|::Device = |n|::reset(false);
+    check(|n|::config_read(@d, 6u8, 2u8) == 16u32 && |n|::config_read(@d, 52u8, 1u8) == 0x80u32);
+    check(|n|::config_read(@d, 0x80u8, 4u8) == 0x00026010u32 && |n|::config_read(@d, 0x84u8, 4u8) == 0x10008020u32);
+    check(|n|::config_read(@d, 0x60u8, 4u8) == 0x30001u32 && |n|::config_read(@d, 0x64u8, 2u8) == 8u32);
+    check(|n|::config_write(@mutable d, 0x64u8, 1u8, 1u32) && !d.d3hot);
+    check(|n|::config_write(@mutable d, 0x64u8, 2u8, 2u32) && !d.d3hot);
+    check(|n|::config_write(@mutable d, 0x65u8, 1u8, 255u32) && !d.d3hot);
+    check(|n|::config_write(@mutable d, 0x88u8, 2u8, 0x29ffu32) && d.device_control == 0x291fu32);
+    check(|n|::config_write(@mutable d, 0x89u8, 1u8, 0x7fu32) && d.device_control == 0x291fu32);
+    check(|n|::config_write(@mutable d, 0x90u8, 4u8, 0xffffffffu32) && |n|::config_read(@d, 0x90u8, 4u8) == 0x00110040u32);
+    mutable ram: [u8; 65536];
+    mutable media: [u8; 8192];
+    mutable drive: |ata|::Drive = |ata|::attach(@mutable media[..]);
+    start(@mutable d, @mutable drive, @mutable ram[..]);
+    entry(@mutable ram[..], 0x1000u64, 0x10006u32, 0u32, 0x5000u64, 1u32, 0u32, 0u32);
+    wr(@mutable d, @mutable drive, @mutable ram[..], 4096u32, 1u32);
+    check(|n|::interrupt(@d));
+    check(|n|::config_write(@mutable d, 0x64u8, 2u8, 3u32) && !|n|::claims(@d, d.bar) && !|n|::interrupt(@d));
+    check(|n|::config_read(@d, 0x64u8, 2u8) == 11u32 && |n|::read(@d, 28u32) == 0xffffffffu32);
+    wr(@mutable d, @mutable drive, @mutable ram[..], 4100u32, 1u32);
+    wr(@mutable d, @mutable drive, @mutable ram[..], 20u32, 0u32);
+    check(d.issued == 1u64 && d.admin.ack == 0u32 && d.admin.posted == 1u32 && d.csts == 1u32);
+    check(|n|::config_write(@mutable d, 0x64u8, 1u8, 2u32) && d.d3hot);
+    check(|n|::config_write(@mutable d, 0x64u8, 1u8, 0u32) && |n|::claims(@d, d.bar) && |n|::interrupt(@d));
+    check(|n|::read(@d, 28u32) == 1u32 && d.device_control == 0x291fu32);
+    wr(@mutable d, @mutable drive, @mutable ram[..], 4100u32, 1u32);
+    check(!|n|::interrupt(@d));
+}
+
+machine endpoint_checkpoint()
+    satisfies NvmeTests::run
+{
+    mutable d: |s|::Device = |n|::reset_msix();
+    mutable bytes: [u8; 360];
+    mutable target: |s|::Device = |n|::reset(false);
+    d.command = 6u32;
+    d.msix.enabled = true;
+    d.msix.pending = 2u32;
+    d.msix.entries[1].masked = false;
+    d.msix.entries[1].address = 0xfee00000u32;
+    d.msix.entries[1].message = 0x41u32;
+    check(|n|::config_write(@mutable d, 0x88u8, 2u8, 0x2010u32));
+    check(|n|::config_write(@mutable d, 0x90u8, 2u8, 0x40u32));
+    check(|n|::config_write(@mutable d, 0x64u8, 2u8, 3u32));
+    check(!|n|::take_msix(@mutable d, 1u32).present && d.msix.pending == 2u32);
+    check(|checkpoint|::save::<mapping>(@mutable bytes[..], @d, 65536u64, 32768u64) && bytes[19] == 192u8);
+    bytes[19] = 64u8;
+    check(!|checkpoint|::restore::<mapping>(@mutable target, @bytes[..], 65536u64, 32768u64) && !target.msix.present);
+    bytes[19] = 192u8;
+    bytes[222] = 1u8;
+    check(!|checkpoint|::restore::<mapping>(@mutable target, @bytes[..], 65536u64, 32768u64));
+    bytes[222] = 64u8;
+    check(|checkpoint|::restore::<mapping>(@mutable target, @bytes[..], 65536u64, 32768u64) && target.d3hot);
+    check(target.device_control == 0x2010u32 && target.link_control == 0x40u32 && !|n|::take_msix(@mutable target, 1u32).present);
+    check(|n|::config_write(@mutable target, 0x64u8, 2u8, 0u32));
+    check(|n|::take_msix(@mutable target, 1u32).message == 0x41u32 && target.msix.pending == 0u32);
+    // Pre-PCIe images had a zero reserved byte and no control fields.
+    bytes[19] = 0u8;
+    |b|::store_u32_le(@mutable bytes[..], 220u64, 0u32);
+    check(|checkpoint|::restore::<mapping>(@mutable target, @bytes[..], 65536u64, 32768u64) && !target.endpoint);
+    check(|n|::config_read(@target, 0x50u8, 4u8) == 0x80020011u32 && |n|::config_read(@target, 0x80u8, 4u8) == 0u32);
+    check(|n|::config_write(@mutable target, 0x89u8, 1u8, 128u32) && target.command == 6u32);
+}
+
+machine function_level_reset()
+    satisfies NvmeTests::run
+{
+    mutable ram: [u8; 65536];
+    mutable media: [u8; 8192];
+    mutable drive: |ata|::Drive = |ata|::attach(@mutable media[..]);
+    mutable d: |s|::Device = |n|::reset(true);
+    check(|n|::config_read(@d, 0x50u8, 4u8) == 0x00808005u32);
+    configure(@mutable d, @mutable drive, @mutable ram[..]);
+    check(|n|::config_write(@mutable d, 0x54u8, 4u8, 0xfee00000u32));
+    check(|n|::config_write(@mutable d, 0x52u8, 2u8, 1u32));
+    ram[0x5000] = 0x5au8;
+    entry(@mutable ram[..], 0x4000u64, 0x10001u32, 1u32, 0x5000u64, 7u32, 0u32, 0u32);
+    wr(@mutable d, @mutable drive, @mutable ram[..], 4104u32, 1u32);
+    check(d.written_bytes == 512u64 && d.first.posted == 1u32 && |n|::pending(@d));
+    check(|n|::config_write(@mutable d, 0x89u8, 1u8, 128u32));
+    check(d.present && d.endpoint && d.command == 0u32 && d.bar == 0u64 && d.line == 0u8 && d.msi.present && !d.msi.enabled && d.msi.address == 0u32);
+    check(!|n|::pending(@d) && d.first.depth == 0u32 && d.admin.depth == 0u32 && d.csts == 0u32 && d.cc == 0u32);
+    check(d.device_control == 0u32 && d.written_bytes == 512u64 && drive.media.length >= 8192u64 && drive.media[3584] == 0x5au8);
+    check(|n|::config_write(@mutable d, 16u8, 4u8, 0xfebf0000u32));
+    configure(@mutable d, @mutable drive, @mutable ram[..]);
+    entry(@mutable ram[..], 0x4000u64, 0x20002u32, 1u32, 0x6000u64, 7u32, 0u32, 0u32);
+    wr(@mutable d, @mutable drive, @mutable ram[..], 4104u32, 1u32);
+    check(ram[0x6000] == 0x5au8 && d.read_bytes == 512u64 && d.written_bytes == 512u64);
 }
 
 machine pci_admin_interrupt()

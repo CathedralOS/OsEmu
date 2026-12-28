@@ -113,12 +113,41 @@ high memory, completion wrap and backpressure, PCI gating, MSI masking,
 error logs, reset, queue removal, sparse exhaustion, a split descriptor
 list, rejected ranges and reclaiming a whole page from 64 ranges.
 
+## PCI power and function reset
+
+The MSI or MSI-X capability at 50h links to the PCIe endpoint at 80h.
+With INTx alone, the PCI capability list starts at 80h. The endpoint
+links to Power Management 1.2 at 60h. These offsets follow
+[QEMU's NVMe controller](https://github.com/qemu/qemu/blob/v11.0.0/hw/nvme/ctrl.c#L8333-L8393)
+for PM and PCIe. OsEmu retains the existing MSI and MSI-X location.
+The emulated link is fixed at Gen1 x1 with a 128-byte maximum payload.
+The PC still uses configuration mechanism 1 with a 256-byte header.
+It has no PCIe extended capabilities, link training or ASPM.
+
+The [power management register](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ns-wdm-_pci_pmcsr)
+at 64h reads 08h in D0 and 0Bh in D3hot. D1 and D2 requests are
+ignored. In D3hot the PCI header remains accessible. BAR decoding,
+DMA and interrupt delivery stop. No_Soft_Reset preserves the controller
+and its pending completions across a return to D0. This PCI state is
+independent of [NVMe operational and idle states](https://learn.microsoft.com/en-us/windows-hardware/design/component-guidelines/power-management-for-storage-hardware-devices-nvme).
+
+Writing bit 15 of Device Control at 88h invokes a synchronous
+[function-level reset](https://github.com/torvalds/linux/blob/v6.12/drivers/pci/pci.c#L4257-L4301)
+in D0. It clears the PCI command, BAR, interrupt line, MSI or MSI-X
+state and all controller queues. The driver must reprogram the function.
+The namespace and lifetime I/O counters survive. No outstanding SQ entry
+executes during reset.
+
 ## Snapshot
 
 `checkpoint::measure` returns the exact transport length required by
 `checkpoint::save` and `checkpoint::restore`. INTx and MSI use the
 original 304-byte record. MSI-X uses a 360-byte record that includes
 the table, masks, pending bits and queue vector assignments.
+Transport byte 19 uses bits 7 and 6 for endpoint presence and D3hot.
+Little-endian 16-bit Device Control and Link Control occupy offsets
+220 and 222. Older records with these fields zero restore their
+original capability list, including across a guest reboot.
 Supply the same translator as for doorbells, the
 packed RAM length, and the packed offset where the high bank starts
 (RAM length for a single bank). Keep RAM and disk data separately.
@@ -138,6 +167,42 @@ CD remains on the PIIX secondary channel. Attach a raw disk or
 [sparse image](../ata_stream/). Omit the controller flag on resume.
 `osfc --info` reports the saved profile as `storage=nvme`,
 `storage=nvme-msi` or `storage=nvme-msix`.
+
+### Restore a suspended PCI function
+
+Prepare the [serial Alpine ISO with APIC](../fw_cfg/#check-the-pci-interrupt-route-under-linux)
+as `build/apic.iso`. This test writes a marker into the first sector
+of a **new blank sparse disk**. Keep the ISO unchanged. The first boot
+unbinds Linux's NVMe driver, writes the PMCSR low byte via sysfs and
+saves the machine in D3hot. The second reads back that byte, returns
+to D0, requests FLR and rebinds the driver.
+
+```
+omega build --build-dir build/reset apps/reset/build.omg
+FW=/opt/homebrew/share/qemu
+build/reset/osemu_reset --ram=512 --cpu=x86-64-v2 --nvme-msix --boot=cd --steps=12000000000 \
+  '--save-shell=b=/bin/busybox; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b mount -t devtmpfs devtmpfs /dev; a=0000:00:03.0; p=/sys/bus/pci/devices/$a; $b cat $p/reset_method; $b hexdump -C -n160 $p/config; $b modprobe nvme; $b sleep 1; $b cat $p/power_state /proc/partitions; echo NVME-PM-FLR >/dev/nvme0n1; $b sync; echo $a >$p/driver/unbind; echo UNBIND-$?; $b printf "\003" | $b dd of=$p/config bs=1 seek=100 count=1 2>/dev/null; $b hexdump -C -s96 -n8 $p/config' \
+  --sparse=64,8 --map-iso build/apic.iso "$FW/edk2-i386-vars.fd" \
+  <"$FW/edk2-x86_64-code.fd" >build/pm.osfc 2>build/pm.log
+build/reset/osemu_reset --ram=512 --load --steps=600000000 \
+  $'--send=$b hexdump -C -s96 -n8 $p/config; $b printf "\\000" | $b dd of=$p/config bs=1 seek=100 count=1 2>/dev/null; $b hexdump -C -s96 -n8 $p/config; echo 1 >$p/reset; echo FLR-$?; echo $a >/sys/bus/pci/drivers/nvme/bind; echo BIND-$?; $b sleep 1; $b cat $p/power_state /proc/partitions; $b dd if=/dev/nvme0n1 bs=16 count=1 2>/dev/null |$b hexdump -C; echo END-$((9*19))\nEND-171' \
+  --map-iso build/apic.iso <build/pm.osfc
+```
+
+Alpine 3.22.2 reported `flr` in `reset_method`. The 156,486,544-byte
+checkpoint retained PMCSR 0Bh. Resume read 08h after the D0 request,
+printed `FLR-0` and `BIND-0`, then recovered `NVME-PM-FLR` from the
+64 GiB disk. The controller reported 43 commands, zero errors and 27
+MSI-X messages. Linux's [quirk for PCI ID 1b36:0010](https://github.com/torvalds/linux/blob/v6.12/drivers/nvme/host/pci.c#L3235-L3236)
+also printed a warning about ignoring namespace identifiers.
+
+A QEMU 11.0.2 `pc` reference run with its NVMe device and Alpine's
+netboot kernel gave the same PMCSR values and `flr` reset method.
+Writing the FLR bit directly cleared the PCI command, BAR and IRQ
+line there. On OsEmu a separate OVMF boot with `--nvme-msi` reached
+Cathedral's `Ring-3 fault ok` after 81 storage commands with no errors.
+These tests cover Linux and firmware behavior. Windows Setup remains
+untested.
 
 ### Reproduce the firmware handoff
 

@@ -114,7 +114,7 @@ machine encode(
     out[16] = d.line;
     out[17] = bit(d.msi.present) | (bit(d.msi.enabled) <<% 1u8) | (bit(d.msi.asserted) <<% 2u8) | (bit(d.msix.present) <<% 3u8);
     out[18] = bit(d.async_pending);
-    out[19] = 0u8;
+    out[19] = (bit(d.endpoint) <<% 7u8) | (bit(d.d3hot) <<% 6u8);
     |b|::store_u32_le(out, 20u64, d.msi.address);
     |b|::store_u32_le(out, 24u64, d.msi.upper);
     |b|::store_u32_le(out, 28u64, d.msi.message);
@@ -147,6 +147,8 @@ machine encode(
     |b|::store_u64_le(out, 168u64, d.messages);
     |b|::store_u64_le(out, 176u64, d.refused);
     store_queue(@mutable out[184..224], d.admin);
+    // The last admin record dword was reserved in the legacy layout.
+    |b|::store_u32_le(out, 220u64, d.device_control | (d.link_control <<% 16u32));
     store_queue(@mutable out[224..264], d.first);
     store_queue(@mutable out[264..304], d.second);
     match out.length == EXTENDED {
@@ -181,6 +183,10 @@ machine decode(
     };
     |s|::Device {
         present: true,
+        endpoint: (src[19] & 128u8) != 0u8,
+        d3hot: (src[19] & 64u8) != 0u8,
+        device_control: |b|::load_u32_le(src, 220u64) & 65535u32,
+        link_control: |b|::load_u32_le(src, 220u64) >> 16u32,
         command: |b|::load_u32_le(src, 4u64),
         bar: |b|::load_u64_le(src, 8u64),
         line: src[16],
@@ -336,7 +342,13 @@ public machine valid<const Map: |prp|::Translate>(
         d.msix.present -> d.coalescing_disabled < 8u32,
         _ -> d.coalescing_disabled <= 1u32
     };
-    config && queues && stats && active && d.admin.vector == 0u32 && vectors && settings
+    let bus: bool8 = match d.endpoint {
+        true ->
+            (!d.d3hot || !d.msi.asserted) && (d.device_control & 0x791fu32) == d.device_control && (d.device_control & 0x7000u32) <= 0x5000u32
+                && (d.link_control & 0x40u32) == d.link_control,
+        false -> !d.d3hot && d.device_control == 0u32 && d.link_control == 0u32
+    };
+    bus && config && queues && stats && active && d.admin.vector == 0u32 && vectors && settings
 
     machine empty(
         e: |msix|::Entry

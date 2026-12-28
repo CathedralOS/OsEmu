@@ -1,26 +1,41 @@
 # Sparse primary ATA disks
 
 The reset runner can present a blank 1–127 GiB LBA28 primary disk
-without allocating its full logical size. Use `--sparse=GIB` or
-`--sparse-out=GIB` after any RAM, frame or shell option, before
+with a separately bounded write budget. Use `--sparse=GIB[,MIB]` or
+`--sparse-out=GIB[,MIB]` after any RAM, frame or shell option, before
 `--cdrom` or `--secondary`. A final path after VARS supplies a
 previously exported OSAD image. Omit it for a blank disk. The size
 must match on every load.
 
-- `--sparse=GIB` keeps the primary private for the duration of the run.
-- `--sparse-out=GIB` writes one complete OSAD image to stdout. Serial
+- `--sparse=GIB[,MIB]` keeps the primary private for the duration of the run.
+- `--sparse-out=GIB[,MIB]` writes one complete OSAD image to stdout. Serial
   output and diagnostics go to stderr. If `--frame=STEPS,EVENT...`
   is present, the schedule and limit still apply and the disk replaces
   the picture on stdout.
 - Without either flag the existing primary path is a raw image.
   The runner never guesses disk formats.
 
-The guest sees a large logical disk with a **bounded write budget**.
-The runner allows 2,047 distinct 64 KiB pages, or 128 MiB minus 64 KiB,
-plus a four-byte mapping per logical page. A 64 GiB disk needs 4 MiB
-for that index. Filling the arena aborts the offending ATA command and
-causes status 2 with no export. This profile supports sparse probes
-and small workloads. A full OS installation can exceed its budget.
+The optional second number sets how many MiB of distinct 64 KiB pages
+the guest may write. Its range is 1–65,536 MiB, capped by the logical
+disk size. Each MiB buys 16 pages. Omit it for the original limit of
+2,047 pages, or 128 MiB minus 64 KiB. Filling the arena aborts the
+offending ATA command and causes status 2 with no export.
+
+For example, `--sparse-out=64,4096` presents 64 GiB and permits up to
+4 GiB of allocated pages. Restoring a smaller-budget disk with this
+flag expands its budget. A saved budget larger than the requested
+limit fails before reserving the arena, even if most pages are empty.
+With the second number omitted the runner preserves an imported
+budget up to the original limit.
+
+**Host memory pressure is real.** The runner reserves the chosen
+budget plus four bytes per logical page (4 MiB for a 64 GiB disk)
+and eight bytes of private bookkeeping. On macOS, host pages become
+resident as they are touched. Other hosts may charge the whole
+reservation immediately. Importing or writing many pages can exhaust
+host RAM and swap, particularly alongside guest RAM and the private
+copy of an optical image. Choose a budget your host can sustain.
+Output can reach 68,727,867,392 bytes at the largest budget.
 
 The saved state includes only complete primary sectors. It excludes
 in-flight words, the secondary disk, VARS, CPU and RAM. Always use
@@ -63,7 +78,9 @@ Both boots returned to the shell prompt and showed those bytes. The
 first run exported exactly one allocated page. Its 68,096-byte image
 had SHA-256 `42dfbba57c9881caeb6330169a9f9d1ef118c2d7505f12f3c0183975dc678adf`.
 An independent boot of the no-write smoke ROM re-exported the same
-disk byte for byte.
+disk byte for byte. Repeating the second Alpine boot with
+`--sparse=64,4096` preserved the marker and reported 65,536 slots
+with one page allocated.
 
 ## OSAD version 1
 
@@ -88,12 +105,22 @@ of zeros are retained so a restore has the same remaining capacity.
 Any bytes beyond the last sector of a partial page must be zero. Pad
 the complete file with zero bytes to the next 512-byte boundary.
 
-The [codec](stream.omg) validates header, geometry, capacity, length,
-ordering, padding and checksum before it initializes the target. FNV
-detects accidental corruption and provides no authenticity guarantee.
-The format contains no host addresses. Use `measure` for the exact
-output size, `save` to encode, `inspect` to validate and `restore` to
-rebuild a fresh controller on a caller-owned arena.
+The [whole-image codec](stream.omg) supports the original 2,047-slot
+limit. Use `measure` for the exact output size, `save` to encode,
+`inspect` to validate and `restore` to rebuild a fresh controller.
+The [paged codec](paged.omg) supports 1,048,576 slots. Both use the
+same bytes on disk and check geometry, capacity, length, ordering,
+padding and checksum. FNV detects accidental corruption and provides
+no authenticity guarantee. The format contains no host addresses.
+
+The [reset loader](../../apps/reset/primary.omg) reads a regular file's
+header and checks geometry and file length before reserving space.
+It stages one 65,544-byte record at a time into a private zeroed
+arena. A failed check discards the arena before the guest starts.
+The [exporter](../../apps/reset/disk.omg) hashes the committed pages
+in logical order, then emits the header and those same borrowed pages.
+It uses a 128 KiB slot bitmap to detect duplicate mappings. Neither
+operation requires a second complete copy of the disk.
 
 ```
 omega build --compare-tests devices/ata/build.omg

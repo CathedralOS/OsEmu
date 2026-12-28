@@ -1,4 +1,5 @@
 use stream.omg;
+use paged.omg;
 use {osemu_ata}/ata.omg;
 use {osemu_ata}/sparse.omg;
 use {omega}/language/core/collections/byte_observation.omg as b;
@@ -69,6 +70,76 @@ machine canonical_roundtrip()
     check(sector[0] == 0x45u8 && sector[511] == 0x89u8);
     check(|stream|::save(@d, @mutable second[..]) in |stream|::Status::Ok);
     check(|slice|::bytes_equal(@image[..], @second[..]));
+    mutable header: [u8; 2048];
+    check(|paged|::seal(@mutable header[..], @d.media[..], d.layout) in |stream|::Status::Ok);
+    check(|slice|::bytes_equal(@image[..2048], @header[..]));
+    mutable c: |paged|::Cursor = |paged|::begin(@header[..], image.length, 129u64, 2u64, false);
+    check(c.status in |stream|::Status::Ok);
+    |slice|::fill_bytes(@mutable second[..], 0u8);
+    check(|paged|::accept(@mutable c, @mutable second[..], @image[2048..67592]));
+    check(|paged|::accept(@mutable c, @mutable second[..], @image[67592..133136]));
+    check(|paged|::finish(@mutable c, @image[133136..]) in |stream|::Status::Ok);
+    check(c.layout.allocated == 2u64 && |sparse|::read(@second[..], c.layout, 128u64, @mutable sector[..]));
+    check(sector[0] == 0x45u8 && sector[511] == 0x89u8);
+    second[4] = 1u8;
+    check(|paged|::seal(@mutable header[..], @second[..], c.layout) in |stream|::Status::Page);
+}
+
+machine paged_errors()
+    satisfies AtaStreamTests::run
+{
+    mutable backing: [u8; 131080];
+    mutable image: [u8; 133632];
+    mutable sector: [u8; 512];
+    mutable d: |ata|::Drive = |ata|::attach(@mutable backing[..]);
+    check(|ata|::blank(@mutable d, 129u64));
+    check(|sparse|::write(d.media, @mutable d.layout, 0u64, @sector[..]));
+    check(|sparse|::write(d.media, @mutable d.layout, 128u64, @sector[..]));
+    check(|stream|::save(@d, @mutable image[..]) in |stream|::Status::Ok);
+    let start: |paged|::Cursor = |paged|::begin(@image[..2048], image.length, 129u64, 2u64, false);
+    mutable c: |paged|::Cursor = start;
+    check(|paged|::finish(@mutable c, @image[133136..]) in |stream|::Status::Size);
+    c = start;
+    check(|paged|::accept(@mutable c, d.media, @image[2048..67592]));
+    check(!|paged|::accept(@mutable c, d.media, @image[2048..67592]));
+    check(|paged|::finish(@mutable c, @image[133136..]) in |stream|::Status::Page);
+    c = start;
+    image[68112] = 1u8;
+    check(!|paged|::accept(@mutable c, d.media, @image[67592..133136]));
+    check(c.status in |stream|::Status::Padding);
+    image[68112] = 0u8;
+    image[2056] = 1u8;
+    c = start;
+    check(|paged|::accept(@mutable c, d.media, @image[2048..67592]));
+    check(|paged|::accept(@mutable c, d.media, @image[67592..133136]));
+    mutable bad: |paged|::Cursor = c;
+    check(|paged|::finish(@mutable c, @image[133136..]) in |stream|::Status::Checksum);
+    image[133136] = 1u8;
+    check(|paged|::finish(@mutable bad, @image[133136..]) in |stream|::Status::Padding);
+}
+
+machine budget()
+    satisfies AtaStreamTests::run
+{
+    mutable header: [u8; 2048];
+    let sectors: u64 = 134217728u64;
+    let large: |sparse|::Layout = |sparse|::Layout {
+        mode: |sparse|::Mode::Sparse,
+        sectors: sectors,
+        capacity: 65536u64,
+        table: 4194304u64,
+        ..
+    };
+    |stream|::write_header(@mutable header[..], large);
+    let hash: u64 = |codec|::fnv1a_hash_bytes(@header[8..]);
+    |b|::store_u64_le(@mutable header[..], 0u64, hash);
+    check(|paged|::begin(@header[..], 2048u64, sectors, 2047u64, false).status in |stream|::Status::Capacity);
+    check(|paged|::begin(@header[..], 2048u64, sectors, 1048577u64, true).status in |stream|::Status::Capacity);
+    check(|paged|::begin(@header[..], 2048u64, sectors + 1u64, 65536u64, false).status in |stream|::Status::Geometry);
+    check(|paged|::begin(@header[..], 2049u64, sectors, 65536u64, false).status in |stream|::Status::Size);
+    mutable c: |paged|::Cursor = |paged|::begin(@header[..], 2048u64, sectors, 1048576u64, true);
+    check(c.layout.capacity == 1048576u64 && c.layout.table == 4194304u64);
+    check(|paged|::finish(@mutable c, "") in |stream|::Status::Ok);
 }
 
 machine bad_stream()

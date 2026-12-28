@@ -1,0 +1,267 @@
+// Record-at-a-time OSAD import and export. Import uses a fresh private
+// arena, never the active disk. Only expose it after finish returns Ok.
+use {osemu_ata}/sparse.omg;
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+use {silicon_core}/binary_codec.omg as codec;
+use stream.omg;
+
+public data Cursor [copy] {
+    status: |stream|::Status;
+    expected: u64;
+    hash: u64;
+    records: u64;
+    loaded: u64;
+    minimum: u64;
+    layout: |sparse|::Layout;
+}
+
+public machine padding(
+    count: u64
+) -> u64
+    reaches none
+{
+    |stream|::padded(count) -% (|stream|::HEADER +% count *% |stream|::RECORD)
+}
+
+machine append(
+    src: @[u8],
+    at: u64,
+    hash: u64
+) -> u64
+    requires at <= src.length
+    terminates by src.length - at
+    reaches none
+{
+    let next: u64 = match at < src.length {
+        true -> |codec|::fnv1a_step_byte(hash, src[at]),
+        false -> hash
+    };
+    transition at < src.length {
+        true -> append(src, at + 1u64, next),
+        false -> hash
+    }
+}
+
+// The requested slot limit can expand an existing file. The caller must
+// explicitly authorize every larger allocation via the supplied limit.
+public machine begin(
+    header: @[u8],
+    file_bytes: u64,
+    sectors: u64,
+    slots: u64,
+    expand: bool8
+) -> Cursor
+    reaches none
+{
+    let info: |stream|::Info = |stream|::header(header, file_bytes, slots);
+    let table: u64 = |sparse|::pages(sectors) *% 4u64;
+    let capacity: u64 = match expand {
+        true -> slots,
+        false -> info.capacity
+    };
+    let result: Cursor = match {
+        !(info.status in |stream|::Status::Ok) -> Cursor { status: info.status, .. },
+        header.length != |stream|::HEADER -> Cursor { status: |stream|::Status::Size, .. },
+        sectors != info.sectors -> Cursor { status: |stream|::Status::Geometry, .. },
+        slots > |stream|::MAX_PAGED_SLOTS || |sparse|::required(sectors, slots) == 0u64 -> Cursor { status: |stream|::Status::Capacity, .. },
+        _ ->
+            Cursor {
+                status: |stream|::Status::Ok,
+                expected: |b|::load_u64_le(header, 0u64),
+                hash: |codec|::fnv1a_hash_bytes(@header[8..]),
+                records: info.allocated,
+                layout: |sparse|::Layout {
+                    mode: |sparse|::Mode::Sparse,
+                    sectors: sectors,
+                    table: table,
+                    capacity: capacity,
+                    ..
+                },
+                ..
+            }
+    };
+    result
+}
+
+public machine accept(
+    c: @mutable Cursor,
+    backing: @mutable [u8],
+    record: @[u8]
+) -> bool8
+    reaches none
+{
+    let status: |stream|::Status = match {
+        !(c.status in |stream|::Status::Ok) -> c.status,
+        record.length != |stream|::RECORD || c.loaded >= c.records -> |stream|::Status::Size,
+        _ -> consume(c, backing, record)
+    };
+    c.status = status;
+    status in |stream|::Status::Ok
+
+    machine consume(
+        c: @mutable Cursor,
+        backing: @mutable [u8],
+        record: @[u8]
+    ) -> |stream|::Status
+        requires record.length == |stream|::RECORD
+        reaches none
+    {
+        let page: u64 = |b|::load_u64_le(record, 0u64);
+        let pages: u64 = |sparse|::pages(c.layout.sectors);
+        let remainder: u64 = c.layout.sectors & 127u64;
+        let tail: u64 = 8u64 +% remainder *% 512u64;
+        let at: u64 = c.layout.table +% c.loaded *% |sparse|::PAGE;
+        let slot: u64 = c.loaded +% 1u64;
+        mutable entry: [u8; 4];
+        |b|::store_u32_le(@mutable entry[..], 0u64, (slot & 0x1fffffu64) as u32);
+        let result: |stream|::Status = match {
+            page < c.minimum || page >= pages -> |stream|::Status::Page,
+            remainder != 0u64 && page +% 1u64 == pages && (tail > record.length || !|stream|::zeros(record, tail)) -> |stream|::Status::Padding,
+            slot > c.layout.capacity || !|slice|::copy_bytes_range(record, backing, 8u64, at, |sparse|::PAGE) || !|slice|::copy_bytes_range(@entry[..], backing, 0u64, page *% 4u64, 4u64) ->
+                |stream|::Status::Capacity,
+            _ -> {
+                c.hash = append(record, 0u64, c.hash);
+                c.loaded = slot;
+                c.minimum = page +% 1u64;
+                |stream|::Status::Ok
+            }
+        };
+        result
+    }
+}
+
+public machine finish(
+    c: @mutable Cursor,
+    tail: @[u8]
+) -> |stream|::Status
+    reaches none
+{
+    let status: |stream|::Status = match {
+        !(c.status in |stream|::Status::Ok) -> c.status,
+        c.loaded != c.records || tail.length != padding(c.records) -> |stream|::Status::Size,
+        !|stream|::zeros(tail, 0u64) -> |stream|::Status::Padding,
+        append(tail, 0u64, c.hash) != c.expected -> |stream|::Status::Checksum,
+        _ -> {
+            c.layout.allocated = c.records;
+            |stream|::Status::Ok
+        }
+    };
+    c.status = status;
+    status
+}
+
+public data Record [copy] {
+    valid: bool8;
+    page: u64;
+    slot: u64;
+    start: u64;
+    end: u64;
+}
+
+public machine next(
+    src: @[u8],
+    d: |sparse|::Layout,
+    first: u64
+) -> Record
+    reaches none
+{
+    let pages: u64 = |sparse|::pages(d.sectors);
+    transition first < pages {
+        true -> search(src, d, first, pages -% first),
+        false -> Record { .. }
+    }
+
+    machine search(
+        src: @[u8],
+        d: |sparse|::Layout,
+        page: u64,
+        left: u64
+    ) -> Record
+        terminates by left
+        reaches none
+    {
+        let slot: u64 = |sparse|::slot(src, d, page);
+        let start: u64 = d.table +% (slot -% 1u64) *% |sparse|::PAGE;
+        let end: u64 = start +% |sparse|::PAGE;
+        transition {
+            left == 0u64 -> Record { .. },
+            slot == 0u64 -> search(src, d, page +% 1u64, left - 1u64),
+            slot > d.allocated || end <= start || end > src.length -> Record { slot: slot, .. },
+            _ -> Record { valid: true, page: page, slot: slot, start: start, end: end }
+        }
+    }
+}
+
+// OSAD places its checksum in the header. Hash records once, then the
+// caller can emit the sealed header and walk the same immutable pages.
+public machine seal(
+    header: @mutable [u8],
+    src: @[u8],
+    d: |sparse|::Layout
+) -> |stream|::Status
+    reaches none
+{
+    let need: u64 = |sparse|::required(d.sectors, d.capacity);
+    let table: u64 = |sparse|::pages(d.sectors) *% 4u64;
+    let result: |stream|::Status = match {
+        header.length != |stream|::HEADER -> |stream|::Status::Size,
+        !(d.mode in |sparse|::Mode::Sparse) || table != d.table || need == 0u64 -> |stream|::Status::Geometry,
+        need > src.length || d.capacity >|stream|::MAX_PAGED_SLOTS || d.allocated > d.capacity -> |stream|::Status::Capacity,
+        _ -> {
+            |stream|::write_header(header, d);
+            mutable hash: u64 = |codec|::fnv1a_hash_bytes(@header[8..]);
+            mutable bits: [u8; 131072];
+            |slice|::fill_bytes(@mutable bits[..], 0u8);
+            let valid: bool8 = verify(src, d, @mutable bits, @mutable hash, 0u64, d.allocated);
+            mutable tail: [u8; 512];
+            let size: u64 = padding(d.allocated);
+            match valid && size < 512u64 {
+                true -> {
+                    |slice|::fill_bytes(@mutable tail[..], 0u8);
+                    let final: u64 = append(@tail[..size], 0u64, hash);
+                    |b|::store_u64_le(header, 0u64, final);
+                    |stream|::Status::Ok
+                },
+                false -> |stream|::Status::Page
+            }
+        }
+    };
+    result
+}
+
+machine verify(
+    src: @[u8],
+    d: |sparse|::Layout,
+    bits: @mutable [u8; 131072],
+    hash: @mutable u64,
+    first: u64,
+    left: u64
+) -> bool8
+    terminates by left
+    reaches none
+{
+    let r: Record = next(src, d, first);
+    let bit: u8 = 1u8 <<% ((r.slot -% 1u64) & 7u64);
+    let pos: u64 = (r.slot -% 1u64) >> 3u64;
+    let remainder: u64 = d.sectors & 127u64;
+    let tail: u64 = r.start +% remainder *% 512u64;
+    let padded: bool8 = remainder == 0u64 || r.page +% 1u64 != |sparse|::pages(d.sectors) || (tail <= r.end && r.end <= src.length && |stream|::zeros(
+        @src[tail..r.end],
+        0u64
+    ));
+    let ok: bool8 = match r.valid && padded && pos < 131072u64 && (bits[pos] & bit) == 0u8 && r.start < r.end && r.end <= src.length {
+        true -> {
+            bits[pos] = bits[pos] | bit;
+            let h: u64 = |codec|::fnv1a_hash_u64($hash, r.page);
+            $hash = append(@src[r.start..r.end], 0u64, h);
+            true
+        },
+        false -> false
+    };
+    transition {
+        left == 0u64 -> !r.valid && r.slot == 0u64,
+        !ok -> false,
+        _ -> verify(src, d, bits, hash, r.page +% 1u64, left - 1u64)
+    }
+}

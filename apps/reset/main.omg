@@ -12,7 +12,7 @@ use {osemu_lapic}/lapic.omg;
 use {osemu_ioapic}/ioapic.omg;
 use {osemu_vga}/vga.omg;
 use {osemu_ide}/ide.omg;
-use {osemu_ata}/sparse.omg;
+use primary.omg;
 use {osemu_ata_stream}/stream.omg;
 use disk.omg;
 use {osemu_devices}/ports.omg;
@@ -71,28 +71,22 @@ machine select_media(
     reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
 {
     mutable arg: [u8; 4096];
-    mutable profile: [u8; 4100];
+    mutable profile: [u8; 4112];
     let a: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(first, @mutable arg[..]);
     let output: bool8 = a in |args|::ArgumentRead::Ok && a.length <= 4096u64 && |slice|::bytes_starts_with(@arg[..a.length], "--sparse-out=");
     let sparse: bool8 = output || (a in |args|::ArgumentRead::Ok && a.length <= 4096u64 && |slice|::bytes_starts_with(@arg[..a.length], "--sparse="));
-    let gib: u8 = match sparse && a in |args|::ArgumentRead::Ok && a.length <= 4096u64 {
-        true -> |choice|::gib(@arg[..a.length]),
-        false -> 0u8
+    let request: |choice|::Budget = match sparse && a in |args|::ArgumentRead::Ok && a.length <= 4096u64 {
+        true -> |choice|::budget(@arg[..a.length]),
+        false -> |choice|::Budget { .. }
     };
-    let end: u64 = flag.length +% 3u64;
+    let end: u64 = |choice|::profile(@mutable profile[..], flag, request);
     let result: i32 = match {
         !sparse -> blocks? select_attachment(first, flag, mib),
-        gib > 0u8 && end <= 4100u64 && |slice|::copy_bytes_range(flag, @mutable profile[..], 0u64, 3u64, flag.length) -> {
-            profile[0] = 83u8;
-            profile[1] = 80u8;
-            profile[2] = match output {
-                true -> gib | 128u8,
-                false -> gib
-            };
+        end > 0u64 && end <= 4112u64 -> {
             blocks? select_attachment(first +% 1u64, @profile[..end], mib)
         },
         _ -> {
-            |stderr|::ErrorConsole::write_line("expected --sparse=GIB or --sparse-out=GIB from 1 to 127 before media options");
+            |stderr|::ErrorConsole::write_line("expected --sparse=GIB[,MIB] or --sparse-out=GIB[,MIB], 1..127 GiB and optional 1..65536 MiB within disk size");
             2i32
         }
     };
@@ -108,9 +102,9 @@ machine select_attachment(
     terminates?
     reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
 {
-    mutable header: [u8; 4104];
+    mutable header: [u8; 4120];
     let end: u64 = |choice|::ram_header(@mutable header[..], options, mib);
-    let flag: @[u8] = match end <= 4104u64 {
+    let flag: @[u8] = match end <= 4120u64 {
         true -> @header[..end],
         false -> ""
     };
@@ -122,7 +116,7 @@ machine select_attachment(
             blocks? |attachment|::run::<Cold>(first +% 1u64, |choice|::CD, flag),
         arg in |args|::ArgumentRead::Ok && arg.length == 11u64 && |slice|::bytes_equal(@option[0..11], "--secondary") ->
             blocks? |attachment|::run::<Cold>(first +% 1u64, |choice|::DISK, flag),
-        _ -> blocks? |input|::configured::<Cold>(true, first, flag)
+        _ -> blocks? |primary|::run::<Cold>(first, flag)
     };
     code
 }
@@ -179,52 +173,34 @@ machine boot(
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
-    let tag: u8 = match options.length >= 3u64 && options[0] == 83u8 && options[1] == 80u8 {
-        true -> options[2],
-        false -> 0u8
-    };
-    let sectors: u64 = ((tag & 127u8) as u64) <<% 21u64;
-    let bytes: u64 = |sparse|::required(sectors, |stream|::MAX_SLOTS);
+    let request: |choice|::Budget = |choice|::unpack(options);
     let status: i32 = match {
-        sectors == 0u64 -> {
-            let raw: |disk|::Profile = |disk|::Profile { source: "", .. };
+        request.gib == 0u8 -> {
+            let raw: |disk|::Profile = |disk|::Profile { .. };
             boot_media(code, vars, ram, vram, media, options, @raw)
         },
-        bytes != 0u64 && options.length >= 3u64 ->
-            match |pages|::allocate_bytes(bytes) {
-                |pages|::ZeroedAllocation::<u8>::Failed -> {
-                    |stderr|::ErrorConsole::write_line("cannot allocate sparse ATA arena");
-                    2i32
-                },
-                |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
-                    mutable arena: |pages|::PageBuffer<u8> = move storage;
-                    let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable arena);
-                    let sparse: |disk|::Profile = |disk|::Profile {
-                        sectors: sectors,
-                        source: @media[..],
-                        output: (tag & 128u8) != 0u8
-                    };
-                    let result: i32 = match bytes <= data.length {
-                        true -> boot_media(code, vars, ram, vram, @mutable data[..bytes], @options[3u64..options.length], @sparse),
-                        false -> 2i32
-                    };
-                    |pages|::release_plain::<u8>(move arena);
-                    result
-                }
-            },
+        media.length >= 8u64 && options.length >= |choice|::PROFILE -> {
+            let sparse: |disk|::Profile = |disk|::Profile {
+                sectors: (request.gib as u64) <<% 21u64,
+                capacity: |bytes|::load_u32_le(@media[..], 0u64) as u64,
+                allocated: |bytes|::load_u32_le(@media[..], 4u64) as u64,
+                output: request.output
+            };
+            boot_media(code, vars, ram, vram, @mutable media[8..], @options[|choice|::PROFILE..], @sparse)
+        },
         _ -> 2i32
     };
     status
 }
 
-machine boot_media<'a>(
+machine boot_media(
     code: @[u8],
     vars: @mutable [u8],
     ram: @mutable [u8],
     vram: @mutable [u8],
     media: @mutable [u8],
     options: @[u8],
-    profile: @|disk|::Profile<'a>
+    profile: @|disk|::Profile
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
@@ -256,7 +232,7 @@ machine boot_media<'a>(
 
 // The option payload is immutable and shared with the host loader.
 // Give the data drive a private writable copy for the duration of boot.
-machine with_disk<'a>(
+machine with_disk(
     code: @[u8],
     vars: @mutable [u8],
     ram: @mutable [u8],
@@ -266,7 +242,7 @@ machine with_disk<'a>(
     plan: @mutable |schedule|::Plan,
     capture: bool8,
     command: @[u8],
-    profile: @|disk|::Profile<'a>
+    profile: @|disk|::Profile
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
@@ -290,7 +266,7 @@ machine with_disk<'a>(
     status
 }
 
-machine start_system<'a>(
+machine start_system(
     code: @[u8],
     vars: @mutable [u8],
     ram: @mutable [u8],
@@ -301,7 +277,7 @@ machine start_system<'a>(
     plan: @mutable |schedule|::Plan,
     capture: bool8,
     command: @[u8],
-    profile: @|disk|::Profile<'a>
+    profile: @|disk|::Profile
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
@@ -371,6 +347,8 @@ machine start_system<'a>(
                     |diag|::number(profile.sectors);
                     |stderr|::ErrorConsole::write(" allocated pages=");
                     |diag|::number(memory.disk.drive.layout.allocated);
+                    |stderr|::ErrorConsole::write(" capacity=");
+                    |diag|::number(memory.disk.drive.layout.capacity);
                     |stderr|::ErrorConsole::write_line("");
                 },
                 false -> {}

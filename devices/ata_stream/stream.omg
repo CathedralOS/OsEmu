@@ -9,6 +9,7 @@ use {silicon_core}/binary_codec.omg as codec;
 public const HEADER: u64 = 2048u64;
 public const RECORD: u64 = 8u64 + |sparse|::PAGE;
 public const MAX_SLOTS: u64 = 2047u64;
+public const MAX_PAGED_SLOTS: u64 = 1048576u64;
 const MAGIC: u64 = 0x0800_0001_4441_534fu64;
 
 public data Status [copy] {
@@ -47,7 +48,7 @@ public machine message(
     }
 }
 
-machine padded(
+public machine padded(
     count: u64
 ) -> u64
     reaches none
@@ -55,7 +56,7 @@ machine padded(
     (HEADER +% count *% RECORD +% 511u64) & 0xffff_ffff_ffff_fe00u64
 }
 
-machine zeros(
+public machine zeros(
     data: @[u8],
     at: u64
 ) -> bool8
@@ -108,19 +109,24 @@ machine records(
     }
 }
 
-// Validate the complete stream before touching the destination disk.
-public machine inspect(
-    input: @[u8]
+// Check geometry and exact file size before the importer reserves
+// physical slots. The input may be only a header or a complete image.
+public machine header(
+    input: @[u8],
+    length: u64,
+    limit: u64
 ) -> Info
     reaches none
 {
     transition input.length >= HEADER {
-        true -> parse(input),
+        true -> parse(input, length, limit),
         false -> Info { status: Status::Size, .. }
     }
 
     machine parse(
-        src: @[u8]
+        src: @[u8],
+        length: u64,
+        limit: u64
     ) -> Info
         requires src.length >= HEADER
         reaches none
@@ -133,11 +139,10 @@ public machine inspect(
         let status: Status = match {
             |b|::load_u64_le(src, 8u64) != MAGIC || |b|::load_u32_le(src, 28u64) != 65536u32 -> Status::Header,
             |sparse|::pages(sectors) == 0u64 -> Status::Geometry,
-            required == 0u64 || capacity > MAX_SLOTS || allocated > capacity -> Status::Capacity,
-            src.length != padded(allocated) || end > src.length -> Status::Size,
-            !zeros(@src[32..HEADER], 0u64) || !zeros(src, end) -> Status::Padding,
-            |b|::load_u64_le(src, 0u64) != |codec|::fnv1a_hash_bytes(@src[8u64..src.length]) -> Status::Checksum,
-            _ -> records(src, sectors, HEADER, allocated, 0u64)
+            required == 0u64 || capacity > limit || capacity > MAX_PAGED_SLOTS || allocated > capacity -> Status::Capacity,
+            length != padded(allocated) || end > length -> Status::Size,
+            !zeros(@src[32..HEADER], 0u64) -> Status::Padding,
+            _ -> Status::Ok
         };
         Info {
             status: status,
@@ -147,6 +152,40 @@ public machine inspect(
             required: required
         }
     }
+}
+
+// Validate the complete stream before touching the destination disk.
+public machine inspect(
+    input: @[u8]
+) -> Info
+    reaches none
+{
+    mutable info: Info = header(input, input.length, MAX_SLOTS);
+    let end: u64 = HEADER +% info.allocated *% RECORD;
+    let status: Status = match {
+        !(info.status in Status::Ok) -> info.status,
+        end > input.length || input.length < HEADER -> Status::Size,
+        !zeros(input, end) -> Status::Padding,
+        |b|::load_u64_le(input, 0u64) != |codec|::fnv1a_hash_bytes(@input[8u64..]) -> Status::Checksum,
+        _ -> records(input, info.sectors, HEADER, info.allocated, 0u64)
+    };
+    info.status = status;
+    info
+}
+
+public machine write_header(
+    out: @mutable [u8],
+    d: |sparse|::Layout
+)
+    requires out.length >= HEADER
+    reaches none
+{
+    |slice|::fill_bytes(@mutable out[..HEADER], 0u8);
+    |b|::store_u64_le(out, 8u64, MAGIC);
+    |b|::store_u32_le(out, 16u64, (d.sectors & 0x0fff_ffffu64) as u32);
+    |b|::store_u32_le(out, 20u64, (d.capacity & 0x1f_ffffu64) as u32);
+    |b|::store_u32_le(out, 24u64, (d.allocated & 0x1f_ffffu64) as u32);
+    |b|::store_u32_le(out, 28u64, 65536u32);
 }
 
 public machine measure<'d>(
@@ -177,13 +216,8 @@ public machine save<'d>(
         size == 0u64 -> Status::Geometry,
         size != out.length || end > out.length || out.length < HEADER -> Status::Size,
         _ -> {
-            |slice|::fill_bytes(@mutable out[..HEADER], 0u8);
+            write_header(out, d);
             |slice|::fill_bytes(@mutable out[end..], 0u8);
-            |b|::store_u64_le(out, 8u64, MAGIC);
-            |b|::store_u32_le(out, 16u64, (d.sectors & 0x0fff_ffffu64) as u32);
-            |b|::store_u32_le(out, 20u64, (d.capacity & 2047u64) as u32);
-            |b|::store_u32_le(out, 24u64, (d.allocated & 2047u64) as u32);
-            |b|::store_u32_le(out, 28u64, 65536u32);
             mutable seen: [u8; 2048];
             |slice|::fill_bytes(@mutable seen[..], 0u8);
             let emitted: bool8 = encode(drive.media, d, out, @mutable seen, 0u64, d.table >> 2u64, 0u64);

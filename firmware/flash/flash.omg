@@ -47,6 +47,9 @@ public data Flash<'mem> {
     code: @'mem [u8];
     vars: @'mem mutable [u8];
     legacy: bool8;
+    // A write-protected physical ROM can ignore writes without raising
+    // a CPU protection fault. Strict fixtures may still request a fault.
+    ignore_code_writes: bool8;
     command: u8;
     errors: u8;
     target: u64;
@@ -158,6 +161,7 @@ public machine write<'mem>(
     let end: u64 = access.address +% width(access.width);
     transition {
         !map.valid || end <= access.address -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32),
+        flash.ignore_code_writes && access.address >= map.code_base && end <= TOP -> |bus|::ok_write(0u32),
         access.address >= map.code_base && end <= TOP -> |bus|::fault_write(|fault|::HardwareFaultKind::MmuPermissionViolation, 0u32),
         flash.legacy && access.address >= map.legacy_base && end <= ISA_TOP -> |bus|::fault_write(|fault|::HardwareFaultKind::MmuPermissionViolation, 0u32),
         offset >= flash.vars.length || access.width != |bus|::BusWidth::Byte8 -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32),

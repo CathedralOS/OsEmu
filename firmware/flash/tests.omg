@@ -256,3 +256,25 @@ machine test_sector_erase_requires_matching_confirmation()
     check(get(@device, ptr) == 0xFFu64 && get(@device, ptr + 4095u64) == 0xFFu64);
     check(get(@device, ptr - 1u64) == 0u64 && get(@device, ptr + 4096u64) == 0xC3u64);
 }
+
+machine immutable_code_probe()
+    satisfies FlashTests::run
+{
+    mutable rom: [u8; 4096];
+    mutable vars: [u8; 4096];
+    rom[16] = 0x78u8;
+    mutable device: |flash|::Flash = |flash|::Flash {
+        code: @rom[..],
+        vars: @mutable vars[..],
+        ignore_code_writes: true,
+        ..
+    };
+    put(@mutable device, 0xFFFF_F010u64, 0x40u64);
+    put(@mutable device, 0xFFFF_F010u64, 0x58u64);
+    check(get(@device, 0xFFFF_F010u64) == 0x78u64);
+    check(device.errors == 0u8 && device.command == 0u8 && device.target == 0u64);
+    check(send(@mutable device, 0x100000000u64, 0u64) == |fault|::HardwareFaultKind::UnmappedWrite);
+    let split: |bus|::BusAccess64 = at(0xFFFF_EFFFu64, |bus|::BusWidth::Halfword16);
+    check(|flash|::write(@mutable device, split, 0u64).fault_kind == |fault|::HardwareFaultKind::UnmappedWrite);
+    check(get(@device, 0xFFFF_F010u64) == 0x78u64);
+}

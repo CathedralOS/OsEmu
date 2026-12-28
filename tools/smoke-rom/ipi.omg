@@ -1,0 +1,255 @@
+// Continue the dual startup probe through two directed interrupts.
+// Each core waits in STI/HLT and resumes only after IRETQ. ISR bits
+// attest that the selected local APIC acknowledged and retired its IPI.
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+use dual.omg;
+
+machine handler(
+    rom: @mutable [u8],
+    offset: u64,
+    bit: u8,
+    slot: u8,
+    vector: u8
+)
+    requires rom.length == 65536u64
+    reaches none
+{
+    let irq: [u8; 47] = [
+        // Require exactly our vector in the 64..95 in-service bank.
+        0x8B,
+        0x86,
+        0x20,
+        1,
+        0,
+        0,
+        0x83,
+        0xF8,
+        bit,
+        0x74,
+        5,
+        0xB0,
+        0x11,
+        0xE6,
+        0xF4,
+        0xF4,
+        // Write EOI, then demand an empty ISR bank.
+        0xC7,
+        0x86,
+        0xB0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0x8B,
+        0x86,
+        0x20,
+        1,
+        0,
+        0,
+        0x85,
+        0xC0,
+        0x74,
+        5,
+        0xB0,
+        0x11,
+        0xE6,
+        0xF4,
+        0xF4,
+        // Publish the vector to a private byte of the shared mailbox.
+        0xC6,
+        0x47,
+        slot,
+        vector,
+        0x48,
+        0xCF
+    ];
+    _ = |slice|::copy_bytes_range(@irq[..], rom, 0u64, offset, irq.length);
+}
+
+public machine install(
+    rom: @mutable [u8],
+    timer: bool8
+)
+    requires rom.length == 65536u64
+    reaches none
+{
+    // Both processors load the same IDT at A000h. Kernel interrupt
+    // gates use selector 8 and a 64-bit handler in the identity map.
+    |bytes|::store_u64_le(rom, 0xA410u64, 0x00008E0000086300u64);
+    |bytes|::store_u64_le(rom, 0xA420u64, 0x00008E0000086340u64);
+    handler(rom, 0x6300u64, 2u8, 4u8, 0x41u8);
+    handler(rom, 0x6340u64, 4u8, 8u8, 0x42u8);
+    let ap: [u8; 42] = [
+        // Private RSP, shared IDT. Signal readiness, then wait for 41h.
+        0xBC,
+        0,
+        0xC0,
+        0,
+        0,
+        0x0F,
+        1,
+        0x1C,
+        0x25,
+        0x90,
+        0xB0,
+        0,
+        0,
+        0xBF,
+        0,
+        0x70,
+        0,
+        0,
+        0x89,
+        0x1F,
+        0xFB,
+        0xF4,
+        0xFA,
+        0x80,
+        0x7F,
+        4,
+        0x41,
+        0x74,
+        5,
+        0xB0,
+        0x11,
+        0xE6,
+        0xF4,
+        0xF4,
+        // Send 'A' on COM1.
+        0xBA,
+        0xF8,
+        3,
+        0,
+        0,
+        0xB0,
+        0x41,
+        0xEE
+    ];
+    _ = |slice|::copy_bytes_range(@ap[..], rom, 0u64, |dual|::AP_COMPLETE, ap.length);
+    let cursor: u64 = |dual|::AP_COMPLETE + ap.length;
+    let response: u64 = match timer {
+        true -> wait_for_tick(rom, cursor),
+        false -> cursor
+    };
+    // Reply to physical destination 0 and park.
+    let reply: [u8; 23] = [
+        0xC7, 0x86, 0x10, 3, 0, 0, 0, 0, 0, 0, 0xC7, 0x86, 0, 3, 0, 0, 0x42, 0x40, 0, 0, 0xF4, 0xEB, 0xFD
+    ];
+    _ = |slice|::copy_bytes_range(@reply[..], rom, 0u64, response, reply.length);
+    let bsp: [u8; 43] = [
+        // The SIPI left ICR high set to physical destination 1.
+        0xC7,
+        0x86,
+        0,
+        3,
+        0,
+        0,
+        0x41,
+        0x40,
+        0,
+        0,
+        0xFB,
+        0xF4,
+        0xFA,
+        // Both vectors must have returned before reporting 'B'.
+        0x80,
+        0x7F,
+        4,
+        0x41,
+        0x74,
+        5,
+        0xB0,
+        0x11,
+        0xE6,
+        0xF4,
+        0xF4,
+        0x80,
+        0x7F,
+        8,
+        0x42,
+        0x74,
+        5,
+        0xB0,
+        0x11,
+        0xE6,
+        0xF4,
+        0xF4,
+        0xB0,
+        0x42,
+        0xEE,
+        0xB0,
+        0x10,
+        0xE6,
+        0xF4,
+        0xF4
+    ];
+    _ = |slice|::copy_bytes_range(@bsp[..], rom, 0u64, |dual|::BSP_COMPLETE, bsp.length);
+}
+
+machine wait_for_tick(
+    rom: @mutable [u8],
+    cursor: u64
+) -> u64
+    requires rom.length == 65536u64
+    reaches none
+{
+    |bytes|::store_u64_le(rom, 0xA430u64, 0x00008E0000086380u64);
+    handler(rom, 0x6380u64, 8u8, 12u8, 0x43u8);
+    let wait: [u8; 47] = [
+        // Divide by one, unmask vector 43h, count down 32,768 clocks.
+        0xC7,
+        0x86,
+        0xE0,
+        3,
+        0,
+        0,
+        0x0B,
+        0,
+        0,
+        0,
+        0xC7,
+        0x86,
+        0x20,
+        3,
+        0,
+        0,
+        0x43,
+        0,
+        0,
+        0,
+        0xC7,
+        0x86,
+        0x80,
+        3,
+        0,
+        0,
+        0,
+        0x80,
+        0,
+        0,
+        // BSP is waiting for 42h. Only the AP's local timer can wake us.
+        0xFB,
+        0xF4,
+        0xFA,
+        0x80,
+        0x7F,
+        12,
+        0x43,
+        0x74,
+        5,
+        0xB0,
+        0x11,
+        0xE6,
+        0xF4,
+        0xF4,
+        0xB0,
+        0x54,
+        0xEE
+    ];
+    _ = |slice|::copy_bytes_range(@wait[..], rom, 0u64, cursor, wait.length);
+    cursor +% wait.length
+}

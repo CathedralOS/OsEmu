@@ -21,6 +21,10 @@ public data Board<'a> {
     ram: |mem|::Ram<'a>;
     uart: |serial|::Uart;
     uart_phase: u64;
+    // The optional 1 GHz processor profile executes 16 instruction
+    // steps per 62.5 MHz counter tick. Preserve the fraction separately.
+    scaled: bool8;
+    cpu_phase: u64;
     rtc: |clock|::Clock;
     controller: |gic|::Controller;
     transport: |mmio|::State;
@@ -38,6 +42,8 @@ public machine create<'a>(
         ram: |mem|::Ram { base: RAM, data_bytes: ram },
         uart: |serial|::reset(),
         uart_phase: 0u64,
+        scaled: false,
+        cpu_phase: 0u64,
         rtc: |clock|::Clock { .. },
         controller: |gic|::reset(),
         transport: |mmio|::State { .. },
@@ -319,6 +325,29 @@ public machine tick<'a>(
     };
 }
 
+// Account for instructions separately from WFI skips. A skip adds whole
+// counter ticks without executing instructions or changing their phase.
+public machine advance_cpu<'a>(
+    state: @mutable |cpu|::Cpu,
+    b: @mutable Board<'a>,
+    count: u64
+)
+    reaches none
+{
+    let clocks: u64 = match b.scaled {
+        true -> {
+            let next: u64 = b.cpu_phase +% (count & 15u64);
+            b.cpu_phase = next & 15u64;
+            (count >> 4u64) +% (next >> 4u64)
+        },
+        false -> count
+    };
+    match clocks != 0u64 {
+        true -> tick(state, b, clocks),
+        false -> {}
+    };
+}
+
 // While idle, advance only as far as the next timer, alarm or receive timeout.
 // Leave unrelated waits visible to the application.
 public machine wake<'a>(
@@ -380,9 +409,15 @@ public machine window<'a>(
             let enabled: bool8 = |cpu|::irq_enabled(state);
             let timers: u64 = |cpu|::timer_window(state, limit);
             let alarm: u64 = |clock|::until_alarm(@b.rtc);
-            let bound: u64 = match alarm != 0u64 && alarm < timers {
+            let ticks: u64 = match alarm != 0u64 && alarm < timers {
                 true -> alarm,
                 false -> timers
+            };
+            let distance: u64 = (ticks <<% 4u64) -% b.cpu_phase;
+            let bound: u64 = match {
+                !b.scaled -> ticks,
+                ticks <= 0x0FFFFFFFFFFFFFFFu64 && distance < limit -> distance,
+                _ -> limit
             };
             match enabled && |gic|::highest(@b.controller) != |gic|::NONE {
                 true -> 0u64,
@@ -391,7 +426,7 @@ public machine window<'a>(
         }
     };
     match count != 0u64 {
-        true -> tick(state, b, count),
+        true -> advance_cpu(state, b, count),
         false -> {}
     };
     count

@@ -18,6 +18,7 @@ use {osemu_serial}/shell.omg;
 use {osemu_serial}/dialog.omg;
 
 const BUDGET: u64 = 10000000000u64;
+const SYSTEMD_BUDGET: u64 = 100000000000u64;
 const PROMPT: u64 = 0xFFFFFFFFFFFFFFFFu64;
 
 public machine target(
@@ -30,6 +31,7 @@ public machine target(
         |slice|::bytes_starts_with(mode, "--save-local-at=") -> 16u64,
         |slice|::bytes_starts_with(mode, "--save-root-at=") -> 15u64,
         |slice|::bytes_starts_with(mode, "--save-live-at=") -> 15u64,
+        |slice|::bytes_starts_with(mode, "--save-systemd-at=") -> 18u64,
         |slice|::bytes_starts_with(mode, "--resave-at=") -> 12u64,
         _ -> 0u64
     };
@@ -82,13 +84,24 @@ public machine live(
         || (|slice|::bytes_starts_with(mode, "--save-live-at=") && step > 0u64 && step <= BUDGET)
 }
 
+public machine systemd(
+    mode: @[u8]
+) -> bool8
+    reaches none
+{
+    let step: u64 = target (mode);
+    |slice|::bytes_equal(mode, "--systemd-login") || |slice|::bytes_equal(mode, "--systemd-dtb") || |slice|::bytes_starts_with(mode, "--systemd-dialog=")
+        || (|slice|::bytes_starts_with(mode, "--save-systemd-at=") && step > 0u64 && step <= SYSTEMD_BUDGET)
+}
+
 public machine invalid_dialog(
     mode: @[u8]
 ) -> bool8
     reaches none
 {
     let requested: bool8 = |slice|::bytes_starts_with(mode, "--live-dialog=") || |slice|::bytes_starts_with(mode, "--load-dialog=");
-    requested && (mode.length <= 14u64 || !|dialog|::valid(@mode[14u64..]))
+    let full: bool8 = |slice|::bytes_starts_with(mode, "--systemd-dialog=");
+    (full && (mode.length <= 17u64 || !|dialog|::valid(@mode[17u64..]))) || (requested && (mode.length <= 14u64 || !|dialog|::valid(@mode[14u64..])))
 }
 
 public machine main()
@@ -135,7 +148,7 @@ public machine main()
                 false -> fail("the ARM64 checkpoint includes its disk, supply only stdin")
             }
         },
-        live(mode) || step == PROMPT || (step != 0u64 && step <= BUDGET) ->
+        live(mode) || systemd(mode) || step == PROMPT || (step != 0u64 && step <= BUDGET) ->
             blocks? |input|::configured_limit::<Virt>(true, base +% 1u64, input, |loader|::MAX_IMAGE),
         mode.length == 0u64 -> blocks? |input|::configured_limit::<Virt>(true, base, input, |loader|::MAX_IMAGE),
         |slice|::bytes_equal(mode, "--raw") -> blocks? |input|::configured::<Virt>(false, 2u64, mode),
@@ -144,7 +157,7 @@ public machine main()
         |slice|::bytes_equal(mode, "--gzip-payload") || |slice|::bytes_equal(mode, "--zstd-payload") ->
             blocks? |input|::configured_limit::<Virt>(false, 2u64, mode, |loader|::MAX_IMAGE),
         _ ->
-            fail("usage: osemu_arm64 [--rtc] [--dtb|--shell=COMMAND|--root-shell=COMMAND|--local-shell=COMMAND|--save-[root-|local-]at=STEP|--save-[root-|local-]prompt] [initrd [disk]] < Image\n       osemu_arm64 [--rtc] --live-login|--live-dialog=PLAN|--live-dtb|--save-live-at=STEP initrd disk.iso < Image\n       osemu_arm64 --resume|--load-shell=COMMAND|--load-dialog=PLAN|--resave-at=STEP|--resave-prompt < checkpoint.osav\n       osemu_arm64 --gzip-payload|--zstd-payload < vmlinuz, or --raw < binary")
+            fail("usage: osemu_arm64 [--rtc] [--dtb|--shell=COMMAND|--root-shell=COMMAND|--local-shell=COMMAND|--save-[root-|local-]at=STEP|--save-[root-|local-]prompt] [initrd [disk]] < Image\n       osemu_arm64 [--rtc] --live-login|--live-dialog=PLAN|--live-dtb|--save-live-at=STEP initrd disk.iso < Image\n       osemu_arm64 [--rtc] --systemd-login|--systemd-dialog=PLAN|--systemd-dtb|--save-systemd-at=STEP initrd disk.squashfs < Image\n       osemu_arm64 --resume|--load-shell=COMMAND|--load-dialog=PLAN|--resave-at=STEP|--resave-prompt < checkpoint.osav\n       osemu_arm64 --gzip-payload|--zstd-payload < vmlinuz, or --raw < binary")
     };
     |exit|::ProcessExit::exit_process(code);
 }
@@ -184,6 +197,7 @@ Virt satisfies |input|::Guest {
         let local: bool8 = |slice|::bytes_starts_with(options, "--local-shell=") || |slice|::bytes_starts_with(options, "--save-local-");
         let save: u64 = target (options);
         let media_boot: bool8 = live(options);
+        let distro: bool8 = systemd(options);
         let code: i32 = match {
             loading(options) -> resume(primary, ram, options, save),
             |slice|::bytes_equal(options, "--gzip-payload") || zstd -> {
@@ -199,15 +213,18 @@ Virt satisfies |input|::Guest {
             |slice|::bytes_equal(options, "--raw") -> {
                 mutable b: |board|::Board = |board|::create(ram);
                 match secondary.length == 0u64 && |mem|::load(@mutable b.ram, |board|::ENTRY, primary) {
-                    true -> boot(@mutable b, |board|::ENTRY, 0u64, "", 0u64, false),
+                    true -> boot(@mutable b, |board|::ENTRY, 0u64, "", 0u64, false, BUDGET),
                     false -> fail("expected a raw payload without an initrd")
                 }
             },
             size > ram.length -> fail("insufficient memory for arm64 guest"),
             media_boot && (secondary.length == 0u64 || media.length == 0u64) -> fail("expected Alpine live initramfs and ISO image"),
+            distro && (secondary.length == 0u64 || media.length == 0u64) -> fail("expected Ubuntu initrd and VirtIO SquashFS root disk"),
             (root || local) && media.length == 0u64 -> fail("expected initrd and VirtIO SquashFS root disk"),
             _ -> {
                 let line: @[u8] = match {
+                    distro ->
+                        "earlycon=pl011,0x09000000 console=ttyAMA0 nokaslr rootfstype=squashfs boot=local root=/dev/vda ro overlayroot=tmpfs cloud-init=disabled systemd.show_status=true",
                     media_boot -> "earlycon=pl011,0x09000000 console=ttyAMA0 nokaslr modules=virtio_mmio,virtio_blk,loop,squashfs,isofs",
                     local -> "earlycon=pl011,0x09000000 console=ttyAMA0 nokaslr boot=local root=/dev/vda rootfstype=squashfs ro init=/bin/sh",
                     root ->
@@ -220,9 +237,11 @@ Virt satisfies |input|::Guest {
                     image.status in |loader|::Status::Header -> fail("expected an uncompressed arm64 Linux Image"),
                     image.status in |loader|::Status::Unsupported -> fail("unsupported arm64 Image flags"),
                     !(image.status in |loader|::Status::Ready) || image.dtb_size > ram.length -> fail("cannot place Image, device tree and initrd in RAM"),
-                    |slice|::bytes_equal(options, "--dtb") || |slice|::bytes_equal(options, "--live-dtb") -> output(@ram[0..image.dtb_size]),
+                    |slice|::bytes_equal(options, "--dtb") || |slice|::bytes_equal(options, "--live-dtb") || |slice|::bytes_equal(options, "--systemd-dtb") ->
+                        output(@ram[0..image.dtb_size]),
                     _ -> {
                         mutable b: |board|::Board = |board|::disk(@mutable ram[0..size], media, true);
+                        b.scaled = distro;
                         match rtc {
                             true -> |board|::install_rtc(@mutable b),
                             false -> {}
@@ -230,13 +249,19 @@ Virt satisfies |input|::Guest {
                         let command: @[u8] = match {
                             save != 0u64 -> "",
                             |slice|::bytes_equal(options, "--live-login") -> "localhost login: ",
+                            |slice|::bytes_equal(options, "--systemd-login") -> "ubuntu login: ",
+                            distro && options.length > 17u64 -> @options[17u64..],
                             media_boot && options.length > 14u64 -> @options[14u64..],
                             local && options.length > 14u64 -> @options[14u64..],
                             root && options.length > 13u64 -> @options[13u64..],
                             options.length > 8u64 -> @options[8u64..],
                             _ -> ""
                         };
-                        boot(@mutable b, image.pc, image.dtb, command, save, media_boot && save == 0u64)
+                        let limit: u64 = match distro {
+                            true -> SYSTEMD_BUDGET,
+                            false -> BUDGET
+                        };
+                        boot(@mutable b, image.pc, image.dtb, command, save, (media_boot || distro) && save == 0u64, limit)
                     }
                 }
             }
@@ -302,6 +327,10 @@ machine resume(
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
     let info: |snapshot|::Info = |snapshot|::inspect(src);
+    let limit: u64 = match info.scaled {
+        true -> SYSTEMD_BUDGET,
+        false -> BUDGET
+    };
     let size: u64 = match info.disk == 0u64 {
         true -> 4096u64,
         false -> info.disk
@@ -310,8 +339,8 @@ machine resume(
     let code: i32 = match {
         !supported || info.ram > ram.length -> fail("invalid ARM64 checkpoint geometry"),
         info.step > 1000000000000u64 -> fail("invalid checkpoint step"),
-        save > 0u64 && save != PROMPT && (save <= info.step || save -% info.step > BUDGET) ->
-            fail("checkpoint target must be 1 to 10000000000 steps after the saved step"),
+        save > 0u64 && save != PROMPT && (save <= info.step || save -% info.step > limit) ->
+            fail("checkpoint target must be after the saved step and within the boot profile's step budget"),
         _ ->
             match |pages|::allocate_bytes(size) {
                 |pages|::ZeroedAllocation::<u8>::Failed -> fail("cannot allocate ARM64 disk"),
@@ -329,7 +358,7 @@ machine resume(
                                 _ -> ""
                             };
                             match |snapshot|::restore(@mutable state, @mutable b, src) {
-                                true -> run(@mutable state, @mutable b, command, save, info.step, info.recent, dialog),
+                                true -> run(@mutable state, @mutable b, command, save, info.step, info.recent, dialog, limit),
                                 false -> fail("damaged ARM64 checkpoint")
                             }
                         },
@@ -374,7 +403,8 @@ machine boot<'a>(
     dtb: u64,
     command: @[u8],
     save: u64,
-    dialog: bool8
+    dialog: bool8,
+    limit: u64
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
@@ -382,7 +412,7 @@ machine boot<'a>(
     state.x[0] = dtb;
     state.deliver_exceptions = dtb != 0u64;
     |cpu|::set_tlb(@mutable state, true);
-    run(@mutable state, b, command, save, 0u64, 0u64, dialog)
+    run(@mutable state, b, command, save, 0u64, 0u64, dialog, limit)
 }
 
 machine run<'a>(
@@ -392,7 +422,8 @@ machine run<'a>(
     save: u64,
     start: u64,
     recent: u64,
-    dialog: bool8
+    dialog: bool8,
+    limit: u64
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
@@ -415,7 +446,7 @@ machine run<'a>(
     };
     let budget: u64 = match save != PROMPT && save > start {
         true -> save - start,
-        false -> BUDGET
+        false -> limit
     };
     let outcome: Outcome = match save == PROMPT && ready {
         true -> Outcome { event: |board|::Event::Continue, remaining: budget },
@@ -477,7 +508,7 @@ machine execute<'a, 's>(
     let event: |board|::Event = match steps == 0u64 {
         true -> {
             let step: |board|::Event = |board|::step(state, b);
-            |board|::tick(state, b, 1u64);
+            |board|::advance_cpu(state, b, 1u64);
             step
         },
         false -> |board|::Event::Continue

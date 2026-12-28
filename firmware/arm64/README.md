@@ -105,8 +105,9 @@ Linux registered `rtc0` and set its initial time to 00:00:07 UTC in
 this run. The direct and resumed shell commands both returned
 `Thu Jan  1 00:00:14 UTC 2026`. A saved guest carries the presence
 and state of its RTC. Omit `--rtc` for all resume operations. Existing
-OSAV v1 guests continue to run and save without a clock, while boards
-with a clock use OSAV v2.
+OSAV v1 guests continue to run and save without a clock, while standard
+boards with a clock use OSAV v2. The Ubuntu systemd profile below uses
+OSAV v3 to store both the timer ratio and the optional RTC.
 
 ## Ubuntu 24.04.5 netboot example
 
@@ -158,6 +159,58 @@ the netboot tarball.
 | linux | 17,656,200 | `3f18b4b8d4da3ed5efd9b3ad0ed4ab3286178ded979bfdcbd759cc30eb805ce4` |
 | Image | 72,220,672 | `8f69c3fcaddd2c1531cce0a0f664958efc3a580d4df7ed0f6e1ed781998514f2` |
 | initrd | 81,844,732 | `497a7270e046426571cd6a2af1e43e03c6ddc8fcb691dec6aa6480f712fed517` |
+
+## Ubuntu Minimal with systemd
+
+Use the Ubuntu Image and initrd above with the unmodified
+[Ubuntu Minimal 24.04 LTS release 20261211](https://cloud-images.ubuntu.com/minimal/releases/noble/release-20261211/)
+ARM64 SquashFS. Put the disk in `build/arm64/systemd/`. Its
+[published SHA-256](https://cloud-images.ubuntu.com/minimal/releases/noble/release-20261211/SHA256SUMS)
+is `16b3e058ba6bc29ff9e5fc36489ad201fd1af573ce7a1e8fcfe316c8f984298e`
+for 88,600,576 bytes. The image is a read-only filesystem with no
+partition table. The board exposes its 173,048 sectors at `/dev/vda`.
+
+```
+omega build --build-dir build/arm64/systemd/app apps/arm64/build.omg
+cd build/arm64/systemd
+shasum -a 256 ubuntu-24.04-minimal-cloudimg-arm64.squashfs
+app/osemu_arm64 --rtc --systemd-login ../ubuntu/initrd ubuntu-24.04-minimal-cloudimg-arm64.squashfs <../ubuntu/Image
+```
+
+The installer initramfs uses `boot=local` and `overlayroot=tmpfs`.
+Writes go to a temporary upper layer in the guest's 512 MiB of RAM.
+Linux starts the image's own systemd as PID 1. The offline profile
+passes `cloud-init=disabled` because this board has no metadata server.
+The installer may warn about missing Casper layers before reporting
+`Success: overlayroot:`. Both reference and emulated boots also report
+missing `autofs4` and systemd advancing the clock past its build time.
+
+The systemd profile executes 16 CPU steps per 62.5 MHz timer tick.
+This models a 1 GHz CPU at one instruction per cycle. It gives udev
+time to enumerate ttyAMA0 before systemd's 90-second device deadline.
+WFI jumps directly to the next interrupt source in whole counter ticks.
+The other profiles retain one step per tick and their 10 billion step
+limit. A systemd run or resume allows up to 100 billion steps.
+
+`--systemd-login` waits for the literal `ubuntu login: ` including its
+trailing space. It sends no credentials. For other waits and inputs,
+`--systemd-dialog=PLAN` uses the same format as `--live-dialog`.
+The OSAV v3 header stores RTC presence in flag bit 1 and the number of
+CPU steps since the last counter tick in bits 2 through 5. The snapshot
+includes the disk, overlay, device state and RAM. Keep it private.
+
+```
+app/osemu_arm64 --rtc --save-systemd-at=17000000003 ../ubuntu/initrd ubuntu-24.04-minimal-cloudimg-arm64.squashfs <../ubuntu/Image >ubuntu.osav
+app/osemu_arm64 '--load-dialog=ubuntu login: ' <ubuntu.osav
+```
+
+Run the reference with the same DTB and boot arguments in this directory.
+Use Ctrl-A then X to stop QEMU.
+
+```
+app/osemu_arm64 --rtc --systemd-dtb ../ubuntu/initrd ubuntu-24.04-minimal-cloudimg-arm64.squashfs <../ubuntu/Image >ubuntu.dtb
+qemu-system-aarch64 -machine virt,accel=tcg,gic-version=2 -cpu cortex-a53 -smp 1 -m 512M -nodefaults -display none -serial mon:stdio -rtc base=2026-01-01T00:00:00,clock=vm -kernel ../ubuntu/Image -initrd ../ubuntu/initrd -dtb ubuntu.dtb -drive if=none,file=ubuntu-24.04-minimal-cloudimg-arm64.squashfs,readonly=on,format=raw,id=disk -device virtio-blk-device,drive=disk,bus=virtio-mmio-bus.0 -append 'earlycon=pl011,0x09000000 console=ttyAMA0 nokaslr rootfstype=squashfs boot=local root=/dev/vda ro overlayroot=tmpfs cloud-init=disabled systemd.show_status=true'
+```
 
 ## Debian 13 netboot and serial check
 

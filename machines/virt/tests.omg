@@ -107,6 +107,47 @@ machine clock_checkpoint()
     check(|slice|::bytes_equal(@again[..], @out[..]));
 }
 
+machine scaled_checkpoint()
+    satisfies VirtTests::run
+{
+    mutable ram: [u8; 8192];
+    mutable next: [u8; 8192];
+    mutable out: [u8; 6776];
+    mutable with_rtc: [u8; 6824];
+    mutable c: |cpu|::Cpu = |cpu|::create(|board|::RAM);
+    ram[8191] = 42u8;
+    mutable b: |board|::Board = |board|::create(@mutable ram[..]);
+    mutable dest: |board|::Board = |board|::create(@mutable next[..]);
+    b.scaled = true;
+    |board|::advance_cpu(@mutable c, @mutable b, 47u64);
+    check(b.cpu_phase == 15u64 && c.sys.clock.count == 2u64);
+    check(|snapshot|::measure(@b) == out.length);
+    check(|snapshot|::save(@c, @b, 47u64, 0x1234567890u64, @mutable out[..]));
+    let info: |snapshot|::Info = |snapshot|::inspect(@out[..]);
+    check(out[4] == 3u8 && info.valid && info.scaled && !info.rtc && info.cpu_phase == 15u64 && info.recent == 0x1234567890u64);
+    out[4] = 1u8;
+    check(!|snapshot|::inspect(@out[..]).valid);
+    out[4] = 3u8;
+    out[32] = out[32] | 64u8;
+    check(!|snapshot|::inspect(@out[..]).valid);
+    out[32] = out[32] ^ 64u8;
+    check(|snapshot|::restore(@mutable c, @mutable dest, @out[..]));
+    check(dest.scaled && !dest.rtc.present && dest.cpu_phase == 15u64);
+    |board|::advance_cpu(@mutable c, @mutable dest, 1u64);
+    check(dest.cpu_phase == 0u64 && c.sys.clock.count == 3u64);
+    |board|::install_rtc(@mutable dest);
+    |board|::advance_cpu(@mutable c, @mutable dest, 35u64);
+    check(|snapshot|::save(@c, @dest, 83u64, 0u64, @mutable with_rtc[..]));
+    check(with_rtc[4] == 3u8 && |snapshot|::inspect(@with_rtc[..]).rtc);
+    check(|snapshot|::restore(@mutable c, @mutable b, @with_rtc[..]));
+    check(b.scaled && b.cpu_phase == 3u64 && b.rtc.present && b.rtc.phase == 2u64);
+    b.cpu_phase = 16u64;
+    check(|snapshot|::measure(@b) == 0u64);
+    b.cpu_phase = 3u64;
+    b.scaled = false;
+    check(|snapshot|::measure(@b) == 0u64);
+}
+
 machine clock_alarm()
     satisfies VirtTests::run
 {
@@ -369,6 +410,36 @@ machine ram_timer_window()
     check(|board|::window(@mutable state, @mutable b, 4u64) == 0u64);
     check(|board|::step(@mutable state, @mutable b) in |board|::Event::Continue);
     check(state.sys.elr == |board|::RAM + 4u64 && state.pc == |board|::RAM + 644u64 && state.retired == 22u64);
+}
+
+machine scaled_timer_window()
+    satisfies VirtTests::run
+{
+    mutable ram: [u8; 32];
+    |bytes|::store_u32_le(@mutable ram[..], 0u64, 0x14000000u32); // B .
+    mutable state: |cpu|::Cpu = |cpu|::create(|board|::RAM);
+    mutable b: |board|::Board = |board|::create(@mutable ram[..]);
+    b.scaled = true;
+    |board|::install_rtc(@mutable b);
+    state.sys.clock.virtual.control = 1u64;
+    state.sys.clock.virtual.compare = 4u64;
+    check(|gic|::write(@mutable b.controller, 0u64, 4u64, 1u64));
+    check(|gic|::write(@mutable b.controller, 0x10000u64, 4u64, 1u64));
+    check(|gic|::write(@mutable b.controller, 0x10004u64, 4u64, 255u64));
+    check(|gic|::write(@mutable b.controller, 0x100u64, 4u64, 0x08000000u64));
+    state.deliver_exceptions = true;
+    state.sys.daif = 0u64;
+    check(|board|::window(@mutable state, @mutable b, 27u64) == 27u64);
+    check(state.sys.clock.count == 1u64 && b.cpu_phase == 11u64 && b.rtc.phase == 1u64 && b.uart_phase == 48u64);
+    check(|board|::window(@mutable state, @mutable b, 100u64) == 37u64);
+    check(state.sys.clock.count == 4u64 && b.cpu_phase == 0u64 && b.rtc.phase == 4u64 && b.uart_phase == 67u64);
+    check(|board|::window(@mutable state, @mutable b, 100u64) == 0u64 && |gic|::highest(@b.controller) == 27u64);
+    check(state.retired == 64u64);
+    state.sys.clock.virtual.compare = 10u64;
+    |board|::advance_cpu(@mutable state, @mutable b, 3u64);
+    check(|board|::wake(@mutable state, @mutable b));
+    check(state.sys.clock.count == 10u64 && b.rtc.phase == 10u64 && b.uart_phase == 105u64 && b.cpu_phase == 3u64);
+    check(state.retired == 64u64);
 }
 
 machine virtio_aperture()

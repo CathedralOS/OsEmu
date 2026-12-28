@@ -1,5 +1,6 @@
-// OSAV v1 and v2. Version 2 extends the device block with a PL031.
-// Machines without the RTC continue to emit the original v1 layout.
+// OSAV v2 extends v1 with a PL031. The 1 GHz profile emits v3,
+// keeping bit 1 for RTC presence and bits 2..5 for the instruction
+// phase. Both original profiles continue to emit identical v1/v2 bytes.
 // Board geometry, CPU, peripheral registers, optional disk,
 // sparse RAM and a trailing FNV-1a checksum. Save between instructions.
 use {silicon_arm64}/cpu.omg;
@@ -14,6 +15,7 @@ use state.omg as devices;
 
 const MAGIC: u64 = 0x000000015641534Fu64;
 const CLOCK_MAGIC: u64 = 0x000000025641534Fu64;
+const SCALED_MAGIC: u64 = 0x000000035641534Fu64;
 const REGISTERS: u64 = 40u64 + |processor|::SIZE;
 const DISK: u64 = REGISTERS + |devices|::SIZE;
 const FIXED: u64 = DISK + 8u64;
@@ -25,6 +27,8 @@ public data Info [copy] {
     disk: u64;
     read_only: bool8;
     rtc: bool8;
+    scaled: bool8;
+    cpu_phase: u64;
     step: u64;
     recent: u64;
 }
@@ -61,11 +65,13 @@ machine layout<'a>(
     };
     let ro: bool8 = b.socket in |mmio|::Socket::Disk && b.socket.image.read_only;
     Info {
-        valid: b.ram.base == |board|::RAM && fits(ram, disk),
+        valid: b.ram.base == |board|::RAM && fits(ram, disk) && (b.cpu_phase == 0u64 || (b.scaled && b.cpu_phase < 16u64)),
         ram: ram,
         disk: disk,
         read_only: ro,
         rtc: b.rtc.present,
+        scaled: b.scaled,
+        cpu_phase: b.cpu_phase,
         ..
     }
 }
@@ -101,9 +107,14 @@ public machine save<'a>(
         true -> 1u64,
         false -> 0u64
     };
-    let magic: u64 = match info.rtc {
-        true -> CLOCK_MAGIC,
-        false -> MAGIC
+    let magic: u64 = match {
+        info.scaled -> SCALED_MAGIC,
+        info.rtc -> CLOCK_MAGIC,
+        _ -> MAGIC
+    };
+    let timing: u64 = match info.scaled && info.rtc {
+        true -> (info.cpu_phase <<% 2u64) | 2u64,
+        false -> info.cpu_phase <<% 2u64
     };
     let ok: bool8 = match info.valid && recent <= 0xFFFFFFFFFFu64 && out.length >= FIXED && base >= REGISTERS && base <= out.length && base <= offset
             && offset <= end && end <= out.length {
@@ -112,7 +123,7 @@ public machine save<'a>(
             |bytes|::store_u64_le(out, 8u64, step);
             |bytes|::store_u64_le(out, 16u64, info.ram);
             |bytes|::store_u64_le(out, 24u64, info.disk);
-            |bytes|::store_u64_le(out, 32u64, ro | (recent <<% 8u64));
+            |bytes|::store_u64_le(out, 32u64, ro | timing | (recent <<% 8u64));
             let copied: bool8 = match b.socket in |mmio|::Socket::Disk {
                 true -> |slice|::copy_bytes_range(@b.socket.image.storage[..], out, 0u64, base, info.disk),
                 false -> true
@@ -146,19 +157,26 @@ public machine inspect(
             let ram: u64 = |bytes|::load_u64_le(src, 16u64);
             let disk: u64 = |bytes|::load_u64_le(src, 24u64);
             let flags: u64 = |bytes|::load_u64_le(src, 32u64);
-            let ro: u64 = flags & 0xFFFF0000000000FFu64;
             let magic: u64 = |bytes|::load_u64_le(src, 0u64);
-            let rtc: bool8 = magic == CLOCK_MAGIC;
+            let scaled: bool8 = magic == SCALED_MAGIC;
+            let reserved: u64 = match scaled {
+                true -> 0xFFFF0000000000C0u64,
+                false -> 0xFFFF0000000000FEu64
+            };
+            let ro: bool8 = (flags & 1u64) != 0u64;
+            let rtc: bool8 = magic == CLOCK_MAGIC || (scaled && (flags & 2u64) != 0u64);
             let fixed: u64 = FIXED +% extra(rtc);
             let payload: u64 = src.length -% fixed -% disk;
-            let valid: bool8 = (magic == MAGIC || rtc) && fits(ram, disk) && fixed <= src.length && disk <= src.length - fixed && ro <= 1u64 && (disk != 0u64
-                || ro == 0u64) && payload % |pages|::RECORD == 0u64 && payload / |pages|::RECORD <= ram / |pages|::PAGE;
+            let valid: bool8 = (magic == MAGIC || rtc || scaled) && fits(ram, disk) && fixed <= src.length && disk <= src.length - fixed && (flags & reserved) == 0u64
+                && (disk != 0u64 || !ro) && payload % |pages|::RECORD == 0u64 && payload / |pages|::RECORD <= ram / |pages|::PAGE;
             Info {
                 valid: valid,
                 ram: ram,
                 disk: disk,
-                read_only: ro == 1u64,
+                read_only: ro,
                 rtc: rtc,
+                scaled: scaled,
+                cpu_phase: (flags >> 2u64) & 15u64,
                 recent: flags >> 8u64,
                 step: |bytes|::load_u64_le(src, 8u64)
             }
@@ -204,6 +222,8 @@ public machine restore<'a>(
             b.controller = d.controller;
             b.transport = d.transport;
             b.uart_phase = d.phase;
+            b.scaled = info.scaled;
+            b.cpu_phase = info.cpu_phase;
             b.pending = d.pending;
             b.byte = d.byte;
         },

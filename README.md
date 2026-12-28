@@ -50,8 +50,9 @@ The [Ubuntu arm64 netboot lab](firmware/arm64/) reaches the installer
 initramfs shell and [Ubuntu Base on disk](docs/arm64.md#ubuntu-base-on-arm64)
 runs dash as PID 1. [Ubuntu Minimal 24.04.5 LTS](firmware/arm64/#ubuntu-minimal-with-systemd)
 starts systemd and reaches the serial login prompt across four checkpoints.
-The [isolated network lab](docs/net.md) runs
-an x86 Linux guest against an in-memory DHCPv4, ARP and ICMP peer.
+The [isolated network lab](docs/net.md) runs an x86 Linux guest against
+an in-memory DHCPv4, ARP and ICMP peer. Cold PCs can use VirtIO
+(`--net`) or the [Intel 82540EM](devices/e1000/) (`--e1000`).
 
 ## Develop
 
@@ -291,7 +292,7 @@ use `--vars-out=NEW.fd --frame=STEPS --sparse=64,256 --disk-out=NEW.osad`.
 The [cold PC bus](machines/pc/platform.omg) routes xAPIC MMIO and a
 [PCI VGA adapter](devices/vga/) with 16 MiB of video memory at 00:02.0.
 To describe COM1 to the guest, add [`--spcr`](devices/fw_cfg/#advertise-com1-for-serial-console-redirection)
-after the optional `--net` and before VARS and clock options.
+after the optional `--net` or `--e1000` and before VARS and clock options.
 For two processors on a cold boot, put [`--smp=2`](docs/smp.md) before
 `--progress` or `--steps`.
 The [I/O APIC](devices/ioapic/) sees the external ISA lines alongside

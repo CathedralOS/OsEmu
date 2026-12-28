@@ -43,8 +43,11 @@ The default is a 256 MiB PC with legacy IDE. Choose one of `--piix-dma`,
 `--ahci-msi`, `--ahci-cd` or `--ahci-cd-msi`. Only the last two put
 the optical drive on SATA.
 The [NVMe profile](../../devices/nvme/) requires a primary disk and
-leaves the installer CD on the IDE secondary channel. `--net` connects a
-[private Ethernet peer](../../docs/net.md). `--spcr` publishes an
+leaves the installer CD on the IDE secondary channel. Choose `--net`
+for VirtIO Ethernet or `--e1000` for an [Intel 82540EM](../../devices/e1000/).
+Both connect to the same [private Ethernet peer](../../docs/net.md).
+Checkpoint inputs restore their saved NIC automatically.
+`--spcr` publishes an
 [ACPI serial console table](../../devices/fw_cfg/#advertise-com1-for-serial-console-redirection).
 Choose `--serial` separately to show COM1 in the host window.
 `--rtc=YYYY-MM-DD` sets a

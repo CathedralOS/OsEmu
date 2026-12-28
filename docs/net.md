@@ -3,7 +3,10 @@
 Use `--net-shell=COMMAND` on direct Linux or `--net` on a cold firmware
 boot to attach a
 [legacy VirtIO Ethernet device](../devices/virtio_net/) and a single
-[in-memory peer](../machines/pc/net_peer.omg). The network device
+[in-memory peer](../machines/pc/net_peer.omg). For the same peer with
+an [Intel 82540EM](../devices/e1000/), use `--e1000` on a cold PC.
+The two options share slot 00:04.0 and are mutually exclusive.
+The network device
 is absent by default. It has no host interface, sockets, bridge or
 external packet path.
 
@@ -62,6 +65,60 @@ before capture. After restore it still had the same address and reported
 The NIC counters advanced from 8 TX and 5 RX to 13 TX and 7 RX, with
 zero missed replies throughout.
 
+### Exercise the Intel driver
+
+Use the [Alpine live image](reset-frame.md) and let it finish booting.
+Its full module set includes `e1000`. The ISO's early `rdinit=/bin/sh`
+shell lacks this module. The first command reads the PCI driver's sysfs
+link, requests a DHCP lease and pings the isolated peer before saving.
+Use the same unmodified ISO when resuming.
+
+```
+omega build --build-dir build/reset apps/reset/build.omg
+build/reset/osemu_reset --ram=1024 --cpu=x86-64-v2 --ahci-cd-msi --e1000 \
+  --tsc-per-pit=1024 --rtc=2026-12-28 --steps=30000000000 \
+  $'--save-dialog=localhost login:\nroot\n# \nmodprobe e1000; readlink /sys/class/net/eth0/device/driver; ip link; ip link set eth0 up; sleep 3; udhcpc -i eth0 -n -q -t 3; echo DHCP-$?; ip -4 addr show dev eth0; ip route; ping -c 2 -W 2 192.0.2.1; echo PING-$?; cat /proc/interrupts /proc/net/dev; echo LIVE-$((3*44))\nLIVE-132' \
+  --sparse=64,256 --map-iso build/live-alpine.iso /opt/homebrew/share/qemu/edk2-i386-vars.fd \
+  </opt/homebrew/share/qemu/edk2-x86_64-code.fd >build/e1000.osfc 2>build/e1000.log
+build/reset/osemu_reset --ram=1024 --load --steps=300000000 \
+  $'--send=ip -4 addr show dev eth0; ping -c 2 -W 2 192.0.2.1; echo REPLY-$?; echo END-$((9*19))\nEND-171' \
+  --map-iso build/live-alpine.iso <build/e1000.osfc
+```
+
+Linux bound `8086:100e` to `../../../bus/pci/drivers/e1000` and used
+IRQ10. The interface received `192.0.2.2/24` with an 86,400-second lease
+and both ping runs received two replies. The resumed system kept its
+lease. The frame counts advanced from 11 TX / 5 RX to 13 TX / 7 RX.
+Both runs reported zero missed replies, invalid DMA spans and
+unsupported transmit requests.
+`osfc --info` reports `network=isolated-e1000` for this profile.
+
+To compare interrupt delivery under different CPU slice lengths,
+start again at the original checkpoint. The following 20 COM1
+events type `ping -c 1 192.0.2.1` and Return. Use a fresh recording path.
+
+```
+omega build --build-dir build/desktop apps/desktop/build.omg
+PLAN='40000000,1000000:serial:112,1200000:serial:105,1400000:serial:110,1600000:serial:103,1800000:serial:32,2000000:serial:45,2200000:serial:99,2400000:serial:32,2600000:serial:49,2800000:serial:32,3000000:serial:49,3200000:serial:57,3400000:serial:50,3600000:serial:46,3800000:serial:48,4000000:serial:46,4200000:serial:50,4400000:serial:46,4600000:serial:49,4800000:serial:13'
+build/desktop/osemu_desktop --serial --hidden --save --schedule="$PLAN" \
+  --record=build/ping.osin --map-iso build/e1000.osfc build/live-alpine.iso \
+  >build/e1000-live.osfc 2>build/e1000-live.log
+build/desktop/osemu_desktop --hidden --save --replay=build/ping.osin \
+  --map-iso build/e1000.osfc build/live-alpine.iso \
+  >build/e1000-replay.osfc 2>build/e1000-replay.log
+build/reset/osemu_reset --ram=1024 --load --save-at="$PLAN" \
+  --map-iso build/live-alpine.iso <build/e1000.osfc \
+  >build/e1000-reset.osfc 2>build/e1000-reset.log
+cmp build/e1000-live.osfc build/e1000-replay.osfc
+cmp build/e1000-live.osfc build/e1000-reset.osfc
+```
+
+The tested 185,518,416-byte checkpoint was captured at step
+8,755,503,873. All three runs completed 40 million further attempts,
+received a reply and emitted OSFC streams with the same SHA-256,
+`d57a029678dfebac9d069f0e9e0e61db225557ef2ee2abb1af07202de2c2f764`.
+Compare outputs from the same initial checkpoint and builds.
+
 ### DHCP behavior
 
 The [DHCP responder](../machines/pc/dhcp.omg) uses the
@@ -118,8 +175,9 @@ combined with a disk, checkpoint or resume option. The ordinary
 
 ## Cold boot with a disk and network
 
-In `osemu_reset`, place `--net` after the optional CPU and storage
-selectors and before VARS, clock, step and serial options. Use
+In `osemu_reset`, place `--net` or `--e1000` after the optional CPU,
+storage and boot-order selectors and before `--spcr`, VARS, clock,
+step and serial options. Use
 `--load` alone for a [checkpoint](../machines/cold_checkpoint/).
 The image preserves the network profile, queue positions, pending
 interrupts and frame counters. A guest reboot resets the NIC and

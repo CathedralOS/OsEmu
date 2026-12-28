@@ -141,7 +141,7 @@ OVMF discovers tables from the pointer targets and builds its own root tables.
 | 040h | FADT (`FACP`) | SCI 9, PM1 events at B000h, control at B004h, 24-bit timer at B008h and reset at CF9h |
 | 140h | MADT (`APIC`) | Local APIC 0 at FEE00000h, I/O APIC 0 at FEC00000h, legacy PIC pair |
 | 1A0h | RSDT | Pointers to FADT, MADT and HPET |
-| 1D0h | DSDT | Processor 0, PCI bus 0, PCI root windows, ISA bridge, slot 3 INTA, PIIX4 PM at 00:01.3 and root `_S5` |
+| 1D0h | DSDT | Processor 0, PCI bus 0, PCI root windows, ISA bridge, slot 3 and optional slot 4 INTA, PIIX4 PM at 00:01.3 and root `_S5` |
 | 390h | HPET | Timer block 0 at FED00000h with a minimum periodic interval of 128 ticks |
 
 The [FADT](https://uefi.org/specs/ACPI/6.5/05_ACPI_Software_Programming_Model.html#fixed-acpi-description-table-fadt)
@@ -204,7 +204,14 @@ read back a marker from LBA 134217727.
 The PCI root's [`_PRT`](https://uefi.org/specs/ACPI/6.5/06_Device_Configuration.html#prt-pci-routing-table)
 routes INTA on slot 3 to GSI 11. This fixed connection applies to
 all functions in the slot. The [SATA controller](../ahci/) uses it at
-`00:03.0` on `--ahci` boots. The slot stays empty on the PIIX-only profile.
+`00:03.0` on `--ahci` boots. The [VirtIO block device](../virtio_blk/)
+uses the same slot on `--virtio-blk` boots. The slot stays empty on
+the PIIX-only profile.
+
+With [`--net`](../../docs/net.md#cold-boot-with-a-disk-and-network),
+the DSDT grows from 435 to 447 bytes to route slot 4 INTA to GSI 10.
+The loader checksums the longer DSDT. All table offsets and file sizes
+stay fixed. Omitting the option preserves the original table stream.
 
 The PIT uses GSI 2 for ISA IRQ0. IRQ9 uses GSI 9 with active-high level
 triggering. The PM ports assume the

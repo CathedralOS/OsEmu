@@ -4,7 +4,9 @@ The Omega reset runner saves a running machine after the reset CPU has
 handed execution to the long-mode core. OSFC v1 supports 64 through
 16384 MiB of RAM, the reset runner's 16 MiB VGA card, PIIX and AHCI
 including MSI, raw disks and sparse primary storage. Legacy VirtIO
-block supports a raw or sparse primary and both RAM banks. Use the same
+block supports a raw or sparse primary and both RAM banks. The
+[isolated Ethernet lab](../../docs/net.md#cold-boot-with-a-disk-and-network)
+adds an independent VirtIO network adapter. Use the same
 OsEmu and Silicon builds when comparing runs.
 The guest sees no special save or resume instructions.
 
@@ -297,8 +299,10 @@ over bytes 8 through EOF, magic and version, absolute step, backing
 sizes, ISO fingerprint, RAM payload size, fw_cfg cursor, PIT state,
 flash command, pending device synchronization and the disk payload
 length at offset 112. The low 40 bits at offset 120 hold the last five
-COM1 output bytes, newest byte first. Earlier images read as an empty
-tail. Records follow in this order.
+COM1 output bytes, newest byte first. Byte 125 holds the optional
+Ethernet record length. Bytes 126 and 127 are reserved and zero.
+Older images with zeroes here resume without a NIC. Records follow
+in this order.
 
 | Bytes | Contents |
 | ---: | --- |
@@ -310,8 +314,13 @@ tail. Records follow in this order.
 | Variable | Firmware CODE, then VARS |
 | 0 or 64 | [HPET](../../devices/hpet/checkpoint.omg) |
 | 0 or 24 | [VirtIO PCI transport](../../devices/virtio_blk/state.omg), shared with OSVB bytes 32–55 |
+| 0 or 56 | [Isolated Ethernet](../pc/net_state.omg), PCI state, both queues and frame counters |
 | Variable | Sparse RAM and VRAM page streams |
 | Variable | Raw or OSAD primary followed by any raw secondary disk |
+
+The synchronous peer drains every transmit FIFO before checkpoint
+boundaries. A nonempty FIFO is rejected. Queue buffers and the guest's
+ARP cache remain in guest RAM.
 
 The next active slice recomputes the fetch aperture, A20 and PAM
 mapping. Decoded host cache entries are never deserialized. Restore

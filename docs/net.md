@@ -1,9 +1,10 @@
 # An isolated Ethernet link for a Linux guest
 
-The direct Linux runner accepts `--net-shell=COMMAND` to attach a
+Use `--net-shell=COMMAND` on direct Linux or `--net` on a cold firmware
+boot to attach a
 [legacy VirtIO Ethernet device](../devices/virtio_net/) and a single
-[in-memory peer](../machines/pc/net_peer.omg). Only this mode adds
-the network device. It has no host interface, sockets, bridge or
+[in-memory peer](../machines/pc/net_peer.omg). The network device
+is absent by default. It has no host interface, sockets, bridge or
 external packet path.
 
 | Endpoint | Ethernet address | IPv4 address |
@@ -53,15 +54,65 @@ frames, no errors or drops, and six interrupts on IRQ10. The
 runner recorded six TX frames, three RX frames and zero missed
 replies. The inbound frames were one ARP reply and two ICMP replies.
 
-The mode requires a nonempty command and an initramfs. It cannot be
+The direct mode requires a nonempty command and an initramfs. It cannot be
 combined with a disk, checkpoint or resume option. The ordinary
 `--shell` boot remains available without the NIC.
+
+## Cold boot with a disk and network
+
+In `osemu_reset`, place `--net` after the optional CPU and storage
+selectors and before VARS, clock, step and serial options. Use
+`--load` alone for a [checkpoint](../machines/cold_checkpoint/).
+The image preserves the network profile, queue positions, pending
+interrupts and frame counters. A guest reboot resets the NIC and
+counters while retaining the adapter.
+
+Use the [APIC-enabled Alpine ISO](../devices/fw_cfg/#check-the-pci-interrupt-route-under-linux)
+and [256 GiB sparse PIIX disk](../devices/ata_stream/#cross-the-28-bit-boundary).
+The first boot attaches the same disk via VirtIO. It sends two
+odd-length pings and reads the disk's last sector.
+
+```
+omega build --build-dir build/reset apps/reset/build.omg
+build/reset/osemu_reset --ram=4096 --virtio-blk --net \
+  '--save-shell=b=/bin/busybox; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b mount -t devtmpfs devtmpfs /dev; $b modprobe virtio_blk; $b modprobe virtio_net; $b ip link set eth0 up; $b ip addr add 192.0.2.2/24 dev eth0; $b ping -c 2 -W 2 -s 57 192.0.2.1; echo PING-$?; $b cat /proc/net/arp /proc/net/dev /proc/interrupts; $b dd if=/dev/vda bs=512 skip=536870911 count=1 | $b hexdump -C' \
+  --sparse=256,4 --cdrom build/apic.iso /opt/homebrew/share/qemu/edk2-i386-vars.fd build/piix.osad \
+  </opt/homebrew/share/qemu/edk2-x86_64-code.fd >build/net.osfc 2>build/net-save.log
+```
+
+OVMF and Alpine found both PCI functions. Linux assigned Ethernet to
+IRQ10, block to IRQ11 and all three queues above 4 GiB. RX used page
+frame `0x100b1e`, TX used `0x101158` and block used `0x100a80`.
+The guest saw `PING-0`, the peer's MAC address and `LBA-48` on disk.
+The first checkpoint held 230,846,640 bytes.
+
+Now send full-MTU packets, write the disk and save again. Finally
+drop the guest page cache, verify the write and shut down.
+
+```
+build/reset/osemu_reset --ram=4096 --load \
+  '--save-shell=$b ping -c 2 -W 2 -s 1472 192.0.2.1; echo LARGE-$?; echo NET-$((8*9)) | $b dd of=/dev/vda bs=512 seek=268435455; $b sync; $b cat /proc/net/dev /proc/interrupts' \
+  --cdrom build/apic.iso <build/net.osfc >build/net-next.osfc 2>build/net-next.log
+build/reset/osemu_reset --ram=4096 --load \
+  '--shell=echo 3 > /proc/sys/vm/drop_caches; $b dd if=/dev/vda bs=512 skip=268435455 count=1 | $b hexdump -C; $b ping -c 1 -W 2 192.0.2.1; echo FINAL-$?; $b cat /proc/interrupts; $b poweroff -fn' \
+  --cdrom build/apic.iso <build/net-next.osfc
+```
+
+Two independent continuations from the first checkpoint produced
+identical 230,916,280-byte images with SHA-256
+`397b440476fa91b92e94f45aecb5bb76a594f40f28785dfeb550469802be4c80`.
+The guest reported `LARGE-0` and `FINAL-0`, read back `NET-72` and
+powered off through ACPI. All five pings succeeded. The NIC counted
+12 TX, 6 RX and zero missed frames. Linux counted 12 interrupts
+on IRQ10 and 5 on IRQ11.
 
 ## Tests
 
 ```
 omega build --compare-tests devices/virtio_net/build.omg
 omega build --compare-tests machines/pc/build.omg
+omega build --compare-tests machines/cold_checkpoint/build.omg
+omega build --compare-tests devices/fw_cfg/build.omg
 omega build --compare-tests firmware/linux/build.omg
 ```
 

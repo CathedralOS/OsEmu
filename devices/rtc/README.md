@@ -6,6 +6,11 @@ conventional and extended memory fields for a single CPU with up to 4 GiB
 of contiguous RAM. The initial CMOS checksum covers offsets 10h through
 2Dh. Firmware owns later checksum updates.
 
+For a two-core board, call `rtc.set_dual(@mutable clock, true)`
+after resetting the clock. CMOS byte 5Fh holds the processor count
+minus one. The setting leaves the checksum unchanged. Preserve this
+guest-writable byte when restoring an existing clock.
+
 ## Choose a boot date
 
 The reset runner accepts `--rtc=YYYY-MM-DD` for dates in 2000 through

@@ -1,0 +1,153 @@
+// Dual-core startup probe. The BSP's existing bootstrap copies this
+// trampoline and its page tables from ROM into low RAM before sending
+// INIT and SIPI. No guest firmware services or external disk are needed.
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+use {osemu_pc}/smoke.omg;
+
+public machine install(
+    rom: @mutable [u8],
+    real: @[u8],
+    flat: @[u8]
+)
+    requires rom.length == 65536u64 && real.length == 30u64 && flat.length == 73u64
+    reaches none
+{
+    // Map the xAPIC block at virtual 2 MiB, beside the identity map.
+    |bytes|::store_u64_le(rom, 0x9008u64, 0xFEE00083u64);
+    // SIPI 06 starts at 0600:0000. Reuse the BSP mode switches without
+    // reprogramming the PIC, copying RAM or loading a second task register.
+    // CLI / LGDT CS:[0080] / CR0.PE / JMP 0018:6040.
+    rom[0x6000] = 0xFAu8;
+    _ = |slice|::copy_bytes_range(real, rom, 7u64, 0x6001u64, 23u64);
+    rom[0x6005] = 0x80u8;
+    rom[0x6006] = 0u8;
+    |bytes|::store_u32_le(rom, 0x6012u64, 0x6040u32);
+    |bytes|::store_u64_le(rom, 0x6080u64, 0xB000_0047u64);
+    // Load flat segments, enable PAE, load shared CR3, set EFER and
+    // CR0.PG, then jump to the AP's 64-bit code at 0008:6100.
+    _ = |slice|::copy_bytes_range(flat, rom, 0u64, 0x6040u64, 11u64);
+    _ = |slice|::copy_bytes_range(flat, rom, 25u64, 0x604Bu64, 48u64);
+    |bytes|::store_u32_le(rom, 0x6075u64, 0x6100u32);
+    // Inspect CPUID.1:EBX[31:24] and the LAPIC ID register on each
+    // processor. Each failed check exits through port F4h with value 11h.
+    let identify: [u8; 50] = [
+        0xBE, 0, 0, 0x20, 0, 0xB8, 1, 0, 0, 0, 0x0F, 0xA2, 0xC1, 0xEB, 24, 0x83, 0xFB, 0, 0x74, 5, 0xB0, 0x11, 0xE6, 0xF4, 0xF4, 0x8B, 0x46, 0x20, 0xC1, 0xE8,
+        24, 0x39, 0xD8, 0x74, 5, 0xB0, 0x11, 0xE6, 0xF4, 0xF4, 0xC7, 0x86, 0xF0, 0, 0, 0, 0xFF, 1, 0, 0
+    ];
+    _ = |slice|::copy_bytes_range(@identify[..], rom, 0u64, |smoke|::ENTRY, identify.length);
+    _ = |slice|::copy_bytes_range(@identify[..], rom, 0u64, 0x6100u64, identify.length);
+    rom[0x6111] = 1u8;
+    // AP deposits its validated ID in shared RAM and parks.
+    let complete: [u8; 11] = [0x89, 0x1C, 0x25, 0, 0x70, 0, 0, 0xFA, 0xF4, 0xEB, 0xFD];
+    _ = |slice|::copy_bytes_range(@complete[..], rom, 0u64, 0x6132u64, complete.length);
+    let launch: [u8; 102] = [
+        // Require two CPUs in CMOS. Send the BSP's ID to COM1.
+        0xB0,
+        0x5F,
+        0xE6,
+        0x70,
+        0xE4,
+        0x71,
+        0x3C,
+        1,
+        0x74,
+        5,
+        0xB0,
+        0x11,
+        0xE6,
+        0xF4,
+        0xF4,
+        0xBA,
+        0xF8,
+        3,
+        0,
+        0,
+        0xB0,
+        0x30,
+        0xEE,
+        // Clear mailbox 7000h. Select APIC ID 1, assert INIT, send SIPI.
+        0xBF,
+        0,
+        0x70,
+        0,
+        0,
+        0x31,
+        0xC0,
+        0x89,
+        7,
+        0xC7,
+        0x86,
+        0x10,
+        3,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0xC7,
+        0x86,
+        0,
+        3,
+        0,
+        0,
+        0,
+        0xC5,
+        0,
+        0,
+        // Give the other core an execution turn between INIT and SIPI.
+        0xB9,
+        16,
+        0,
+        0,
+        0,
+        0xF3,
+        0x90,
+        0xFF,
+        0xC9,
+        0x75,
+        0xFA,
+        0xC7,
+        0x86,
+        0,
+        3,
+        0,
+        0,
+        6,
+        0x46,
+        0,
+        0,
+        // Poll mailbox for ID 1 with a bounded failure path.
+        0xB9,
+        0,
+        0,
+        0x10,
+        0,
+        0x83,
+        0x3F,
+        1,
+        0x74,
+        11,
+        0xF3,
+        0x90,
+        0xFF,
+        0xC9,
+        0x75,
+        0xF5,
+        0xB0,
+        0x11,
+        0xE6,
+        0xF4,
+        0xF4,
+        0xB0,
+        0x31,
+        0xEE,
+        0xB0,
+        0x10,
+        0xE6,
+        0xF4,
+        0xF4
+    ];
+    _ = |slice|::copy_bytes_range(@launch[..], rom, 0u64, |smoke|::ENTRY + 50u64, launch.length);
+}

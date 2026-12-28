@@ -291,7 +291,15 @@ public machine read<'m>(
             }
         },
         system.network.wired.present && access.kind == |bus|::BusAccessKind::DataRead && ethernet_bar(system, access) -> {
-            let value: u32 = |intel|::read(@mutable system.network.wired, (address & 131071u64) as u32);
+            let offset: u32 = (address & 131071u64) as u32;
+            match offset == 0xc0u32 {
+                true -> {
+                    settle(system);
+                    system.network.resample = true;
+                },
+                false -> {}
+            };
+            let value: u32 = |intel|::read(@mutable system.network.wired, offset);
             |bus|::ok_read64(value as u64, 0u32)
         },
         system.express.present && access.kind == |bus|::BusAccessKind::DataRead && express_bar(system, access) -> {
@@ -379,6 +387,7 @@ public machine write<'m>(
         },
         system.network.wired.present && access.kind == |bus|::BusAccessKind::DataWrite && ethernet_bar(system, access) -> {
             settle(system);
+            system.network.resample = true;
             let offset: u32 = (address & 131071u64) as u32;
             |intel|::write(@mutable system.network.wired, offset, (value & 0xffffffffu64) as u32);
             match system.network.wired.tx.head != system.network.wired.tx.tail && |net|::transmit_register(offset) {
@@ -676,7 +685,10 @@ public machine dispatch<'m>(
     // A preceding MMIO access can change ICR during any CPU slice,
     // including one that ends at an unrelated disk I/O port.
     match system.network.wired.present {
-        true -> |net|::sample(board, @system.network),
+        true -> {
+            system.network.resample = false;
+            |net|::sample(board, @system.network);
+        },
         false -> {}
     };
     transition handled || ethernet {
@@ -1234,7 +1246,7 @@ machine issue<'m>(
     // for synchronization before the next attempt, even with IF clear.
     let boundary: bool8 = system.timer.enabled && |hpet|::boundary(@system.timer, system.pit_shift);
     transition {
-        reason in |cpu|::Exit::Budget && steps < budget && !interrupt && !boundary && !system.sata_dirty && system.io.ready == 0u32 && board.processor.cr8_writes == writes && system.cores.signal in |cluster|::Signal::None ->
+        reason in |cpu|::Exit::Budget && steps < budget && !interrupt && !boundary && !system.sata_dirty && !system.network.resample && system.io.ready == 0u32 && board.processor.cr8_writes == writes && system.cores.signal in |cluster|::Signal::None ->
             issue(board, system, pic, budget, steps, extra),
         _ -> finish(board, system, reason, writes, steps, ticks)
     }

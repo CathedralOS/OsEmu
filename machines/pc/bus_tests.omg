@@ -993,6 +993,31 @@ machine test_isolated_network_with_block()
     expect((system.io.asserted & 0xc00u32) == 0u32);
 }
 
+machine test_e1000_interrupt_boundaries()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    system.network = |net|::profile(true, true);
+    system.network.wired.command = 2u32;
+    system.network.wired.mask = 0x80u32;
+    system.pit_shift = 4u8;
+    // MOV [RCX],EAX asserts ICS. MOV EAX,[RDX] acknowledges ICR.
+    // Batching both accesses together would hide the IRQ10 edge.
+    let code: [u8; 5] = [0x89, 0x01, 0x8b, 0x02, 0xf4];
+    expect(|mem|::load(@mutable system.memory.ram, 0u64, @code[..]));
+    board.processor.gpr[0] = 0x80u64;
+    board.processor.gpr[1] = (system.network.wired.bar as u64) + 0xc8u64;
+    board.processor.gpr[2] = (system.network.wired.bar as u64) + 0xc0u64;
+    let first: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 1024u64);
+    expect(first.steps == 1u64 && board.processor.rip == 2u64 && !system.network.resample);
+    expect((|pic|::asserted(@board.devices.pic) & 0x400u32) != 0u32);
+    let second: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 1024u64);
+    expect(second.steps == 1u64 && board.processor.rip == 4u64 && board.processor.gpr[0] == 0x80u64);
+    expect((|pic|::asserted(@board.devices.pic) & 0x400u32) == 0u32 && system.network.wired.cause == 0u32);
+}
+
 machine test_e1000_mmio_and_irq()
     satisfies BusTests::run
 {

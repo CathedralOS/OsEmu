@@ -1,0 +1,196 @@
+use squashfs.omg;
+use tar.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+public trait RootTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine test_short()
+    satisfies RootTests::run
+{
+    mutable dst: [u8; 4096];
+    check(|squashfs|::format("no", @mutable dst[..]) == 0u64);
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+// The small fixture deliberately places "z" before "a". The directory
+// index must still be sorted for the kernel's lookup path.
+machine octal(
+    header: @mutable [u8],
+    value: u64,
+    digits: u64
+)
+    requires header.length == 512u64 && digits <= 6u64 && digits > 0u64
+    terminates by digits
+    reaches none
+{
+    header[147u64 + digits] = (48u64 +% (value & 7u64)) as u8;
+    transition digits > 1u64 {
+        true -> octal(header, value >> 3u64, digits - 1u64),
+        false -> {}
+    }
+}
+
+machine member(
+    header: @mutable [u8],
+    path: @[u8],
+    kind: u8,
+    size: u8
+)
+    requires header.length == 512u64
+    reaches none
+{
+    |slice|::fill_bytes(header, 0u8);
+    _ = |slice|::copy_bytes_range(path, header, 0u64, 0u64, path.length);
+    _ = |slice|::copy_bytes_range("0000755", header, 0u64, 100u64, 7u64);
+    header[108] = 48u8;
+    _ = |slice|::copy_bytes_range("0000052", header, 0u64, 116u64, 7u64);
+    header[124] = size;
+    header[136] = 49u8;
+    header[156] = kind;
+    header[157] = match kind == 50u8 {
+        true -> 122u8,
+        false -> 0u8
+    };
+    _ = |slice|::copy_bytes_range("ustar", header, 0u64, 257u64, 5u64);
+    let sum: u64 = |tar|::checksum(@$header);
+    octal(header, sum, 6u64);
+}
+
+machine archive(
+    src: @mutable [u8]
+)
+    requires src.length == 4096u64
+    reaches none
+{
+    |slice|::fill_bytes(src, 0u8);
+    member(@mutable src[0..512], "./", 53u8, 48u8);
+    member(@mutable src[512..1024], "./z", 48u8, 51u8);
+    _ = |slice|::copy_bytes_range("XYZ", src, 0u64, 1024u64, 3u64);
+    member(@mutable src[1536..2048], "./a", 50u8, 48u8);
+    member(@mutable src[2048..2560], "./dir/", 53u8, 48u8);
+    member(@mutable src[2560..3072], "./dir/k", 48u8, 48u8);
+}
+
+machine test_superblock_and_payload()
+    satisfies RootTests::run
+{
+    mutable src: [u8; 4096];
+    mutable dst: [u8; 4097];
+    archive(@mutable src[..]);
+    |slice|::fill_bytes(@mutable dst[..], 0xFFu8);
+    check(|squashfs|::format(@src[..], @mutable dst[..]) == 4096u64);
+    check(|bytes|::load_u32_le(@dst[..], 0u64) == 0x73717368u32);
+    check(|bytes|::load_u32_le(@dst[..], 4u64) == 5u32);
+    check(|bytes|::load_u32_le(@dst[..], 12u64) == 131072u32);
+    check(dst[26] == 43u8 && dst[28] == 4u8);
+    check(|bytes|::load_u64_le(@dst[..], 40u64) == 528u64);
+    check(|bytes|::load_u64_le(@dst[..], 48u64) == 520u64);
+    check(|bytes|::load_u64_le(@dst[..], 64u64) == 99u64);
+    check(|bytes|::load_u64_le(@dst[..], 72u64) == 258u64);
+    check(|bytes|::load_u64_le(@dst[..], 520u64) == 346u64);
+    check(|bytes|::load_u32_le(@dst[..], 516u64) == 42u32);
+    check(dst[96] == 88u8 && dst[97] == 89u8 && dst[98] == 90u8);
+    check(dst[99] == 157u8 && dst[100] == 128u8);
+    check(dst[101] == 1u8 && dst[107] == 42u8 && dst[121] == 3u8 && dst[125] == 68u8);
+    check(dst[133] == 2u8 && dst[149] == 96u8 && dst[161] == 3u8);
+    check(|bytes|::load_u32_le(@dst[..], 165u64) == 0x01000003u32);
+    check(dst[169] == 3u8 && dst[189] == 1u8 && dst[193] == 122u8);
+    check(dst[194] == 1u8 && dst[220] == 65u8 && dst[226] == 2u8);
+    check(dst[258] == 86u8 && dst[259] == 128u8);
+    check(dst[280] == 97u8 && dst[301] == 100u8 && dst[324] == 122u8 && dst[345] == 107u8);
+    check(dst[4095] == 0u8 && dst[4096] == 0xFFu8);
+}
+
+machine test_incomplete_and_bad_checksum()
+    satisfies RootTests::run
+{
+    mutable src: [u8; 4096];
+    mutable dst: [u8; 4096];
+    archive(@mutable src[..]);
+    dst[0] = 42u8;
+    check(|squashfs|::format(@src[..], @mutable dst[0..4095]) == 0u64);
+    check(|squashfs|::format(@src[0..3584], @mutable dst[..]) == 0u64);
+    src[4095] = 1u8;
+    check(|squashfs|::format(@src[..], @mutable dst[..]) == 0u64);
+    src[4095] = 0u8;
+    src[514] = 121u8;
+    check(|squashfs|::format(@src[..], @mutable dst[..]) == 0u64);
+    check(dst[0] == 42u8);
+}
+
+machine test_unsupported_members_and_paths()
+    satisfies RootTests::run
+{
+    mutable src: [u8; 4096];
+    mutable dst: [u8; 4096];
+    archive(@mutable src[..]);
+    dst[0] = 42u8;
+    member(@mutable src[2560..3072], "./dir/../k", 48u8, 48u8);
+    check(|squashfs|::format(@src[..], @mutable dst[..]) == 0u64);
+    member(@mutable src[2560..3072], "/absolute", 48u8, 48u8);
+    check(|squashfs|::format(@src[..], @mutable dst[..]) == 0u64);
+    member(@mutable src[2560..3072], "missing/child", 48u8, 48u8);
+    check(|squashfs|::format(@src[..], @mutable dst[..]) == 0u64);
+    member(@mutable src[2560..3072], "./a", 48u8, 48u8);
+    check(|squashfs|::format(@src[..], @mutable dst[..]) == 0u64);
+    member(@mutable src[2560..3072], "./char", 51u8, 48u8);
+    check(|squashfs|::format(@src[..], @mutable dst[..]) == 0u64);
+    check(dst[0] == 42u8);
+}
+
+// 82 long links and names force *both* kinds of metadata to split in
+// the middle of a byte string. Descending names also test head insertion.
+machine long_links(
+    src: @mutable [u8],
+    left: u64
+)
+    requires src.length == 43520u64 && left > 0u64 && left <= 82u64
+    terminates by left
+    reaches none
+{
+    let start: u64 = left * 512u64;
+    member(@mutable src[start..start + 512u64], "x", 50u8, 48u8);
+    src[start] = (147u64 - left) as u8;
+    |slice|::fill_bytes(@mutable src[start + 1u64..start + 100u64], 120u8);
+    |slice|::fill_bytes(@mutable src[start + 157u64..start + 257u64], 122u8);
+    let sum: u64 = |tar|::checksum(@src[start..start + 512u64]);
+    octal(@mutable src[start..start + 512u64], sum, 6u64);
+    transition left > 1u64 {
+        true -> long_links(src, left - 1u64),
+        false -> {}
+    }
+}
+
+machine test_metadata_boundaries()
+    satisfies RootTests::run
+{
+    mutable src: [u8; 43520];
+    mutable dst: [u8; 20480];
+    |slice|::fill_bytes(@mutable src[..], 0u8);
+    member(@mutable src[0..512], "./", 53u8, 48u8);
+    long_links(@mutable src[..], 82u64);
+    check(|squashfs|::format(@src[..], @mutable dst[..]) == 20480u64);
+    check(|bytes|::load_u64_le(@dst[..], 72u64) == 10300u64);
+    check(dst[8289] == 122u8 && dst[8290] == 216u8 && dst[8291] == 135u8 && dst[8292] == 122u8);
+    check(dst[10322] == 65u8 && dst[10442] == 66u8);
+    check(dst[18493] == 120u8 && dst[18494] == 112u8 && dst[18495] == 134u8 && dst[18496] == 120u8);
+}

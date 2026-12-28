@@ -1,0 +1,280 @@
+use tar.omg;
+use {omega}/language/core/collections/slice.omg;
+
+// A raw metadata stream has a two-byte header every 8192 bytes. Inodes
+// and names may cross these boundaries, even in the middle of a field.
+machine packed(
+    size: u64
+) -> u64
+    reaches none
+{
+    size +% (((size +% 8191u64) >> 13u64) *% 2u64)
+}
+
+machine block(
+    offset: u64
+) -> u64
+    reaches none
+{
+    (offset >> 13u64) *% 8194u64
+}
+
+// base zero selects a physical address, otherwise offset is relative to
+// the start of the indicated logical metadata stream.
+machine put(
+    dst: @mutable [u8],
+    base: u64,
+    offset: u64,
+    value: u64,
+    width: u64
+)
+    terminates by width
+    reaches none
+{
+    let at: u64 = match base == 0u64 {
+        true -> offset,
+        false -> base +% offset +% 2u64 +% ((offset >> 13u64) *% 2u64)
+    };
+    match at < dst.length {
+        true -> {
+            dst[at] = (value & 255u64) as u8;
+        },
+        false -> {}
+    };
+    transition width > 1u64 {
+        true -> put(dst, base, offset +% 1u64, value >> 8u64, width - 1u64),
+        false -> {}
+    }
+}
+
+machine headers(
+    dst: @mutable [u8],
+    base: u64,
+    size: u64
+)
+    terminates by size
+    reaches none
+{
+    let n: u64 = match size > 8192u64 {
+        true -> 8192u64,
+        false -> size
+    };
+    match size > 0u64 {
+        true -> {
+            put(dst, 0u64, base, 0x8000u64 | n, 2u64);
+        },
+        false -> {}
+    };
+    transition size > 8192u64 {
+        true -> headers(dst, base +% 8194u64, size - 8192u64),
+        false -> {}
+    }
+}
+
+machine text(
+    src: @[u8],
+    dst: @mutable [u8],
+    base: u64,
+    offset: u64,
+    start: u64,
+    length: u64
+)
+    terminates by length
+    reaches none
+{
+    match length > 0u64 {
+        true -> {
+            put(dst, base, offset, |tar|::byte(src, start), 1u64);
+        },
+        false -> {}
+    };
+    transition length > 1u64 {
+        true -> text(src, dst, base, offset +% 1u64, start +% 1u64, length - 1u64),
+        false -> {}
+    }
+}
+
+machine ids(
+    dst: @mutable [u8],
+    base: u64,
+    count: u64
+)
+    terminates by count
+    reaches none
+{
+    match count > 0u64 {
+        true -> {
+            put(dst, base, (count - 1u64) *% 4u64, count - 1u64, 4u64);
+        },
+        false -> {}
+    };
+    transition count > 1u64 {
+        true -> ids(dst, base, count - 1u64),
+        false -> {}
+    }
+}
+
+// Use one directory header per child. The entry's signed inode delta
+// is always zero. Name order is independent of archive member order.
+machine directory(
+    tree: @|tar|::Tree,
+    src: @[u8],
+    dst: @mutable [u8],
+    base: u64,
+    offset: u64,
+    index: u64,
+    left: u64
+)
+    terminates by left
+    reaches none
+{
+    let child: |tar|::Node = tree.nodes[index & 1023u64];
+    let size: u64 = child.length -% child.leaf;
+    match index != 0u64 {
+        true -> {
+            put(dst, base, offset +% 4u64, block(child.inode), 4u64);
+            put(dst, base, offset +% 8u64, index +% 1u64, 4u64);
+            put(dst, base, offset +% 12u64, child.inode & 8191u64, 2u64);
+            put(dst, base, offset +% 16u64, child.kind, 2u64);
+            put(dst, base, offset +% 18u64, size -% 1u64, 2u64);
+            text(src, dst, base, offset +% 20u64, child.path +% child.leaf, size);
+        },
+        false -> {}
+    };
+    transition left > 0u64 && index != 0u64 && child.next != 0u64 {
+        true -> directory(tree, src, dst, base, offset +% 20u64 +% size, child.next, left - 1u64),
+        false -> {}
+    }
+}
+
+machine blocks(
+    dst: @mutable [u8],
+    base: u64,
+    offset: u64,
+    size: u64
+)
+    terminates by size
+    reaches none
+{
+    let count: u64 = match size >|tar|::BLOCK {
+        true -> |tar|::BLOCK,
+        false -> size
+    };
+    match size != 0u64 {
+        true -> {
+            put(dst, base, offset, 0x01000000u64 | count, 4u64);
+        },
+        false -> {}
+    };
+    transition size >|tar|::BLOCK {
+        true -> blocks (dst, base, offset +% 4u64, size - |tar|::BLOCK),
+        false -> {}
+    }
+}
+
+machine inodes(
+    tree: @|tar|::Tree,
+    src: @[u8],
+    dst: @mutable [u8],
+    dirs: u64,
+    index: u64,
+    dir_at: u64,
+    left: u64
+)
+    terminates by left
+    reaches none
+{
+    let n: |tar|::Node = tree.nodes[index & 1023u64];
+    let base: u64 = tree.data_end;
+    let off: u64 = n.inode;
+    put(dst, base, off, n.kind, 2u64);
+    put(dst, base, off +% 2u64, n.mode, 2u64);
+    put(dst, base, off +% 4u64, n.uid, 2u64);
+    put(dst, base, off +% 6u64, n.gid, 2u64);
+    put(dst, base, off +% 8u64, n.modified, 4u64);
+    put(dst, base, off +% 12u64, index +% 1u64, 4u64);
+    match {
+        n.kind == |tar|::DIRECTORY -> {
+            put(dst, base, off +% 16u64, block(dir_at), 4u64);
+            put(dst, base, off +% 20u64, n.links, 4u64);
+            put(dst, base, off +% 24u64, n.entries +% 3u64, 2u64);
+            put(dst, base, off +% 26u64, dir_at & 8191u64, 2u64);
+            put(dst, base, off +% 28u64, n.parent +% 1u64, 4u64);
+            directory(tree, src, dst, dirs, dir_at, n.first, tree.count);
+        },
+        n.kind == |tar|::LINK -> {
+            put(dst, base, off +% 16u64, 1u64, 4u64);
+            put(dst, base, off +% 20u64, n.size, 4u64);
+            text(src, dst, base, off +% 24u64, n.source, n.size);
+        },
+        _ -> {
+            put(dst, base, off +% 16u64, n.data_at, 4u64);
+            put(dst, base, off +% 20u64, 0xFFFFFFFFu64, 4u64);
+            put(dst, base, off +% 28u64, n.size, 4u64);
+            blocks (dst, base, off +% 32u64, n.size);
+            _ = |slice|::copy_bytes_range(src, dst, n.source, n.data_at, n.size);
+        }
+    };
+    transition left > 1u64 {
+        true -> inodes(tree, src, dst, dirs, index +% 1u64, dir_at +% n.entries, left - 1u64),
+        false -> {}
+    }
+}
+
+machine emit(
+    tree: @|tar|::Tree,
+    src: @[u8],
+    dst: @mutable [u8],
+    dirs: u64,
+    id_data: u64,
+    id_index: u64,
+    total: u64
+) -> u64
+    requires total <= dst.length
+    reaches none
+{
+    |slice|::fill_bytes(@mutable dst[0u64..total], 0u8);
+    put(dst, 0u64, 0u64, 0x73717368u64, 4u64);
+    put(dst, 0u64, 4u64, tree.count, 4u64);
+    put(dst, 0u64, 8u64, tree.nodes[0].modified, 4u64);
+    put(dst, 0u64, 12u64, |tar|::BLOCK, 4u64);
+    put(dst, 0u64, 20u64, 1u64, 2u64);
+    put(dst, 0u64, 22u64, 17u64, 2u64);
+    put(dst, 0u64, 24u64, 0xA1Bu64, 2u64);
+    put(dst, 0u64, 26u64, tree.ids, 2u64);
+    put(dst, 0u64, 28u64, 4u64, 2u64);
+    put(dst, 0u64, 40u64, id_index +% 8u64, 8u64);
+    put(dst, 0u64, 48u64, id_index, 8u64);
+    put(dst, 0u64, 56u64, 0xFFFFFFFFFFFFFFFFu64, 8u64);
+    put(dst, 0u64, 64u64, tree.data_end, 8u64);
+    put(dst, 0u64, 72u64, dirs, 8u64);
+    put(dst, 0u64, 80u64, id_data, 8u64);
+    put(dst, 0u64, 88u64, 0xFFFFFFFFFFFFFFFFu64, 8u64);
+    headers(dst, tree.data_end, tree.inodes);
+    headers(dst, dirs, tree.directories);
+    headers(dst, id_data, tree.ids *% 4u64);
+    put(dst, 0u64, id_index, id_data, 8u64);
+    ids(dst, id_data, tree.ids);
+    inodes(tree, src, dst, dirs, 0u64, 0u64, tree.count);
+    total
+}
+
+// Validate input, construct the name tree and calculate exact image
+// size before modifying the caller's destination. Return zero on refusal.
+public machine format(
+    src: @[u8],
+    dst: @mutable [u8]
+) -> u64
+    reaches none
+{
+    mutable tree: |tar|::Tree;
+    let ok: bool8 = |tar|::parse(src, @mutable tree);
+    let dirs: u64 = tree.data_end +% packed(tree.inodes);
+    let id_data: u64 = dirs +% packed(tree.directories);
+    let id_index: u64 = id_data +% packed(tree.ids *% 4u64);
+    let total: u64 = (id_index +% 8u64 +% 4095u64) & 0xFFFFF000u64;
+    transition ok && total <= dst.length {
+        true -> emit(@tree, src, dst, dirs, id_data, id_index, total),
+        false -> 0u64
+    }
+}

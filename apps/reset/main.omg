@@ -103,16 +103,22 @@ public machine main()
         true -> boot_index,
         false -> boot_index +% 1u64
     };
-    mutable nic: [u8; 5];
+    mutable nic: [u8; 7];
     let nic_arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(network_index, @mutable nic[..]);
-    let network: bool8 = nic_arg in |args|::ArgumentRead::Ok && nic_arg.length == 5u64 && |slice|::bytes_equal(@nic[..], "--net");
+    let adapter: |choice|::Nic = match nic_arg in |args|::ArgumentRead::Ok && nic_arg.length <= 7u64 {
+        true -> |choice|::nic(@nic[..nic_arg.length]),
+        false -> |choice|::Nic::None
+    };
+    let e1000: bool8 = adapter in |choice|::Nic::E1000;
+    let network: bool8 = !(adapter in |choice|::Nic::None);
     let serial_index: u64 = match network {
         true -> network_index +% 1u64,
         false -> network_index
     };
-    mutable table: [u8; 6];
+    mutable table: [u8; 7];
     let s: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(serial_index, @mutable table[..]);
-    let spcr: bool8 = s in |args|::ArgumentRead::Ok && s.length == 6u64 && |slice|::bytes_equal(@table[..], "--spcr");
+    let repeated: bool8 = network && s in |args|::ArgumentRead::Ok && s.length <= 7u64 && !(|choice|::nic(@table[..s.length]) in |choice|::Nic::None);
+    let spcr: bool8 = s in |args|::ArgumentRead::Ok && s.length == 6u64 && |slice|::bytes_equal(@table[..6], "--spcr");
     let output: u64 = match spcr {
         true -> serial_index +% 1u64,
         false -> serial_index
@@ -243,9 +249,13 @@ public machine main()
         false -> 0u8
     };
     flag[8] = priority | |choice|::cadence(progress) | kbd | usb | pair;
-    flag[9] = match spcr {
+    let serial_table: u8 = match spcr {
         true -> 1u8,
         false -> 0u8
+    };
+    flag[9] = match e1000 {
+        true -> serial_table | 2u8,
+        false -> serial_table
     };
     flag[10] = match {
         pause.resume -> 2u8,
@@ -323,8 +333,12 @@ public machine main()
             |stderr|::ErrorConsole::write_line("--load restores the saved serial table. Omit --spcr");
             2i32
         },
+        repeated -> {
+            |stderr|::ErrorConsole::write_line("select one Ethernet adapter with --net or --e1000");
+            2i32
+        },
         load && network -> {
-            |stderr|::ErrorConsole::write_line("--load restores the saved network profile. Omit --net");
+            |stderr|::ErrorConsole::write_line("--load restores the saved network profile. Omit --net and --e1000");
             2i32
         },
         load && named -> {
@@ -859,6 +873,7 @@ machine boot_media(
         false -> 255u8
     };
     action.network = run.network || |snapshot|::header(image).network;
+    action.e1000 = (payload.length >= 10u64 && (payload[9] & 2u8) != 0u8) || |snapshot|::header(image).e1000;
     let budget: u64 = match action.timed && layout.flag_size <= options.length {
         true -> |choice|::save_at(@options[..layout.flag_size]),
         false -> run.limit
@@ -1133,6 +1148,7 @@ machine start_system<'s>(
     let attached: bool8 = media.length != 0u64;
     let config: |assembly|::Profile = |assembly|::Profile {
         network: action.network,
+        e1000: action.e1000,
         tablet: action.tablet,
         keyboard: action.keyboard,
         sata: profile.sata,
@@ -1256,10 +1272,20 @@ machine start_system<'s>(
                     |diag|::number(memory.network.rx);
                     |stderr|::ErrorConsole::write(" missed=");
                     |diag|::number(memory.network.missed);
-                    |stderr|::ErrorConsole::write(" rx_pfn=");
-                    |diag|::number(memory.network.device.pair.rx.pfn as u64);
-                    |stderr|::ErrorConsole::write(" tx_pfn=");
-                    |diag|::number(memory.network.device.pair.tx.pfn as u64);
+                    match action.e1000 {
+                        true -> {
+                            |stderr|::ErrorConsole::write(" e1000 bad DMA=");
+                            |diag|::number(memory.network.wired.bad_dma);
+                            |stderr|::ErrorConsole::write(" unsupported=");
+                            |diag|::number(memory.network.wired.unsupported);
+                        },
+                        false -> {
+                            |stderr|::ErrorConsole::write(" rx_pfn=");
+                            |diag|::number(memory.network.device.pair.rx.pfn as u64);
+                            |stderr|::ErrorConsole::write(" tx_pfn=");
+                            |diag|::number(memory.network.device.pair.tx.pfn as u64);
+                        }
+                    };
                     |stderr|::ErrorConsole::write_line("");
                 },
                 false -> {}

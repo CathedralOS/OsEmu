@@ -1,0 +1,53 @@
+use {osemu_arm64_boot}/framebuffer.omg as fb;
+use {system}/console/console.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {omega}/language/core/authority/process_authority.omg as process;
+
+machine send(
+    data_bytes: @[u8]
+) -> bool8
+    reaches |process|::StandardOutput
+{
+    let result: |fs|::IoResult = |console|::Console::write_stdout_bytes(data_bytes);
+    result in |fs|::IoResult::Ok && result.count == data_bytes.length
+}
+
+public machine emit(
+    ram: @[u8]
+) -> bool8
+    reaches |process|::StandardOutput
+{
+    let end: u64 = |fb|::OFFSET + |fb|::SIZE;
+    transition end <= ram.length {
+        true -> raw(@ram[|fb|::OFFSET..end]),
+        false -> false
+    }
+}
+
+public machine raw(
+    pixels: @[u8]
+) -> bool8
+    reaches |process|::StandardOutput
+{
+    mutable line: [u8; 2400];
+    let ready: bool8 = pixels.length == |fb|::SIZE && send("P6\n800 600\n255\n");
+    transition ready {
+        true -> rows(pixels, @mutable line[..]),
+        false -> false
+    }
+
+    machine rows(
+        pixels: @[u8],
+        line: @mutable [u8]
+    ) -> bool8
+        terminates by pixels.length
+        reaches |process|::StandardOutput
+    {
+        let ok: bool8 = pixels.length >= |fb|::STRIDE && |fb|::row(@pixels[..|fb|::STRIDE], line) && send(@$line);
+        transition {
+            pixels.length == 0u64 -> true,
+            ok && pixels.length >= |fb|::STRIDE -> rows(@pixels[|fb|::STRIDE..], line),
+            _ -> false
+        }
+    }
+}

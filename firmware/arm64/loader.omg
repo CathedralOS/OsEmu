@@ -3,6 +3,7 @@
 use {omega}/language/core/collections/byte_observation.omg as bytes;
 use {omega}/language/core/collections/slice.omg;
 use tree.omg;
+use framebuffer.omg as fb;
 
 public const BASE: u64 = 0x40000000u64;
 public const SIZE: u64 = 0x10000000u64;
@@ -135,13 +136,27 @@ public machine configured(
 ) -> Image
     reaches none
 {
+    display(kernel, initrd, command, ram, disk, rtc, false)
+}
+
+public machine display(
+    kernel: @[u8],
+    initrd: @[u8],
+    command: @[u8],
+    ram: @mutable [u8],
+    disk: bool8,
+    rtc: bool8,
+    scanout: bool8
+) -> Image
+    reaches none
+{
     let valid: bool8 = kernel.length >= 64u64 && |bytes|::load_u32_le(kernel, 56u64) == 0x644D5241u32;
     let line: bool8 = command.length <= 1024u64 && |bytes|::no_nul(command);
     transition {
         !valid || kernel.length < 64u64 -> Image { status: Status::Header, .. },
         !line -> Image { status: Status::Command, .. },
         ram.length < 0x400000u64 || ram.length > LARGE_SIZE || initrd.length > ram.length -> Image { status: Status::Range, .. },
-        _ -> layout(kernel, initrd, command, ram, disk, rtc)
+        _ -> layout(kernel, initrd, command, ram, disk, rtc, scanout)
     }
 
     machine layout(
@@ -150,7 +165,8 @@ public machine configured(
         command: @[u8],
         ram: @mutable [u8],
         disk: bool8,
-        rtc: bool8
+        rtc: bool8,
+        scanout: bool8
     ) -> Image
         requires kernel.length >= 64u64 && ram.length >= 0x400000u64 && ram.length <= LARGE_SIZE && initrd.length <= ram.length
         reaches none
@@ -173,7 +189,7 @@ public machine configured(
         transition {
             (flags & 1u64) != 0u64 || (offset & 3u64) != 0u64 -> Image { status: Status::Unsupported, .. },
             first < ENTRY || first > stop || span > stop - first || stop > ram.length || initrd.length > ram.length - stop -> Image { status: Status::Range, .. },
-            _ -> install(kernel, initrd, command, ram, first, span, stop, disk, rtc)
+            _ -> install(kernel, initrd, command, ram, first, span, stop, disk, rtc, scanout)
         }
     }
 
@@ -186,16 +202,21 @@ public machine configured(
         span: u64,
         stop: u64,
         has_disk: bool8,
-        rtc: bool8
+        rtc: bool8,
+        scanout: bool8
     ) -> Image
         requires first >= ENTRY && first <= stop && stop <= ram.length && ram.length <= LARGE_SIZE && span <= stop - first && initrd.length <= ram.length - stop
         reaches none
     {
         let addr: u64 = BASE + stop;
         let size: u64 = ram.length;
-        let dtb: u64 = |tree|::configured(@mutable ram[0..4096], size, addr, addr + initrd.length, command, has_disk, rtc);
+        let dtb: u64 = |tree|::display(@mutable ram[0..4096], size, addr, addr + initrd.length, command, has_disk, rtc, scanout);
         match dtb > 0u64 && kernel.length <= span && first + span <= ram.length {
             true -> {
+                match scanout && |fb|::OFFSET + |fb|::RESERVED <= ram.length {
+                    true -> |slice|::fill_bytes(@mutable ram[|fb|::OFFSET..|fb|::OFFSET + |fb|::RESERVED], 0u8),
+                    false -> {}
+                };
                 _ = |slice|::copy_bytes_range(kernel, ram, 0u64, first, kernel.length);
                 |slice|::fill_bytes(@mutable ram[first + kernel.length..first + span], 0u8);
                 _ = |slice|::copy_bytes_range(initrd, ram, 0u64, stop, initrd.length);

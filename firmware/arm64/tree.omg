@@ -1,6 +1,7 @@
 // Flattened devicetree version 17. Big-endian wire words regardless of
 // guest endianness. Header and empty reservation map occupy 56 bytes.
 use {omega}/language/core/collections/slice.omg;
+use framebuffer.omg as fb;
 
 data Builder {
     body: [u8; 4096];
@@ -199,6 +200,21 @@ public machine configured(
 ) -> u64
     reaches none
 {
+    display(dst, ram_size, initrd, end, command, disk, rtc, false)
+}
+
+public machine display(
+    dst: @mutable [u8],
+    ram_size: u64,
+    initrd: u64,
+    end: u64,
+    command: @[u8],
+    disk: bool8,
+    rtc: bool8,
+    scanout: bool8
+) -> u64
+    reaches none
+{
     mutable b: Builder = Builder { pos: 56u64, .. };
     begin(@mutable b, "");
     string_property(@mutable b, "compatible", "linux,dummy-virt");
@@ -218,7 +234,41 @@ public machine configured(
         },
         false -> {}
     };
+    match scanout {
+        true -> {
+            cell(@mutable b, "#address-cells", 2u64);
+            cell(@mutable b, "#size-cells", 2u64);
+            prop(@mutable b, "ranges", 0u64);
+            begin(@mutable b, "framebuffer@40010000");
+            string_property(@mutable b, "compatible", "simple-framebuffer");
+            prop(@mutable b, "reg", 16u64);
+            wide(@mutable b, 0x40000000u64 + |fb|::OFFSET);
+            wide(@mutable b, |fb|::SIZE);
+            cell(@mutable b, "width", |fb|::WIDTH);
+            cell(@mutable b, "height", |fb|::HEIGHT);
+            cell(@mutable b, "stride", |fb|::STRIDE);
+            string_property(@mutable b, "format", "x8r8g8b8");
+            word(@mutable b, 2u64);
+        },
+        false -> {}
+    };
     word(@mutable b, 2u64);
+    match scanout {
+        true -> {
+            begin(@mutable b, "reserved-memory");
+            cell(@mutable b, "#address-cells", 2u64);
+            cell(@mutable b, "#size-cells", 2u64);
+            prop(@mutable b, "ranges", 0u64);
+            begin(@mutable b, "framebuffer@40010000");
+            prop(@mutable b, "reg", 16u64);
+            wide(@mutable b, 0x40000000u64 + |fb|::OFFSET);
+            wide(@mutable b, |fb|::RESERVED);
+            prop(@mutable b, "no-map", 0u64);
+            word(@mutable b, 2u64);
+            word(@mutable b, 2u64);
+        },
+        false -> {}
+    };
     begin(@mutable b, "memory@40000000");
     string_property(@mutable b, "device_type", "memory");
     prop(@mutable b, "reg", 16u64);
@@ -288,13 +338,13 @@ public machine configured(
     word(@mutable b, 0u64);
     word(@mutable b, names);
     word(@mutable b, strings -% 56u64);
-    let ok: bool8 = !b.failed && size <= dst.length && |slice|::copy_bytes_range(@b.names[..], @mutable b.body[..], 0u64, strings, b.used) && |slice|::copy_bytes_range(
-        @b.body[..],
-        dst,
+    let ok: bool8 = (!scanout || ram_size >= |fb|::OFFSET + |fb|::RESERVED) && !b.failed && size <= dst.length && |slice|::copy_bytes_range(
+        @b.names[..],
+        @mutable b.body[..],
         0u64,
-        0u64,
-        size
-    );
+        strings,
+        b.used
+    ) && |slice|::copy_bytes_range(@b.body[..], dst, 0u64, 0u64, size);
     transition ok {
         true -> size,
         false -> 0u64

@@ -1,5 +1,6 @@
 use loader.omg;
 use tree.omg;
+use framebuffer.omg as fb;
 use {omega}/language/core/collections/slice.omg;
 use {omega}/language/core/collections/byte_observation.omg as bytes;
 
@@ -84,6 +85,53 @@ machine optional_clock()
     check(size > initial && size <= 4096u64);
     check(contains (@out[..], "rtc@9010000\0", 0u64) && contains (@out[..], "arm,pl031\0arm,primecell\0", 0u64));
     check(contains (@out[..], "virtio,mmio\0", 0u64));
+}
+
+machine optional_framebuffer()
+    satisfies BootTests::run
+{
+    mutable plain: [u8; 4096];
+    mutable out: [u8; 4096];
+    let before: u64 = |tree|::configured(@mutable plain[..], |loader|::SIZE, 0u64, 0u64, "", true, true);
+    let after: u64 = |tree|::display(@mutable out[..], |loader|::SIZE, 0u64, 0u64, "", true, true, false);
+    check(before == after && |slice|::bytes_equal(@out[..], @plain[..]));
+    check(!contains (@plain[..], "simple-framebuffer\0", 0u64));
+    let enabled: u64 = |tree|::display(@mutable out[..], |loader|::SIZE, 0u64, 0u64, "", true, true, true);
+    check(enabled > after && enabled < 4096u64);
+    check(contains (@out[..], "framebuffer@40010000\0", 0u64) && contains (@out[..], "simple-framebuffer\0", 0u64));
+    check(contains (@out[..], "reserved-memory\0", 0u64) && contains (@out[..], "no-map\0", 0u64));
+    check(contains (@out[..], "x8r8g8b8\0", 0u64) && contains (@out[..], "virtio,mmio\0", 0u64));
+    let address: [u8; 16] = [
+        0u8, 0u8, 0u8, 0u8, 0x40u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x1Du8, 0x4Cu8, 0u8
+    ];
+    check(contains (@out[..], @address[..], 0u64));
+    check(|fb|::OFFSET >= 4096u64 && |fb|::RESERVED >= |fb|::SIZE && |fb|::OFFSET + |fb|::RESERVED <= |loader|::ENTRY);
+    out[0] = 17u8;
+    check(|tree|::display(@mutable out[..], |fb|::SIZE, 0u64, 0u64, "", false, false, true) == 0u64);
+    check(out[0] == 17u8);
+}
+
+machine xrgb_line()
+    satisfies BootTests::run
+{
+    mutable src: [u8; 3200];
+    mutable dst: [u8; 2400];
+    src[0] = 1u8;
+    src[1] = 2u8;
+    src[2] = 3u8;
+    src[3] = 255u8;
+    src[4] = 4u8;
+    src[3196] = 5u8;
+    src[3197] = 6u8;
+    src[3198] = 7u8;
+    src[3199] = 8u8;
+    dst[0] = 99u8;
+    check(!|fb|::row(@src[..3199], @mutable dst[..]) && !|fb|::row(@src[..], @mutable dst[..2399]));
+    check(dst[0] == 99u8);
+    check(|fb|::row(@src[..], @mutable dst[..]));
+    check(dst[0] == 3u8 && dst[1] == 2u8 && dst[2] == 1u8);
+    check(dst[3] == 0u8 && dst[4] == 0u8 && dst[5] == 4u8);
+    check(dst[2397] == 7u8 && dst[2398] == 6u8 && dst[2399] == 5u8);
 }
 
 machine reject_short_images()

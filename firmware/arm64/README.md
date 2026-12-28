@@ -6,8 +6,8 @@ RAM. The CPU enters EL1 with the MMU off. X0 points to the DTB, X1–X3
 are zero, and the kernel receives the original initramfs bytes. See the
 [Linux arm64 boot protocol](https://docs.kernel.org/arch/arm64/booting.html).
 
-The guest memory bank begins at `0x40000000`. The first 2 MiB are reserved
-for the DTB. The loader adds the kernel's text offset to `0x40200000`
+The guest memory bank begins at `0x40000000`. The first 2 MiB hold
+the DTB and optional framebuffer. The loader adds the kernel's text offset to `0x40200000`
 and aligns the initramfs down to 2 MiB near the end of RAM. It checks the
 kernel's declared memory footprint as well as the input byte length before
 writing the guest image.
@@ -18,6 +18,7 @@ writing the guest image.
 | Over 64 MiB, up to 128 MiB | 512 MiB | `0x60000000` |
 
 The [ARM64 application](../../apps/arm64/main.omg) selects this profile.
+Casper always selects 512 MiB to make room for the live system.
 The independent initramfs limit is 128 MiB. The raw binary mode retains
 the 64 MiB input limit. `--dtb` emits the DTB for the supplied Image and
 initramfs without starting the CPU.
@@ -160,6 +161,55 @@ the netboot tarball.
 | Image | 72,220,672 | `8f69c3fcaddd2c1531cce0a0f664958efc3a580d4df7ed0f6e1ed781998514f2` |
 | initrd | 81,844,732 | `497a7270e046426571cd6a2af1e43e03c6ddc8fcb691dec6aa6480f712fed517` |
 
+## Capturing the Linux framebuffer
+
+`--fb-shell=COMMAND` boots the same initramfs shell as `--shell=COMMAND`
+with a [simple framebuffer](https://github.com/torvalds/linux/blob/master/Documentation/devicetree/bindings/display/simple-framebuffer.yaml)
+in `/chosen`. The guest gets an 800×600 XRGB8888 display at physical
+address `0x40010000`, with a 3,200-byte stride. A `no-map` reservation
+covers 1,920 KiB, ending before the kernel. The PL011 remains the serial
+console. When the prompt returns, the launcher writes one binary P6 PPM
+to stdout. The serial stream and final status go to stderr.
+
+Use the Ubuntu netboot files above. This command asks Linux to draw a
+title, kernel version, driver name and three color swatches on tty1.
+The short guest sleep lets the kernel finish copying the console to
+the framebuffer. The host only reads the pixels and converts BGRX to RGB.
+
+```
+omega build --build-dir build/arm64/fb/app apps/arm64/build.omg
+cd build/arm64/fb
+app/osemu_arm64 "--fb-shell=/bin/busybox mount -t devtmpfs devtmpfs /dev; /bin/busybox mkdir /proc; /bin/busybox mount -t proc proc /proc; /bin/busybox cat /proc/fb; /bin/busybox printf '\033[?25l\033[0m\033[2J\033[4;6H\033[1;36mOsEmu / ARM64\033[0m\033[6;6H' >/dev/tty1; /bin/busybox uname -mr >/dev/tty1; /bin/busybox printf '\033[8;6H\033[1;32m' >/dev/tty1; /bin/busybox cat /proc/fb >/dev/tty1; /bin/busybox printf '\033[0m\033[10;6H\033[41m     \033[42m     \033[44m     \033[0m\n' >/dev/tty1; /bin/busybox sleep 1" ../ubuntu/initrd <../ubuntu/Image >os.ppm 2>os.serial
+```
+
+Linux 7.0.0-31-generic reported `0 simpledrmdrmfb` and switched to a
+100×37 color console. A kernel without a working framebuffer driver may
+leave the image black. Check the serial output for driver messages.
+The Alpine virt initramfs in this lab did not register a display driver.
+
+For comparison, export the framebuffer DTB and start QEMU.
+
+```
+app/osemu_arm64 --fb-dtb ../ubuntu/initrd <../ubuntu/Image >fb.dtb
+qemu-system-aarch64 -machine virt,accel=tcg,gic-version=2 -cpu cortex-a53 -smp 1 -m 512M -nodefaults -display none -serial mon:stdio -kernel ../ubuntu/Image -initrd ../ubuntu/initrd -dtb fb.dtb -append 'earlycon=pl011,0x09000000 console=ttyAMA0 nokaslr rootfstype=ramfs rdinit=/bin/sh'
+```
+
+At the prompt enter the command inside the double quotes after
+`--fb-shell=`. Wait for the next prompt, then press Ctrl-A followed
+by C to open the monitor. Enter `pmemsave 0x40010000 0x1d4c00 qemu.raw`
+and `quit`. The raw converter requires exactly 1,920,000 bytes.
+
+```
+app/osemu_arm64 --fb-ppm <qemu.raw >qemu.ppm
+cmp os.ppm qemu.ppm
+shasum -a 256 os.ppm
+```
+
+Both 1,440,015-byte files had SHA-256
+`f4d68ab626b53e069db557785c08cf6de641867a2d1edab655bcb595f1bbc1b4`.
+This captures one frame when the command finishes. The profile does
+not provide a GPU, display interrupts or a live window.
+
 ## Ubuntu Minimal with systemd
 
 Use the Ubuntu Image and initrd above with the unmodified
@@ -218,7 +268,10 @@ The Ubuntu guest booted Linux 7.0.0-31-generic, ran systemd
 steps and used `--resave-at` at steps 26,000,000,005, 36,000,000,007
 and 39,000,000,011 before the final `--load-dialog`. The wait matched
 at PC `0xffff800081086bb8` after `0x0000000afb24d433` instructions
-retired. No user logged in.
+retired. No user logged in. A separate uninterrupted OsEmu boot
+reached the same PC and instruction count. All 41,060 guest serial
+bytes matched the combined checkpoint runs, with SHA-256
+`23265f22979c52161bc53f8105b91300c32a05324893935a482a0defa1755a94`.
 
 ```
 Ubuntu 24.04.5 LTS ubuntu ttyAMA0
@@ -267,6 +320,9 @@ mount of `/dev/vda1` at `/cdrom`, and a writable `/cow` overlay
 including `ubuntu-server-minimal.ubuntu-server.installer.generic-hwe.squashfs`.
 The command printed `CASPER-42` and returned to the shell at
 PC `0xffff800081086bb8` after `0x459a8bcd3` retired instructions.
+Saving at the first prompt produced a 402,473,800-byte OSAV v4 file.
+Running the same command after restoring it yielded the same guest
+output, PC and instruction count.
 
 To compare with QEMU, run the following in the same directory. Enter
 the same command at the shell prompt, with `echo CASPER-$((6*7))`
@@ -278,6 +334,13 @@ at the end. The 610 bytes from the echoed `uname` through the next
 app/osemu_arm64 --rtc --casper-dtb hwe-initrd ubuntu-24.04.5-live-server-arm64.iso <hwe-Image >hwe.dtb
 qemu-system-aarch64 -machine virt,accel=tcg,gic-version=2 -cpu cortex-a53 -smp 1 -m 512M -nodefaults -display none -serial mon:stdio -rtc base=2026-01-01T00:00:00,clock=vm -kernel hwe-Image -initrd hwe-initrd -dtb hwe.dtb -drive if=none,file=ubuntu-24.04.5-live-server-arm64.iso,readonly=on,format=raw,id=disk -device virtio-blk-device,drive=disk,bus=virtio-mmio-bus.0 -append 'earlycon=pl011,0x09000000 console=ttyAMA0 nokaslr rootfstype=ramfs boot=casper ro init=/bin/sh'
 ```
+
+For the default kernel, extract `casper/vmlinuz` and `casper/initrd`,
+then use `gzip -dc vmlinuz >Image`. Repeat both boots with `Image`,
+`initrd` and a freshly generated `--casper-dtb`. The guest reported
+`6.8.0-139-generic aarch64` and used the `generic.squashfs` installer
+layer. The 611 command bytes again matched QEMU, with SHA-256
+`fdc034a8a7141eb94e8233c54d6c255b3db505cf40f6cd52c9c73522957f839c`.
 
 ### Reusing a live shell
 

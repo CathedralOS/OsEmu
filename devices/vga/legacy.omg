@@ -1,0 +1,236 @@
+// Shared VGA register file for legacy I/O and BAR2. All indexes and DAC
+// component positions are part of the device state for deterministic replay.
+public data Registers [copy] {
+    misc: u8;
+    feature: u8;
+    seq_index: u8;
+    seq: [u8; 8];
+    graphics_index: u8;
+    graphics: [u8; 16];
+    crtc_index: u8;
+    crtc: [u8; 256];
+    attribute_index: u8;
+    attribute_data: bool8;
+    attribute: [u8; 32];
+    mask: u8;
+    palette: [u8; 768];
+    reading: bool8;
+    read_index: u8;
+    write_index: u8;
+    component: u8;
+    phase: u64;
+    latch: u32;
+}
+
+public machine reset(
+) -> Registers
+    reaches none
+{
+    // Color text addressing with interleaved character/attribute planes.
+    mutable reg: Registers = Registers { misc: 3u8, mask: 255u8, attribute_index: 32u8, .. };
+    reg.seq[0] = 3u8;
+    reg.seq[2] = 3u8;
+    reg.seq[4] = 2u8;
+    reg.graphics[5] = 16u8;
+    reg.graphics[6] = 14u8;
+    reg.graphics[7] = 15u8;
+    reg.graphics[8] = 255u8;
+    reg
+}
+
+// Nominal 60 Hz frame phase, advanced only by explicit PIT input clocks.
+public machine tick_pit(
+    reg: @mutable Registers,
+    clocks: u64
+)
+    reaches none
+{
+    reg.phase = (reg.phase +% (clocks % 1193182u64) *% 60u64) % 1193182u64;
+}
+
+public machine handles(
+    port: u16
+) -> bool8
+    reaches none
+{
+    (port >= 0x3C0u16 && port <= 0x3CFu16) || port == 0x3B4u16 || port == 0x3B5u16 || port == 0x3BAu16 || port == 0x3D4u16 || port == 0x3D5u16
+        || port == 0x3DAu16
+}
+
+machine active(
+    reg: @Registers,
+    port: u16
+) -> bool8
+    reaches none
+{
+    transition {
+        port < 0x3C0u16 -> (reg.misc & 1u8) == 0u8,
+        port >= 0x3D0u16 -> (reg.misc & 1u8) != 0u8,
+        _ -> true
+    }
+}
+
+machine component(
+    index: u8,
+    channel: u8
+) -> u64
+    reaches none
+{
+    (index as u64) *% 3u64 +% ((channel as u64) % 3u64)
+}
+
+machine advance(
+    reg: @mutable Registers,
+    reading: bool8
+)
+    reaches none
+{
+    reg.component = reg.component +% 1u8;
+    match reg.component >= 3u8 {
+        true -> {
+            reg.component = 0u8;
+            match reading {
+                true -> {
+                    reg.read_index = reg.read_index +% 1u8;
+                },
+                false -> {
+                    reg.write_index = reg.write_index +% 1u8;
+                }
+            };
+        },
+        false -> {}
+    };
+}
+
+public machine read(
+    reg: @mutable Registers,
+    port: u16
+) -> u8
+    reaches none
+{
+    let result: u8 = match {
+        !active(reg, port) -> 255u8,
+        port == 0x3C0u16 -> reg.attribute_index,
+        port == 0x3C1u16 -> reg.attribute[(reg.attribute_index as u64) & 31u64],
+        port == 0x3C2u16 -> 16u8,
+        port == 0x3C4u16 -> reg.seq_index,
+        port == 0x3C5u16 -> reg.seq[(reg.seq_index as u64) & 7u64],
+        port == 0x3C6u16 -> reg.mask,
+        port == 0x3C7u16 && reg.reading -> 3u8,
+        port == 0x3C7u16 -> 0u8,
+        port == 0x3C8u16 -> reg.write_index,
+        port == 0x3C9u16 -> {
+            let at: u64 = component(reg.read_index, reg.component);
+            let byte: u8 = reg.palette[at % 768u64];
+            advance(reg, true);
+            byte
+        },
+        port == 0x3CAu16 -> reg.feature,
+        port == 0x3CCu16 -> reg.misc,
+        port == 0x3CEu16 -> reg.graphics_index,
+        port == 0x3CFu16 -> reg.graphics[(reg.graphics_index as u64) & 15u64],
+        port == 0x3D4u16 || port == 0x3B4u16 -> reg.crtc_index,
+        port == 0x3D5u16 || port == 0x3B5u16 -> reg.crtc[reg.crtc_index as u64],
+        port == 0x3DAu16 || port == 0x3BAu16 -> {
+            reg.attribute_data = false;
+            match reg.phase >= 1133523u64 {
+                true -> 9u8,
+                false -> 0u8
+            }
+        },
+        _ -> 255u8
+    };
+    result
+}
+
+machine crtc(
+    reg: @mutable Registers,
+    value: u8
+)
+    reaches none
+{
+    let at: u64 = reg.crtc_index as u64;
+    let locked: bool8 = (reg.crtc[17] & 128u8) != 0u8;
+    match {
+        !locked || at >= 8u64 -> {
+            reg.crtc[at & 255u64] = value;
+        },
+        at == 7u64 -> {
+            reg.crtc[7] = (reg.crtc[7] & 0xEFu8) | (value & 16u8);
+        },
+        _ -> {}
+    };
+}
+
+public machine write(
+    reg: @mutable Registers,
+    port: u16,
+    value: u8,
+    dac8: bool8
+)
+    reaches none
+{
+    match {
+        !active(reg, port) -> {},
+        port == 0x3C0u16 && !reg.attribute_data -> {
+            reg.attribute_index = value & 63u8;
+            reg.attribute_data = true;
+        },
+        port == 0x3C0u16 -> {
+            let index: u64 = (reg.attribute_index as u64) & 31u64;
+            reg.attribute[index] = match index < 16u64 {
+                true -> value & 63u8,
+                false -> value
+            };
+            reg.attribute_data = false;
+        },
+        port == 0x3C2u16 -> {
+            reg.misc = value & 0xEFu8;
+        },
+        port == 0x3C4u16 -> {
+            reg.seq_index = value & 7u8;
+        },
+        port == 0x3C5u16 -> {
+            let masks: [u8; 8] = [3, 61, 15, 63, 14, 0, 0, 0];
+            let index: u64 = (reg.seq_index as u64) & 7u64;
+            reg.seq[index] = value & masks[index];
+        },
+        port == 0x3C6u16 -> {
+            reg.mask = value;
+        },
+        port == 0x3C7u16 -> {
+            reg.reading = true;
+            reg.read_index = value;
+            reg.component = 0u8;
+        },
+        port == 0x3C8u16 -> {
+            reg.reading = false;
+            reg.write_index = value;
+            reg.component = 0u8;
+        },
+        port == 0x3C9u16 -> {
+            let at: u64 = component(reg.write_index, reg.component);
+            reg.palette[at % 768u64] = match dac8 {
+                true -> value,
+                false -> value & 63u8
+            };
+            advance(reg, false);
+        },
+        port == 0x3CEu16 -> {
+            reg.graphics_index = value & 15u8;
+        },
+        port == 0x3CFu16 -> {
+            let masks: [u8; 16] = [15, 15, 15, 31, 3, 123, 15, 15, 255, 0, 0, 0, 0, 0, 0, 0];
+            let index: u64 = (reg.graphics_index as u64) & 15u64;
+            reg.graphics[index] = value & masks[index];
+        },
+        port == 0x3D4u16 || port == 0x3B4u16 -> {
+            reg.crtc_index = value;
+        },
+        port == 0x3D5u16 || port == 0x3B5u16 -> crtc(reg, value),
+        port == 0x3DAu16 || port == 0x3BAu16 -> {
+            reg.feature = value & 16u8;
+        },
+        _ -> {}
+    };
+}

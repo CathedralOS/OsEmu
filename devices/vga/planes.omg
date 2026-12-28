@@ -1,0 +1,159 @@
+// Four interleaved planes. Each group of four bytes holds one latch word.
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use legacy.omg;
+
+public machine base(
+    reg: @|legacy|::Registers
+) -> u64
+    reaches none
+{
+    transition reg.graphics[6] & 12u8 {
+        8u8 -> 0xB0000u64,
+        12u8 -> 0xB8000u64,
+        _ -> 0xA0000u64
+    }
+}
+
+public machine length(
+    reg: @|legacy|::Registers
+) -> u64
+    reaches none
+{
+    transition reg.graphics[6] & 12u8 {
+        0u8 -> 0x20000u64,
+        4u8 -> 0x10000u64,
+        _ -> 0x8000u64
+    }
+}
+
+machine group(
+    reg: @|legacy|::Registers,
+    offset: u64,
+    reading: bool8
+) -> u64
+    reaches none
+{
+    let odd_even: bool8 = match reading {
+        true -> (reg.graphics[5] & 16u8) != 0u8,
+        false -> (reg.seq[4] & 4u8) == 0u8
+    };
+    transition {
+        (reg.seq[4] & 8u8) != 0u8 -> offset & 0x3FFFCu64,
+        odd_even -> (offset <<% 1u64) & 0x3FFFCu64,
+        _ -> (offset <<% 2u64) & 0x3FFFCu64
+    }
+}
+
+machine selected(
+    reg: @|legacy|::Registers,
+    offset: u64
+) -> u8
+    reaches none
+{
+    let planes: u8 = reg.seq[2] & 15u8;
+    transition {
+        (reg.seq[4] & 8u8) != 0u8 -> planes & (1u8 <<% ((offset & 3u64) as u8)),
+        (reg.seq[4] & 4u8) != 0u8 -> planes,
+        (offset & 1u64) == 0u64 -> planes & 5u8,
+        _ -> planes & 10u8
+    }
+}
+
+// Expand the low four bits to byte masks for simultaneous per-plane ops.
+machine expand(
+    value: u8
+) -> u32
+    reaches none
+{
+    let n: u32 = value as u32;
+    ((n & 1u32) | ((n & 2u32) <<% 7u32) | ((n & 4u32) <<% 14u32) | ((n & 8u32) <<% 21u32)) *% 255u32
+}
+
+machine blend(
+    a: u32,
+    b: u32,
+    mask: u32
+) -> u32
+    reaches none
+{
+    (a & mask) | (b & (mask ^ 0xFFFF_FFFFu32))
+}
+
+public machine read(
+    reg: @mutable |legacy|::Registers,
+    memory: @[u8],
+    offset: u64
+) -> u8
+    reaches none
+{
+    let pos: u64 = group(reg, offset, true);
+    let latch: u32 = match pos <= memory.length && 4u64 <= memory.length - pos {
+        true -> |bytes|::load_u32_le(memory, pos),
+        false -> 0xFFFFFFFFu32
+    };
+    reg.latch = latch;
+    let plane: u32 = match {
+        (reg.seq[4] & 8u8) != 0u8 -> (offset & 3u64) as u32,
+        (reg.graphics[5] & 16u8) != 0u8 -> ((reg.graphics[4] as u32) & 2u32) | ((offset & 1u64) as u32),
+        _ -> reg.graphics[4] as u32
+    };
+    let different: u32 = (latch ^ expand(reg.graphics[2])) & expand(reg.graphics[7]);
+    let mismatch: u32 = different | (different >> 8u32) | (different >> 16u32) | (different >> 24u32);
+    transition (reg.graphics[5] & 8u8) != 0u8 {
+        true -> ((mismatch ^ 255u32) & 255u32) as u8,
+        false -> ((latch >>((plane <<% 3u32) & 31u32)) & 255u32) as u8
+    }
+}
+
+machine transform(
+    reg: @|legacy|::Registers,
+    value: u8
+) -> u32
+    reaches none
+{
+    let mode: u8 = reg.graphics[5] & 3u8;
+    let rotate: u8 = reg.graphics[3] & 7u8;
+    let data: u8 = (value >>(rotate & 7u8)) | (value <<% ((0u8 -% rotate) & 7u8));
+    let repeated: u32 = (data as u32) *% 0x01010101u32;
+    let set: u32 = expand(reg.graphics[0]);
+    let enabled: u32 = expand(reg.graphics[1]);
+    let source: u32 = match mode {
+        2u8 -> expand(value),
+        3u8 -> set,
+        _ -> blend(set, repeated, enabled)
+    };
+    let result: u32 = match reg.graphics[3] & 24u8 {
+        8u8 -> source & reg.latch,
+        16u8 -> source | reg.latch,
+        24u8 -> source ^ reg.latch,
+        _ -> source
+    };
+    let mask: u32 = (reg.graphics[8] as u32) *% 0x01010101u32;
+    transition mode {
+        1u8 -> reg.latch,
+        3u8 -> blend(result, reg.latch, mask & repeated),
+        _ -> blend(result, reg.latch, mask)
+    }
+}
+
+public machine write(
+    reg: @|legacy|::Registers,
+    memory: @mutable [u8],
+    offset: u64,
+    value: u8
+)
+    reaches none
+{
+    let pos: u64 = group(reg, offset, false);
+    let planes: u8 = selected(reg, offset);
+    let mask: u32 = expand(planes);
+    let result: u32 = transform(reg, value);
+    match pos <= memory.length && 4u64 <= memory.length - pos {
+        true -> {
+            let old: u32 = |bytes|::load_u32_le(memory, pos);
+            let next: u32 = blend(result, old, mask);
+            |bytes|::store_u32_le(memory, pos, next);
+        },
+        false -> {}
+    };
+}

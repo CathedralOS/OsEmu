@@ -1,0 +1,229 @@
+use lapic.omg;
+
+public trait LapicTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine set(
+    local: @mutable |lapic|::Local,
+    offset: u16,
+    value: u32
+)
+    crashes? Trap
+{
+    check(|lapic|::write(local, offset, value));
+}
+
+machine test_first_timer()
+    satisfies LapicTests::run
+{
+    mutable local: |lapic|::Local = |lapic|::reset();
+    set(@mutable local, 0xF0u16, 0x1FFu32);
+    set(@mutable local, 0x320u16, 0x41u32);
+    set(@mutable local, 0x380u16, 2u32);
+    check(|lapic|::until_timer(@local) == 4u64);
+    |lapic|::tick(@mutable local, 4u64);
+    check(|lapic|::pending(@local));
+    check(|lapic|::acknowledge(@mutable local) == 0x41u8);
+    check(|lapic|::read(@local, 0xA0u16).value == 0x40u32);
+}
+
+machine get(
+    local: @|lapic|::Local,
+    offset: u16
+) -> u32
+    crashes? Trap
+{
+    let reg: |lapic|::Read = |lapic|::read(local, offset);
+    check(reg.handled);
+    reg.value
+}
+
+machine test_reset_registers()
+    satisfies LapicTests::run
+{
+    mutable apic: |lapic|::Local = |lapic|::reset();
+    check(|lapic|::BASE == 0xFEE0_0000u64 && |lapic|::CLOCKS_PER_PIT == 64u64);
+    check(get(@apic, 0x020u16) == 0u32 && get(@apic, 0x030u16) == 0x0005_0014u32);
+    check(get(@apic, 0x0F0u16) == 0xFFu32 && get(@apic, 0x0E0u16) == 0xFFFF_FFFFu32);
+    check(get(@apic, 0x320u16) == 0x10000u32 && get(@apic, 0x370u16) == 0x10000u32);
+    check(!|lapic|::pending(@apic) && |lapic|::until_timer(@apic) == 0u64);
+    check(|lapic|::acknowledge(@mutable apic) == 255u8 && get(@apic, 0x170u16) == 0u32);
+    check(!|lapic|::read(@apic, 0x0B0u16).handled && !|lapic|::read(@apic, 0x381u16).handled);
+    check(!|lapic|::read(@apic, 0x3F0u16).handled && !|lapic|::read(@apic, 0xFFF0u16).handled);
+    check(!|lapic|::write(@mutable apic, 0x390u16, 42u32));
+    check(!|lapic|::write(@mutable apic, 0x030u16, 0u32));
+    check(!|lapic|::write(@mutable apic, 0x081u16, 1u32));
+    check(!|lapic|::write(@mutable apic, 0x320u16, 0x40080u32));
+    check(get(@apic, 0x390u16) == 0u32 && get(@apic, 0x320u16) == 0x10000u32);
+}
+
+machine test_nested_priority_and_eoi()
+    satisfies LapicTests::run
+{
+    mutable apic: |lapic|::Local = |lapic|::reset();
+    set(@mutable apic, 0xF0u16, 0x1EFu32);
+    set(@mutable apic, 0x80u16, 0x1A5u32);
+    check(get(@apic, 0xA0u16) == 0xA5u32 && get(@apic, 0x80u16) == 0xA5u32);
+    // Same class cannot preempt even when the low nibble is higher.
+    set(@mutable apic, 0x300u16, 0x400AFu32);
+    set(@mutable apic, 0x300u16, 0x400A1u32);
+    set(@mutable apic, 0x300u16, 0x40028u32);
+    check(!|lapic|::pending(@apic) && get(@apic, 0x250u16) == 0x8002u32);
+    check(|lapic|::acknowledge(@mutable apic) == 0xEFu8 && get(@apic, 0x250u16) == 0x8002u32);
+    set(@mutable apic, 0x80u16, 0u32);
+    check(|lapic|::pending(@apic) && |lapic|::acknowledge(@mutable apic) == 0xAFu8);
+    check(!|lapic|::pending(@apic) && get(@apic, 0x150u16) == 0x8000u32);
+    check(get(@apic, 0x250u16) == 2u32 && get(@apic, 0xA0u16) == 0xA0u32);
+    set(@mutable apic, 0x300u16, 0x400FFu32);
+    check(|lapic|::acknowledge(@mutable apic) == 0xFFu8);
+    check(get(@apic, 0x170u16) == 0x8000_0000u32 && get(@apic, 0xA0u16) == 0xF0u32);
+    set(@mutable apic, 0xB0u16, 0u32);
+    check(get(@apic, 0xA0u16) == 0xA0u32 && !|lapic|::pending(@apic));
+    set(@mutable apic, 0xB0u16, 0u32);
+    check(|lapic|::acknowledge(@mutable apic) == 0xA1u8);
+    set(@mutable apic, 0xB0u16, 0u32);
+    check(|lapic|::acknowledge(@mutable apic) == 0x28u8 && get(@apic, 0xA0u16) == 0x20u32);
+    set(@mutable apic, 0xB0u16, 0u32);
+    check(!|lapic|::pending(@apic) && get(@apic, 0xA0u16) == 0u32);
+}
+
+machine test_ipi_destinations_and_refusals()
+    satisfies LapicTests::run
+{
+    mutable apic: |lapic|::Local = |lapic|::reset();
+    set(@mutable apic, 0xF0u16, 0x1FFu32);
+    set(@mutable apic, 0x310u16, 0x0100_0000u32);
+    set(@mutable apic, 0x300u16, 0x40u32);
+    set(@mutable apic, 0x300u16, 0xC4500u32);
+    set(@mutable apic, 0x300u16, 0xC4608u32);
+    check(get(@apic, 0x300u16) == 0xC4608u32 && !|lapic|::pending(@apic));
+    check(!|lapic|::write(@mutable apic, 0x300u16, 0x40400u32));
+    check(get(@apic, 0x300u16) == 0xC4608u32);
+    set(@mutable apic, 0x300u16, 0x81052u32);
+    check((get(@apic, 0x300u16) & 0x1000u32) == 0u32);
+    check(|lapic|::acknowledge(@mutable apic) == 0x52u8);
+    set(@mutable apic, 0xB0u16, 0u32);
+    set(@mutable apic, 0xD0u16, 0x0100_0000u32);
+    set(@mutable apic, 0x300u16, 0x864u32);
+    check(|lapic|::acknowledge(@mutable apic) == 0x64u8);
+    set(@mutable apic, 0xB0u16, 0u32);
+    set(@mutable apic, 0x310u16, 0u32);
+    set(@mutable apic, 0x300u16, 0xC04Fu32);
+    check(get(@apic, 0x1A0u16) == 0x8000u32);
+    check(|lapic|::acknowledge(@mutable apic) == 0x4Fu8);
+    set(@mutable apic, 0xB0u16, 0u32);
+    check(get(@apic, 0x1A0u16) == 0u32);
+    set(@mutable apic, 0x300u16, 0x4000Fu32);
+    check(!|lapic|::pending(@apic) && get(@apic, 0x280u16) == 0x20u32);
+    set(@mutable apic, 0x280u16, 0u32);
+    check(get(@apic, 0x280u16) == 0u32);
+}
+
+machine divisor(
+    code: u32,
+    scale: u64
+)
+    crashes? Trap
+{
+    mutable apic: |lapic|::Local = |lapic|::reset();
+    set(@mutable apic, 0xF0u16, 0x1FFu32);
+    set(@mutable apic, 0x320u16, 0x81u32);
+    set(@mutable apic, 0x3E0u16, code | 0xFFFF_FFF4u32);
+    check(get(@apic, 0x3E0u16) == code);
+    set(@mutable apic, 0x380u16, 3u32);
+    check(|lapic|::until_timer(@apic) == scale *% 3u64);
+    |lapic|::tick(@mutable apic, scale *% 3u64 -% 1u64);
+    check(!|lapic|::pending(@apic) && get(@apic, 0x390u16) == 1u32 && |lapic|::until_timer(@apic) == 1u64);
+    |lapic|::tick(@mutable apic, 1u64);
+    check(|lapic|::pending(@apic) && get(@apic, 0x390u16) == 0u32);
+    check(|lapic|::acknowledge(@mutable apic) == 0x81u8);
+    set(@mutable apic, 0xB0u16, 0u32);
+    |lapic|::tick(@mutable apic, 0xFFFF_FFFF_FFFF_FFFFu64);
+    check(!|lapic|::pending(@apic) && |lapic|::until_timer(@apic) == 0u64 && get(@apic, 0x380u16) == 3u32);
+}
+
+machine test_divider_encodings()
+    satisfies LapicTests::run
+{
+    divisor(11u32, 1u64);
+    divisor(0u32, 2u64);
+    divisor(1u32, 4u64);
+    divisor(2u32, 8u64);
+    divisor(3u32, 16u64);
+    divisor(8u32, 32u64);
+    divisor(9u32, 64u64);
+    divisor(10u32, 128u64);
+}
+
+machine test_mask_priority_and_disable()
+    satisfies LapicTests::run
+{
+    mutable apic: |lapic|::Local = |lapic|::reset();
+    set(@mutable apic, 0xF0u16, 0x1FFu32);
+    set(@mutable apic, 0x320u16, 0x30022u32);
+    set(@mutable apic, 0x380u16, 5u32);
+    |lapic|::tick(@mutable apic, 13u64);
+    check(!|lapic|::pending(@apic) && |lapic|::until_timer(@apic) == 0u64 && get(@apic, 0x390u16) == 4u32);
+    set(@mutable apic, 0x320u16, 0x20022u32);
+    check(|lapic|::until_timer(@apic) == 7u64 && !|lapic|::pending(@apic));
+    set(@mutable apic, 0x80u16, 0x20u32);
+    check(|lapic|::until_timer(@apic) == 0u64);
+    |lapic|::tick(@mutable apic, 7u64);
+    check(get(@apic, 0x210u16) == 4u32 && !|lapic|::pending(@apic));
+    set(@mutable apic, 0x80u16, 0x10u32);
+    check(|lapic|::pending(@apic) && |lapic|::until_timer(@apic) == 0u64);
+    check(|lapic|::acknowledge(@mutable apic) == 0x22u8);
+    check(|lapic|::until_timer(@apic) == 0u64);
+    set(@mutable apic, 0xB0u16, 0u32);
+    check(|lapic|::until_timer(@apic) == 10u64);
+    set(@mutable apic, 0x350u16, 0x700u32);
+    set(@mutable apic, 0xF0u16, 0xFFu32);
+    check(get(@apic, 0x320u16) == 0x30022u32 && get(@apic, 0x350u16) == 0x10700u32);
+    |lapic|::tick(@mutable apic, 50u64);
+    set(@mutable apic, 0xF0u16, 0x1FFu32);
+    check(!|lapic|::pending(@apic) && |lapic|::until_timer(@apic) == 0u64);
+}
+
+machine test_periodic_jump_and_reload()
+    satisfies LapicTests::run
+{
+    mutable apic: |lapic|::Local = |lapic|::reset();
+    set(@mutable apic, 0xF0u16, 0x1FFu32);
+    set(@mutable apic, 0x320u16, 0x200DEu32);
+    set(@mutable apic, 0x3E0u16, 9u32);
+    set(@mutable apic, 0x380u16, 4u32);
+    |lapic|::tick(@mutable apic, 1u64);
+    // Together the next two advances span exactly 2^64 input clocks.
+    // 2^64 is divisible by the 256-clock period.
+    |lapic|::tick(@mutable apic, 0xFFFF_FFFF_FFFF_FFFFu64);
+    check(get(@apic, 0x390u16) == 4u32 && |lapic|::pending(@apic));
+    check(|lapic|::acknowledge(@mutable apic) == 0xDEu8);
+    set(@mutable apic, 0xB0u16, 0u32);
+    check(!|lapic|::pending(@apic) && |lapic|::until_timer(@apic) == 256u64);
+    |lapic|::tick(@mutable apic, 128u64);
+    check(get(@apic, 0x390u16) == 2u32);
+    set(@mutable apic, 0x380u16, 0u32);
+    |lapic|::tick(@mutable apic, 100000u64);
+    check(!|lapic|::pending(@apic) && get(@apic, 0x390u16) == 0u32 && |lapic|::until_timer(@apic) == 0u64);
+    set(@mutable apic, 0x380u16, 0xFFFF_FFFFu32);
+    check(|lapic|::until_timer(@apic) == 0x3F_FFFF_FFC0u64);
+}

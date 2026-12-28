@@ -1,0 +1,567 @@
+// PCI standard VGA. Registers are copyable, video memory is always borrowed.
+use dispi.omg;
+use legacy.omg;
+use planes.omg;
+
+public const DEFAULT_BYTES: u64 = 0x0100_0000u64;
+public const MMIO_BYTES: u64 = 4096u64;
+
+public data Controller [copy] {
+    capacity: u64;
+    command: u32;
+    framebuffer: u64;
+    mmio: u64;
+    display: |dispi|::Registers;
+    legacy: |legacy|::Registers;
+}
+
+public data Read [copy] {
+    handled: bool8;
+    value: u32;
+}
+
+public data MemoryRead [copy] {
+    handled: bool8;
+    value: u64;
+}
+
+public machine reset(
+    vram_bytes: u64
+) -> Controller
+    reaches none
+{
+    let valid: bool8 = vram_bytes >= 0x40000u64 && vram_bytes <= 0x1000_0000u64 && (vram_bytes & (vram_bytes -% 1u64)) == 0u64;
+    let capacity: u64 = match valid {
+        true -> vram_bytes,
+        false -> 0u64
+    };
+    Controller {
+        capacity: capacity,
+        display: |dispi|::reset(),
+        legacy: |legacy|::reset(),
+        ..
+    }
+}
+
+public machine tick_pit(
+    ctl: @mutable Controller,
+    clocks: u64
+)
+    reaches none
+{
+    |legacy|::tick_pit(@mutable ctl.legacy, clocks)
+}
+
+public machine mode(
+    ctl: @Controller
+) -> |dispi|::Mode
+    reaches none
+{
+    |dispi|::mode(@ctl.display, ctl.capacity)
+}
+
+machine six(
+    value: u32
+) -> u32
+    reaches none
+{
+    ((value & 63u32) <<% 2u32) | ((value & 63u32) >> 4u32)
+}
+
+machine five(
+    value: u32
+) -> u32
+    reaches none
+{
+    ((value & 31u32) <<% 3u32) | ((value & 31u32) >> 2u32)
+}
+
+machine indexed(
+    ctl: @Controller,
+    index: u8
+) -> u32
+    reaches none
+{
+    let at: u64 = ((index & ctl.legacy.mask) as u64) *% 3u64;
+    let r: u32 = ctl.legacy.palette[at % 768u64] as u32;
+    let g: u32 = ctl.legacy.palette[(at +% 1u64) % 768u64] as u32;
+    let b: u32 = ctl.legacy.palette[(at +% 2u64) % 768u64] as u32;
+    let wide: bool8 = (ctl.display.flags & 32u16) != 0u16;
+    let result: u32 = match wide {
+        true -> (r <<% 16u32) | (g <<% 8u32) | b,
+        false -> (six(r) <<% 16u32) | (six(g) <<% 8u32) | six(b)
+    };
+    result
+}
+
+machine sample(
+    vram: @[u8],
+    offset: u64
+) -> u32
+    reaches none
+{
+    transition offset < vram.length {
+        true -> vram[offset] as u32,
+        false -> 0u32
+    }
+}
+
+// Read one visible VBE pixel as 00RRGGBB without changing latches or
+// disturbing the CPU's current DAC index or framebuffer bank.
+public machine pixel(
+    ctl: @Controller,
+    vram: @[u8],
+    x: u64,
+    y: u64
+) -> Read
+    reaches none
+{
+    let view: |dispi|::Mode = mode(ctl);
+    let at: u64 = view.start +% y *% view.stride +% x *% ((view.bits +% 7u64) >> 3u64);
+    let result: Read = match {
+        !view.enabled || x >= view.width || y >= view.height || vram.length < ctl.capacity -> Read { .. },
+        view.bits == 8u64 && at < vram.length -> Read { handled: true, value: indexed(ctl, vram[at]) },
+        (view.bits == 15u64 || view.bits == 16u64) && at <= vram.length && 2u64 <= vram.length -% at -> {
+            let word: u32 = sample(vram, at) | (sample(vram, at +% 1u64) <<% 8u32);
+            let red: u32 = match view.bits == 16u64 {
+                true -> five(word >> 11u32),
+                false -> five(word >> 10u32)
+            };
+            let green: u32 = match view.bits == 16u64 {
+                true -> six(word >> 5u32),
+                false -> five(word >> 5u32)
+            };
+            Read {
+                handled: true,
+                value: (red <<% 16u32) | (green <<% 8u32) | five(word)
+            }
+        },
+        (view.bits == 24u64 || view.bits == 32u64) && at <= vram.length && 3u64 <= vram.length -% at -> {
+            let rgb: u32 = sample(vram, at) | (sample(vram, at +% 1u64) <<% 8u32) | (sample(vram, at +% 2u64) <<% 16u32);
+            Read { handled: true, value: rgb }
+        },
+        _ -> Read { .. }
+    };
+    result
+}
+
+machine valid_lane(
+    offset: u8,
+    width: u8
+) -> bool8
+    reaches none
+{
+    width == 1u8 || (width == 2u8 && (offset & 1u8) == 0u8) || (width == 4u8 && (offset & 3u8) == 0u8)
+}
+
+machine mask(
+    width: u8
+) -> u32
+    reaches none
+{
+    transition width {
+        1u8 -> 255u32,
+        2u8 -> 65535u32,
+        _ -> 0xFFFF_FFFFu32
+    }
+}
+
+machine header(
+    ctl: @Controller,
+    field: u8
+) -> u32
+    reaches none
+{
+    transition field {
+        0u8 -> 0x1111_1234u32,
+        4u8 -> ctl.command,
+        8u8 -> 0x0300_0001u32,
+        16u8 -> ((ctl.framebuffer & 0xFFFF_FFFFu64) as u32) | 8u32,
+        24u8 -> (ctl.mmio & 0xFFFF_FFFFu64) as u32,
+        _ -> 0u32
+    }
+}
+
+public machine config_read(
+    ctl: @Controller,
+    offset: u8,
+    width: u8
+) -> u32
+    reaches none
+{
+    let valid: bool8 = ctl.capacity != 0u64 && valid_lane(offset, width);
+    let word: u32 = header(ctl, offset & 252u8);
+    let shift: u32 = ((offset as u32) & 3u32) <<% 3u32;
+    let bits: u32 = mask(width);
+    transition valid {
+        true -> (word >>(shift & 31u32)) & bits,
+        false -> bits
+    }
+}
+
+public machine config_write(
+    ctl: @mutable Controller,
+    offset: u8,
+    width: u8,
+    value: u32
+) -> bool8
+    reaches none
+{
+    let valid: bool8 = ctl.capacity != 0u64 && valid_lane(offset, width);
+    let field: u8 = offset & 252u8;
+    let old: u32 = header(ctl, field);
+    let shift: u32 = ((offset as u32) & 3u32) <<% 3u32;
+    let bits: u32 = mask(width) <<% shift;
+    let merged: u32 = (old & (bits ^ 0xFFFF_FFFFu32)) | ((value <<% shift) & bits);
+    match {
+        !valid -> {},
+        field == 4u8 -> {
+            ctl.command = merged & 7u32;
+        },
+        field == 16u8 -> {
+            ctl.framebuffer = (merged as u64) & (0u64 -% ctl.capacity);
+        },
+        field == 24u8 -> {
+            ctl.mmio = (merged as u64) & 0xFFFF_F000u64;
+        },
+        _ -> {}
+    };
+    valid
+}
+
+machine legacy_ports(
+    port: u16,
+    width: u8
+) -> bool8
+    reaches none
+{
+    |legacy|::handles(port) && (width == 1u8 || (width == 2u8 && |legacy|::handles(port +% 1u16)))
+}
+
+machine legacy_read(
+    ctl: @mutable Controller,
+    port: u16,
+    width: u8
+) -> Read
+    reaches none
+{
+    let low: u8 = |legacy|::read(@mutable ctl.legacy, port);
+    let high: u8 = match width == 2u8 {
+        true -> |legacy|::read(@mutable ctl.legacy, port +% 1u16),
+        false -> 0u8
+    };
+    Read {
+        handled: true,
+        value: (low as u32) | ((high as u32) <<% 8u32)
+    }
+}
+
+machine legacy_write(
+    ctl: @mutable Controller,
+    port: u16,
+    width: u8,
+    value: u32
+) -> bool8
+    reaches none
+{
+    let dac8: bool8 = (ctl.display.flags & 32u16) != 0u16;
+    |legacy|::write(@mutable ctl.legacy, port, (value & 255u32) as u8, dac8);
+    match width == 2u8 {
+        true -> |legacy|::write(@mutable ctl.legacy, port +% 1u16, ((value >> 8u32) & 255u32) as u8, dac8),
+        false -> {}
+    };
+    true
+}
+
+machine program(
+    ctl: @mutable Controller,
+    vram: @mutable [u8],
+    index: u16,
+    value: u16
+) -> bool8
+    reaches none
+{
+    let update: |dispi|::Update = |dispi|::program(ctl.display, vram, ctl.capacity, index, value);
+    ctl.display = update.result;
+    update.accepted
+}
+
+public machine read(
+    ctl: @mutable Controller,
+    port: u16,
+    width: u8
+) -> Read
+    reaches none
+{
+    let result: Read = match {
+        (ctl.command & 1u32) == 0u32 -> Read { .. },
+        width == 2u8 && port == 0x1CEu16 -> Read { handled: true, value: ctl.display.index as u32 },
+        width == 2u8 && (port == 0x1CFu16 || port == 0x1D0u16) ->
+            Read {
+                handled: true,
+                value: |dispi|::read(@ctl.display, ctl.capacity, ctl.display.index) as u32
+            },
+        legacy_ports(port, width) -> legacy_read(ctl, port, width),
+        _ -> Read { .. }
+    };
+    result
+}
+
+public machine write(
+    ctl: @mutable Controller,
+    vram: @mutable [u8],
+    port: u16,
+    width: u8,
+    value: u32
+) -> bool8
+    reaches none
+{
+    let word: u16 = (value & 65535u32) as u16;
+    let result: bool8 = match {
+        (ctl.command & 1u32) == 0u32 -> false,
+        width == 2u8 && port == 0x1CEu16 -> {
+            ctl.display.index = word;
+            true
+        },
+        width == 2u8 && (port == 0x1CFu16 || port == 0x1D0u16) -> program(ctl, vram, ctl.display.index, word),
+        legacy_ports(port, width) -> legacy_write(ctl, port, width, value),
+        _ -> false
+    };
+    result
+}
+
+machine mmio_read(
+    ctl: @mutable Controller,
+    at: u64,
+    width: u8
+) -> MemoryRead
+    reaches none
+{
+    let port: u16 = (0x3C0u64 + (at & 31u64)) as u16;
+    let index: u16 = ((at & 31u64) >> 1u64) as u16;
+    let result: MemoryRead = match {
+        at < 1024u64 && at +% (width as u64) <= 1024u64 -> MemoryRead { handled: true, value: 0u64 },
+        at >= 0x400u64 && at < 0x420u64 && legacy_ports(port, width) -> {
+            let data: Read = legacy_read(ctl, port, width);
+            MemoryRead { handled: true, value: data.value as u64 }
+        },
+        at >= 0x500u64 && at <= 0x514u64 && (at & 1u64) == 0u64 && width == 2u8 ->
+            MemoryRead {
+                handled: true,
+                value: |dispi|::read(@ctl.display, ctl.capacity, index) as u64
+            },
+        _ -> MemoryRead { .. }
+    };
+    result
+}
+
+machine mmio_write(
+    ctl: @mutable Controller,
+    vram: @mutable [u8],
+    at: u64,
+    width: u8,
+    value: u64
+) -> bool8
+    reaches none
+{
+    let port: u16 = (0x3C0u64 + (at & 31u64)) as u16;
+    let index: u16 = ((at & 31u64) >> 1u64) as u16;
+    let result: bool8 = match {
+        at >= 0x400u64 && at < 0x420u64 && legacy_ports(port, width) -> legacy_write(ctl, port, width, (value & 0xFFFFu64) as u32),
+        at >= 0x500u64 && at <= 0x514u64 && (at & 1u64) == 0u64 && width == 2u8 -> program(ctl, vram, index, (value & 65535u64) as u16),
+        _ -> false
+    };
+    result
+}
+
+data Window [copy] {
+    case None;
+    case Fault;
+    case Linear;
+    case Planar;
+    case Registers;
+}
+
+data Route [copy] {
+    window: Window;
+    offset: u64;
+}
+
+machine overlaps(
+    address: u64,
+    size: u64,
+    base: u64,
+    length: u64
+) -> bool8
+    reaches none
+{
+    base != 0u64 && address < base +% length && (address >= base || base -% address < size)
+}
+
+machine within(
+    address: u64,
+    size: u64,
+    base: u64,
+    length: u64
+) -> bool8
+    reaches none
+{
+    address >= base && size <= length && address -% base <= length -% size
+}
+
+machine route(
+    ctl: @Controller,
+    address: u64,
+    width: u8
+) -> Route
+    reaches none
+{
+    let size: u64 = width as u64;
+    let lfb: bool8 = overlaps(address, size, ctl.framebuffer, ctl.capacity);
+    let mmio: bool8 = overlaps(address, size, ctl.mmio, MMIO_BYTES);
+    let legacy: bool8 = overlaps(address, size, 0xA0000u64, 0x20000u64);
+    let banked: bool8 = (ctl.display.flags & 1u16) != 0u16;
+    let base: u64 = |planes|::base(@ctl.legacy);
+    let length: u64 = |planes|::length(@ctl.legacy);
+    let bank: u64 = (ctl.display.bank as u64) <<% 16u64;
+    let target: Route = match {
+        (ctl.command & 2u32) == 0u32 || (!lfb && !mmio && !legacy) -> Route { window: Window::None, .. },
+        width != 1u8 && width != 2u8 && width != 4u8 && width != 8u8 -> Route { window: Window::Fault, .. },
+        (lfb && mmio) || (legacy && (lfb || mmio)) -> Route { window: Window::Fault, .. },
+        lfb && within(address, size, ctl.framebuffer, ctl.capacity) -> Route { window: Window::Linear, offset: address -% ctl.framebuffer },
+        mmio && within(address, size, ctl.mmio, MMIO_BYTES) -> Route { window: Window::Registers, offset: address -% ctl.mmio },
+        legacy && banked && within(address, size, 0xA0000u64, 0x10000u64) && bank < ctl.capacity ->
+            Route {
+                window: Window::Linear,
+                offset: address -% 0xA0000u64 +% bank
+            },
+        legacy && !banked && (ctl.legacy.misc & 2u8) != 0u8 && within(address, size, base, length) -> Route { window: Window::Planar, offset: address -% base },
+        _ -> Route { window: Window::Fault, .. }
+    };
+    target
+}
+
+// Claim even partial overlaps. If a claimed access is rejected, the board
+// must fault it rather than falling through to RAM hidden by an aperture.
+public machine claims(
+    ctl: @Controller,
+    address: u64,
+    width: u8
+) -> bool8
+    reaches none
+{
+    let path: Route = route(ctl, address, width);
+    path.window != Window::None
+}
+
+public machine memory_read(
+    ctl: @mutable Controller,
+    vram: @[u8],
+    address: u64,
+    width: u8
+) -> MemoryRead
+    reaches none
+{
+    let path: Route = route(ctl, address, width);
+    transition {
+        ctl.capacity > vram.length -> MemoryRead { .. },
+        path.window == Window::Registers -> mmio_read(ctl, path.offset, width),
+        path.window == Window::Linear || path.window == Window::Planar -> collect(ctl, vram, path, width as u64, 0u64, 0u64),
+        _ -> MemoryRead { .. }
+    }
+
+    machine collect(
+        ctl: @mutable Controller,
+        vram: @[u8],
+        path: Route,
+        left: u64,
+        shift: u64,
+        result: u64
+    ) -> MemoryRead
+        terminates by left
+        reaches none
+    {
+        transition left == 0u64 {
+            true -> MemoryRead { handled: true, value: result },
+            false -> octet(ctl, vram, path, left, shift, result)
+        }
+    }
+
+    machine octet(
+        ctl: @mutable Controller,
+        vram: @[u8],
+        path: Route,
+        left: u64,
+        shift: u64,
+        result: u64
+    ) -> MemoryRead
+        requires left > 0u64
+        terminates by left
+        reaches none
+    {
+        let value: u8 = match {
+            path.window == Window::Planar -> |planes|::read(@mutable ctl.legacy, vram, path.offset),
+            path.offset < vram.length -> vram[path.offset],
+            _ -> 0u8
+        };
+        let next: Route = Route { window: path.window, offset: path.offset +% 1u64 };
+        collect(ctl, vram, next, left - 1u64, shift +% 8u64, result | ((value as u64) <<% (shift & 63u64)))
+    }
+}
+
+public machine memory_write(
+    ctl: @mutable Controller,
+    vram: @mutable [u8],
+    address: u64,
+    width: u8,
+    value: u64
+) -> bool8
+    reaches none
+{
+    let path: Route = route(ctl, address, width);
+    transition {
+        ctl.capacity > vram.length -> false,
+        path.window == Window::Registers -> mmio_write(ctl, vram, path.offset, width, value),
+        path.window == Window::Linear || path.window == Window::Planar -> scatter(ctl, vram, path, width as u64, value),
+        _ -> false
+    }
+
+    machine scatter(
+        ctl: @Controller,
+        vram: @mutable [u8],
+        path: Route,
+        left: u64,
+        value: u64
+    ) -> bool8
+        terminates by left
+        reaches none
+    {
+        transition left == 0u64 {
+            true -> true,
+            false -> octet(ctl, vram, path, left, value)
+        }
+    }
+
+    machine octet(
+        ctl: @Controller,
+        vram: @mutable [u8],
+        path: Route,
+        left: u64,
+        value: u64
+    ) -> bool8
+        requires left > 0u64
+        terminates by left
+        reaches none
+    {
+        let byte: u8 = (value & 255u64) as u8;
+        match {
+            path.window == Window::Planar -> |planes|::write(@ctl.legacy, vram, path.offset, byte),
+            path.offset < vram.length -> {
+                vram[path.offset] = byte;
+            },
+            _ -> {}
+        };
+        let next: Route = Route { window: path.window, offset: path.offset +% 1u64 };
+        scatter(ctl, vram, next, left - 1u64, value >> 8u64)
+    }
+}

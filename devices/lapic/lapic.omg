@@ -1,0 +1,417 @@
+// Single bootstrap processor in xAPIC mode. The board supplies aligned
+// 32-bit MMIO cycles relative to BASE and 64 APIC clocks per PIT clock.
+public const BASE: u64 = 0xFEE0_0000u64;
+public const CLOCKS_PER_PIT: u64 = 64u64;
+const MASKED: u32 = 0x1_0000u32;
+const PERIODIC: u32 = 0x2_0000u32;
+
+public data Read [copy] {
+    handled: bool8;
+    value: u32;
+}
+
+public data Local [copy] {
+    tpr: u8;
+    svr: u32;
+    ldr: u32;
+    dfr: u32;
+    esr: u32;
+    icr_hi: u32;
+    icr_lo: u32;
+    lvt: [u32; 6];
+    irr: [u32; 8];
+    isr: [u32; 8];
+    tmr: [u32; 8];
+    // Cached maxima avoid scanning every vector on every guest step.
+    requested: u8;
+    servicing: u8;
+    initial: u32;
+    current: u32;
+    divide: u32;
+    phase: u64;
+}
+
+public machine reset(
+) -> Local
+    reaches none
+{
+    Local {
+        svr: 0xFFu32,
+        dfr: 0xFFFF_FFFFu32,
+        lvt: [MASKED, MASKED, MASKED, MASKED, MASKED, MASKED],
+        ..
+    }
+}
+
+machine enabled(
+    local: @Local
+) -> bool8
+    reaches none
+{
+    (local.svr & 0x100u32) != 0u32
+}
+
+machine ppr(
+    local: @Local
+) -> u8
+    reaches none
+{
+    let active: u8 = local.servicing & 0xF0u8;
+    transition local.tpr >= active {
+        true -> local.tpr,
+        false -> active
+    }
+}
+
+machine highest(
+    words: @[u32; 8],
+    slot: u64
+) -> u8
+    requires slot < 8u64
+    terminates by slot
+    reaches none
+{
+    let word: u32 = words[slot];
+    transition {
+        word != 0u32 -> top(word, (slot as u8) <<% 5u8, 5u32),
+        slot > 0u64 -> highest(words, slot - 1u64),
+        _ -> 0u8
+    }
+
+    machine top(
+        word: u32,
+        index: u8,
+        depth: u32
+    ) -> u8
+        requires depth <= 5u32
+        terminates by depth
+        reaches none
+    {
+        let step: u32 = 1u32 <<% (depth -% 1u32);
+        let upper: u32 = word >>% step;
+        transition {
+            depth == 0u32 -> index,
+            upper == 0u32 -> top(word, index, depth - 1u32),
+            _ -> top(upper, index | ((step & 31u32) as u8), depth - 1u32)
+        }
+    }
+}
+
+machine queue(
+    local: @mutable Local,
+    vector: u8,
+    level: bool8
+)
+    reaches none
+{
+    let i: u64 = (vector >> 5u8) as u64;
+    let bit: u32 = 1u32 <<% ((vector as u32) & 31u32);
+    local.irr[i] = local.irr[i] | bit;
+    local.tmr[i] = match level {
+        true -> local.tmr[i] | bit,
+        false -> local.tmr[i] & (bit ^ 0xFFFF_FFFFu32)
+    };
+    match vector > local.requested {
+        true -> {
+            local.requested = vector;
+        },
+        false -> {}
+    };
+}
+
+// TPR's low nibble is observable in PPR, but arbitration uses classes.
+public machine pending(
+    local: @Local
+) -> bool8
+    reaches none
+{
+    enabled(local) && (local.requested >> 4u8) >(ppr(local) >> 4u8)
+}
+
+public machine acknowledge(
+    local: @mutable Local
+) -> u8
+    reaches none
+{
+    let vector: u8 = local.requested;
+    let i: u64 = (vector >> 5u8) as u64;
+    let bit: u32 = 1u32 <<% ((vector as u32) & 31u32);
+    let deliver: bool8 = pending(@$local);
+    match deliver {
+        true -> {
+            local.irr[i] = local.irr[i] & (bit ^ 0xFFFF_FFFFu32);
+            local.requested = highest(@local.irr, 7u64);
+            local.isr[i] = local.isr[i] | bit;
+            local.servicing = vector;
+        },
+        false -> {}
+    };
+    transition deliver {
+        true -> vector,
+        false -> (local.svr & 255u32) as u8
+    }
+}
+
+machine eoi(
+    local: @mutable Local
+)
+    reaches none
+{
+    let vector: u8 = local.servicing;
+    let i: u64 = (vector >> 5u8) as u64;
+    let bit: u32 = 1u32 <<% ((vector as u32) & 31u32);
+    match vector != 0u8 {
+        true -> {
+            local.isr[i] = local.isr[i] & (bit ^ 0xFFFF_FFFFu32);
+            local.servicing = highest(@local.isr, 7u64);
+            local.tmr[i] = local.tmr[i] & (bit ^ 0xFFFF_FFFFu32);
+        },
+        false -> {}
+    };
+}
+
+public machine read(
+    local: @Local,
+    offset: u16
+) -> Read
+    reaches none
+{
+    let bank: u64 = ((offset >> 4u16) & 7u16) as u64;
+    let priority: u32 = ppr(local) as u32;
+    transition {
+        (offset & 15u16) != 0u16 -> Read { .. },
+        offset == 0x020u16 || offset == 0x090u16 -> register(0u32),
+        offset == 0x030u16 -> register(0x0005_0014u32),
+        offset == 0x080u16 -> register(local.tpr as u32),
+        offset == 0x0A0u16 -> register(priority),
+        offset == 0x0D0u16 -> register(local.ldr),
+        offset == 0x0E0u16 -> register(local.dfr),
+        offset == 0x0F0u16 -> register(local.svr),
+        offset >= 0x100u16 && offset < 0x180u16 -> register(local.isr[bank]),
+        offset >= 0x180u16 && offset < 0x200u16 -> register(local.tmr[bank]),
+        offset >= 0x200u16 && offset < 0x280u16 -> register(local.irr[bank]),
+        offset == 0x280u16 -> register(local.esr),
+        offset == 0x300u16 -> register(local.icr_lo),
+        offset == 0x310u16 -> register(local.icr_hi),
+        offset >= 0x320u16 && offset <= 0x370u16 -> register(local.lvt[((offset - 0x320u16) >> 4u16) as u64]),
+        offset == 0x380u16 -> register(local.initial),
+        offset == 0x390u16 -> register(local.current),
+        offset == 0x3E0u16 -> register(local.divide),
+        _ -> Read { .. }
+    }
+
+    machine register(
+        value: u32
+    ) -> Read
+        reaches none
+    {
+        Read { handled: true, value: value }
+    }
+}
+
+// Physical ID zero, flat and clustered logical delivery. Single-CPU
+// broadcasts excluding the sender and directed sends to absent APs
+// finish immediately, including INIT and STARTUP to absent processors.
+machine addressed(
+    local: @Local,
+    low: u32
+) -> bool8
+    reaches none
+{
+    let shorthand: u32 = (low >> 18u32) & 3u32;
+    let id: u32 = local.icr_hi >> 24u32;
+    let logical: u32 = local.ldr >> 24u32;
+    transition {
+        shorthand != 0u32 -> shorthand != 3u32,
+        id == 255u32 -> true,
+        (low & 0x800u32) == 0u32 -> id == 0u32,
+        local.dfr == 0xFFFF_FFFFu32 -> (id & logical) != 0u32,
+        _ -> (id & 0xF0u32) == (logical & 0xF0u32) && (id & logical & 15u32) != 0u32
+    }
+}
+
+machine send(
+    local: @mutable Local,
+    low: u32
+) -> bool8
+    reaches none
+{
+    let vector: u8 = (low & 255u32) as u8;
+    let mode: u32 = (low >> 8u32) & 7u32;
+    let target: bool8 = addressed(@$local, low);
+    let level: bool8 = (low & 0x8000u32) != 0u32;
+    let accepted: bool8 = !target || mode == 0u32 || mode == 1u32;
+    match accepted {
+        true -> {
+            // No remote read or delivery in progress.
+            local.icr_lo = low & 0x000C_CFFFu32;
+            match {
+                !target || (level && (low & 0x4000u32) == 0u32) -> {},
+                vector < 16u8 -> {
+                    local.esr = local.esr | 0x20u32;
+                },
+                _ -> queue(local, vector, level)
+            };
+        },
+        false -> {}
+    };
+    accepted
+}
+
+public machine write(
+    local: @mutable Local,
+    offset: u16,
+    value: u32
+) -> bool8
+    reaches none
+{
+    let accepted: bool8 = match {
+        (offset & 15u16) != 0u16 -> false,
+        offset == 0x020u16 -> (value & 0xFF00_0000u32) == 0u32,
+        offset == 0x080u16 -> {
+            local.tpr = (value & 255u32) as u8;
+            true
+        },
+        offset == 0x0B0u16 -> {
+            eoi(local);
+            true
+        },
+        offset == 0x0D0u16 -> {
+            local.ldr = value & 0xFF00_0000u32;
+            true
+        },
+        offset == 0x0E0u16 -> {
+            local.dfr = value | 0x0FFF_FFFFu32;
+            true
+        },
+        offset == 0x0F0u16 -> {
+            local.svr = value & 0x3FFu32;
+            match (value & 0x100u32) == 0u32 {
+                true -> {
+                    local.lvt[0] = local.lvt[0] | MASKED;
+                    local.lvt[1] = local.lvt[1] | MASKED;
+                    local.lvt[2] = local.lvt[2] | MASKED;
+                    local.lvt[3] = local.lvt[3] | MASKED;
+                    local.lvt[4] = local.lvt[4] | MASKED;
+                    local.lvt[5] = local.lvt[5] | MASKED;
+                },
+                false -> {}
+            };
+            true
+        },
+        offset == 0x280u16 -> {
+            local.esr = 0u32;
+            true
+        },
+        offset == 0x300u16 -> send(local, value),
+        offset == 0x310u16 -> {
+            local.icr_hi = value & 0xFF00_0000u32;
+            true
+        },
+        // TSC-deadline mode is outside this xAPIC profile.
+        offset == 0x320u16 && (value & 0x40000u32) != 0u32 -> false,
+        offset >= 0x320u16 && offset <= 0x370u16 -> {
+            let mask: u32 = match offset {
+                0x320u16 -> 0x300FFu32,
+                0x350u16 -> 0x1A7FFu32,
+                0x360u16 -> 0x1A7FFu32,
+                0x370u16 -> 0x100FFu32,
+                _ -> 0x107FFu32
+            };
+            let inhibit: u32 = match enabled(@$local) {
+                true -> 0u32,
+                false -> MASKED
+            };
+            local.lvt[((offset - 0x320u16) >> 4u16) as u64] = (value & mask) | inhibit;
+            true
+        },
+        offset == 0x380u16 -> {
+            local.initial = value;
+            local.current = value;
+            local.phase = 0u64;
+            true
+        },
+        offset == 0x3E0u16 -> {
+            local.divide = value & 11u32;
+            local.phase = 0u64;
+            true
+        },
+        _ -> false
+    };
+    accepted
+}
+
+machine shift(
+    local: @Local
+) -> u64
+    reaches none
+{
+    let code: u32 = (local.divide & 3u32) | ((local.divide >> 1u32) & 4u32);
+    ((code +% 1u32) & 7u32) as u64
+}
+
+// Zero means the timer cannot currently cause a new, deliverable request.
+// A masked timer still counts, and a low-priority event still sets IRR.
+public machine until_timer(
+    local: @Local
+) -> u64
+    reaches none
+{
+    let vector: u8 = (local.lvt[0] & 255u32) as u8;
+    let blocked: bool8 = !enabled(local) || (local.lvt[0] & MASKED) != 0u32 || (vector >> 4u8) <= (ppr(local) >> 4u8);
+    let bit: u32 = 1u32 <<% ((vector as u32) & 31u32);
+    let queued: bool8 = (local.irr[(vector >> 5u8) as u64] & bit) != 0u32;
+    let n: u64 = shift(local);
+    transition local.current == 0u32 || blocked || queued {
+        true -> 0u64,
+        false -> ((local.current as u64) <<% n) -% local.phase
+    }
+}
+
+public machine tick(
+    local: @mutable Local,
+    clocks: u64
+)
+    reaches none
+{
+    transition clocks == 0u64 || local.current == 0u32 {
+        true -> {},
+        false -> advance(local, clocks)
+    }
+
+    machine advance(
+        local: @mutable Local,
+        clocks: u64
+    )
+        reaches none
+    {
+        // Split whole ticks and sub-divider phase before adding. Even a
+        // full u64 jump cannot overflow, and missed periods coalesce in IRR.
+        let n: u64 = shift(@$local);
+        let mask: u64 = (1u64 <<% n) -% 1u64;
+        let partial: u64 = (clocks & mask) +% local.phase;
+        let steps: u64 = (clocks >>% n) +% (partial >>% n);
+        let current: u64 = local.current as u64;
+        let initial: u64 = local.initial as u64;
+        let timer: u32 = local.lvt[0];
+        let vector: u8 = (timer & 255u32) as u8;
+        let armed: bool8 = enabled(@$local) && (timer & MASKED) == 0u32;
+        let left: u64 = match {
+            steps < current -> current - steps,
+            initial > 0u64 && (timer & PERIODIC) != 0u32 -> initial -% ((steps -% current) % initial),
+            _ -> 0u64
+        };
+        local.current = (left & 0xFFFF_FFFFu64) as u32;
+        local.phase = match left == 0u64 {
+            true -> 0u64,
+            false -> partial & mask
+        };
+        match {
+            steps < current || !armed -> {},
+            vector < 16u8 -> {
+                local.esr = local.esr | 0x40u32;
+            },
+            _ -> queue(local, vector, false)
+        };
+    }
+}

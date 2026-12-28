@@ -1,0 +1,329 @@
+use vga.omg;
+
+public trait VgaTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine expect(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine test_pci_probe()
+    satisfies VgaTests::run
+{
+    mutable ctl: |vga|::Controller = |vga|::reset(|vga|::DEFAULT_BYTES);
+    expect(|vga|::config_read(@ctl, 0u8, 4u8) == 0x11111234u32);
+    expect(|vga|::config_write(@mutable ctl, 16u8, 4u8, 0xFFFFFFFFu32));
+    expect(|vga|::config_read(@ctl, 16u8, 4u8) == 0xFF000008u32);
+    expect(|vga|::config_write(@mutable ctl, 24u8, 4u8, 0xFFFFFFFFu32));
+    expect(|vga|::config_read(@ctl, 24u8, 4u8) == 0xFFFFF000u32);
+    expect(|vga|::config_write(@mutable ctl, 0u8, 4u8, 0u32));
+    expect(|vga|::config_read(@ctl, 2u8, 2u8) == 0x1111u32);
+    expect(|vga|::config_read(@ctl, 10u8, 2u8) == 0x0300u32);
+    expect(!|vga|::config_write(@mutable ctl, 5u8, 2u8, 7u32));
+    expect(!|vga|::read(@mutable ctl, 0x1CEu16, 2u8).handled);
+    expect(!|vga|::claims(@ctl, 0xA0000u64, 1u8));
+    let invalid: |vga|::Controller = |vga|::reset(0x60000u64);
+    expect(|vga|::config_read(@invalid, 0u8, 4u8) == 0xFFFFFFFFu32);
+}
+
+const FB: u64 = 0xE0000000u64;
+const MMIO: u64 = 0xF0000000u64;
+
+data Fixture {
+    ctl: |vga|::Controller;
+    memory: [u8; 262144];
+}
+
+machine attach(
+    f: @mutable Fixture
+)
+    crashes? Trap
+{
+    f.ctl = |vga|::reset(0x40000u64);
+    expect(|vga|::config_write(@mutable f.ctl, 16u8, 4u8, 0xE003FFFFu32));
+    expect(|vga|::config_write(@mutable f.ctl, 24u8, 4u8, 0xF0000FFFu32));
+    expect(|vga|::config_write(@mutable f.ctl, 4u8, 2u8, 3u32));
+}
+
+machine out(
+    f: @mutable Fixture,
+    port: u16,
+    width: u8,
+    value: u32
+)
+    crashes? Trap
+{
+    expect(|vga|::write(@mutable f.ctl, @mutable f.memory[..], port, width, value));
+}
+
+machine input(
+    f: @mutable Fixture,
+    port: u16,
+    width: u8
+) -> u32
+    crashes? Trap
+{
+    let value: |vga|::Read = |vga|::read(@mutable f.ctl, port, width);
+    expect(value.handled);
+    value.value
+}
+
+machine store(
+    f: @mutable Fixture,
+    address: u64,
+    width: u8,
+    value: u64
+)
+    crashes? Trap
+{
+    expect(|vga|::claims(@f.ctl, address, width));
+    expect(|vga|::memory_write(@mutable f.ctl, @mutable f.memory[..], address, width, value));
+}
+
+machine load(
+    f: @mutable Fixture,
+    address: u64,
+    width: u8
+) -> u64
+    crashes? Trap
+{
+    let result: |vga|::MemoryRead = |vga|::memory_read(@mutable f.ctl, @f.memory[..], address, width);
+    expect(result.handled);
+    result.value
+}
+
+machine dispi(
+    f: @mutable Fixture,
+    index: u32,
+    value: u32
+)
+    crashes? Trap
+{
+    out(f, 0x1CEu16, 2u8, index);
+    out(f, 0x1CFu16, 2u8, value);
+}
+
+machine test_ovmf_mmio_sequence_and_port_aliases()
+    satisfies VgaTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    attach(@mutable f);
+    expect(load(@mutable f, MMIO + 0x500u64, 2u8) == 0xB0C5u64);
+    expect(load(@mutable f, MMIO + 0x514u64, 2u8) == 4u64);
+    store(@mutable f, MMIO + 0x402u64, 1u8, 1u64);
+    _ = load(@mutable f, MMIO + 0x41Au64, 1u8);
+    store(@mutable f, MMIO + 0x400u64, 1u8, 32u64);
+    store(@mutable f, MMIO + 0x508u64, 2u8, 0u64);
+    store(@mutable f, MMIO + 0x50Au64, 2u8, 0u64);
+    store(@mutable f, MMIO + 0x510u64, 2u8, 0u64);
+    store(@mutable f, MMIO + 0x512u64, 2u8, 0u64);
+    store(@mutable f, MMIO + 0x506u64, 2u8, 32u64);
+    store(@mutable f, MMIO + 0x502u64, 2u8, 320u64);
+    store(@mutable f, MMIO + 0x50Cu64, 2u8, 320u64);
+    store(@mutable f, MMIO + 0x504u64, 2u8, 200u64);
+    store(@mutable f, MMIO + 0x50Eu64, 2u8, 200u64);
+    f.memory[0] = 0xAAu8;
+    store(@mutable f, MMIO + 0x508u64, 2u8, 0x41u64);
+    expect(f.memory[0] == 0u8 && |vga|::mode(@f.ctl).enabled);
+    expect(|vga|::mode(@f.ctl).stride == 1280u64 && |vga|::mode(@f.ctl).height == 200u64);
+    out(@mutable f, 0x1CEu16, 2u8, 7u32);
+    expect(input(@mutable f, 0x1D0u16, 2u8) == 204u32);
+    out(@mutable f, 0x1CEu16, 2u8, 4u32);
+    expect(input(@mutable f, 0x1CFu16, 2u8) == 0x41u32);
+    store(@mutable f, FB + 255996u64, 4u8, 0x11223344u64);
+    expect(f.memory[255996] == 0x44u8 && f.memory[255999] == 0x11u8);
+    expect(|vga|::pixel(@f.ctl, @f.memory[..], 319u64, 199u64).value == 0x223344u32);
+    expect(!|vga|::pixel(@f.ctl, @f.memory[..], 320u64, 199u64).handled);
+    dispi(@mutable f, 5u32, 3u32);
+    expect(load(@mutable f, 0xA0000u64 + 59388u64, 4u8) == 0x11223344u64);
+    store(@mutable f, 0xA0000u64, 2u8, 0xBEEFu64);
+    expect(load(@mutable f, FB + 196608u64, 2u8) == 0xBEEFu64);
+}
+
+machine test_dispi_viewport_rejection_and_keep_memory()
+    satisfies VgaTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    attach(@mutable f);
+    dispi(@mutable f, 4u32, 2u32);
+    out(@mutable f, 0x1CEu16, 2u8, 3u32);
+    expect(input(@mutable f, 0x1CFu16, 2u8) == 32u32);
+    dispi(@mutable f, 4u32, 0u32);
+    f.memory[0] = 0xA5u8;
+    out(@mutable f, 0x1CEu16, 2u8, 4u32);
+    expect(!|vga|::write(@mutable f.ctl, @mutable f.memory[..], 0x1CFu16, 2u8, 0x41u32));
+    expect(f.memory[0] == 0xA5u8 && !|vga|::mode(@f.ctl).enabled);
+    dispi(@mutable f, 1u32, 256u32);
+    dispi(@mutable f, 2u32, 100u32);
+    dispi(@mutable f, 3u32, 16u32);
+    dispi(@mutable f, 6u32, 512u32);
+    dispi(@mutable f, 4u32, 0xC1u32);
+    expect(f.memory[0] == 0xA5u8);
+    dispi(@mutable f, 8u32, 256u32);
+    dispi(@mutable f, 9u32, 156u32);
+    expect(|vga|::mode(@f.ctl).start == 160256u64);
+    store(@mutable f, FB + 160256u64, 2u8, 0x07E0u64);
+    expect(|vga|::pixel(@f.ctl, @f.memory[..], 0u64, 0u64).value == 0x00FF00u32);
+    expect(!|vga|::write(@mutable f.ctl, @mutable f.memory[..], 0x1CFu16, 2u8, 157u32));
+    expect(input(@mutable f, 0x1CFu16, 2u8) == 156u32);
+    expect(!|vga|::memory_write(@mutable f.ctl, @mutable f.memory[..], MMIO + 0x510u64, 2u8, 257u64));
+    expect(|vga|::mode(@f.ctl).start == 160256u64);
+}
+
+machine test_aperture_crossings_and_short_backing()
+    satisfies VgaTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    attach(@mutable f);
+    store(@mutable f, FB + 1u64, 8u8, 0x0102030405060708u64);
+    expect(load(@mutable f, FB + 1u64, 8u8) == 0x0102030405060708u64);
+    f.memory[262143] = 0x5Au8;
+    expect(|vga|::claims(@f.ctl, FB - 1u64, 2u8));
+    expect(!|vga|::memory_write(@mutable f.ctl, @mutable f.memory[..], FB - 1u64, 2u8, 0xFFFFFFFFu64));
+    expect(!|vga|::memory_write(@mutable f.ctl, @mutable f.memory[..], FB + 262143u64, 2u8, 0xFFFFFFFFu64));
+    expect(f.memory[0] == 0u8 && f.memory[262143] == 0x5Au8);
+    expect(!|vga|::memory_write(@mutable f.ctl, @mutable f.memory[..128u64], FB, 1u8, 9u64));
+    expect(!|vga|::memory_read(@mutable f.ctl, @f.memory[..], MMIO + 0x501u64, 2u8).handled);
+    expect(!|vga|::claims(@f.ctl, FB + 262144u64, 4u8));
+    expect(|vga|::config_write(@mutable f.ctl, 4u8, 1u8, 0u32));
+    expect(!|vga|::claims(@f.ctl, FB, 4u8));
+    expect(!|vga|::read(@mutable f.ctl, 0x3CCu16, 1u8).handled);
+}
+
+machine test_attribute_flip_flop_crtc_protection_and_retrace()
+    satisfies VgaTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    attach(@mutable f);
+    out(@mutable f, 0x3C0u16, 1u8, 3u32);
+    out(@mutable f, 0x3C0u16, 1u8, 0xEEu32);
+    out(@mutable f, 0x3C0u16, 1u8, 2u32);
+    expect(input(@mutable f, 0x3DAu16, 1u8) == 0u32);
+    out(@mutable f, 0x3C0u16, 1u8, 35u32);
+    expect(input(@mutable f, 0x3C1u16, 1u8) == 0x2Eu32);
+    expect(input(@mutable f, 0x3C0u16, 1u8) == 35u32);
+    |vga|::tick_pit(@mutable f.ctl, 19000u64);
+    expect(input(@mutable f, 0x3DAu16, 1u8) == 9u32);
+    |vga|::tick_pit(@mutable f.ctl, 1000u64);
+    expect(input(@mutable f, 0x3DAu16, 1u8) == 0u32);
+    out(@mutable f, 0x3D4u16, 2u8, 0x5F00u32);
+    out(@mutable f, 0x3D4u16, 2u8, 0x8011u32);
+    out(@mutable f, 0x3D4u16, 2u8, 0x3300u32);
+    expect(input(@mutable f, 0x3D5u16, 1u8) == 0x5Fu32);
+    out(@mutable f, 0x3D4u16, 2u8, 0xFF07u32);
+    expect(input(@mutable f, 0x3D5u16, 1u8) == 16u32);
+    out(@mutable f, 0x3C2u16, 1u8, 2u32);
+    expect(input(@mutable f, 0x3D5u16, 1u8) == 255u32);
+    expect(input(@mutable f, 0x3B5u16, 1u8) == 16u32);
+}
+
+machine test_dac_rgb_component_wrap_and_precision()
+    satisfies VgaTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    attach(@mutable f);
+    out(@mutable f, 0x3C8u16, 1u8, 255u32);
+    out(@mutable f, 0x3C9u16, 1u8, 0xFFu32);
+    out(@mutable f, 0x3C9u16, 1u8, 15u32);
+    out(@mutable f, 0x3C9u16, 1u8, 17u32);
+    expect(input(@mutable f, 0x3C8u16, 1u8) == 0u32);
+    out(@mutable f, 0x3C7u16, 1u8, 255u32);
+    expect(input(@mutable f, 0x3C7u16, 1u8) == 3u32);
+    expect(input(@mutable f, 0x3C9u16, 1u8) == 63u32);
+    expect(input(@mutable f, 0x3C9u16, 1u8) == 15u32);
+    expect(input(@mutable f, 0x3C9u16, 1u8) == 17u32);
+    dispi(@mutable f, 4u32, 0x20u32);
+    out(@mutable f, 0x3C8u16, 1u8, 0u32);
+    out(@mutable f, 0x3C9u16, 1u8, 200u32);
+    out(@mutable f, 0x3C7u16, 1u8, 0u32);
+    expect(input(@mutable f, 0x3C9u16, 1u8) == 200u32);
+}
+
+machine test_pixel_index_mask_and_packed_formats()
+    satisfies VgaTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    attach(@mutable f);
+    out(@mutable f, 0x3C6u16, 1u8, 15u32);
+    out(@mutable f, 0x3C8u16, 1u8, 3u32);
+    out(@mutable f, 0x3C9u16, 1u8, 63u32);
+    out(@mutable f, 0x3C9u16, 1u8, 32u32);
+    out(@mutable f, 0x3C9u16, 1u8, 1u32);
+    dispi(@mutable f, 1u32, 320u32);
+    dispi(@mutable f, 2u32, 200u32);
+    dispi(@mutable f, 4u32, 0xC1u32);
+    store(@mutable f, FB + 1u64, 1u8, 0xF3u64);
+    expect(|vga|::pixel(@f.ctl, @f.memory[..], 1u64, 0u64).value == 0xFF8204u32);
+    dispi(@mutable f, 3u32, 15u32);
+    store(@mutable f, FB + 2u64, 2u8, 0x7C1Fu64);
+    expect(|vga|::pixel(@f.ctl, @f.memory[..], 1u64, 0u64).value == 0xFF00FFu32);
+    dispi(@mutable f, 3u32, 24u32);
+    store(@mutable f, FB + 3u64, 4u8, 0xAA112233u64);
+    expect(|vga|::pixel(@f.ctl, @f.memory[..], 1u64, 0u64).value == 0x112233u32);
+    expect(!|vga|::pixel(@f.ctl, @f.memory[..], 0xFFFFFFFFFFFFFFFFu64, 0u64).handled);
+}
+
+machine test_text_planes_and_chain_four()
+    satisfies VgaTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    attach(@mutable f);
+    store(@mutable f, 0xB8000u64, 4u8, 0x07421F41u64);
+    expect(load(@mutable f, 0xB8000u64, 4u8) == 0x07421F41u64);
+    expect(f.memory[0] == 65u8 && f.memory[1] == 31u8 && f.memory[4] == 66u8 && f.memory[5] == 7u8);
+    expect(!|vga|::memory_write(@mutable f.ctl, @mutable f.memory[..], 0xBFFFFu64, 2u8, 42u64));
+    store(@mutable f, MMIO + 0x404u64, 2u8, 0x0F02u64);
+    out(@mutable f, 0x3C4u16, 2u8, 0x0E04u32);
+    out(@mutable f, 0x3CEu16, 2u8, 0x0506u32);
+    out(@mutable f, 0x3CEu16, 2u8, 5u32);
+    expect(input(@mutable f, 0x3C5u16, 1u8) == 14u32);
+    store(@mutable f, 0xA0000u64, 4u8, 0x44332211u64);
+    expect(load(@mutable f, 0xA0000u64, 4u8) == 0x44332211u64);
+    out(@mutable f, 0x3C4u16, 2u8, 0x0502u32);
+    store(@mutable f, 0xA0000u64, 4u8, 0xDDCCBBAAu64);
+    expect(load(@mutable f, 0xA0000u64, 4u8) == 0x44CC22AAu64);
+}
+
+machine test_planar_latches_all_write_modes_and_compare()
+    satisfies VgaTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    attach(@mutable f);
+    out(@mutable f, 0x3C4u16, 2u8, 0x0F02u32);
+    out(@mutable f, 0x3C4u16, 2u8, 0x0604u32);
+    out(@mutable f, 0x3CEu16, 2u8, 0x0506u32);
+    out(@mutable f, 0x3CEu16, 2u8, 0x0205u32);
+    store(@mutable f, 0xA0000u64, 1u8, 5u64);
+    expect(load(@mutable f, FB, 4u8) == 0x00FF00FFu64);
+    out(@mutable f, 0x3CEu16, 2u8, 0x0805u32);
+    out(@mutable f, 0x3CEu16, 2u8, 0x0502u32);
+    expect(load(@mutable f, 0xA0000u64, 1u8) == 255u64);
+    out(@mutable f, 0x3CEu16, 2u8, 0x0402u32);
+    expect(load(@mutable f, 0xA0000u64, 1u8) == 0u64);
+    out(@mutable f, 0x3CEu16, 2u8, 0x0105u32);
+    store(@mutable f, 0xA0001u64, 1u8, 0u64);
+    expect(load(@mutable f, FB + 4u64, 4u8) == 0x00FF00FFu64);
+    out(@mutable f, 0x3CEu16, 2u8, 0x0305u32);
+    out(@mutable f, 0x3CEu16, 2u8, 0x0A00u32);
+    store(@mutable f, 0xA0002u64, 1u8, 15u64);
+    expect(load(@mutable f, FB + 8u64, 4u8) == 0x0FF00FF0u64);
+    out(@mutable f, 0x3CEu16, 2u8, 0x0005u32);
+    out(@mutable f, 0x3CEu16, 2u8, 0x1903u32);
+    store(@mutable f, 0xA0003u64, 1u8, 3u64);
+    expect(load(@mutable f, FB + 12u64, 4u8) == 0x817E817Eu64);
+}

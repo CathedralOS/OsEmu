@@ -1,0 +1,182 @@
+// Bochs indexed DISPI registers, also shared by the PCI MMIO window.
+use {omega}/language/core/collections/slice.omg;
+
+public data Registers [copy] {
+    index: u16;
+    id: u16;
+    width: u16;
+    height: u16;
+    bits: u16;
+    flags: u16;
+    bank: u16;
+    virtual_width: u16;
+    x: u16;
+    y: u16;
+}
+
+public data Mode [copy] {
+    enabled: bool8;
+    width: u64;
+    height: u64;
+    bits: u64;
+    stride: u64;
+    start: u64;
+}
+
+public machine reset(
+) -> Registers
+    reaches none
+{
+    Registers { id: 0xB0C5u16, width: 640u16, height: 480u16, bits: 8u16, .. }
+}
+
+machine pitch(
+    reg: @Registers
+) -> u64
+    reaches none
+{
+    let width: u64 = match reg.virtual_width == 0u16 {
+        true -> reg.width as u64,
+        false -> reg.virtual_width as u64
+    };
+    width *% (((reg.bits as u64) +% 7u64) >> 3u64)
+}
+
+public machine mode(
+    reg: @Registers,
+    capacity: u64
+) -> Mode
+    reaches none
+{
+    let stride: u64 = pitch(reg);
+    let row_end: u64 = ((reg.x as u64) +% (reg.width as u64)) *% (((reg.bits as u64) +% 7u64) >> 3u64);
+    let end: u64 = ((reg.y as u64) +% (reg.height as u64)) *% stride;
+    let start: u64 = (reg.y as u64) *% stride +% (reg.x as u64) *% (((reg.bits as u64) +% 7u64) >> 3u64);
+    let enabled: bool8 = (reg.flags & 1u16) != 0u16 && reg.width > 0u16 && reg.height > 0u16 && stride >= row_end && end <= capacity;
+    Mode {
+        enabled: enabled,
+        width: reg.width as u64,
+        height: reg.height as u64,
+        bits: reg.bits as u64,
+        stride: stride,
+        start: start
+    }
+}
+
+public machine read(
+    reg: @Registers,
+    capacity: u64,
+    index: u16
+) -> u16
+    reaches none
+{
+    let caps: bool8 = (reg.flags & 2u16) != 0u16;
+    let stride: u64 = pitch(reg);
+    let rows: u64 = match stride == 0u64 {
+        true -> 0u64,
+        false -> capacity / stride
+    };
+    transition {
+        index == 0u16 -> reg.id,
+        caps && (index == 1u16 || index == 2u16) -> 16000u16,
+        caps && index == 3u16 -> 32u16,
+        index == 1u16 -> reg.width,
+        index == 2u16 -> reg.height,
+        index == 3u16 -> reg.bits,
+        index == 4u16 -> reg.flags,
+        index == 5u16 -> reg.bank,
+        index == 6u16 && reg.virtual_width == 0u16 -> reg.width,
+        index == 6u16 -> reg.virtual_width,
+        index == 7u16 && rows > 65535u64 -> 65535u16,
+        index == 7u16 -> (rows & 65535u64) as u16,
+        index == 8u16 -> reg.x,
+        index == 9u16 -> reg.y,
+        index == 10u16 -> ((capacity >> 16u64) & 65535u64) as u16,
+        _ -> 0u16
+    }
+}
+
+machine change(
+    next: @mutable Registers,
+    capacity: u64,
+    index: u16,
+    value: u16
+) -> bool8
+    reaches none
+{
+    let depth: bool8 = value == 8u16 || value == 15u16 || value == 16u16 || value == 24u16 || value == 32u16;
+    let ok: bool8 = match {
+        index == 0u16 && value >= 0xB0C0u16 && value <= 0xB0C5u16 -> {
+            next.id = value;
+            true
+        },
+        index == 1u16 && value > 0u16 && value <= 16000u16 -> {
+            next.width = value;
+            next.virtual_width = 0u16;
+            true
+        },
+        index == 2u16 && value > 0u16 && value <= 16000u16 -> {
+            next.height = value;
+            true
+        },
+        index == 3u16 && depth -> {
+            next.bits = value;
+            true
+        },
+        index == 4u16 && (value & 0xFF1Cu16) == 0u16 -> {
+            next.flags = value;
+            true
+        },
+        index == 5u16 && (value as u64) < (capacity >> 16u64) -> {
+            next.bank = value;
+            true
+        },
+        index == 6u16 -> {
+            next.virtual_width = value;
+            true
+        },
+        // The virtual height is derived from VRAM and pitch. OVMF writes
+        // the requested height anyway, so accept and ignore that write.
+        index == 7u16 || index == 10u16 -> true,
+        index == 8u16 -> {
+            next.x = value;
+            true
+        },
+        index == 9u16 -> {
+            next.y = value;
+            true
+        },
+        _ -> false
+    };
+    ok
+}
+
+public data Update [copy] {
+    accepted: bool8;
+    result: Registers;
+}
+
+// Disabled registers are individually programmable in any guest order.
+// Enabling a mode or panning a live mode commits only a complete viewport.
+public machine program(
+    reg: Registers,
+    vram: @mutable [u8],
+    capacity: u64,
+    index: u16,
+    value: u16
+) -> Update
+    reaches none
+{
+    mutable next: Registers = reg;
+    let valid: bool8 = change(@mutable next, capacity, index, value);
+    let view: Mode = mode(@next, capacity);
+    let accepted: bool8 = valid && ((next.flags & 1u16) == 0u16 || view.enabled) && vram.length >= capacity;
+    match accepted && (reg.flags & 1u16) == 0u16 && (next.flags & 0x81u16) == 1u16 && capacity <= vram.length {
+        true -> |slice|::fill_bytes(@mutable vram[0u64..capacity], 0u8),
+        false -> {}
+    };
+    transition accepted {
+        true -> Update { accepted: true, result: next },
+        false -> Update { accepted: false, result: reg }
+    }
+}

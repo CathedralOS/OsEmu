@@ -75,6 +75,28 @@ prefixes matched, including those diagnostics and terminal escapes.
 | First prompt | `0x2cb4c556` | `badf5ab1fe86d57a17d226de4ba3b5f6390110fed3cc2ca960836be55a97c424` |
 | Prompt after `ver` | `0x2cd5b9a1` | `4d82792c04cc72fb7037b71dcfb22cd313d88acc7a3939a114dc9d327120e7ef` |
 
+### From firmware reset to the Alpine login prompt
+
+Use the Alpine 3.22.2 virt ISO linked below. Keep the ISO intact and
+start in `build/arm64/edk/` after building the app above. The firmware
+reads the EFI loader over VirtIO, GRUB selects Linux virt, and Linux
+starts OpenRC. This test stops at getty without sending credentials.
+
+```
+app/osemu_arm64 '--uefi-dialog=localhost login: ' /opt/homebrew/share/qemu/edk2-arm-vars.fd ../live/alpine-virt-3.22.2-aarch64.iso </opt/homebrew/share/qemu/edk2-aarch64-code.fd >alpine.serial
+app/osemu_arm64 --uefi-dtb /opt/homebrew/share/qemu/edk2-arm-vars.fd ../live/alpine-virt-3.22.2-aarch64.iso </opt/homebrew/share/qemu/edk2-aarch64-code.fd >alpine.dtb
+qemu-system-aarch64 -machine virt,accel=tcg,gic-version=2 -cpu cortex-a53 -smp 1 -m 256M -nodefaults -display none -serial mon:stdio -rtc base=2026-01-01T00:00:00,clock=vm -dtb alpine.dtb -drive if=pflash,format=raw,unit=0,file=/opt/homebrew/share/qemu/edk2-aarch64-code.fd,readonly=on -drive if=pflash,format=raw,unit=1,file=/opt/homebrew/share/qemu/edk2-arm-vars.fd,snapshot=on -drive if=none,file=../live/alpine-virt-3.22.2-aarch64.iso,readonly=on,format=raw,id=disk -device virtio-blk-device,drive=disk,bus=virtio-mmio-bus.0 >reference.serial
+head -c 10709 reference.serial | cmp - alpine.serial
+```
+
+The ISO SHA-256 was
+`096a0ce0d9cf3489d5d284d4e3c55c499727318b11da41f9de726d0f2e11b50c`.
+OsEmu reached `localhost login: ` at PC `0xffff8000808426b4` after
+`0x23ca68a7b` retired instructions. All 10,709 bytes from the firmware
+banner through the trailing space matched QEMU, including GRUB's menu
+and terminal escapes. The serial SHA-256 was
+`c21ea736d93908d0213b297a8228369fcc0dea66aca00ebb49d5a38e0bc0c138`.
+
 ## Alpine live boot through getty
 
 `--live-login` runs Alpine's normal initramfs, BusyBox init, OpenRC and

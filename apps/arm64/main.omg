@@ -14,6 +14,8 @@ use {osemu_images}/input.omg;
 use {osemu_images}/mapped.omg;
 use {osemu_images}/optical.omg;
 use {osemu_core}/memory.omg as mem;
+use {osemu_rtc}/calendar.omg;
+use {osemu_pl031}/pl031.omg;
 use {osemu_virt}/board.omg;
 use {osemu_virt}/snapshot.omg;
 use {osemu_virt}/nor.omg;
@@ -280,6 +282,53 @@ public machine ram_override(
     size
 }
 
+// Host options occupy fixed-width prefixes. Only the date at this
+// position can change the initial PL031, never guest dialog contents.
+public data Prefix [copy] {
+    size: u64;
+    rtc: bool8;
+    seconds: u32;
+}
+
+public machine prefix(
+    packed: @[u8]
+) -> Prefix
+    reaches none
+{
+    let at: u64 = match ram_override(packed) != 0u64 {
+        true -> 13u64,
+        false -> 0u64
+    };
+    let rtc: bool8 = at <= packed.length && |slice|::bytes_starts_with(@packed[at..], "--rtc");
+    let dated: bool8 = at <= packed.length && |slice|::bytes_starts_with(@packed[at..], "--rtc=");
+    let days: u64 = match dated && at <= 13u64 && at + 16u64 <= packed.length {
+        true -> |calendar|::iso_days(@packed[at + 6u64..at + 16u64]),
+        false -> |calendar|::MAX_DAY +% 1u64
+    };
+    let seconds: u32 = match days <= |calendar|::MAX_DAY {
+        true -> (946684800u64 +% days *% 86400u64) as u32,
+        false -> 0u32
+    };
+    let count: u64 = match {
+        dated -> 16u64,
+        rtc -> 5u64,
+        _ -> 0u64
+    };
+    Prefix { size: at +% count, rtc: rtc, seconds: seconds }
+}
+
+machine install_clock<'a>(
+    b: @mutable |board|::Board<'a>,
+    seconds: u32
+)
+    reaches none
+{
+    b.rtc = match seconds != 0u32 {
+        true -> |pl031|::create(seconds),
+        false -> |pl031|::create(|pl031|::EPOCH)
+    };
+}
+
 // Keep the standard raw-disk reader for ordinary sector images. Larger
 // firmware media use the same checked ISO loader as direct Casper boots.
 machine large_disk(
@@ -314,27 +363,40 @@ public machine main()
 {
     // Keep the optional clock or RAM prefix alongside the mode for the
     // image loader. The command and dialog parsers only see the mode.
-    mutable flag: [u8; 4109];
+    mutable flag: [u8; 4125];
     let first: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable flag[..4096]);
-    let rtc: bool8 = first in |args|::ArgumentRead::Ok && first.length == 5u64 && |slice|::bytes_equal(@flag[..5], "--rtc");
     let memory: u64 = match first in |args|::ArgumentRead::Ok && first.length == 13u64 {
         true -> ram_override(@flag[..13]),
         false -> 0u64
     };
-    let skip: u64 = match {
-        rtc -> 5u64,
-        memory != 0u64 -> 13u64,
-        _ -> 0u64
+    let start: u64 = match memory != 0u64 {
+        true -> 13u64,
+        false -> 0u64
     };
-    let selected: |args|::ArgumentRead = match skip > 0u64 && skip <= 13u64 {
-        true -> |args|::ProcessArgumentReader::read_argument(2u64, @mutable flag[skip..skip + 4096u64]),
+    let option: |args|::ArgumentRead = match start == 13u64 {
+        true -> |args|::ProcessArgumentReader::read_argument(2u64, @mutable flag[13..4109]),
         false -> first
     };
-    let index: u64 = match skip > 0u64 {
-        true -> 2u64,
-        false -> 1u64
+    let clock: Prefix = match option in |args|::ArgumentRead::Ok && option.length <= 4096u64 && start <= 13u64 {
+        true -> prefix(@flag[..start + option.length]),
+        false -> Prefix { size: start, .. }
     };
-    let view: bool8 = selected in |args|::ArgumentRead::Ok && selected.length == 9u64 && skip <= 13u64 && |slice|::bytes_equal(
+    let invalid: bool8 = clock.rtc && (!(option in |args|::ArgumentRead::Ok) || option.length +% start != clock.size || (option.length != 5u64
+        && option.length != 16u64) || (option.length == 16u64 && clock.seconds == 0u32));
+    let skip: u64 = match clock.rtc && clock.size <= 29u64 {
+        true -> clock.size,
+        false -> start
+    };
+    let index: u64 = match {
+        memory != 0u64 && clock.rtc -> 3u64,
+        memory != 0u64 || clock.rtc -> 2u64,
+        _ -> 1u64
+    };
+    let selected: |args|::ArgumentRead = match clock.rtc && skip <= 29u64 {
+        true -> |args|::ProcessArgumentReader::read_argument(index, @mutable flag[skip..skip + 4096u64]),
+        false -> option
+    };
+    let view: bool8 = selected in |args|::ArgumentRead::Ok && selected.length == 9u64 && skip <= 29u64 && |slice|::bytes_equal(
         @flag[skip..skip + 9u64],
         "--map-iso"
     );
@@ -342,11 +404,11 @@ public machine main()
         true -> index +% 1u64,
         false -> index
     };
-    let arg: |args|::ArgumentRead = match view && skip <= 13u64 {
+    let arg: |args|::ArgumentRead = match view && skip <= 29u64 {
         true -> |args|::ProcessArgumentReader::read_argument(base, @mutable flag[skip..skip + 4096u64]),
         false -> selected
     };
-    let count: u64 = match arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && skip <= 13u64 && |slice|::bytes_starts_with(
+    let count: u64 = match arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && skip <= 29u64 && |slice|::bytes_starts_with(
             @flag[skip..skip + arg.length],
             "--"
         ) {
@@ -354,7 +416,10 @@ public machine main()
         false -> skip
     };
     let input: @[u8] = @flag[..count];
-    let mode: @[u8] = @flag[skip..count];
+    let mode: @[u8] = match skip <= input.length {
+        true -> @input[skip..],
+        false -> ""
+    };
     let step: u64 = target (mode);
     let max_save: u64 = |snapshot|::firmware_limit(memory);
     let large: bool8 = match !view && (uefi(mode) || uefi_load(mode)) {
@@ -362,11 +427,12 @@ public machine main()
         false -> false
     };
     let code: i32 = match {
-        !rtc && |drive|::selected(mode) && skip <= input.length -> blocks? target_mode(mode, @input[..skip], base +% 1u64, max_save, view),
-        view && (rtc || (!uefi(mode) && !uefi_load(mode))) -> fail("--map-iso requires an ARM64 firmware mode"),
+        invalid -> fail("expected --rtc or --rtc=YYYY-MM-DD in 2000..2099"),
+        |drive|::selected(mode) && skip <= input.length -> blocks? target_mode(mode, @input[..skip], base +% 1u64, max_save, view),
+        view && !uefi(mode) && !uefi_load(mode) -> fail("--map-iso requires an ARM64 firmware mode"),
         memory != 0u64 && !uefi(mode) && !uefi_load(mode) -> fail("--server=1024 or --server=2048 requires an ARM64 firmware mode"),
-        rtc && (loading(mode) || |slice|::bytes_equal(mode, "--raw") || |slice|::bytes_equal(mode, "--fb-ppm") || |slice|::bytes_equal(mode, "--gzip-payload") || |slice|::bytes_equal(mode, "--zstd-payload")) ->
-            fail("--rtc applies only to a fresh Linux boot or device tree"),
+        clock.rtc && (loading(mode) || |slice|::bytes_equal(mode, "--raw") || |slice|::bytes_equal(mode, "--fb-ppm") || |slice|::bytes_equal(mode, "--gzip-payload") || |slice|::bytes_equal(mode, "--zstd-payload")) ->
+            fail("--rtc applies only to a fresh firmware or Linux boot or device tree"),
         invalid_dialog(mode) -> fail("expected alternating serial waits and input lines, ending with a wait"),
         view -> {
             let limit: u64 = match uefi_load(mode) {
@@ -413,6 +479,7 @@ machine usage(
     |stderr|::ErrorConsole::write_line("       --load-uefi-send=PLAN and --resave-uefi-send=PLAN start with input at a saved prompt");
     |stderr|::ErrorConsole::write_line("       insert --target=GIB,MIB or --target-osad=DISK then --target-out=NEW.osad before a UEFI option");
     |stderr|::ErrorConsole::write_line("       --map-iso before the target or UEFI option requires a stable read-only ISO");
+    |stderr|::ErrorConsole::write_line("       --rtc=YYYY-MM-DD after any --server option sets midnight UTC on a fresh boot (2000..2099)");
     |stderr|::ErrorConsole::write_line("       osemu_arm64 [--rtc] --fb-dtb|--fb-shell=COMMAND initrd [disk] < Image");
     |stderr|::ErrorConsole::write_line("       osemu_arm64 --fb-ppm < frame.xrgb > frame.ppm");
     |stderr|::ErrorConsole::write_line("       osemu_arm64 [--rtc] --live-login|--live-dialog=PLAN|--live-dtb|--save-live-at=STEP initrd disk.iso < Image");
@@ -426,7 +493,7 @@ machine usage(
 
 machine target_mode(
     flag: @[u8],
-    prefix: @[u8],
+    header: @[u8],
     first: u64,
     maximum: u64,
     view: bool8
@@ -436,18 +503,18 @@ machine target_mode(
     reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
 {
     mutable out: [u8; 4096];
-    mutable buf: [u8; 4109];
+    mutable buf: [u8; 4125];
     let path: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(first, @mutable out[..]);
-    let skip: u64 = prefix.length;
-    let status: i32 = match path in |args|::ArgumentRead::Ok && path.length <= 4096u64 && skip <= 13u64 && |slice|::copy_bytes_range(
-            prefix,
+    let skip: u64 = header.length;
+    let status: i32 = match path in |args|::ArgumentRead::Ok && path.length <= 4096u64 && skip <= 29u64 && |slice|::copy_bytes_range(
+            header,
             @mutable buf[..],
             0u64,
             0u64,
             skip
         ) {
         true -> {
-            let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(first +% 1u64, @mutable buf[skip..]);
+            let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(first +% 1u64, @mutable buf[skip..skip + 4096u64]);
             match arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 {
                 true -> {
                     let mode: @[u8] = @buf[skip..skip + arg.length];
@@ -455,11 +522,12 @@ machine target_mode(
                         true -> maximum +% |devices|::TARGET_SIZE,
                         false -> 0u64
                     };
-                    match (limit != 0u64 || uefi(mode)) && !invalid_dialog(mode) {
-                        true -> {
+                    match {
+                        limit != 0u64 && prefix(header).rtc -> fail("a firmware checkpoint restores its own RTC"),
+                        (limit != 0u64 || uefi(mode)) && !invalid_dialog(mode) -> {
                             blocks? |drive|::launch::<TargetVirt, MappedVirt>(flag, @out[..path.length], first +% 2u64, @buf[..skip + arg.length], limit, view)
                         },
-                        false -> fail("expected a UEFI mode after --target-out=NEW.osad")
+                        _ -> fail("expected a UEFI mode after --target-out=NEW.osad")
                     }
                 },
                 false -> fail("expected a target output and UEFI mode")
@@ -530,8 +598,9 @@ machine staged(
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
     let memory: u64 = ram_override(packed);
-    let mode: @[u8] = match memory != 0u64 && packed.length >= 13u64 {
-        true -> @packed[13..],
+    let clock: Prefix = prefix(packed);
+    let mode: @[u8] = match clock.size <= packed.length {
+        true -> @packed[clock.size..],
         false -> packed
     };
     mutable d: |sparse|::Layout = |drive|::describe(@media[..]);
@@ -545,7 +614,7 @@ machine staged(
     let code: i32 = match {
         media.length == 0u64 && uefi_load(mode) ->
             firmware_resume(primary, @secondary[..], ram, media, mode, target (mode), size, @mutable none[..0], @mutable d, iso),
-        media.length == 0u64 -> cold(primary, secondary, ram, media, mode, size, @mutable none[..0], @mutable d, iso),
+        media.length == 0u64 -> cold(primary, secondary, ram, media, mode, size, @mutable none[..0], @mutable d, iso, clock.seconds),
         cut > |drive|::HEADER && cut <= media.length && media.length >= |drive|::HEADER -> {
             let result: i32 = match uefi_load(mode) {
                 true ->
@@ -561,7 +630,7 @@ machine staged(
                         @mutable d,
                         iso
                     ),
-                false -> cold(primary, secondary, ram, @mutable media[cut..], mode, size, @mutable media[|drive|::HEADER..cut], @mutable d, iso)
+                false -> cold(primary, secondary, ram, @mutable media[cut..], mode, size, @mutable media[|drive|::HEADER..cut], @mutable d, iso, clock.seconds)
             };
             |bytes|::store_u64_le(media, 16u64, d.allocated);
             result
@@ -597,12 +666,12 @@ Virt satisfies |input|::Guest {
     ) -> i32
         reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
     {
-        let rtc: bool8 = |slice|::bytes_starts_with(packed, "--rtc");
+        let clock: Prefix = prefix(packed);
+        let rtc: bool8 = clock.rtc;
         let memory: u64 = ram_override(packed);
-        let options: @[u8] = match {
-            rtc && packed.length >= 5u64 -> @packed[5..],
-            memory != 0u64 && packed.length >= 13u64 -> @packed[13..],
-            _ -> packed
+        let options: @[u8] = match clock.size <= packed.length {
+            true -> @packed[clock.size..],
+            false -> packed
         };
         let bank: u64 = match memory != 0u64 {
             true -> memory,
@@ -626,7 +695,7 @@ Virt satisfies |input|::Guest {
         mutable empty: |sparse|::Layout = |sparse|::Layout { .. };
         let code: i32 = match {
             uefi_load(options) -> firmware_resume(primary, @secondary[..], ram, media, options, save, bank, @mutable none[..0], @mutable empty, ""),
-            uefi(options) -> cold(primary, secondary, ram, media, options, bank, @mutable none[..0], @mutable empty, ""),
+            uefi(options) -> cold(primary, secondary, ram, media, options, bank, @mutable none[..0], @mutable empty, "", clock.seconds),
             loading(options) -> resume(primary, ram, media, options, save),
             |slice|::bytes_equal(options, "--fb-ppm") ->
                 match secondary.length == 0u64 && |frame|::raw(primary) {
@@ -679,7 +748,7 @@ Virt satisfies |input|::Guest {
                         b.scaled = distro || installer;
                         b.external_media = installer;
                         match rtc {
-                            true -> |board|::install_rtc(@mutable b),
+                            true -> install_clock(@mutable b, clock.seconds),
                             false -> {}
                         };
                         let command: @[u8] = match {
@@ -717,7 +786,8 @@ machine cold(
     size: u64,
     arena: @mutable [u8],
     layout: @mutable |sparse|::Layout,
-    iso: @[u8]
+    iso: @[u8],
+    seconds: u32
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
@@ -740,7 +810,7 @@ machine cold(
                     b.target = |mmio|::attach_target(arena, $layout);
                     b.flash = |nor|::attach(code, variables);
                     b.scaled = |snapshot|::server_ram(size);
-                    |board|::install_rtc(@mutable b);
+                    install_clock(@mutable b, seconds);
                     mutable state: |cpu|::Cpu = |cpu|::create(0u64);
                     state.nzcv = 0x40000000u64;
                     state.deliver_exceptions = true;

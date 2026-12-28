@@ -106,6 +106,17 @@ system remounted root read/write and reached `ARMSETUP login: ` on
 skew because the firmware clock restarted at midnight. This offline
 test stops at getty without provisioning accounts.
 
+To avoid the clock warning, start a day after installation.
+
+```
+app/osemu_arm64 --rtc=2026-01-02 --target-osad=installed8.osad --target-out=day8.osad \
+  '--uefi-dialog=ARMSETUP login: ' "$VARS" <"$ROM" >day8.serial 2>day8.stop
+```
+
+The EFI clock set Linux time to `2026-01-02T00:00:30 UTC`. The
+installed guest reached login at `0x176358e1f` retired instructions
+without a clock warning.
+
 ## Compare with QEMU
 
 Use a filesystem supporting sparse files or allow space for the full
@@ -135,3 +146,8 @@ Linux reported a different CPU ID and boot times. All 1,449 bytes from
 the OpenRC banner through the login prompt matched, including the clock
 warnings. The SHA-256 of this suffix was
 `e60fc3705324b29c731cb216301df6278525ea6e72b9e82989d6cb8509f3c6ae`.
+
+Repeating the comparison with QEMU's `-rtc base=2026-01-02T00:00:00,clock=vm`
+and the dated OsEmu boot above gave 1,234 matching bytes from the OpenRC
+banner to login, with SHA-256
+`49c4633b8c95a5e6c81e5a3d220c0d758506df8cf909672a3aa2ee36854bb89f`.

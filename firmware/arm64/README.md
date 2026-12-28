@@ -557,6 +557,16 @@ Prefix a new Linux boot or DTB request with `--rtc` to install a
 [PL031](../../devices/pl031/) at `0x09010000`. Time starts at
 2026-01-01 00:00:00 UTC and follows virtual ticks, including WFI
 advances. Host time, time zone and elapsed wall time have no effect.
+Firmware boots always have a PL031 with the same default epoch.
+
+Use `--rtc=YYYY-MM-DD` for midnight UTC on any valid date in 2000
+through 2099. On firmware boots put it after any `--server` option
+and before `--map-iso` or target options. For direct Linux, use it
+in place of `--rtc`. Resumes use the saved clock and reject a date
+override. In the 1 GiB firmware profile, starting on 2024-02-29 and
+resuming step 50,000,003 to 50,000,017 produced the same complete
+OSAV as a direct run to the latter step.
+
 Run these examples with the Alpine files above in `build/arm64/live/`.
 
 ```
@@ -564,11 +574,13 @@ app/osemu_arm64 --rtc '--shell=/bin/busybox date -u' initramfs-virt <Image
 app/osemu_arm64 --rtc --live-login initramfs-virt alpine-virt-3.22.2-aarch64.iso <Image
 app/osemu_arm64 --rtc --save-prompt initramfs-virt <Image >rtc.osav
 app/osemu_arm64 '--load-shell=/bin/busybox date -u' <rtc.osav
+app/osemu_arm64 --rtc=2024-02-29 '--shell=/bin/busybox date -u +%Y-%m-%d' initramfs-virt <Image
 ```
 
 Linux registered `rtc0` and set its initial time to 00:00:07 UTC in
 this run. The direct and resumed shell commands both returned
-`Thu Jan  1 00:00:14 UTC 2026`. A saved guest carries the presence
+`Thu Jan  1 00:00:14 UTC 2026`. The last command printed `2024-02-29`.
+A saved guest carries the presence
 and state of its RTC. Omit `--rtc` for all resume operations. Existing
 OSAV v1 guests continue to run and save without a clock, while standard
 boards with a clock use OSAV v2. The Ubuntu systemd profile below uses

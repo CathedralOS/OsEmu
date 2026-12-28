@@ -59,7 +59,7 @@ With the 64 MiB ESP whose SHA-256 is
 OVMF chose `Pci(0x3,0x0)/Sata(0x0,0xFFFF,0x0)`. The checker verified
 both firmware lines and all 27 Cathedral markers through the ring-3
 fault test. With [PCI interrupt routing in ACPI](../fw_cfg/#cold-firmware-acpi),
-the guest exited at `0x3bdfaa4a` retired instructions.
+the guest exited at `0x3bdfaa4b` retired instructions.
 The controller recorded 222 commands and zero errors. The original
 `--cold` checker requires the PIIX path and rejects this transcript.
 

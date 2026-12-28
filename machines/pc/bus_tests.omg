@@ -268,13 +268,36 @@ machine test_local_timer_subclock_wakeup()
     board.phase = 62u8;
     board.processor.halted = true;
     expect(!|cold|::wake(@mutable board, @mutable system));
-    expect(system.local.current == 2u32);
+    expect(system.local.current == 2u32 && |cpu|::timestamp(@board.processor) == 0u64);
     board.processor.rflags = 0x202u64;
     expect(|cold|::wake(@mutable board, @mutable system));
     // The first PIT period spans slightly less than three PM ticks.
     expect(board.phase == 2u8 && board.pci.chipset.timer == 2u32);
+    expect(|cpu|::timestamp(@board.processor) == 4u64 && board.processor.retired == 0u64);
+    expect(|cold|::wake(@mutable board, @mutable system) && |cpu|::timestamp(@board.processor) == 4u64);
     expect(|lapic|::acknowledge(@mutable system.local) == 0x41u8);
     expect(!|cold|::wake(@mutable board, @mutable system));
+}
+
+machine test_halted_second_keeps_tsc_pit_pm_and_rtc_in_sync()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    write_mmio(@mutable system, 0xFEE000F0u64, 0x1FFu64);
+    write_mmio(@mutable system, 0xFEE00320u64, 0x41u64);
+    // The LAPIC initially divides its input clock by two.
+    write_mmio(@mutable system, 0xFEE00380u64, 38181824u64);
+    board.processor.rflags = 0x202u64;
+    board.processor.halted = true;
+    expect(|cold|::wake(@mutable board, @mutable system));
+    expect(|cpu|::timestamp(@board.processor) == 76363648u64 && board.processor.retired == 0u64);
+    expect(board.phase == 0u8 && board.pci.chipset.timer == 3579545u32 && board.pci.chipset.remainder == 0u64);
+    send(@mutable board, @mutable system, 0x70u16, 1u8, 0u32);
+    let seconds: |pc|::Event = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::In { port: 0x71u16, width: 1u8 });
+    expect(seconds in |pc|::Event::Continue && board.processor.gpr[0] == 1u64);
+    expect(|lapic|::acknowledge(@mutable system.local) == 0x41u8);
 }
 
 machine send<'m>(
@@ -491,6 +514,7 @@ machine test_ioapic_wakes_masked_isa_timer()
     expect(|pc|::pic_deadline(@board) == 0u64);
     expect(|cold|::wake(@mutable board, @mutable system));
     expect(board.phase == 0u8 && board.pci.chipset.timer == 11u32);
+    expect(|cpu|::timestamp(@board.processor) == 241u64 && board.processor.retired == 0u64);
     expect(|lapic|::acknowledge(@mutable system.local) == 0x41u8);
     write_mmio(@mutable system, 0xFEE000B0u64, 0u64);
     expect(!|cold|::wake(@mutable board, @mutable system));
@@ -556,6 +580,49 @@ machine test_slice_pic_shadow()
     let irq: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 64u64);
     expect(irq.steps == 4u64 && irq.event in |pc|::Event::Stop && irq.event.reason in |cpu|::Exit::Interrupt);
     expect(board.phase == 4u8 && board.processor.rip == 4u64 && board.processor.retired == 3u64);
+    expect(|cpu|::timestamp(@board.processor) == 4u64);
+}
+
+machine test_rdtsc_across_rep_and_pit_boundary()
+    satisfies BusTests::run
+{
+    // One instruction takes 66 attempts. RDTSC sees all 66, including
+    // the first 63 before the slice ends at the PIT clock boundary.
+    mutable storage: ColdStorage = ColdStorage { .. };
+    let code: [u8; 5] = [0xF3, 0xAA, 0x0F, 0x31, 0xF4];
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    expect(|mem|::load(@mutable system.memory.ram, 0u64, @code[..]));
+    board.processor.gpr[1] = 66u64;
+    board.processor.gpr[7] = 32u64;
+    let before: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 100u64);
+    expect(before.steps == 63u64 && board.processor.retired == 0u64 && |cpu|::timestamp(@board.processor) == 63u64);
+    let after: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 100u64);
+    expect(after.steps == 5u64 && after.event in |pc|::Event::Stop && after.event.reason in |cpu|::Exit::Halted);
+    expect(board.processor.gpr[0] == 66u64 && board.processor.gpr[2] == 0u64);
+    expect(board.processor.retired == 3u64 && |cpu|::timestamp(@board.processor) == 68u64);
+    expect(board.phase == 4u8 && board.pci.chipset.timer == 2u32);
+}
+
+machine test_rdtsc_after_rep_ins_completion()
+    satisfies BusTests::run
+{
+    // REP INSB from the UART. The last input retires in finish_input
+    // and consumes the same number of clocks as the first.
+    mutable storage: ColdStorage = ColdStorage { .. };
+    let code: [u8; 5] = [0xF3, 0x6C, 0x0F, 0x31, 0xF4];
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    expect(|mem|::load(@mutable system.memory.ram, 0u64, @code[..]));
+    board.processor.gpr[1] = 2u64;
+    board.processor.gpr[2] = 0x3FDu64;
+    board.processor.gpr[7] = 32u64;
+    _ = |cold|::active_slice(@mutable board, @mutable system, 64u64);
+    expect(board.processor.retired == 0u64 && |cpu|::timestamp(@board.processor) == 1u64);
+    _ = |cold|::active_slice(@mutable board, @mutable system, 64u64);
+    expect(board.processor.retired == 1u64 && |cpu|::timestamp(@board.processor) == 2u64);
+    _ = |cold|::active_slice(@mutable board, @mutable system, 64u64);
+    expect(board.processor.gpr[0] == 2u64 && |cpu|::timestamp(@board.processor) == 4u64);
 }
 
 machine test_slice_rep_and_halt()

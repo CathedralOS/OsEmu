@@ -562,6 +562,7 @@ machine issue<'m>(
     let ready: bool8 = (pic || system.local.requested != 0u8) && |cpu|::interrupt_ready(@board.processor);
     let local: bool8 = ready && |lapic|::pending(@system.local);
     let interrupt: bool8 = local || (ready && pic);
+    let start: u64 = |cpu|::timestamp(@board.processor);
     let window: |cpu|::Window = match {
         interrupt -> {
             let vector: u8 = match local {
@@ -584,6 +585,11 @@ machine issue<'m>(
     };
     let reason: |cpu|::Exit = window.reason;
     let steps: u64 = done + window.steps;
+    // Every attempt takes one TSC tick. Only ordinary retiring instructions
+    // can continue inside a CPU window. Partial REP, exceptions and external
+    // interrupts end it, so the offset is correct before any later RDTSC.
+    let ticks: u64 = start +% window.steps;
+    board.processor.tsc_offset = ticks -% board.processor.retired;
     // The first subclock is already included. A window cannot cross
     // the next PIT boundary, so account for its remaining clocks here.
     board.phase = (board.phase +% (((window.steps - 1u64) & 63u64) as u8)) & 63u8;
@@ -592,7 +598,7 @@ machine issue<'m>(
     transition {
         reason in |cpu|::Exit::Budget && steps < budget && !interrupt && !system.sata_dirty && system.io.ready == 0u32 && board.processor.cr8_writes == writes ->
             issue(board, system, pic, budget, steps),
-        _ -> finish(board, system, reason, writes, steps)
+        _ -> finish(board, system, reason, writes, steps, ticks)
     }
 
     machine finish<'a>(
@@ -600,7 +606,8 @@ machine issue<'m>(
         system: @mutable System<'a>,
         reason: |cpu|::Exit,
         writes: u64,
-        steps: u64
+        steps: u64,
+        ticks: u64
     ) -> |pc|::Advance
         ensures result.steps == steps
         reaches none
@@ -613,6 +620,8 @@ machine issue<'m>(
         };
         let event: |pc|::Event = dispatch(board, system, reason);
         let completed: |pc|::Event = |pc|::finish_input::<System<'a>, SystemBus::<'a>>(board, system, event);
+        // INS can retire during input completion, in the same clock.
+        board.processor.tsc_offset = ticks -% board.processor.retired;
         |pc|::Advance { event: completed, steps: steps }
     }
 }
@@ -675,6 +684,7 @@ public machine wake<'m>(
                 false -> first(deadline, edge *% 64u64 -% phase)
             };
             let pit: u64 = (clocks +% phase) / 64u64;
+            board.processor.tsc_offset = board.processor.tsc_offset +% clocks;
             |pc|::tick(board, pit);
             board.phase = ((clocks +% phase) & 63u64) as u8;
             |vga|::tick_pit(@mutable system.video, pit);

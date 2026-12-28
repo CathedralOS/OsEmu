@@ -120,8 +120,8 @@ the image. Save the result as `build/apic.iso`. Use the
 last-sector marker, the OVMF firmware pair and the reset runner.
 
 ```
-build/reset/osemu_reset --ram=512 --ahci \
-  '--shell=b=/bin/busybox; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b mount -t devtmpfs devtmpfs /dev; $b modprobe sd_mod; $b dd if=/dev/sda bs=512 skip=134217727 count=1 | $b hexdump -C; $b cat /proc/interrupts' \
+build/reset/osemu_reset --ram=4096 --ahci \
+  '--shell=b=/bin/busybox; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b mount -t devtmpfs devtmpfs /dev; $b modprobe sd_mod; $b dd if=/dev/sda bs=512 skip=134217727 count=1 | $b hexdump -C; $b cat /proc/interrupts; $b cat /sys/devices/system/clocksource/clocksource0/current_clocksource' \
   --sparse=64,256 --cdrom build/apic.iso "$VARS" build/sata.osad \
   < "$CODE" > build/apic.serial 2> build/apic.log
 ```
@@ -130,12 +130,33 @@ Under Alpine 3.22.2, Linux used ACPI for routing and reported the
 following interrupts after reading `SATA-COLD` from the disk.
 
 ```text
-  0:       1205   IO-APIC   2-edge      timer
+  0:       1206   IO-APIC   2-edge      timer
  11:          5   IO-APIC  11-fasteoi   ahci[0000:00:03.0]
  15:         17   IO-APIC  15-edge      ata_piix
 ```
 
-The AHCI log showed five commands and zero errors. At 4096 MiB, using
+The AHCI log showed five commands and zero errors. At 512 MiB, using
 the original serial ISO with `noapic nosmp`, the same read returned
 the marker with five AHCI interrupts on IRQ11 through the legacy PIC.
 Both boots completed without a missing PCI interrupt route warning.
+
+## Virtual clocks on the cold PC
+
+In long mode the [cold board](../../machines/pc/platform.omg) advances
+the timestamp counter and local APIC input by one tick per execution
+attempt. Repeated string instructions count each element. Interrupt
+delivery consumes a tick. A halted guest advances to the next deliverable
+timer event. An interrupt already pending costs no waiting time.
+
+The PIT advances once every 64 ticks. One virtual second corresponds to
+76,363,648 timestamp ticks, 1,193,182 PIT clocks and 3,579,545 PM timer
+ticks. The PC bus tests check that ratio across a one-second halt,
+including the RTC seconds register. The x86 CPU keeps retirement
+statistics separately. Word 127 of the version 1 CPU checkpoint
+stores the extra elapsed ticks. Original images have zero there.
+
+The Alpine boot above reported a refined TSC frequency of 76.363 MHz
+and `current_clocksource` returned `tsc`. The initial fast calibration
+probe failed, then Linux confirmed the PIT and PM timer agreed.
+The kernel also warned that the CPU vendor `SiliconOmega` was unknown.
+The clocksource watchdog did not report a skew or reject the TSC.

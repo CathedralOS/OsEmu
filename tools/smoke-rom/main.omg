@@ -192,6 +192,7 @@ data Mode {
     case Smbus;
     case Bnd;
     case BadRip;
+    case Reset;
 }
 
 public machine main()
@@ -215,8 +216,10 @@ public machine main()
             emit(Mode::Bnd),
         kind in |args|::ArgumentRead::Ok && kind.length == 9u64 && |slice|::bytes_equal(@flag[..9], "--bad-rip") && end in |args|::ArgumentRead::End ->
             emit(Mode::BadRip),
+        kind in |args|::ArgumentRead::Ok && kind.length == 7u64 && |slice|::bytes_equal(@flag[..7], "--reset") && end in |args|::ArgumentRead::End ->
+            emit(Mode::Reset),
         _ -> {
-            |stderr|::ErrorConsole::write_line("usage: smoke_rom [--ata-bulk|--high-ram|--high-cpu|--smbus|--bnd|--bad-rip]");
+            |stderr|::ErrorConsole::write_line("usage: smoke_rom [--ata-bulk|--high-ram|--high-cpu|--smbus|--bnd|--bad-rip|--reset]");
             2i32
         }
     };
@@ -675,6 +678,56 @@ machine linkage(
     };
 }
 
+// Leave a boot count at 1 MiB, outside the ROM bootstrap's low RAM
+// copy. Emit one digit per boot and request two PIIX system resets.
+machine resets(
+    rom: @mutable [u8]
+)
+    requires rom.length == 65536u64
+    reaches none
+{
+    let entry: [u8; 35] = [
+        // Load old counter, increment memory, emit old digit on COM1.
+        0xbf,
+        0,
+        0,
+        0x10,
+        0,
+        0x8a,
+        7,
+        0xfe,
+        7,
+        4,
+        0x30,
+        0xba,
+        0xf8,
+        3,
+        0,
+        0,
+        0xee,
+        // Skip the CF9 reset on the third boot.
+        0x3c,
+        0x32,
+        0x74,
+        9,
+        0xba,
+        0xf9,
+        0x0c,
+        0,
+        0,
+        0xb0,
+        6,
+        0xee,
+        0xf4,
+        0xb0,
+        0x10,
+        0xe6,
+        0xf4,
+        0xf4
+    ];
+    _ = |slice|::copy_bytes_range(@entry[..], rom, 0u64, 0xd200u64, entry.length);
+}
+
 machine emit(
     mode: Mode
 ) -> i32
@@ -690,6 +743,7 @@ machine emit(
         Mode::Smbus -> smbus(@mutable rom.image[..]),
         Mode::Bnd -> linkage(@mutable rom.image[..], false),
         Mode::BadRip -> linkage(@mutable rom.image[..], true),
+        Mode::Reset -> resets(@mutable rom.image[..]),
         Mode::Default -> {}
     };
     let result: |fs|::IoResult = |console|::Console::write_stdout_bytes(@rom.image[..]);

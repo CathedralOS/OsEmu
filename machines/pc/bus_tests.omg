@@ -6,6 +6,7 @@ use {silicon_core}/fault.omg;
 use {silicon_x86}/cpu.omg;
 use physical.omg;
 use platform.omg as cold;
+use reboot.omg;
 use pc.omg;
 use {osemu_lapic}/lapic.omg;
 use {osemu_hpet}/hpet.omg;
@@ -463,6 +464,43 @@ machine test_high_code_window()
     |cold|::advance(@mutable board, @mutable system);
     expect(board.processor.code_cache.ram_start >= board.processor.code_cache.ram_end);
     expect(|cold|::read(@mutable system, access).fault_kind != |fault|::HardwareFaultKind::None);
+}
+
+machine test_board_restart()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    storage.ram[17] = 3u8;
+    storage.vars[3] = 0xAAu8;
+    storage.video[17] = 4u8;
+    storage.disk[1] = 42u8;
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on_with_ram(4096u64);
+    expect(|cpu|::set_x86_64_v2(@mutable board.processor, true));
+    board.processor.retired = 100u64;
+    board.devices.clock.cmos[11] = 0x42u8;
+    board.devices.clock.cmos[12] = 0x40u8;
+    board.devices.clock.cmos[63] = 0xbbu8;
+    board.devices.clock.phase = 9u64;
+    system.pit_shift = 4u8;
+    system.pit_group = 3u8;
+    system.timer.enabled = true;
+    system.io.asserted = 1u32;
+    system.sata = |ahci|::reset64(true);
+    |ahci|::offer_msi(@mutable system.sata);
+    system.sata.pending = 1u32;
+    system.optical = |pair|::optical(true);
+    system.optical.optical.medium.tray_open = true;
+    system.memory.rom.command = 0x40u8;
+    expect(|reboot|::restart(@mutable board, @mutable system, 4096u64));
+    expect(board.processor.retired == 0u64 && board.processor.x86_64_v2 && board.config.high_bytes == 0x40000000u64);
+    expect(board.devices.clock.phase == 9u64 && board.devices.clock.cmos[63] == 0xbbu8 && board.devices.clock.cmos[11] == 2u8 && board.devices.clock.cmos[12] == 0u8);
+    expect(system.sata.msi.present && !system.sata.msi.enabled && system.sata.wide && system.sata.present && system.sata.pending == 0u32);
+    expect(system.optical.present && system.optical.optical.medium.tray_open && system.io.asserted == 0u32);
+    expect(!system.timer.enabled && system.pit_shift == 4u8 && system.pit_group == 0u8);
+    expect(system.memory.rom.command == 0u8 && system.memory.rom.vars.length > 3u64 && system.memory.rom.vars[3] == 0xaau8);
+    expect(system.vram.length > 17u64 && system.vram[17] == 4u8 && system.memory.ram.data_bytes.length > 17u64 && system.memory.ram.data_bytes[17] == 3u8);
+    expect(system.disk.drive.media.length > 1u64 && system.disk.drive.media[1] == 42u8);
 }
 
 machine test_hpet_wake_and_clear()

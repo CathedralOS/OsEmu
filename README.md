@@ -72,7 +72,8 @@ The [i8042](devices/ps2/) accepts scan set 2 key events and mouse movement
 through `ports.key` and `ports.mouse`. The board routes responses to IRQ1
 and IRQ12, reasserting the appropriate line as each queued byte advances.
 Direct entry starts with A20 enabled. A controller reset request produces
-an explicit machine event. The frontends stop and report the request.
+an explicit machine event. The frontends stop and report the request
+by default. The cold runner can [follow guest resets](#follow-guest-resets).
 
 ```
 omega build --compare-tests devices/ps2/build.omg
@@ -194,6 +195,51 @@ to stderr so the serial stream on stdout contains only guest UART data.
 The 64 KiB smoke ROM enters long mode at `0xfe100`, sends `SP` and writes
 the success byte to the debug-exit port after 71 instructions. QEMU runs
 the same ROM and emits the same bytes.
+
+### Follow guest resets
+
+Place `--reboot` after `--rtc` or `--load` if present and before
+`--steps`, serial or frame options. The runner restarts firmware at
+the reset vector for each guest reset. The step budget, scheduled
+inputs and serial plan span all boots. A power-off still ends the run.
+Repeat the option on resume to keep following resets. A checkpoint
+can only be taken once the CPU has entered long mode again.
+
+The [board reset](machines/pc/reboot.omg) preserves RAM, video
+backing, RTC time, battery-backed CMOS, UEFI variables, disk contents
+and the physical CD tray position. It resets the CPU, controller
+registers, interrupts and pending transfers. This applies to requests
+through CF9h, port 92h and the i8042.
+
+```
+omega run --target windows_x86_64 tools/smoke-rom/build.omg -- --reset > build/reset.rom
+build/reset/osemu_reset --reboot --steps=60000 < build/reset.rom
+qemu-system-x86_64 -machine pc -accel tcg -cpu max -smp 1 -m 256M \
+  -nodefaults -monitor none -display none -serial stdio -bios build/reset.rom \
+  -device isa-debug-exit,iobase=0xf4,iosize=4
+```
+
+The ROM stored a boot count at 1 MiB. Both emulators emitted `012`
+and reached the debug exit. Without `--reboot`, OsEmu emitted `0`
+and exited 1. The [OSFC](machines/cold_checkpoint/) at step 28,764
+matched byte for byte when split at step 14,380, four attempts before
+the first reset.
+
+From an Alpine initramfs shell checkpoint with AHCI optical MSI,
+512 MiB, x86-64-v2 and a 64 GiB sparse disk, the following command
+returned through OVMF and GRUB and saved at the second shell.
+
+```
+build/reset/osemu_reset --ram=512 --cpu=x86-64-v2 --load --reboot --steps=6000000000 \
+  '--save-shell=/bin/busybox reboot -fn' --cdrom build/apic.iso \
+  < build/first.osfc > build/second.osfc 2> build/reboot.log
+```
+
+Restoring the second image and running BusyBox `date -u` reported
+2024-02-29 00:00:04 UTC. The RTC had read 00:00:01 before reboot.
+Linux reported 476,732 KiB in MemTotal and the shell returned `RESET-42`.
+
+### Firmware and media
 
 Supply matching raw firmware images aligned to 4 KiB, up to 8 MiB total.
 Without a VARS template the runner supplies one erased sector. The loaded

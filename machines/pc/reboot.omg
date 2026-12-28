@@ -1,0 +1,62 @@
+// Chipset reset retains the installed hardware, RAM, video backing,
+// battery-backed clock, attached media and flash contents. Controller
+// registers and outstanding interrupts start from their power-on values.
+use pc.omg;
+use platform.omg as cold;
+use {osemu_flash}/flash.omg;
+use {osemu_ide}/ide.omg;
+use {osemu_ahci}/ahci.omg;
+use {osemu_ahci}/pair.omg;
+use {osemu_vga}/vga.omg;
+use {osemu_hpet}/hpet.omg;
+use {osemu_ioapic}/ioapic.omg;
+use {osemu_lapic}/lapic.omg;
+use {silicon_x86}/cpu.omg;
+
+public machine restart<'m>(
+    board: @mutable |pc|::Pc,
+    system: @mutable |cold|::System<'m>,
+    mib: u64
+) -> bool8
+    requires mib >= 1u64 && mib <= 16384u64
+    reaches none
+{
+    mutable next: |pc|::Pc = |pc|::power_on_with_ram(mib);
+    let ok: bool8 = |cpu|::set_x86_64_v2(@mutable next.processor, board.processor.x86_64_v2);
+    let msi: bool8 = system.sata.msi.present;
+    let open: bool8 = system.optical.optical.medium.tray_open;
+    match ok {
+        true -> {
+            next.devices.clock = board.devices.clock;
+            next.devices.clock.selector = 0u8;
+            next.devices.clock.cmos[11] = next.devices.clock.cmos[11] & 0x87u8;
+            next.devices.clock.cmos[12] = 0u8;
+            $board = next;
+            system.memory.mask_a20 = false;
+            system.memory.pam_low = 0u32;
+            system.memory.pam_high = 0u32;
+            |flash|::reset(@mutable system.memory.rom);
+            |ide|::restart(@mutable system.disk);
+            system.virtio = |cold|::block_adapter(system.virtio.bar != 0u32);
+            system.sata = match system.sata.wide {
+                true -> |ahci|::reset64(system.sata.present),
+                false -> |ahci|::reset(system.sata.present)
+            };
+            match msi {
+                true -> |ahci|::offer_msi(@mutable system.sata),
+                false -> {}
+            };
+            system.optical = |pair|::optical(system.optical.present);
+            system.optical.optical.medium.tray_open = open;
+            system.sata_dirty = false;
+            system.video = |vga|::reset(system.vram.length);
+            system.local = |lapic|::reset();
+            system.io = |ioapic|::reset();
+            system.timer = |hpet|::Hpet { .. };
+            system.pit_edge = false;
+            system.pit_group = 0u8;
+        },
+        false -> {}
+    };
+    ok
+}

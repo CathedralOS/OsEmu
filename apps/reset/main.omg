@@ -12,6 +12,7 @@ use {omega}/language/core/collections/byte_observation.omg as bytes;
 use {osemu_core}/memory.omg as mem;
 use {osemu_pc}/physical.omg;
 use {osemu_pc}/platform.omg as cold;
+use {osemu_pc}/reboot.omg;
 use {osemu_lapic}/lapic.omg;
 use {osemu_hpet}/hpet.omg;
 use {osemu_rtc}/calendar.omg;
@@ -131,9 +132,16 @@ public machine main()
         true -> |choice|::rtc_days(@date[..rtc.length]),
         false -> 0u64
     };
-    let control: u64 = match dated {
+    let policy: u64 = match dated {
         true -> date_index +% 1u64,
         false -> date_index
+    };
+    mutable reboot_arg: [u8; 8];
+    let request: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(policy, @mutable reboot_arg[..]);
+    let follow: bool8 = request in |args|::ArgumentRead::Ok && request.length == 8u64 && |slice|::bytes_equal(@reboot_arg[..], "--reboot");
+    let control: u64 = match follow {
+        true -> policy +% 1u64,
+        false -> policy
     };
     mutable limit: [u8; 4096];
     let supplied: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(control, @mutable limit[..]);
@@ -148,7 +156,11 @@ public machine main()
     };
     // Keep the full 4096-byte argument space for serial and frame input.
     mutable flag: [u8; 4104];
-    |bytes|::store_u64_le(@mutable flag[..], 0u64, |choice|::control(|choice|::Run { limit: budget, vars_out: vars_out, pit_shift: shift, v2: v2, days: days }));
+    |bytes|::store_u64_le(
+        @mutable flag[..],
+        0u64,
+        |choice|::control(|choice|::Run { limit: budget, vars_out: vars_out, reboot: follow, pit_shift: shift, v2: v2, days: days })
+    );
     let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(first, @mutable flag[8..]);
     let frame: bool8 = arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && |slice|::bytes_starts_with(@flag[8..8u64 + arg.length], "--frame=");
     let action: |choice|::Action = match arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 {
@@ -541,10 +553,11 @@ machine boot_media(
         false -> ""
     };
     let layout: |choice|::Layout = |choice|::split(options);
-    let action: |choice|::Action = match layout.flag_size <= options.length {
+    mutable action: |choice|::Action = match layout.flag_size <= options.length {
         true -> |choice|::action(@options[..layout.flag_size]),
         false -> |choice|::Action { .. }
     };
+    action.reboot = run.reboot;
     let budget: u64 = match action.timed && layout.flag_size <= options.length {
         true -> |choice|::save_at(@options[..layout.flag_size]),
         false -> run.limit
@@ -865,7 +878,12 @@ machine start_system<'s>(
                 false -> true
             };
             let saving: bool8 = action.save;
-            mutable stop: Stop = Stop { saving: saving, on_stop: action.on_stop, elapsed: limit };
+            mutable stop: Stop = Stop {
+                saving: saving,
+                on_stop: action.on_stop,
+                follow: action.reboot,
+                elapsed: limit
+            };
             match ready && image.length != 0u64 {
                 true -> {
                     |shell|::resume(session, saved.recent);
@@ -1022,6 +1040,7 @@ machine emit_vars(
 data Stop {
     saving: bool8;
     on_stop: bool8;
+    follow: bool8;
     elapsed: u64;
 }
 
@@ -1094,6 +1113,10 @@ machine execute<'m, 's>(
     // Preserve the machine at an instruction the core could not execute.
     // Never reinterpret a completed OUT or a pending IN as a retry.
     let retry: bool8 = stop.on_stop && state.long_mode && event in |pc|::Event::Stop && event.reason in |cpu|::Exit::Unsupported;
+    let restarted: bool8 = match stop.follow && event in |pc|::Event::Reset && !memory.disk.drive.layout.exhausted {
+        true -> restart(state, board, memory, plan.limit -% left +% steps),
+        false -> false
+    };
     match (session.done && stop.saving) || retry {
         true -> {
             stop.elapsed = plan.limit -% left +% steps;
@@ -1104,7 +1127,7 @@ machine execute<'m, 's>(
         failed -> frame_failure(),
         missed -> refused(plan.limit -% left),
         left == 0u64 && stop.saving && session.command.length == 0u64 && state.long_mode -> 3i32,
-        event in |pc|::Event::Reset -> |diag|::reset(),
+        event in |pc|::Event::Reset && !restarted -> |diag|::reset(),
         event in |pc|::Event::PowerOff -> power_off(board.processor.retired, session),
         event in |pc|::Event::Stop && retry -> unsupported(state, board, event.reason, @memory.memory.ram),
         event in |pc|::Event::Stop && !wake -> stopped(state, board, event.reason, @memory.memory.ram),
@@ -1159,6 +1182,33 @@ machine execute<'m, 's>(
         |stderr|::ErrorConsole::write_line("");
         1i32
     }
+}
+
+machine restart<'m>(
+    state: @mutable |reset|::State,
+    board: @mutable |pc|::Pc,
+    memory: @mutable |cold|::System<'m>,
+    step: u64
+) -> bool8
+    reaches |process|::StandardError
+{
+    let size: u64 = memory.memory.ram.data_bytes.length;
+    let mib: u64 = size >> 20u64;
+    let ok: bool8 = mib >= 64u64 && mib <= 16384u64 && |reboot|::restart(board, memory, mib);
+    match ok {
+        true -> {
+            $state = |reset|::create();
+            state.cpu.physical_40 = true;
+            state.cpu.intel_vendor = true;
+            |pc|::cold_ram(@mutable state.cpu, size);
+            _ = |cpu|::set_x86_64_v2(@mutable state.cpu, board.processor.x86_64_v2);
+            |stderr|::ErrorConsole::write("guest reset at step ");
+            |diag|::number(step);
+            |stderr|::ErrorConsole::write_line("");
+        },
+        false -> {}
+    };
+    ok
 }
 
 machine bootstrap<'m>(

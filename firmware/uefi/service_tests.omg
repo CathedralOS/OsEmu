@@ -174,9 +174,14 @@ machine test_get_map_exit_retry()
     let prior_key: u64 = |guest|::load(@f.ram[..], 16u64);
     expect(snapshot.status == 0u64 && prior_key != 0u64);
     expect(|guest|::load(@f.ram[..], 24u64) == 48u64 && |guest|::load(@f.ram[..], 0x40u64) == 1u64);
-    check_descriptors(@f.ram[..], 1024u64, 0u64, 11u64);
-    expect(|guest|::load(@f.ram[..], 1024u64 + 432u64) == 7u64);
-    expect(|guest|::load(@f.ram[..], 1024u64 + 440u64) == 0x406000u64);
+    check_descriptors(@f.ram[..], 1024u64, 0u64, 12u64);
+    // Storage granted from the large region must leave independently
+    // allocatable frames between the initial GDT and the loader stack.
+    expect(|guest|::load(@f.ram[..], 1024u64 + 336u64) == 7u64);
+    expect(|guest|::load(@f.ram[..], 1024u64 + 344u64) == 0x204000u64);
+    expect(|guest|::load(@f.ram[..], 1024u64 + 360u64) == 251u64);
+    expect(|guest|::load(@f.ram[..], 1024u64 + 480u64) == 7u64);
+    expect(|guest|::load(@f.ram[..], 1024u64 + 488u64) == 0x406000u64);
     let allocated: |services|::Result = call(@mutable f, |tables|::Callback::AllocatePool, 4u64, 100u64, 32u64, 0u64);
     expect(allocated.status == 0u64);
     let stale: |services|::Result = call(@mutable f, |tables|::Callback::ExitBootServices, |tables|::IMAGE_HANDLE, prior_key, 0u64, 0u64);
@@ -224,7 +229,7 @@ machine test_memory_map_in_live_pool_only()
     expect(too_far.outcome == |services|::Outcome::Malformed);
     let good: |services|::Result = call(@mutable f, |tables|::Callback::GetMemoryMap, 8u64, target_address, 16u64, 24u64);
     expect(good.status == 0u64);
-    check_descriptors(@f.ram[..], target_address, 0u64, 11u64);
+    check_descriptors(@f.ram[..], target_address, 0u64, 12u64);
     let freed: |services|::Result = call(@mutable f, |tables|::Callback::FreePool, target_address, 0u64, 0u64, 0u64);
     expect(freed.status == 0u64);
     let stale: |services|::Result = call(@mutable f, |tables|::Callback::GetMemoryMap, 8u64, target_address, 16u64, 24u64);
@@ -246,11 +251,11 @@ machine test_loader_pages_split_and_rejoin_map()
     let stale: |services|::Result = call(@mutable f, |tables|::Callback::ExitBootServices, |tables|::IMAGE_HANDLE, prior, 0u64, 0u64);
     expect(stale.status == |services|::INVALID_PARAMETER);
     let small: |services|::Result = call(@mutable f, |tables|::Callback::GetMemoryMap, 8u64, 1024u64, 16u64, 24u64);
-    expect(small.status == |services|::BUFFER_TOO_SMALL && |guest|::load(@f.ram[..], 8u64) == 576u64);
+    expect(small.status == |services|::BUFFER_TOO_SMALL && |guest|::load(@f.ram[..], 8u64) == 624u64);
     let split: |services|::Result = call(@mutable f, |tables|::Callback::GetMemoryMap, 8u64, 1024u64, 16u64, 24u64);
-    expect(split.status == 0u64 && |guest|::load(@f.ram[..], 1024u64 + 480u64) == 2u64);
-    expect(|guest|::load(@f.ram[..], 1024u64 + 488u64) == base && |guest|::load(@f.ram[..], 1024u64 + 504u64) == 4096u64);
-    check_descriptors(@f.ram[..], 1024u64, 0u64, 12u64);
+    expect(split.status == 0u64 && |guest|::load(@f.ram[..], 1024u64 + 528u64) == 2u64);
+    expect(|guest|::load(@f.ram[..], 1024u64 + 536u64) == base && |guest|::load(@f.ram[..], 1024u64 + 552u64) == 4096u64);
+    check_descriptors(@f.ram[..], 1024u64, 0u64, 13u64);
     let key: u64 = f.state.key;
     let wrong: |services|::Result = call(@mutable f, |tables|::Callback::FreePages, base, 4095u64, 0u64, 0u64);
     expect(wrong.status == |services|::NOT_FOUND && f.state.key == key);
@@ -258,7 +263,7 @@ machine test_loader_pages_split_and_rejoin_map()
     expect(freed.status == 0u64 && f.state.key != key);
     let joined: |services|::Result = call(@mutable f, |tables|::Callback::GetMemoryMap, 8u64, 1024u64, 16u64, 24u64);
     expect(joined.status == 0u64 && |guest|::load(@f.ram[..], 8u64) == |memory_map|::MAP_BYTES);
-    check_descriptors(@f.ram[..], 1024u64, 0u64, 11u64);
+    check_descriptors(@f.ram[..], 1024u64, 0u64, 12u64);
 }
 
 machine test_loader_pages_exhaustion_and_overflow()
@@ -277,6 +282,6 @@ machine test_loader_pages_exhaustion_and_overflow()
     expect(more.status == |services|::OUT_OF_RESOURCES && f.state.loader_pages == available);
     |guest|::store(@mutable f.ram[..], 8u64, |memory_map|::MAP_BYTES);
     let full: |services|::Result = call(@mutable f, |tables|::Callback::GetMemoryMap, 8u64, 1024u64, 16u64, 24u64);
-    expect(full.status == 0u64 && |guest|::load(@f.ram[..], 1024u64 + 432u64) == 2u64);
-    check_descriptors(@f.ram[..], 1024u64, 0u64, 11u64);
+    expect(full.status == 0u64 && |guest|::load(@f.ram[..], 1024u64 + 480u64) == 2u64);
+    check_descriptors(@f.ram[..], 1024u64, 0u64, 12u64);
 }

@@ -5,7 +5,7 @@ use tables.omg;
 use guest.omg;
 
 public const DESCRIPTOR_BYTES: u64 = 48u64;
-public const MAP_BYTES: u64 = 528u64;
+public const MAP_BYTES: u64 = 576u64;
 const EXPANDED_BYTES: u64 = MAP_BYTES + DESCRIPTOR_BYTES;
 public const IMAGE_BASE: u64 = 0x400000u64;
 const WRITE_BACK: u64 = 8u64;
@@ -59,12 +59,14 @@ machine emit(
     descriptor(buffer, 96u64, 4u64, |tables|::BOOT_SERVICES, |tables|::RUNTIME_SERVICES, WRITE_BACK);
     descriptor(buffer, 144u64, 6u64, |tables|::RUNTIME_SERVICES, |tables|::CONSOLE, RUNTIME);
     // The shared callback page includes runtime stubs. Its neighbors hold
-    // boot data, the pool, bootstrap translations and sentinel return page.
+    // boot data, the pool and bootstrap tables.
     descriptor(buffer, 192u64, 4u64, |tables|::CONSOLE, |tables|::FIRST_STUB, WRITE_BACK);
     descriptor(buffer, 240u64, 5u64, |tables|::FIRST_STUB, |tables|::FIRST_STUB + 4096u64, RUNTIME);
-    descriptor(buffer, 288u64, 4u64, |tables|::FIRST_STUB + 4096u64, 0x300000u64, WRITE_BACK);
-    descriptor(buffer, 336u64, 2u64, 0x300000u64, IMAGE_BASE, WRITE_BACK);
-    descriptor(buffer, 384u64, 1u64, IMAGE_BASE, image_limit, WRITE_BACK);
+    descriptor(buffer, 288u64, 4u64, |tables|::FIRST_STUB + 4096u64, 0x204000u64, WRITE_BACK);
+    // Free pages between the GDT and the sentinel at the bottom of the stack.
+    descriptor(buffer, 336u64, 7u64, 0x204000u64, 0x2FF000u64, WRITE_BACK);
+    descriptor(buffer, 384u64, 2u64, 0x2FF000u64, IMAGE_BASE, WRITE_BACK);
+    descriptor(buffer, 432u64, 1u64, IMAGE_BASE, image_limit, WRITE_BACK);
     let kind: u64 = match loader_start == image_limit {
         true -> 2u64,
         false -> 7u64
@@ -73,13 +75,13 @@ machine emit(
         true -> |tables|::FRAMEBUFFER,
         false -> loader_start
     };
-    descriptor(buffer, 432u64, kind, image_limit, end, WRITE_BACK);
+    descriptor(buffer, 480u64, kind, image_limit, end, WRITE_BACK);
     match buffer.length == EXPANDED_BYTES {
         true -> {
-            descriptor(buffer, 480u64, 2u64, loader_start, |tables|::FRAMEBUFFER, WRITE_BACK);
-            descriptor(buffer, 528u64, 11u64, |tables|::FRAMEBUFFER, |tables|::FRAMEBUFFER + |tables|::FRAMEBUFFER_BYTES, 1u64);
+            descriptor(buffer, 528u64, 2u64, loader_start, |tables|::FRAMEBUFFER, WRITE_BACK);
+            descriptor(buffer, 576u64, 11u64, |tables|::FRAMEBUFFER, |tables|::FRAMEBUFFER + |tables|::FRAMEBUFFER_BYTES, 1u64);
         },
-        false -> descriptor(buffer, 480u64, 11u64, |tables|::FRAMEBUFFER, |tables|::FRAMEBUFFER + |tables|::FRAMEBUFFER_BYTES, 1u64)
+        false -> descriptor(buffer, 528u64, 11u64, |tables|::FRAMEBUFFER, |tables|::FRAMEBUFFER + |tables|::FRAMEBUFFER_BYTES, 1u64)
     };
 }
 

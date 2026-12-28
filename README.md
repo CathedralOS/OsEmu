@@ -9,7 +9,7 @@ PC firmware, desktop and distribution boots remain in development.
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `b6e2766` or newer for the x86-64 interpreter and 64-bit bus.
+directories. Use Silicon `4e3e748` or newer for the x86-64 interpreter and 64-bit bus.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```

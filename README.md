@@ -107,6 +107,7 @@ omega build --compare-tests firmware/pe/build.omg
 omega build --compare-tests firmware/uefi/build.omg
 omega build --build-dir build/efi apps/efi/build.omg
 build/efi/osemu_efi < BOOTX64.EFI > build/guest.serial 2> build/guest.log
+build/efi/osemu_efi BUNDLE.BIN < BOOTX64.EFI
 ```
 
 The native [EFI runner](apps/efi/boot.omg) takes up to 64 MiB of PE32+
@@ -117,6 +118,12 @@ image, graphics output, pool, memory map and ExitBootServices. The runner
 advances the PIT to the next edge on interruptible HLT. Active instructions
 consume no PIT clocks. The CPU executes the guest's own page table code.
 This path skips reset, firmware initialization and disk discovery.
+
+The optional argument mounts one read-only file at
+`\EFI\CATHEDRAL\BUNDLE.BIN` on a synthetic system partition. The runner
+reads the host file before starting the CPU. Guest path requests never
+open host files. Without the argument the filesystem protocol is absent.
+See [Cathedral boot checks](docs/cathedral.md) to reproduce the kernel build.
 
 Guest text and COM1 go to stdout. Callback statuses and CPU stops go to
 stderr. Exit 0 means EFI success or a halt with no available wakeup. Always

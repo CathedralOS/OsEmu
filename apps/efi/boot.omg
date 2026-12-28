@@ -16,18 +16,20 @@ const STACK: u64 = 0x3FFFD8u64;
 
 public machine start(
     file: @[u8],
+    bundle: @[u8],
     backing: @mutable [u8]
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError
 {
     transition backing.length >= RAM_SIZE {
-        true -> load(file, @mutable backing[0u64..RAM_SIZE]),
+        true -> load(file, bundle, @mutable backing[0u64..RAM_SIZE]),
         false -> 2i32
     }
 }
 
 machine load(
     file: @[u8],
+    bundle: @[u8],
     ram: @mutable [u8]
 ) -> i32
     requires ram.length == RAM_SIZE
@@ -35,7 +37,7 @@ machine load(
 {
     let image: |pe|::Image = |pe|::load(file, BASE, @mutable ram[BASE..0xFD00000u64]);
     transition image.status == |pe|::Status::Ready {
-        true -> enter(image, ram),
+        true -> enter(image, bundle, ram),
         false -> rejected(image.status)
     }
 }
@@ -68,6 +70,7 @@ machine rejected(
 
 machine enter(
     image: |pe|::Image,
+    bundle: @[u8],
     ram: @mutable [u8]
 ) -> i32
     requires ram.length == RAM_SIZE
@@ -104,7 +107,7 @@ machine enter(
     mutable firmware: |services|::State = |services|::start();
     mutable memory: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: ram };
     transition ok {
-        true -> execute(@mutable board, @mutable memory, @mutable firmware, 250000000u64),
+        true -> execute(@mutable board, @mutable memory, @mutable firmware, bundle, 250000000u64),
         false -> 2i32
     }
 }
@@ -139,6 +142,7 @@ machine execute<'a>(
     board: @mutable |pc|::Pc,
     ram: @mutable |mem|::Ram<'a>,
     firmware: @mutable |services|::State,
+    bundle: @[u8],
     left: u64
 ) -> i32
     terminates by left
@@ -148,8 +152,8 @@ machine execute<'a>(
     transition {
         rip == 0x2FF000u64 && !firmware.exited -> returned(board.processor.gpr[0], board.processor.retired),
         left == 0u64 -> |diag|::report(|cpu|::Exit::Budget, rip, board.processor.retired),
-        rip >= |tables|::FIRST_STUB && rip < |tables|::END_STUB && (rip & 15u64) == 0u64 -> service(board, ram, firmware, left),
-        _ -> issue(board, ram, firmware, left)
+        rip >= |tables|::FIRST_STUB && rip < |tables|::END_STUB && (rip & 15u64) == 0u64 -> service(board, ram, firmware, bundle, left),
+        _ -> issue(board, ram, firmware, bundle, left)
     }
 
     machine returned(
@@ -173,6 +177,7 @@ machine execute<'a>(
         board: @mutable |pc|::Pc,
         ram: @mutable |mem|::Ram<'m>,
         firmware: @mutable |services|::State,
+        bundle: @[u8],
         left: u64
     ) -> i32
         requires left > 0u64
@@ -180,9 +185,10 @@ machine execute<'a>(
         reaches |process|::StandardOutput + |process|::StandardError
     {
         let rip: u64 = board.processor.rip;
-        let call: |services|::Result = |services|::invoke (
+        let call: |services|::Result = |services|::invoke_with_bundle(
             firmware,
             ram.data_bytes,
+            bundle,
             rip,
             board.processor.gpr[1],
             board.processor.gpr[2],
@@ -203,7 +209,7 @@ machine execute<'a>(
             |services|::Outcome::AfterExit -> 1i32,
             |services|::Outcome::Unsupported -> 1i32,
             |services|::Outcome::Malformed -> 1i32,
-            _ -> resume(board, ram, firmware, left, call.status)
+            _ -> resume(board, ram, firmware, bundle, left, call.status)
         }
     }
 
@@ -211,6 +217,7 @@ machine execute<'a>(
         board: @mutable |pc|::Pc,
         ram: @mutable |mem|::Ram<'m>,
         firmware: @mutable |services|::State,
+        bundle: @[u8],
         left: u64,
         status: u64
     ) -> i32
@@ -221,13 +228,14 @@ machine execute<'a>(
         board.processor.gpr[0] = status;
         // Skip the registered UD2 sentinel. Execute RET through guest memory.
         board.processor.rip = board.processor.rip +% 2u64;
-        execute(board, ram, firmware, left - 1u64)
+        execute(board, ram, firmware, bundle, left - 1u64)
     }
 
     machine issue<'m>(
         board: @mutable |pc|::Pc,
         ram: @mutable |mem|::Ram<'m>,
         firmware: @mutable |services|::State,
+        bundle: @[u8],
         left: u64
     ) -> i32
         requires left > 0u64
@@ -241,9 +249,9 @@ machine execute<'a>(
         };
         let wake: bool8 = event in |pc|::Event::Stop && event.reason in |cpu|::Exit::Halted && |pc|::wake_on_irq(board);
         transition {
-            wake -> execute(board, ram, firmware, left - 1u64),
+            wake -> execute(board, ram, firmware, bundle, left - 1u64),
             event in |pc|::Event::Stop -> |diag|::report(event.reason, board.processor.rip, board.processor.retired),
-            _ -> execute(board, ram, firmware, left - 1u64)
+            _ -> execute(board, ram, firmware, bundle, left - 1u64)
         }
     }
 }

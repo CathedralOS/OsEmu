@@ -20,6 +20,11 @@ an empty instruction cache. A loader expecting a long-mode CPU rejects
 this record. After handoff the CPU record uses version 1 as before.
 See the [SeaBIOS comparison](../../docs/seabios.md#resume-before-long-mode).
 
+Bit 0 of header byte 91 enables the optional
+[WAET](../../devices/fw_cfg/#describe-the-windows-pm-timer). Restore
+rebuilds the matching firmware files before checking the saved cursor.
+This adds no payload. Guest reset preserves the setting.
+
 The [two-core profile](../../docs/smp.md#resume-both-processors)
 uses bit 1 of header byte 91. Zero preserves the original layout.
 Setting bit 1 adds a 2,224-byte record after the optional input payload and before

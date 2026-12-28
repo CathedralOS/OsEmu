@@ -30,7 +30,8 @@ Shell redirection truncates an existing destination before the tool runs.
 Keep output only on exit status zero.
 
 `--info` reports decimal counts including the cumulative step, retired
-instructions, RIP, memory and firmware sizes. The storage section identifies
+instructions, RIP, memory and firmware sizes. Optional firmware tables
+appear as `spcr=1` and `waet=1` when present. The storage section identifies
 the controller, current firmware boot preference and disk format.
 `boot=firmware` leaves boot order to the guest firmware. Sectors are
 512 bytes. Sparse pages are 64 KiB. `stored_bytes` gives the exact length

@@ -121,9 +121,16 @@ public machine main()
     let s: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(serial_index, @mutable table[..]);
     let repeated: bool8 = network && s in |args|::ArgumentRead::Ok && s.length <= 7u64 && !(|choice|::nic(@table[..s.length]) in |choice|::Nic::None);
     let spcr: bool8 = s in |args|::ArgumentRead::Ok && s.length == 6u64 && |slice|::bytes_equal(@table[..6], "--spcr");
-    let output: u64 = match spcr {
+    let timer_index: u64 = match spcr {
         true -> serial_index +% 1u64,
         false -> serial_index
+    };
+    mutable timing: [u8; 6];
+    let timer_arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(timer_index, @mutable timing[..]);
+    let waet: bool8 = timer_arg in |args|::ArgumentRead::Ok && timer_arg.length == 6u64 && |slice|::bytes_equal(@timing[..], "--waet");
+    let output: u64 = match waet {
+        true -> timer_index +% 1u64,
+        false -> timer_index
     };
     mutable save: [u8; 4096];
     let kind: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(output, @mutable save[..]);
@@ -306,6 +313,12 @@ public machine main()
         },
         false -> {}
     };
+    match waet {
+        true -> {
+            flag[9] = flag[9] | 64u8;
+        },
+        false -> {}
+    };
     flag[10] = match {
         pause.resume -> 2u8,
         pause.enabled -> 1u8,
@@ -380,6 +393,10 @@ public machine main()
         },
         priority > 3u8 || (load && priority != 0u8) -> {
             |stderr|::ErrorConsole::write_line("expected --boot=cd, --boot=disk or --boot=cd-once on a fresh boot. --load restores the saved preference");
+            2i32
+        },
+        load && waet -> {
+            |stderr|::ErrorConsole::write_line("--load restores the saved timer table. Omit --waet");
             2i32
         },
         load && spcr -> {
@@ -914,6 +931,7 @@ machine boot_media(
     action.reboot = run.reboot;
     action.on_budget = payload.length >= 14u64 && payload[10] != 0u8;
     action.spcr = payload.length >= 10u64 && (payload[9] & 1u8) != 0u8;
+    action.waet = payload.length >= 10u64 && (payload[9] & 64u8) != 0u8;
     action.profiling = payload.length >= 10u64 && (payload[9] & 16u8) != 0u8;
     action.boot_tlb = payload.length >= 10u64 && (payload[9] & 32u8) != 0u8;
     action.dual = payload.length >= 9u64 && (payload[8] & 128u8) != 0u8;
@@ -1242,6 +1260,7 @@ machine start_system<'s>(
     );
     board.config.boot = |order|::storage(action.boot, profile.sata, profile.optical, profile.virtio, profile.nvme);
     board.config.spcr = action.spcr;
+    board.config.waet = action.waet;
     let result: i32 = match {
         action.boot != 0u8 && (!attached || memory.disc.length == 0u64 || !|order|::valid(board.config.boot)) -> {
             |stderr|::ErrorConsole::write_line("--boot requires an optical image and a primary disk");

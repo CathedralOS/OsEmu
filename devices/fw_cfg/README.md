@@ -97,6 +97,40 @@ build/reset/osemu_reset --ram=512 --spcr --steps=5000000000 \
   --map-iso build/early.iso "$VARS" <"$CODE"
 ```
 
+## Describe the Windows PM timer
+
+Add `--waet` on a fresh boot, after optional `--spcr` and before
+clock or VARS output options. The desktop also accepts `--boot --waet`.
+The Windows ACPI Emulated Devices Table follows [QEMU's
+build_waet](https://qemu.googlesource.com/qemu/+/cd5a79dc98e3087e7658e643bdbbb0baec77ac8a/hw/i386/acpi-build.c#1638).
+Its revision is 1 and its flags word is 2. A single 32-bit port
+read returns the [chipset](../chipset.omg)'s complete 24-bit PM
+timer. The RTC still requires software to read register C to
+acknowledge interrupts, so bit 0 stays clear.
+
+The 40-byte WAET follows HPET and optional SPCR. It adds one
+RSDT pointer and two loader records for relocation and checksum.
+With WAET enabled the MADT starts at 312 instead of 320, leaving
+space for all five pointers with two CPUs and both optional tables.
+Without the flag, existing firmware layouts are unchanged.
+
+For a guest check, use the same [Alpine APIC ISO](#verify-both-cores-under-alpine-linux)
+and firmware as the serial table test.
+
+```
+build/reset/osemu_reset --ram=512 --cpu=x86-64-v2 --ahci-cd-msi --net --spcr --waet \
+  --smp=2 --tablet --usb-kbd --progress --steps=12000000000 \
+  '--save-shell=b=/bin/busybox; $b mkdir -p /sys /proc; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b hexdump -C /sys/firmware/acpi/tables/WAET; $b cksum /sys/firmware/acpi/tables/SPCR; $b cat /sys/devices/system/cpu/online; echo WIN-$((7*6))' \
+  --sparse=64,128 --map-iso build/apic.iso "$VARS" <"$CODE" >build/waet.osfc 2>build/waet.log
+build/reset/osemu_reset --ram=512 --load --steps=200000000 \
+  '--shell=$b cksum /sys/firmware/acpi/tables/WAET; $b cat /sys/devices/system/cpu/online; echo RESUMED-$((6*11))' \
+  --map-iso build/apic.iso <build/waet.osfc
+```
+
+OVMF installed the table. Linux read flags `02 00 00 00`, reported
+CPUs `0-1` and preserved the SPCR checksum. After restore, `cksum`
+reported `698612837 40` for WAET. Windows behavior remains untested.
+
 ## Describe two cores
 
 Set `device.dual = true` after `reset` or `split_ram` and before

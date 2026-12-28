@@ -308,6 +308,8 @@ The [cold PC bus](machines/pc/platform.omg) routes xAPIC MMIO and a
 [PCI VGA adapter](devices/vga/) with 16 MiB of video memory at 00:02.0.
 To describe COM1 to the guest, add [`--spcr`](devices/fw_cfg/#advertise-com1-for-serial-console-redirection)
 after the optional `--net` or `--e1000` and before VARS and clock options.
+For the [Windows ACPI timer table](devices/fw_cfg/#describe-the-windows-pm-timer),
+put `--waet` after optional `--spcr`. Linux verified the linked table.
 For two processors on a cold boot, put [`--smp=2`](docs/smp.md) before
 `--progress` or `--steps`.
 Choose `--hda` for [Intel HD Audio](devices/hda/) or `--ac97` for

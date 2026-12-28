@@ -156,7 +156,9 @@ machine relocate(
         crashes? Trap
     {
         let target: u32 = |bytes|::load_u32_le(dst, offset);
-        expect(target < 1032u32 || (offset == 448u64 && (target == 1032u32 || target == 1048u32 || target == 1064u32 || target == 1080u32)));
+        let optional: bool8 = offset == 448u64 && (target == 1032u32 || target == 1048u32 || target == 1064u32 || target == 1080u32);
+        let after_serial: bool8 = offset == 444u64 && (target == 1140u32 || target == 1156u32 || target == 1172u32 || target == 1188u32);
+        expect(target < 1032u32 || optional || after_serial);
         |bytes|::store_u32_le(dst, offset, base +% target);
     }
 }
@@ -198,7 +200,7 @@ machine checksum(
 
 data Image {
     rsdp: [u8; 20];
-    tables: [u8; 1188];
+    tables: [u8; 1228];
 }
 
 machine load(
@@ -261,7 +263,25 @@ machine profile(
 )
     crashes? Trap
 {
+    linked(image, base, network, dual, tablet, serial, timer_aml, audio, false)
+}
+
+machine linked(
+    image: @mutable Image,
+    base: u32,
+    network: bool8,
+    dual: bool8,
+    tablet: bool8,
+    serial: bool8,
+    timer_aml: bool8,
+    audio: bool8,
+    waet: bool8
+)
+    crashes? Trap
+{
     mutable d: |cfg|::Device = |cfg|::reset(256u64);
+    expect(!d.waet);
+    d.waet = waet;
     expect(d.timer_aml);
     expect(!d.audio);
     d.audio = audio;
@@ -289,7 +309,7 @@ machine profile(
         true -> 16u64,
         false -> 0u64
     };
-    eof(@mutable d, length +% names +% extra +% sound);
+    eof(@mutable d, length +% names +% extra +% sound +% (waet as u64) *% 40u64);
     |util|::select_item(@mutable d, 0x23u32);
     fetch(@mutable d, @mutable image.rsdp[..], 0u64);
     eof(@mutable d, 20u64);
@@ -306,6 +326,10 @@ machine profile(
         true -> relocate(@mutable d, false, @mutable image.tables[..], base),
         false -> {}
     };
+    match waet {
+        true -> relocate(@mutable d, false, @mutable image.tables[..], base),
+        false -> {}
+    };
     relocate(@mutable d, true, @mutable image.rsdp[..], base);
     checksum(@mutable d, false, @mutable image.tables[..]);
     checksum(@mutable d, false, @mutable image.tables[..]);
@@ -314,12 +338,14 @@ machine profile(
     checksum(@mutable d, false, @mutable image.tables[..]);
     checksum(@mutable d, true, @mutable image.rsdp[..]);
     match serial {
-        true -> {
-            checksum(@mutable d, false, @mutable image.tables[..]);
-            eof(@mutable d, 2176u64);
-        },
-        false -> eof(@mutable d, 1920u64)
+        true -> checksum(@mutable d, false, @mutable image.tables[..]),
+        false -> {}
     };
+    match waet {
+        true -> checksum(@mutable d, false, @mutable image.tables[..]),
+        false -> {}
+    };
+    eof(@mutable d, 1920u64 +% 256u64 *% ((serial as u64) +% (waet as u64)));
 }
 
 machine table(
@@ -370,6 +396,29 @@ machine timer_resources(
     expect(|bytes|::load_u32_le(aml, 50u64) == 0x01000986u32 && |bytes|::load_u32_le(aml, 54u64) == 0xfed00000u32);
     expect((|bytes|::load_u32_le(aml, 54u64) as u64) == |bytes|::load_u64_le(hpet, 44u64));
     expect(|bytes|::load_u32_le(aml, 58u64) == 1024u32 && aml[62] == 0x79u8 && aml[63] == 0u8);
+}
+
+machine test_waet()
+    satisfies AcpiTests::run
+{
+    mutable image: Image = Image { .. };
+    linked(@mutable image, 0x200000u32, false, false, false, false, true, false, true);
+    expect(|bytes|::load_u32_le(@image.rsdp[..], 16u64) == 0x200000u32 + 412u32);
+    table(@image.tables[412..464], "RSDT");
+    table(@image.tables[312..396], "APIC");
+    table(@image.tables[1032..1072], "WAET");
+    expect(|bytes|::load_u32_le(@image.tables[..], 448u64) == 0x200000u32 + 1032u32);
+    expect(|bytes|::load_u32_le(@image.tables[..], 1068u64) == 2u32);
+    linked(@mutable image, 0x300000u32, true, true, true, true, true, true, true);
+    expect(|bytes|::load_u32_le(@image.rsdp[..], 16u64) == 0x300000u32 + 408u32 && sum(@image.rsdp[..], 20u64, 0u8) == 0u8);
+    table(@image.tables[312..404], "APIC");
+    table(@image.tables[408..464], "RSDT");
+    table(@image.tables[1080..1188], "SPCR");
+    table(@image.tables[1188..1228], "WAET");
+    expect(|bytes|::load_u32_le(@image.tables[..], 444u64) == 0x300000u32 + 1188u32);
+    expect(|bytes|::load_u32_le(@image.tables[..], 448u64) == 0x300000u32 + 1080u32);
+    expect(|bytes|::load_u32_le(@image.tables[..], 456u64) == 0x300000u32 + 312u32);
+    expect(|bytes|::load_u32_le(@image.tables[..], 1224u64) == 2u32);
 }
 
 machine test_spcr()

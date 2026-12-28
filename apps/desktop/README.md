@@ -57,6 +57,8 @@ Checkpoint inputs restore their saved NIC automatically.
 `--spcr` publishes an
 [ACPI serial console table](../../devices/fw_cfg/#advertise-com1-for-serial-console-redirection).
 Choose `--serial` separately to show COM1 in the host window.
+For the [Windows ACPI timer table](../../devices/fw_cfg/#describe-the-windows-pm-timer),
+add `--waet` on a fresh boot. A checkpoint restores its table selection.
 `--rtc=YYYY-MM-DD` sets a
 start date. The two raw disk options each accept up to 128 MiB. A secondary
 disk requires IDE and takes the place of a CD. Optical media can be up to

@@ -31,6 +31,52 @@ public const HPET_SIZE: u64 = 56u64;
 public const TABLES_SIZE: u64 = HPET + HPET_SIZE;
 public const RSDP_SIZE: u64 = 20u64;
 public const SPCR_SIZE: u64 = 108u64;
+public const WAET_SIZE: u64 = 40u64;
+
+// Grow the RSDT backwards for optional entries. Leave room for the
+// second processor's MADT entry by using padding after the FADT.
+public machine madt_base(
+    waet: bool8
+) -> u64
+    reaches none
+{
+    transition waet {
+        true -> MADT - 8u64,
+        false -> MADT
+    }
+}
+
+public machine root(
+    serial: bool8,
+    waet: bool8
+) -> u64
+    reaches none
+{
+    root(serial) -% ((waet as u64) *% 4u64)
+}
+
+public machine waet_base(
+    timer: u64,
+    serial: bool8
+) -> u64
+    reaches none
+{
+    timer +% HPET_SIZE +% ((serial as u64) *% SPCR_SIZE)
+}
+
+// One dword read samples the complete PIIX PM timer. Do not advertise
+// RTC_NO_ACK because register C still acknowledges pending interrupts.
+machine emulated_devices(
+    at: u64
+) -> u8
+    reaches none
+{
+    transition {
+        at < 36u64 -> header("WAET", WAET_SIZE, at),
+        at == 36u64 -> 2u8,
+        _ -> 0u8
+    }
+}
 
 // The dual MADT ends at 412. Grow the RSDT backwards by one pointer
 // so the existing relocation slots and DSDT stay fixed in both layouts.
@@ -743,7 +789,7 @@ public machine firmware(
 ) -> u8
     reaches none
 {
-    profile(ram, at, network, dual, tablet, serial, pm, timer_aml, false)
+    profile(ram, at, network, dual, tablet, serial, pm, timer_aml, false, false)
 }
 
 public machine placed_timer(
@@ -786,26 +832,31 @@ public machine profile(
     serial: bool8,
     pm: u64,
     timer_aml: bool8,
-    audio: bool8
+    audio: bool8,
+    waet: bool8
 ) -> u8
     reaches none
 {
     let size: u64 = placed_dsdt(network, dual, tablet, timer_aml, audio);
     let timer: u64 = placed_timer(dual, tablet, timer_aml, audio);
-    let base: u64 = root(serial);
+    let base: u64 = root(serial, waet);
+    let apic: u64 = madt_base(waet);
+    let windows: u64 = waet_base(timer, serial);
     transition {
         at < 4u64 -> literal("FACS", at),
         at < FADT -> little(64u64, at -% 4u64),
-        at < MADT -> fadt(at -% FADT, pm),
-        at < base -> madt(dual, at -% MADT),
+        at < apic -> fadt(at -% FADT, pm),
+        at < base -> madt(dual, at -% apic),
         at < base +% 36u64 -> header("RSDT", DSDT -% base, at -% base),
-        at < RSDT + 36u64 -> little(timer +% HPET_SIZE, at -% (base +% 36u64)),
+        waet && at < base +% 40u64 -> little(windows, at -% (base +% 36u64)),
+        at < RSDT + 36u64 -> little(timer +% HPET_SIZE, at -% (RSDT + 32u64)),
         at < RSDT + 40u64 -> little(FADT, at -% (RSDT + 36u64)),
-        at < RSDT + 44u64 -> little(MADT, at -% (RSDT + 40u64)),
+        at < RSDT + 44u64 -> little(apic, at -% (RSDT + 40u64)),
         at < DSDT -> little(timer, at -% (RSDT + 44u64)),
         at < DSDT +% size -> dsdt(ram, network, dual, tablet, audio, size, at -% DSDT),
         at >= timer && at < timer +% HPET_SIZE -> event_timer(at -% timer),
         serial && at >= timer +% HPET_SIZE && at < timer +% HPET_SIZE +% SPCR_SIZE -> spcr(at -% timer -% HPET_SIZE),
+        waet && at >= windows && at < windows +% WAET_SIZE -> emulated_devices(at -% windows),
         _ -> 0u8
     }
 }
@@ -824,7 +875,17 @@ public machine pointer(
 ) -> u8
     reaches none
 {
-    let base: u64 = root(serial);
+    pointer(at, serial, false)
+}
+
+public machine pointer(
+    at: u64,
+    serial: bool8,
+    waet: bool8
+) -> u8
+    reaches none
+{
+    let base: u64 = root(serial, waet);
     transition {
         at < 8u64 -> literal("RSD PTR ", at),
         at < 16u64 -> literal("OSEMU ", at -% 9u64),

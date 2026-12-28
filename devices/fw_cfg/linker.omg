@@ -130,7 +130,7 @@ public machine firmware(
 ) -> u8
     reaches none
 {
-    profile(position, network, dual, tablet, serial, timer_aml, false)
+    profile(position, network, dual, tablet, serial, timer_aml, false, false)
 }
 
 public machine profile(
@@ -140,25 +140,31 @@ public machine profile(
     tablet: bool8,
     serial: bool8,
     timer_aml: bool8,
-    audio: bool8
+    audio: bool8,
+    waet: bool8
 ) -> u8
     reaches none
 {
     let index: u64 = position >> 7u64;
-    let record: u64 = match serial && index >= 8u64 {
-        true -> index - 1u64,
+    let extra: u64 = (serial as u64) +% (waet as u64);
+    let record: u64 = match index >= 8u64 +% extra {
+        true -> index -% extra,
         false -> index
     };
-    let base: u64 = |acpi|::root(serial);
+    let base: u64 = |acpi|::root(serial, waet);
     let size: u64 = |acpi|::placed_dsdt(network, dual, tablet, timer_aml, audio);
     let processors: u64 = |acpi|::madt_length(dual);
     let timer: u64 = |acpi|::placed_timer(dual, tablet, timer_aml, audio);
+    let apic: u64 = |acpi|::madt_base(waet);
+    let windows: u64 = |acpi|::waet_base(timer, serial);
     let at: u64 = position & 127u64;
     // OVMF also uses the targets of these pointer records to discover
     // the tables to install. Both FACS and DSDT precede their FADT.
     transition {
-        serial && index == 8u64 -> relocate(false, base +% 36u64, at),
-        serial && index == 16u64 -> checksum(false, timer +% |acpi|::HPET_SIZE, |acpi|::SPCR_SIZE, at),
+        waet && index == 8u64 -> relocate(false, base +% 36u64, at),
+        serial && index == 8u64 +% (waet as u64) -> relocate(false, |acpi|::RSDT + 32u64, at),
+        serial && record == 15u64 -> checksum(false, timer +% |acpi|::HPET_SIZE, |acpi|::SPCR_SIZE, at),
+        waet && record == 15u64 +% (serial as u64) -> checksum(false, windows, |acpi|::WAET_SIZE, at),
         record == 0u64 -> allocate(false, at),
         record == 1u64 -> allocate(true, at),
         record == 2u64 -> relocate(false, |acpi|::FADT + 36u64, at),
@@ -170,7 +176,7 @@ public machine profile(
         record == 8u64 -> relocate(true, 16u64, at),
         record == 9u64 -> checksum(false, |acpi|::DSDT, size, at),
         record == 10u64 -> checksum(false, |acpi|::FADT, |acpi|::FADT_SIZE, at),
-        record == 11u64 -> checksum(false, |acpi|::MADT, processors, at),
+        record == 11u64 -> checksum(false, apic, processors, at),
         record == 12u64 -> checksum(false, timer, |acpi|::HPET_SIZE, at),
         record == 13u64 -> checksum(false, base, |acpi|::DSDT -% base, at),
         record == 14u64 -> checksum(true, 0u64, |acpi|::RSDP_SIZE, at),

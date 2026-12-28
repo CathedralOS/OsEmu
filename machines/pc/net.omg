@@ -5,6 +5,7 @@ use {osemu_virtio_net}/queues.omg;
 use {osemu_core}/memory.omg as mem;
 use {osemu_devices}/pic.omg;
 use {silicon_x86}/cpu.omg;
+use {silicon_x86}/code_cache.omg;
 use pc.omg;
 use piix.omg;
 use virtio.omg;
@@ -73,7 +74,21 @@ public machine active_slice<'m>(
     requires limit > 0u64
     reaches none
 {
-    let issued: |pc|::Issued = |pc|::active_issue(board, ram, limit);
+    mutable empty: [|code_cache|::Entry; 1];
+    active_cached(board, ram, link, limit, @mutable empty[..0])
+}
+
+public machine active_cached<'m>(
+    board: @mutable |pc|::Pc,
+    ram: @mutable |mem|::Ram<'m>,
+    link: @mutable Link,
+    limit: u64,
+    extra: @mutable [|code_cache|::Entry]
+) -> |pc|::Advance
+    requires limit > 0u64
+    reaches none
+{
+    let issued: |pc|::Issued = |pc|::issue_cached(board, ram, limit, extra);
     let event: |pc|::Event = match ram.base == 0u64 {
         true -> dispatch(board, ram.data_bytes, link, issued.reason),
         false -> |pc|::dispatch(board, issued.reason)

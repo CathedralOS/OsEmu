@@ -2,11 +2,13 @@
 // from the caller's RAM. Host I/O is deliberately outside this package.
 use {osemu_core}/memory.omg as mem;
 use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
 use {osemu_devices}/ports.omg;
 use {osemu_devices}/pci.omg;
 use {osemu_devices}/pic.omg;
 use {osemu_fw_cfg}/fw_cfg.omg;
 use {silicon_x86}/cpu.omg;
+use {silicon_x86}/code_cache.omg;
 use {silicon_core}/bus.omg;
 use physical.omg;
 
@@ -183,7 +185,20 @@ public machine active_slice<'m>(
     requires limit > 0u64
     reaches none
 {
-    let issued: Issued = active_issue(pc, ram, limit);
+    mutable empty: [|code_cache|::Entry; 1];
+    active_cached(pc, ram, limit, @mutable empty[..0])
+}
+
+public machine active_cached<'m>(
+    pc: @mutable Pc,
+    ram: @mutable |mem|::Ram<'m>,
+    limit: u64,
+    extra: @mutable [|code_cache|::Entry]
+) -> Advance
+    requires limit > 0u64
+    reaches none
+{
+    let issued: Issued = issue_cached(pc, ram, limit, extra);
     let event: Event = dispatch(pc, issued.reason);
     finish_slice(pc, ram, event, issued.steps)
 }
@@ -206,6 +221,18 @@ public machine finish_slice<'m>(
 }
 
 RamClock<'m> satisfies |cpu|::WindowClock<|mem|::Ram<'m>> {
+    machine repeat_store(
+        board: @mutable |mem|::Ram<'m>,
+        priority: u8,
+        address: u64,
+        count: u64,
+        value: u8
+    ) -> bool8
+        reaches none
+    {
+        repeat_ram(board, address, count, value)
+    }
+
     machine advance(
         board: @mutable |mem|::Ram<'m>,
         priority: u8
@@ -214,6 +241,27 @@ RamClock<'m> satisfies |cpu|::WindowClock<|mem|::Ram<'m>> {
     {
         true
     }
+}
+
+// The caller has bounded the window by its next event. Only accept
+// ordinary RAM and keep the complete store within its backing.
+public machine repeat_ram<'m>(
+    ram: @mutable |mem|::Ram<'m>,
+    address: u64,
+    count: u64,
+    value: u8
+) -> bool8
+    reaches none
+{
+    let end: u64 = address +% count;
+    let valid: bool8 = match ram.base == 0u64 && count >= 8u64 && count <= 4096u64 && address < end && end <= ram.data_bytes.length {
+        true -> {
+            |slice|::fill_bytes(@mutable ram.data_bytes[address..end], value);
+            true
+        },
+        false -> false
+    };
+    valid
 }
 
 RamCode<'m> satisfies |cpu|::CodeMemory<|mem|::Ram<'m>> {
@@ -322,13 +370,29 @@ public machine active_issue<'m>(
     requires limit > 0u64
     reaches none
 {
+    mutable empty: [|code_cache|::Entry; 1];
+    issue_cached(pc, ram, limit, @mutable empty[..0])
+}
+
+// All direct adapters accept the same private decode storage as
+// cpu::run_clocked_cached. Keep it zero-initialized at allocation,
+// outside guest RAM and independent of the captured machine state.
+public machine issue_cached<'m>(
+    pc: @mutable Pc,
+    ram: @mutable |mem|::Ram<'m>,
+    limit: u64,
+    extra: @mutable [|code_cache|::Entry]
+) -> Issued
+    requires limit > 0u64
+    reaches none
+{
     active_step(pc);
     let window: u64 = 64u64 - ((pc.phase & 63u8) as u64);
     let pending: bool8 = |ports|::interrupt(@pc.devices);
     transition {
         pending || window <= 1u64 || limit == 1u64 -> single(pc, ram),
-        window < limit -> batch(pc, ram, window, 0u64),
-        _ -> batch(pc, ram, limit, 0u64)
+        window < limit -> batch(pc, ram, window, 0u64, extra),
+        _ -> batch(pc, ram, limit, 0u64, extra)
     }
 
     machine single<'a>(
@@ -348,7 +412,8 @@ public machine active_issue<'m>(
         pc: @mutable Pc,
         ram: @mutable |mem|::Ram<'a>,
         budget: u64,
-        done: u64
+        done: u64,
+        extra: @mutable [|code_cache|::Entry]
     ) -> Issued
         requires done < budget
         ensures result.steps > 0u64 && result.steps <= budget
@@ -357,16 +422,17 @@ public machine active_issue<'m>(
     {
         // REP iterations and exceptions delivered through the IDT count as
         // attempts even when the guest retirement counter does not change.
-        let window: |cpu|::Window = |cpu|::run_clocked_window::<|mem|::Ram<'a>, |mem|::RamBus::<'a>, RamCode::<'a>, RamClock::<'a>>(
+        let window: |cpu|::Window = |cpu|::run_clocked_cached::<|mem|::Ram<'a>, |mem|::RamBus::<'a>, RamCode::<'a>, RamClock::<'a>>(
             @mutable pc.processor,
             ram,
             budget - done,
-            true
+            true,
+            extra
         );
         let reason: |cpu|::Exit = window.reason;
         let steps: u64 = done + window.steps;
         transition {
-            reason in |cpu|::Exit::Budget && steps < budget -> batch(pc, ram, budget, steps),
+            reason in |cpu|::Exit::Budget && steps < budget -> batch(pc, ram, budget, steps, extra),
             _ -> finish(pc, reason, steps)
         }
     }

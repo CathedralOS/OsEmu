@@ -8,6 +8,7 @@ use {osemu_core}/memory.omg as mem;
 use {osemu_devices}/pic.omg;
 use {osemu_devices}/ports.omg;
 use {silicon_x86}/cpu.omg;
+use {silicon_x86}/code_cache.omg;
 use {silicon_core}/bus.omg;
 
 data Window<'m, 'd, 's> {
@@ -25,7 +26,7 @@ Code<'m, 'd, 's> satisfies |cpu|::CodeMemory<Window<'m, 'd, 's>> {
     ) -> bool8
         reaches none
     {
-        |pc|::fetch_word(@w.ram.data_bytes[..], address, value)
+        w.ram.base == 0u64 && |pc|::fetch_word(@w.ram.data_bytes[..], address, value)
     }
 
     machine poke(
@@ -37,6 +38,31 @@ Code<'m, 'd, 's> satisfies |cpu|::CodeMemory<Window<'m, 'd, 's>> {
         reaches none
     {
         w.ram.base == 0u64 && |pc|::store_word(w.ram.data_bytes, address, width, value)
+    }
+}
+
+// MMIO writes can complete DMA and raise or clear the SATA interrupt.
+// Return immediately after the issuing instruction to resample the PIC.
+Clock<'m, 'd, 's> satisfies |cpu|::WindowClock<Window<'m, 'd, 's>> {
+    machine advance(
+        w: @mutable Window<'m, 'd, 's>,
+        priority: u8
+    ) -> bool8
+        reaches none
+    {
+        !w.dirty
+    }
+
+    machine repeat_store(
+        w: @mutable Window<'m, 'd, 's>,
+        priority: u8,
+        address: u64,
+        count: u64,
+        value: u8
+    ) -> bool8
+        reaches none
+    {
+        !w.dirty && |pc|::repeat_ram(@mutable w.ram, address, count, value)
     }
 }
 
@@ -117,6 +143,21 @@ public machine active_slice<'m, 'd, 's>(
     requires limit > 0u64
     reaches none
 {
+    mutable empty: [|code_cache|::Entry; 1];
+    active_cached(board, ram, drive, hba, limit, @mutable empty[..0])
+}
+
+public machine active_cached<'m, 'd, 's>(
+    board: @mutable |pc|::Pc,
+    ram: @'s mutable |mem|::Ram<'m>,
+    drive: @'s mutable |ata|::Drive<'d>,
+    hba: @'s mutable |ahci|::Controller,
+    limit: u64,
+    extra: @mutable [|code_cache|::Entry]
+) -> |pc|::Advance
+    requires limit > 0u64
+    reaches none
+{
     mutable window: Window<'s, 'd, 's> = Window {
         ram: |mem|::Ram { base: ram.base, data_bytes: @mutable ram.data_bytes[..] },
         drive: drive,
@@ -131,7 +172,7 @@ public machine active_slice<'m, 'd, 's>(
         left < limit -> left,
         _ -> limit
     };
-    issue(board, @mutable window, irq, budget, 0u64)
+    issue(board, @mutable window, irq, budget, 0u64, extra)
 }
 
 machine issue<'m, 'd, 's>(
@@ -139,26 +180,28 @@ machine issue<'m, 'd, 's>(
     window: @mutable Window<'m, 'd, 's>,
     irq: bool8,
     budget: u64,
-    done: u64
+    done: u64,
+    extra: @mutable [|code_cache|::Entry]
 ) -> |pc|::Advance
     requires done < budget
     terminates by budget - done
     reaches none
 {
-    let ticks: u64 = |cpu|::timestamp(@board.processor) +% 1u64;
-    let reason: |cpu|::Exit = match irq && |cpu|::interrupt_ready(@board.processor) {
+    let issued: |cpu|::Window = match irq && |cpu|::interrupt_ready(@board.processor) {
         true -> {
+            let ticks: u64 = |cpu|::timestamp(@board.processor) +% 1u64;
             let vector: u8 = |ports|::acknowledge(@mutable board.devices);
-            |cpu|::hardware_interrupt::<Window<'m, 'd, 's>, Memory::<'m, 'd, 's>>(@mutable board.processor, window, vector)
+            let reason: |cpu|::Exit = |cpu|::hardware_interrupt::<Window<'m, 'd, 's>, Memory::<'m, 'd, 's>>(@mutable board.processor, window, vector);
+            board.processor.tsc_offset = ticks -% board.processor.retired;
+            |cpu|::Window { reason: reason, steps: 1u64 }
         },
-        false -> |cpu|::step_with_code::<Window<'m,
-        'd, 's>, Memory::<'m, 'd, 's>, Code::<'m, 'd, 's>>(@mutable board.processor, window)
+        false -> |cpu|::run_clocked_cached::<Window<'m,
+        'd, 's>, Memory::<'m, 'd, 's>, Code::<'m, 'd, 's>, Clock::<'m, 'd, 's>>(@mutable board.processor, window, budget - done, true, extra)
     };
-    board.processor.tsc_offset = ticks -% board.processor.retired;
-    let steps: u64 = done + 1u64;
-    transition reason in |cpu|::Exit::Budget && steps < budget && !window.dirty {
-        true -> issue(board, window, irq, budget, steps),
-        false -> finish(board, window, reason, steps)
+    let steps: u64 = done + issued.steps;
+    transition issued.reason in |cpu|::Exit::Budget && steps < budget && !window.dirty {
+        true -> issue(board, window, irq, budget, steps, extra),
+        false -> finish(board, window, issued.reason, steps)
     }
 
     machine finish<'a, 'b, 'c>(

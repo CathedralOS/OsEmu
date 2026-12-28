@@ -5,6 +5,7 @@ use {omega}/language/core/collections/byte_observation.omg as bytes;
 use cathedral.omg;
 use {osemu_core}/memory.omg as mem;
 use {silicon_x86}/cpu.omg;
+use {silicon_x86}/code_cache.omg;
 use pc.omg;
 
 public trait PcTests {
@@ -150,6 +151,45 @@ machine active_code_backing()
     let edge: |pc|::Advance = |pc|::active_slice(@mutable board, @mutable ram, 3u64);
     expect(edge.steps == 2u64 && edge.event in |pc|::Event::Stop && edge.event.reason in |cpu|::Exit::BusFault);
     expect(board.processor.rip == 0x200011u64 && board.processor.retired == 7u64);
+}
+
+machine active_cached_rep_timer_edge()
+    satisfies PcTests::run
+{
+    // Identity map one GiB. The PIT boundary interrupts REP STOSB
+    // halfway through a separate data page, before MOV edx,11 / JMP.
+    mutable data: [u8; 16384];
+    mutable bank: [|code_cache|::Entry; 16];
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable data[..] };
+    |bytes|::store_u64_le(ram.data_bytes, 0x2000u64, 0x3003u64);
+    |bytes|::store_u64_le(ram.data_bytes, 0x3000u64, 0x83u64);
+    |bytes|::store_u64_le(ram.data_bytes, 0u64, 0x0BBA_AAF3_90u64);
+    ram.data_bytes[8] = 0xEBu8;
+    ram.data_bytes[9] = 0xF9u8;
+    mutable board: |pc|::Pc = |pc|::start(0u64);
+    board.processor.paged = true;
+    board.processor.cr3 = 0x2000u64;
+    board.processor.code_cache.enabled = true;
+    board.processor.code_cache.ram_end = ram.data_bytes.length;
+    |cpu|::set_tlb(@mutable board.processor, true);
+    board.processor.gpr[0] = 42u64;
+    board.processor.gpr[1] = 32u64;
+    board.processor.gpr[7] = 0x1001u64;
+    board.phase = 46u8;
+    let first: |pc|::Advance = |pc|::active_cached(@mutable board, @mutable ram, 64u64, @mutable bank[..]);
+    expect(first.steps == 17u64 && board.phase == 63u8 && board.processor.rip == 1u64 && board.processor.retired == 1u64);
+    expect(board.processor.gpr[1] == 16u64 && board.processor.gpr[7] == 0x1011u64 && |cpu|::timestamp(@board.processor) == 17u64);
+    expect(ram.data_bytes[0x1010] == 42u8 && ram.data_bytes[0x1011] == 0u8);
+    let end: |pc|::Advance = |pc|::active_cached(@mutable board, @mutable ram, 18u64, @mutable bank[..]);
+    expect(end.steps == 18u64 && board.processor.gpr[1] == 0u64 && board.processor.gpr[2] == 11u64 && board.processor.rip == 3u64);
+    expect(ram.data_bytes[0x1020] == 42u8 && ram.data_bytes[0x1021] == 0u8 && |cpu|::timestamp(@board.processor) == 35u64);
+    expect(bank[3].length == 5u8 && bank[3].bytes[1] == 11u8);
+    ram.data_bytes[4] = 22u8;
+    _ = |pc|::active_cached(@mutable board, @mutable ram, 2u64, @mutable bank[..]);
+    expect(board.processor.gpr[2] == 22u64 && bank[3].bytes[1] == 22u8 && board.processor.retired == 6u64);
+    expect(!|pc|::repeat_ram(@mutable ram, 0x3FFCu64, 8u64, 99u8) && ram.data_bytes[0x3FFC] == 0u8);
+    ram.base = 0x1000u64;
+    expect(!|pc|::repeat_ram(@mutable ram, 0x1000u64, 8u64, 99u8) && ram.data_bytes[0] == 0x90u8);
 }
 
 machine active_timer_edge()

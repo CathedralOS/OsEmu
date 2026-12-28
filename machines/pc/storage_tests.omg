@@ -2,6 +2,7 @@ use {osemu_ata}/ata.omg;
 use {osemu_core}/memory.omg as mem;
 use {osemu_devices}/ports.omg;
 use {silicon_x86}/cpu.omg;
+use {silicon_x86}/code_cache.omg;
 use pc.omg;
 use storage.omg;
 use piix.omg;
@@ -34,6 +35,45 @@ machine direct_linux_sata_probe()
     expect(write.steps == 1u64 && c.ghc == 0x80000002u32);
     let read: |pc|::Advance = |sata|::active_slice(@mutable board, @mutable memory, @mutable drive, @mutable c, 64u64);
     expect(read.steps == 2u64 && board.processor.gpr[0] == 0x80000002u64);
+}
+
+machine direct_linux_sata_cached_boundary()
+    satisfies StorageTests::run
+{
+    // Identity map RAM and the AHCI aperture. Both fresh and warm GHC
+    // writes must end the CPU window before the following MMIO read.
+    mutable data: [u8; 16384];
+    mutable bank: [|code_cache|::Entry; 8];
+    mutable memory: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable data[..] };
+    |b|::store_u64_le(memory.data_bytes, 0x2000u64, 0x3003u64);
+    |b|::store_u64_le(memory.data_bytes, 0x3000u64, 0x83u64);
+    |b|::store_u64_le(memory.data_bytes, 0x3018u64, 0xC0000083u64);
+    // NOP / MOV [rdi],ecx / MOV eax,[rdi] / JMP to the store.
+    |b|::store_u64_le(memory.data_bytes, 0u64, 0xFAEB_078B_0F89_90u64);
+    mutable board: |pc|::Pc = |pc|::direct_linux(0u64, 16384u64);
+    mutable disk: [u8; 2048];
+    mutable drive: |ata|::Drive = |ata|::attach(@mutable disk[..]);
+    mutable c: |ahci|::Controller = |ahci|::reset(true);
+    _ = |ahci|::config_write(@mutable c, 4u8, 2u8, 6u32);
+    c.pending = 1u32;
+    board.processor.paged = true;
+    board.processor.cr3 = 0x2000u64;
+    board.processor.code_cache.enabled = true;
+    board.processor.code_cache.ram_end = memory.data_bytes.length;
+    |cpu|::set_tlb(@mutable board.processor, true);
+    board.processor.gpr[1] = 2u64;
+    board.processor.gpr[7] = (|ahci|::BASE as u64) +% 4u64;
+    board.phase = 59u8;
+    let write: |pc|::Advance = |sata|::active_cached(@mutable board, @mutable memory, @mutable drive, @mutable c, 64u64, @mutable bank[..]);
+    expect(write.steps == 2u64 && board.processor.rip == 3u64 && board.phase == 61u8 && board.processor.gpr[0] == 0u64);
+    expect(c.ghc == 0x80000002u32 && (|pic|::asserted(@board.devices.pic) & 0x800u32) != 0u32);
+    let read: |pc|::Advance = |sata|::active_cached(@mutable board, @mutable memory, @mutable drive, @mutable c, 64u64, @mutable bank[..]);
+    expect(read.steps == 2u64 && board.processor.rip == 1u64 && board.phase == 63u8 && board.processor.gpr[0] == 0x80000002u64);
+    expect(bank[1].length == 2u8 && bank[3].length == 2u8);
+    board.processor.gpr[1] = 0u64;
+    let warm: |pc|::Advance = |sata|::active_cached(@mutable board, @mutable memory, @mutable drive, @mutable c, 64u64, @mutable bank[..]);
+    expect(warm.steps == 1u64 && board.processor.rip == 3u64 && board.phase == 0u8 && |cpu|::timestamp(@board.processor) == 5u64);
+    expect(c.ghc == 0x80000000u32 && (|pic|::asserted(@board.devices.pic) & 0x800u32) == 0u32);
 }
 
 machine direct_linux_sata_tsc()

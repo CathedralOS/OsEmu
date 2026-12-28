@@ -12,6 +12,7 @@ use {osemu_core}/memory.omg as mem;
 use {osemu_pc}/pc.omg;
 use {osemu_diagnostics}/stop.omg as diag;
 use {silicon_x86}/cpu.omg;
+use {silicon_x86}/code_cache.omg;
 use {osemu_serial}/shell.omg;
 use {system}/arguments/arguments.omg as args;
 use {osemu_ide}/ide.omg;
@@ -508,6 +509,51 @@ machine execute<'a, 's, 'd, 'v>(
     hba: @mutable |ahci|::Controller
 ) -> i32
     requires left <= budget
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+{
+    // Keep the optional secondary decodes outside the guest and all
+    // checkpoint formats. Allocation failure uses the inline CPU cache.
+    let result: i32 = match |pages|::allocate_zeroed::<|code_cache|::Entry>(|code_cache|::EXTRA) {
+        |pages|::ZeroedAllocation::<|code_cache|::Entry>::Failed -> {
+            mutable empty: [|code_cache|::Entry; 1];
+            run_cached(board, ram, console, budget, left, plan, disk, drive, link, hba, @mutable empty[..0])
+        },
+        |pages|::ZeroedAllocation::<|code_cache|::Entry>::Ready { storage } -> {
+            mutable buffer: |pages|::PageBuffer<|code_cache|::Entry> = move storage;
+            let status: i32 = run_cached(
+                board,
+                ram,
+                console,
+                budget,
+                left,
+                plan,
+                disk,
+                drive,
+                link,
+                hba,
+                |pages|::as_mut_slice::<|code_cache|::Entry>(@mutable buffer)
+            );
+            |pages|::release_plain::<|code_cache|::Entry>(move buffer);
+            status
+        }
+    };
+    result
+}
+
+machine run_cached<'a, 's, 'd, 'v>(
+    board: @mutable |pc|::Pc,
+    ram: @mutable |mem|::Ram<'a>,
+    console: @mutable |shell|::Session<'s>,
+    budget: u64,
+    left: u64,
+    plan: |flags|::Plan,
+    disk: @mutable |ide|::Controller<'d>,
+    drive: @mutable |blk|::Drive<'v>,
+    link: @mutable |net|::Link,
+    hba: @mutable |ahci|::Controller,
+    extra: @mutable [|code_cache|::Entry]
+) -> i32
+    requires left <= budget
     terminates by left
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
@@ -527,11 +573,11 @@ machine execute<'a, 's, 'd, 'v>(
                 steps: 0u64,
                 event: |pc|::Event::Stop { reason: |cpu|::Exit::Budget }
             },
-        plan.network -> |net|::active_slice(board, ram, link, span),
-        plan.media in |flags|::Storage::None -> |pc|::active_slice(board, ram, span),
-        plan.media in |flags|::Storage::Virtio -> |virtio|::active_slice(board, ram, drive, span),
-        plan.media in |flags|::Storage::Ahci -> |sata|::active_slice(board, ram, @mutable disk.drive, hba, span),
-        _ -> |piix|::active_slice(board, ram, disk, span)
+        plan.network -> |net|::active_cached(board, ram, link, span, extra),
+        plan.media in |flags|::Storage::None -> |pc|::active_cached(board, ram, span, extra),
+        plan.media in |flags|::Storage::Virtio -> |virtio|::active_cached(board, ram, drive, span, extra),
+        plan.media in |flags|::Storage::Ahci -> |sata|::active_cached(board, ram, @mutable disk.drive, hba, span, extra),
+        _ -> |piix|::active_cached(board, ram, disk, span, extra)
     };
     let steps: u64 = progress.steps;
     let event: |pc|::Event = progress.event;
@@ -560,7 +606,7 @@ machine execute<'a, 's, 'd, 'v>(
         plan.save && steps > 0u64 && steps <= left && (optical_prompt || console.done || (before_input && console.active) || plan.step == budget - (left - steps)) ->
             |capture|::emit(board, ram, drive, disk, console.recent, budget - (left - steps)),
         console.done -> 0i32,
-        steps > 0u64 && steps <= left -> execute(board, ram, console, budget, left - steps, plan, disk, drive, link, hba),
+        steps > 0u64 && steps <= left -> run_cached(board, ram, console, budget, left - steps, plan, disk, drive, link, hba, extra),
         _ -> 1i32
     }
 }

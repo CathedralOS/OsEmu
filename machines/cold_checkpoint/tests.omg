@@ -1,4 +1,6 @@
 use image.omg;
+use partner.omg;
+use {silicon_x86}/cpu.omg;
 use {omega}/language/core/collections/byte_observation.omg as b;
 use {osemu_core}/memory.omg as mem;
 use {osemu_pc}/pc.omg;
@@ -257,6 +259,63 @@ machine test_virtio_resume()
     expect(system.disk.drive.media.length == 2048u64 && system.disk.drive.media[2047] == 42u8 && system.timer.enabled && system.timer.counter == 18u64);
     |ide|::offer_dma(@mutable system.disk);
     expect(|image|::measure(@system) == 0u64);
+}
+
+machine two_cpus()
+    satisfies ColdTests::run
+{
+    mutable ram: [u8; 32768];
+    mutable video: [u8; 262144];
+    mutable vars: [u8; 4096];
+    mutable code: [u8; 4096];
+    mutable media: [u8; 1];
+    mutable secondary: [u8; 1];
+    mutable bytes: [u8; 16776];
+    mutable board: |pc|::Pc = |pc|::power_on();
+    mutable s: |cold|::System = |assembly|::bind(
+        |assembly|::Profile { .. },
+        @code[..],
+        @mutable vars[..],
+        @mutable ram[..],
+        @mutable video[..],
+        @mutable media[..0],
+        "",
+        @mutable secondary[..0]
+    );
+    s.cores = |cluster|::create();
+    board.config.dual = true;
+    expect(|cpu|::set_dual(@mutable board.processor, 0u8));
+    board.processor.tsc_offset = 151u64;
+    mutable ap: |cpu|::Cpu = board.processor;
+    expect(|cpu|::set_dual(@mutable ap, 1u8));
+    ap.rip = 0x6fffu64;
+    ap.halted = true;
+    s.cores.active = 1u8;
+    s.cores.peer.tpr = 0x51u8;
+    mutable part: |partner|::Schedule = |partner|::Schedule { steps: 41u64, turn: 0u8, remaining: 87u64 };
+    expect(|image|::measure(@s) == bytes.length);
+    expect(|image|::save(@board, @s, 151u64, @mutable bytes[..]) in |image|::Status::Machine);
+    expect(|image|::save_scheduled(@board, @s, @ap, part, 151u64, 0u64, @mutable bytes[..]) in |image|::Status::Ok);
+    let h: |image|::Header = |image|::header(@bytes[..]);
+    expect(h.dual && h.partner_start == 14552u64 && h.ram_start == bytes.length);
+    expect(|image|::inspect(@bytes[..]) in |image|::Status::Ok);
+    board = |pc|::power_on();
+    s.cores = |cluster|::Pair { .. };
+    ap = board.processor;
+    part = |partner|::Schedule { .. };
+    expect(|image|::restore_fresh(@mutable board, @mutable s, @bytes[..]) in |image|::Status::Machine);
+    bytes[14561] = 2u8;
+    expect(|image|::restore_scheduled(@mutable board, @mutable s, @mutable ap, @mutable part, @bytes[..], false) in |image|::Status::Cpu);
+    bytes[14561] = 1u8;
+    bytes[14562] = 0u8;
+    expect(|image|::restore_scheduled(@mutable board, @mutable s, @mutable ap, @mutable part, @bytes[..], false) in |image|::Status::Cpu);
+    bytes[14562] = 87u8;
+    expect(|image|::restore_scheduled(@mutable board, @mutable s, @mutable ap, @mutable part, @bytes[..], false) in |image|::Status::Ok);
+    expect(ap.rip == 0x6fffu64 && ap.halted && ap.apic_id == 1u8 && board.config.dual && board.processor.apic_id == 0u8);
+    expect(s.cores.dual && s.cores.active == 1u8 && s.cores.peer.tpr == 0x51u8 && s.local.tpr == 0u8);
+    expect(part.steps == 41u64 && part.remaining == 87u64 && part.turn == 0u8);
+    s.cores.signal = |cluster|::Signal::Init;
+    expect(|image|::save_scheduled(@board, @s, @ap, part, 151u64, 0u64, @mutable bytes[..]) in |image|::Status::Cpu);
 }
 
 machine test_network_checkpoint()

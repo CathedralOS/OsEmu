@@ -53,13 +53,51 @@ difference in kernel output was owned memory, 168 MiB versus 167 MiB.
 ## Scheduling
 
 Each processor has independent registers, translation state and a local
-APIC. Both see the same physical memory and peripherals. The [scheduler](
-../apps/pc_host/duo.omg) interleaves up to 256 execution attempts per
+APIC. Both see the same physical memory and peripherals. The
+[scheduler](../apps/pc_host/duo.omg) interleaves up to 256 execution attempts per
 turn on one host thread. HLT yields to a runnable peer. When both are
 idle, time advances to a timer or input boundary within the remaining
 budget. Both TSCs advance on the shared clock. Legacy PIC interrupts
 reach the bootstrap processor. I/O APIC and MSI routes can target either
 processor. INIT and SIPI can restart the application processor.
 
-This profile currently accepts fresh reset runs only. Checkpoints,
-`--reboot` and the native desktop runner use the single-processor profile.
+## Resume both processors
+
+Save after both processors have entered long mode. The reset and native
+desktop runners automatically restore the CPU count. Omit `--smp=2` on
+resume. Both runners refuse `--reboot` on two-core machines.
+
+Use Silicon `b9d3533` and the [Alpine APIC image](../devices/fw_cfg/#verify-both-cores-under-alpine-linux)
+with the runner and firmware above. All saves send binary data to stdout.
+Use separate files and check that each command returned zero.
+
+```
+RUN=build/reset/osemu_reset
+"$RUN" --ram=512 --cpu=x86-64-v2 --smp=2 --progress --save-at=2111111111 \
+  --cdrom build/apic.iso "$FW/edk2-i386-vars.fd" <"$FW/edk2-x86_64-code.fd" \
+  >build/kernel.osfc 2>build/kernel.log
+"$RUN" --ram=512 --load --save-at=300000001 --cdrom build/apic.iso \
+  <build/kernel.osfc >build/next.osfc
+"$RUN" --ram=512 --cpu=x86-64-v2 --smp=2 --save-at=2411111112 \
+  --cdrom build/apic.iso "$FW/edk2-i386-vars.fd" <"$FW/edk2-x86_64-code.fd" \
+  >build/control.osfc 2>build/control.log
+cmp build/control.osfc build/next.osfc
+omega build --build-dir build/desktop apps/desktop/build.omg
+build/desktop/osemu_desktop --hidden --serial --steps=300000001 --save \
+  build/kernel.osfc build/apic.iso >build/desktop.osfc
+cmp build/control.osfc build/desktop.osfc
+"$RUN" --ram=512 --load --steps=2000000000 \
+  '--shell=b=/bin/busybox; $b mount -t sysfs sysfs /sys; $b cat /sys/devices/system/cpu/online; echo SMP-$((6*7))' \
+  --cdrom build/apic.iso <build/next.osfc
+```
+
+All three final images were byte-identical on macOS arm64, 151,372,392
+bytes with SHA-256 `7a6e1dc26b0317fabedf17dce37cd33b0bc965ca92733ce7cda5156b5019b8bd`.
+Linux printed `0-1`, `SMP-42` and a second prompt.
+
+The [timer ROM](../tools/smoke-rom/) exercises a different boundary.
+With `--ipi-tick`, step 30,000 falls during dual HLT, after `0A`.
+The resumed image after 17,001 more steps matched an uninterrupted
+47,001-step run. The AP timer then woke AP1, the two processors printed
+`TB` and the guest exited at 47,317. A save at step 14,399, before
+AP1 entered long mode, returned 2 and emitted zero bytes on stdout.

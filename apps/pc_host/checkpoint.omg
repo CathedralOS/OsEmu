@@ -6,6 +6,8 @@ use {system}/filesystem/filesystem.omg as fs;
 use {system}/virtual_memory/pages.omg;
 use {system}/virtual_memory/virtual_memory.omg as vm;
 use {osemu_cold_checkpoint}/image.omg;
+use {osemu_cold_checkpoint}/partner.omg;
+use duo.omg;
 use {osemu_pc}/platform.omg as cold;
 use {osemu_pc}/pc.omg;
 use {osemu_diagnostics}/stop.omg as diag;
@@ -46,14 +48,49 @@ public machine resume<'m>(
 ) -> bool8
     reaches |process|::StandardError
 {
+    configure(board);
+    // The image loader supplies a fresh zeroed allocation to Resume.
+    let result: |image|::Status = |image|::restore_zeroed(board, system, input);
+    report(result, |image|::header(input).step)
+}
+
+machine configure(
+    board: @mutable |pc|::Pc
+)
+    reaches none
+{
     board.processor.physical_40 = true;
     board.processor.intel_vendor = true;
     board.processor.apic_enabled = true;
     |cpu|::set_tlb(@mutable board.processor, true);
     board.processor.code_cache.enabled = true;
-    // The image loader supplies a fresh zeroed allocation to Resume.
-    let result: |image|::Status = |image|::restore_zeroed(board, system, input);
-    report(result, |image|::header(input).step)
+}
+
+public machine resume_pair<'m>(
+    board: @mutable |pc|::Pc,
+    system: @mutable |cold|::System<'m>,
+    pair: @mutable |duo|::State,
+    input: @[u8]
+) -> bool8
+    reaches |process|::StandardError
+{
+    configure(board);
+    mutable schedule: |partner|::Schedule = |partner|::Schedule { .. };
+    let result: |image|::Status = |image|::restore_scheduled(board, system, @mutable pair.ap.processor, @mutable schedule, input, true);
+    let step: u64 = |image|::header(input).step;
+    match result in |image|::Status::Ok {
+        true -> {
+            pair.boot.long_mode = true;
+            pair.boot.wait_for_sipi = false;
+            pair.clock = step;
+            pair.turn = schedule.turn;
+            pair.steps = schedule.steps;
+            pair.remaining = schedule.remaining;
+            pair.dispatched = system.cores.active;
+        },
+        false -> {}
+    };
+    report(result, step)
 }
 
 public machine emit<'m>(
@@ -85,6 +122,48 @@ public machine finish<'m>(
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
+    transition system.cores.dual {
+        true -> 2i32,
+        false -> encode(board, system, @board.processor, |partner|::Schedule { .. }, step, recent, check)
+    }
+}
+
+public machine finish_pair<'m>(
+    board: @|pc|::Pc,
+    system: @|cold|::System<'m>,
+    pair: @|duo|::State,
+    step: u64,
+    recent: u64,
+    check: @mutable Verification
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+{
+    let schedule: |partner|::Schedule = |partner|::Schedule {
+        steps: pair.steps,
+        turn: pair.turn,
+        remaining: pair.remaining
+    };
+    let result: i32 = match system.cores.dual && pair.boot.long_mode && pair.clock == step {
+        true -> encode(board, system, @pair.ap.processor, schedule, step, recent, check),
+        false -> {
+            |stderr|::ErrorConsole::write_line("OSFC requires both processors in long mode");
+            2i32
+        }
+    };
+    result
+}
+
+machine encode<'m>(
+    board: @|pc|::Pc,
+    system: @|cold|::System<'m>,
+    ap: @|cpu|::Cpu,
+    schedule: |partner|::Schedule,
+    step: u64,
+    recent: u64,
+    check: @mutable Verification
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+{
     let size: u64 = |image|::measure(system);
     let code: i32 = match {
         size == 0u64 -> {
@@ -100,7 +179,10 @@ public machine finish<'m>(
                 |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
                     mutable buffer: |pages|::PageBuffer<u8> = move storage;
                     let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buffer);
-                    let saved: bool8 = size <= data.length && report(|image|::save_serial(board, system, step, recent, @mutable data[..size]), step);
+                    let saved: bool8 = size <= data.length && report(
+                        |image|::save_scheduled(board, system, ap, schedule, step, recent, @mutable data[..size]),
+                        step
+                    );
                     check.actual = match saved && data.length >= 8u64 {
                         true -> |b|::load_u64_le(@data[..], 0u64),
                         false -> 0u64

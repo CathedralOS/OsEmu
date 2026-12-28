@@ -2,6 +2,7 @@
 // attempt advances both TSCs and both LAPIC timers by one clock. A blocked
 // processor gives its remaining quantum to its partner.
 use boot.omg;
+use {osemu_cold_checkpoint}/partner.omg;
 use {omega}/language/core/authority/process_authority.omg as process;
 use {system}/console/stderr.omg;
 use {osemu_pc}/pc.omg;
@@ -15,7 +16,7 @@ use {silicon_x86}/cpu.omg;
 use {silicon_x86}/code_cache.omg;
 use {silicon_x86_reset}/reset.omg;
 
-const QUANTUM: u64 = 256u64;
+const QUANTUM: u64 = |partner|::QUANTUM;
 
 public data State {
     ap: |pc|::Pc;
@@ -199,13 +200,17 @@ public machine issue<'m>(
     signal(pair, action);
     let halted: bool8 = result.event in |pc|::Event::Stop && result.event.reason in |cpu|::Exit::Halted;
     let change: bool8 = result.steps >= budget || halted || !(action in |cluster|::Signal::None);
-    pair.remaining = match change {
-        true -> QUANTUM,
-        false -> budget -% result.steps
+    // An observer or checkpoint can split an idle interval anywhere.
+    // With no execution, neither CPU has consumed any of its next turn.
+    pair.remaining = match {
+        !first && !second -> pair.remaining,
+        change -> QUANTUM,
+        _ -> budget -% result.steps
     };
-    pair.turn = match change {
-        true -> id ^ 1u8,
-        false -> id
+    pair.turn = match {
+        !first && !second -> pair.turn,
+        change -> id ^ 1u8,
+        _ -> id
     };
     transition halted {
         true -> |pc|::Advance { event: |pc|::Event::Continue, steps: result.steps },

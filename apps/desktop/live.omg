@@ -13,6 +13,7 @@ use {osemu_pc}/platform.omg as cold;
 use {osemu_vga}/vga.omg;
 use {osemu_diagnostics}/stop.omg as diag;
 use {osemu_pc_host}/checkpoint.omg;
+use {osemu_pc_host}/duo.omg;
 use {silicon_x86}/cpu.omg;
 use {silicon_x86}/code_cache.omg;
 use events.omg;
@@ -32,6 +33,8 @@ use {osemu_timeline}/schedule.omg;
 use {system}/arguments/arguments.omg as args;
 data Session {
     boot: |reset|::State;
+    pair: |duo|::State;
+    dual: bool8;
     reboot: bool8;
     input: |events|::Input;
     serial: bool8;
@@ -159,7 +162,10 @@ machine run_slice<'m>(
     terminates by left
     reaches |streams|::StandardError
 {
-    let progress: |pc|::Advance = |firmware|::issue(@mutable state.boot, board, system, left, extra);
+    let progress: |pc|::Advance = match state.dual {
+        true -> |duo|::issue(@mutable state.pair, @mutable state.boot, board, system, left, extra),
+        false -> |firmware|::issue(@mutable state.boot, board, system, left, extra)
+    };
     let event: |pc|::Event = progress.event;
     state.step = state.step +% progress.steps;
     match event {
@@ -199,6 +205,8 @@ machine run_slice<'m>(
             0i32
         },
         event in |pc|::Event::Reset && !restarted -> |diag|::reset(),
+        event in |pc|::Event::Stop && !wake && state.dual && state.pair.dispatched == 1u8 ->
+            |firmware|::stopped(@state.pair.boot, @state.pair.ap, event.reason, @system.memory.ram),
         event in |pc|::Event::Stop && !wake -> |firmware|::stopped(@state.boot, @$board, event.reason, @system.memory.ram),
         steps == 0u64 || steps > left -> 2i32,
         _ -> MORE
@@ -286,6 +294,7 @@ machine pump<'m>(
 }
 
 public machine start<'m>(
+    src: @[u8],
     board: @mutable |pc|::Pc,
     system: @mutable |cold|::System<'m>,
     pixels: @mutable [u32],
@@ -303,10 +312,21 @@ public machine start<'m>(
     mutable cells: [|grid|::Cell; 3840];
     mutable screen: |grid|::Screen = |grid|::create(@mutable cells[..], 80u64, 24u64);
     state.serial = run.serial;
+    state.dual = run.dual;
     state.boot = |reset|::create();
     state.boot.long_mode = !run.boot;
     let lba: bool8 = (run.disk.index != 0u64 || run.sectors != 0u64) && !run.machine_profile.sata && !run.machine_profile.virtio;
-    let configured: bool8 = !run.boot || |firmware|::configure(@mutable state.boot, board, system.memory.ram.data_bytes.length, run.v2, run.days, lba);
+    let configured: bool8 = match {
+        run.boot ->
+            |firmware|::configure(@mutable state.boot, board, system.memory.ram.data_bytes.length, run.v2, run.days, lba) && (!run.dual || |duo|::start(
+                @mutable state.pair,
+                @mutable state.boot,
+                board,
+                system
+            )),
+        run.dual -> |checkpoint|::resume_pair(board, system, @mutable state.pair, src),
+        _ -> |checkpoint|::resume(board, system, src)
+    };
     state.reboot = run.reboot;
     state.redraw = true;
     state.step = step;
@@ -331,9 +351,10 @@ public machine start<'m>(
     };
     let opened: bool8 = configured && parsed && |api|::WindowHost::open_hidden(@mutable window, title, bounds);
     let ready: bool8 = opened && (run.hidden || |api|::WindowHost::show(@mutable window));
-    let status: i32 = match ready {
-        true -> pump(@mutable screen, log, @mutable window, board, system, @mutable state, pixels, extra, run.limit),
-        false -> {
+    let status: i32 = match {
+        !configured -> 2i32,
+        ready -> pump(@mutable screen, log, @mutable window, board, system, @mutable state, pixels, extra, run.limit),
+        _ -> {
             |stderr|::ErrorConsole::write_line("cannot open native window");
             2i32
         }
@@ -365,7 +386,10 @@ public machine start<'m>(
                 publish: run.save,
                 ..
             };
-            let rc: i32 = |checkpoint|::finish(@$board, @$system, state.step, state.recent, @mutable check);
+            let rc: i32 = match state.dual {
+                true -> |checkpoint|::finish_pair(@$board, @$system, @state.pair, state.step, state.recent, @mutable check),
+                false -> |checkpoint|::finish(@$board, @$system, state.step, state.recent, @mutable check)
+            };
             match rc == 0i32 && log.plan.valid {
                 true -> {
                     log.plan.count = log.cursor;

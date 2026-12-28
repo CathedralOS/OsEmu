@@ -10,7 +10,8 @@ program](docs/bundle.md) also runs and returns zero. The full Cathedral
 desktop reaches its user picker through [OVMF](docs/bundle.md#cold-boot-the-desktop)
 and synthetic UEFI. Both 1024×768 frames matched QEMU byte for byte.
 The [two-core PC](docs/smp.md) starts both CPUs through OVMF and
-passes the Cathedral kernel checks on the bootstrap processor.
+passes the Cathedral kernel checks on the bootstrap processor. Alpine
+Linux brings both CPUs online and [resumes in either runner](docs/smp.md#resume-both-processors).
 The [native desktop app](apps/desktop/) boots firmware or resumes a checkpoint
 with live VGA or an [interactive COM1 console](apps/desktop/#use-a-serial-console),
 [input recording and replay](apps/desktop/#record-and-verify-input), save on close and
@@ -49,7 +50,7 @@ an x86 Linux guest against an in-memory ARP and ICMP peer.
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `a748c53` or newer for the processors and checkpoints.
+directories. Use Silicon `b9d3533` or newer for the processors and checkpoints.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```

@@ -12,7 +12,6 @@ use {system}/console/stderr.omg;
 use {osemu_pc}/pc.omg;
 use {osemu_pc}/platform.omg as cold;
 use {osemu_vga}/vga.omg;
-use {osemu_pc_host}/checkpoint.omg;
 use {silicon_x86}/cpu.omg;
 use {silicon_x86}/code_cache.omg;
 use live.omg;
@@ -38,7 +37,7 @@ machine usage(
     reaches |streams|::StandardError
 {
     |stderr|::ErrorConsole::write_line("usage: osemu_desktop [--serial] [--hidden] [--steps=N] [--save] [--reboot] [--cpu=x86-64-v2] CHECKPOINT.osfc [ORIGINAL.iso]");
-    |stderr|::ErrorConsole::write_line("  or: osemu_desktop --boot [options] [--disk=FILE | --sparse=GiB,MiB [--osad=FILE]] [--cdrom=FILE | --secondary=FILE] CODE.fd VARS.fd");
+    |stderr|::ErrorConsole::write_line("  or: osemu_desktop --boot [--smp=2] [options] [--disk=FILE | --sparse=GiB,MiB [--osad=FILE]] [--cdrom=FILE | --secondary=FILE] CODE.fd VARS.fd");
     |stderr|::ErrorConsole::write_line("  export instead of --save: [--disk-out=NEW] [--secondary-out=NEW] [--vars-out=NEW]");
     |stderr|::ErrorConsole::write_line("  checkpoint input: [--record=NEW.osin | --replay=FILE.osin] [--schedule=N,STEP:key:SCAN:EXT:DOWN,...]");
     2i32
@@ -522,10 +521,11 @@ machine resume<'m>(
         false -> limit
     };
     bounded.reboot = run.reboot || log.plan.reboot;
+    bounded.dual = run.dual || (!run.boot && |image|::header(src).dual);
     bounded.v2 = run.v2 || (!run.boot && |image|::processor_summary(src).x86_64_v2);
     let result: i32 = match {
         !|cpu|::set_x86_64_v2(@mutable board.processor, bounded.v2) -> fail("CPU profile requires atomic RAM"),
-        !run.boot && !|checkpoint|::resume(@mutable board, system, src) -> 2i32,
+        bounded.dual && bounded.reboot -> fail("--reboot requires a single processor"),
         _ ->
             match |pages|::allocate_zeroed::<u32>(h.vram) {
                 |pages|::ZeroedAllocation::<u32>::Failed -> fail("cannot allocate desktop surface"),
@@ -535,11 +535,12 @@ machine resume<'m>(
                     let status: i32 = match |pages|::allocate_zeroed::<|code_cache|::Entry>(|code_cache|::EXTRA) {
                         |pages|::ZeroedAllocation::<|code_cache|::Entry>::Failed -> {
                             mutable empty: [|code_cache|::Entry; 1];
-                            |live|::start(@mutable board, system, pixels, @mutable empty[..0], bounded, h.step, h.recent, log)
+                            |live|::start(src, @mutable board, system, pixels, @mutable empty[..0], bounded, h.step, h.recent, log)
                         },
                         |pages|::ZeroedAllocation::<|code_cache|::Entry>::Ready { storage as cache } -> {
                             mutable extra: |pages|::PageBuffer<|code_cache|::Entry> = move cache;
                             let rc: i32 = |live|::start(
+                                src,
                                 @mutable board,
                                 system,
                                 pixels,

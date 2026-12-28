@@ -230,8 +230,8 @@ public machine main()
             |stderr|::ErrorConsole::write_line("--vars-out and --frame both require stdout");
             2i32
         },
-        smp && (!dual || load || action.save || follow) -> {
-            |stderr|::ErrorConsole::write_line("expected --smp=2 on a fresh boot without checkpoint or reboot options");
+        smp && (!dual || load || follow) -> {
+            |stderr|::ErrorConsole::write_line("expected --smp=2 on a fresh boot without --reboot. --load restores the CPU count");
             2i32
         },
         progress == 255u8 -> {
@@ -891,16 +891,26 @@ machine start_system<'s>(
             let limit: u64 = plan.limit;
             let saved: |snapshot|::Header = |snapshot|::header(image);
             let base: u64 = saved.step;
-            let ready: bool8 = match image.length != 0u64 {
-                true -> {
+            mutable pair: |duo|::State;
+            let ready: bool8 = match {
+                saved.dual && action.reboot -> {
+                    |stderr|::ErrorConsole::write_line("--reboot requires a single processor");
+                    false
+                },
+                saved.dual -> {
+                    state.long_mode = true;
+                    |savepoint|::resume_pair(@mutable board, @mutable memory, @mutable pair, image)
+                },
+                image.length != 0u64 -> {
                     state.long_mode = true;
                     |savepoint|::resume(@mutable board, @mutable memory, image)
                 },
-                false -> true
+                action.dual -> |duo|::start(@mutable pair, @mutable state, @mutable board, @mutable memory),
+                _ -> true
             };
             let saving: bool8 = action.save;
             mutable stop: Stop = Stop {
-                dual: action.dual,
+                dual: action.dual || saved.dual,
                 saving: saving,
                 on_stop: action.on_stop,
                 follow: action.reboot,
@@ -919,6 +929,7 @@ machine start_system<'s>(
             let result: i32 = match ready && base <= 0xFFFFFFFFFFFFFFFFu64 - limit {
                 true ->
                     run_cached(
+                        @mutable pair,
                         @mutable state,
                         @mutable board,
                         @mutable memory,
@@ -1034,6 +1045,10 @@ machine start_system<'s>(
                 false -> {}
             };
             match {
+                saving && result == 3i32 && !memory.disk.drive.layout.exhausted && stop.dual -> {
+                    mutable check: |savepoint|::Verification = |savepoint|::Verification { publish: true, .. };
+                    |savepoint|::finish_pair(@board, @memory, @pair, base +% stop.elapsed, session.recent, @mutable check)
+                },
                 saving && result == 3i32 && !memory.disk.drive.layout.exhausted -> |savepoint|::emit(@board, @memory, base +% stop.elapsed, session.recent),
                 saving -> {
                     |stderr|::ErrorConsole::write_line("guest did not reach the requested long-mode checkpoint");
@@ -1126,6 +1141,7 @@ machine report<'m>(
 // Keep decode storage separate from the CPU, guest RAM and snapshots.
 // A board can fall back to the small inline cache under memory pressure.
 machine run_cached<'m, 's>(
+    pair: @mutable |duo|::State,
     state: @mutable |reset|::State,
     board: @mutable |pc|::Pc,
     memory: @mutable |cold|::System<'m>,
@@ -1137,34 +1153,25 @@ machine run_cached<'m, 's>(
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
-    mutable pair: |duo|::State;
-    let ready: bool8 = !stop.dual || |duo|::start(@mutable pair, state, board, memory);
     let result: i32 = match |pages|::allocate_zeroed::<|code_cache|::Entry>(|code_cache|::EXTRA) {
         |pages|::ZeroedAllocation::<|code_cache|::Entry>::Failed -> {
             mutable empty: [|code_cache|::Entry; 1];
-            match ready {
-                true -> execute(@mutable pair, state, board, memory, plan, capture, session, left, stop, @mutable empty[..0]),
-                false -> 2i32
-            }
+            execute(pair, state, board, memory, plan, capture, session, left, stop, @mutable empty[..0])
         },
         |pages|::ZeroedAllocation::<|code_cache|::Entry>::Ready { storage } -> {
             mutable buffer: |pages|::PageBuffer<|code_cache|::Entry> = move storage;
-            let status: i32 = match ready {
-                true ->
-                    execute(
-                        @mutable pair,
-                        state,
-                        board,
-                        memory,
-                        plan,
-                        capture,
-                        session,
-                        left,
-                        stop,
-                        |pages|::as_mut_slice::<|code_cache|::Entry>(@mutable buffer)
-                    ),
-                false -> 2i32
-            };
+            let status: i32 = execute(
+                pair,
+                state,
+                board,
+                memory,
+                plan,
+                capture,
+                session,
+                left,
+                stop,
+                |pages|::as_mut_slice::<|code_cache|::Entry>(@mutable buffer)
+            );
             |pages|::release_plain::<|code_cache|::Entry>(move buffer);
             status
         }
@@ -1297,6 +1304,7 @@ machine execute<'m, 's>(
         left == 0u64 && stop.saving && session.command.length == 0u64 && state.long_mode -> 3i32,
         event in |pc|::Event::Reset && !restarted -> |diag|::reset(),
         event in |pc|::Event::PowerOff -> power_off(board.processor.retired, session),
+        event in |pc|::Event::Stop && retry && stop.dual && pair.dispatched == 1u8 -> unsupported(@pair.boot, @pair.ap, event.reason, @memory.memory.ram),
         event in |pc|::Event::Stop && retry -> unsupported(state, board, event.reason, @memory.memory.ram),
         event in |pc|::Event::Stop && !wake && stop.dual && pair.dispatched == 1u8 && left > 0u64 ->
             |firmware|::stopped(@pair.boot, @pair.ap, event.reason, @memory.memory.ram),

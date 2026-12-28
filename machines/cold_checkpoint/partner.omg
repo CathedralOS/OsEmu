@@ -1,0 +1,150 @@
+// Optional OSFC record after the network adapter. The primary interrupt
+// record always holds the bus-visible LAPIC. The other one lives here.
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {silicon_x86}/cpu.omg;
+use {silicon_x86}/checkpoint.omg as processor;
+use {osemu_lapic}/cluster.omg;
+use {osemu_ioapic}/checkpoint.omg as apic;
+
+public const QUANTUM: u64 = 256u64;
+const END: u64 = 16u64 + |processor|::SIZE;
+public const SIZE: u64 = END + |apic|::LOCAL;
+
+public data Schedule [copy] {
+    steps: u64;
+    turn: u8;
+    remaining: u64;
+}
+
+public machine length(
+    dual: bool8
+) -> u64
+    reaches none
+{
+    transition dual {
+        true -> SIZE,
+        false -> 0u64
+    }
+}
+
+machine valid(
+    s: Schedule,
+    step: u64
+) -> bool8
+    reaches none
+{
+    s.steps <= step && s.turn < 2u8 && s.remaining > 0u64 && s.remaining <= QUANTUM
+}
+
+machine read(
+    src: @[u8]
+) -> Schedule
+    requires src.length == SIZE
+    reaches none
+{
+    Schedule {
+        steps: |b|::load_u64_le(src, 0u64),
+        turn: src[8],
+        remaining: |b|::load_u64_le(src, 8u64) >> 16u64
+    }
+}
+
+public machine inspect(
+    src: @[u8],
+    step: u64,
+    v2: bool8
+) -> bool8
+    reaches none
+{
+    transition src.length == SIZE {
+        true -> check(src, step, v2),
+        false -> false
+    }
+
+    machine check(
+        src: @[u8],
+        step: u64,
+        v2: bool8
+    ) -> bool8
+        requires src.length == SIZE
+        reaches none
+    {
+        let summary: |processor|::Summary = |processor|::summary(@src[16..END]);
+        summary.valid && summary.dual_core && summary.apic_id == 1u8 && summary.x86_64_v2 == v2 && src[9] < 2u8 && valid(read(src), step)
+    }
+}
+
+public machine save(
+    ap: @|cpu|::Cpu,
+    cores: @|cluster|::Pair,
+    s: Schedule,
+    step: u64,
+    out: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = cores.dual && cores.active < 2u8 && cores.signal in |cluster|::Signal::None && valid(s, step) && ap.dual_core && ap.apic_id == 1u8
+        && |cpu|::timestamp(ap) == step;
+    transition ok && out.length == SIZE {
+        false -> false,
+        true -> encode(ap, cores, s, out)
+    }
+
+    machine encode(
+        ap: @|cpu|::Cpu,
+        cores: @|cluster|::Pair,
+        s: Schedule,
+        out: @mutable [u8]
+    ) -> bool8
+        requires out.length == SIZE
+        reaches none
+    {
+        mutable next: |cpu|::Cpu = $ap;
+        next.code_cache.ram_start = 0u64;
+        next.code_cache.ram_end = 0u64;
+        |b|::store_u64_le(out, 0u64, s.steps);
+        |b|::store_u64_le(out, 8u64, s.remaining <<% 16u64);
+        out[8] = s.turn;
+        out[9] = cores.active;
+        |processor|::save(@next, @mutable out[16..END]) in |processor|::Status::Ok && |apic|::save_local(@cores.peer, @mutable out[END..])
+    }
+}
+
+// Restore into fresh candidates only. Derive AP1's hardware profile
+// from the configured bootstrap CPU before checking its private state.
+public machine restore(
+    bsp: @|cpu|::Cpu,
+    ap: @mutable |cpu|::Cpu,
+    cores: @mutable |cluster|::Pair,
+    s: @mutable Schedule,
+    step: u64,
+    src: @[u8]
+) -> bool8
+    reaches none
+{
+    transition src.length == SIZE {
+        false -> false,
+        true -> decode(bsp, ap, cores, s, step, src)
+    }
+
+    machine decode(
+        bsp: @|cpu|::Cpu,
+        ap: @mutable |cpu|::Cpu,
+        cores: @mutable |cluster|::Pair,
+        s: @mutable Schedule,
+        step: u64,
+        src: @[u8]
+    ) -> bool8
+        requires src.length == SIZE
+        reaches none
+    {
+        $ap = $bsp;
+        ap.code_cache.ram_start = 0u64;
+        ap.code_cache.ram_end = 0u64;
+        $cores = |cluster|::create();
+        cores.active = src[9];
+        $s = read(src);
+        cores.active < 2u8 && valid($s, step) && |cpu|::set_dual(ap, 1u8) && |processor|::restore(ap, @src[16..END]) in |processor|::Status::Ok
+            && |cpu|::timestamp(@$ap) == step && |apic|::restore_local(@mutable cores.peer, @src[END..])
+    }
+}

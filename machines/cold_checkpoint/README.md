@@ -10,6 +10,16 @@ adds an independent VirtIO network adapter. Use the same
 OsEmu and Silicon builds when comparing runs.
 The guest sees no special save or resume instructions.
 
+The [two-core profile](../../docs/smp.md#resume-both-processors)
+uses byte 91 of the header. Zero preserves the original layout.
+Two adds a 2,224-byte record after the network payload and before
+RAM. It contains the AP step count, next turn, current APIC owner,
+remaining quantum, AP CPU record and inactive local APIC. The primary
+interrupt record contains the active local APIC and shared I/O APIC.
+Both processors must be in long mode with matching board clocks.
+Restore the pair together on a fresh board. Single-CPU loaders reject
+this extension. Host input and presentation state remain external.
+
 The checkpoint contains RAM, video memory, firmware CODE, writable VARS
 and private copies of all attached hard disks.
 Keep it private. The ISO is external. Supply the same image at restore.

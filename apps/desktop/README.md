@@ -6,6 +6,10 @@ installer boot once. Open the resulting file repeatedly to try different
 inputs from the same state. Each session has its own RAM, firmware variable
 store and writable disks. Keep checkpoints private.
 
+Use `--boot --smp=2` to start a [two-core PC](../../docs/smp.md).
+On resume the checkpoint supplies the topology. Both processors must
+reach long mode before saving. Use a single CPU with `--reboot`.
+
 ## Start a session
 
 Run from the OsEmu checkout. For Cathedral use the

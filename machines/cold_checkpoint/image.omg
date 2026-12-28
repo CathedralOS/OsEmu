@@ -22,6 +22,7 @@ use {osemu_hpet}/hpet.omg;
 use {osemu_hpet}/checkpoint.omg as hp;
 use {osemu_virtio_blk}/virtio_blk.omg as blk;
 use virtio.omg;
+use partner.omg;
 use {osemu_ioapic}/ioapic.omg;
 use {silicon_core}/binary_codec.omg as codec;
 use {silicon_x86}/checkpoint.omg as processor;
@@ -52,6 +53,8 @@ public data Status [copy] {
 
 public data Header [copy] {
     valid: bool8;
+    dual: bool8;
+    partner_start: u64;
     recent: u64;
     step: u64;
     ram: u64;
@@ -96,14 +99,18 @@ public machine header(
         let serial: u64 = |b|::load_u64_le(src, 120u64);
         let network: u64 = serial >> 40u64;
         let network_start: u64 = transport +% block;
-        let start: u64 = network_start +% network;
+        let second: u64 = network_start +% network;
+        let dual: bool8 = src[91] == 2u8;
+        let start: u64 = second +% |partner|::length(dual);
         let split: u64 = start +% |b|::load_u64_le(src, 72u64);
         let disks: u64 = |b|::load_u64_le(src, 112u64);
         let ok: bool8 = |b|::load_u64_le(src, 8u64) == MAGIC && |flash|::layout(code, vars).valid && |pages|::large_bank(ram) && |pages|::supported(vram)
-            && |order|::valid(src[90]) && src[91] == 0u8 && split >= start && split <= src.length && src.length <= MAX_IMAGE && disks <= src.length -% split
+            && |order|::valid(src[90]) && (src[91] == 0u8 || dual) && split >= start && split <= src.length && src.length <= MAX_IMAGE && disks <= src.length -% split
             && (timers == 0u64 || timers == |hp|::SIZE) && (block == 0u64 || block == |virtio|::SIZE) && (network == 0u64 || network == |ethernet|::SIZE);
         Header {
             valid: ok,
+            dual: dual,
+            partner_start: second,
             boot: src[90],
             recent: serial & 0xFFFFFFFFFFu64,
             network: network != 0u64,
@@ -182,7 +189,9 @@ public machine inspect(
     {
         let sealed: bool8 = |b|::load_u64_le(src, 0u64) == |codec|::fnv1a_hash_bytes(@src[8..]);
         let d: |payload|::Layout = topology(src);
-        let ok: bool8 = sealed && processor_summary(src).valid;
+        let bsp: |processor|::Summary = processor_summary(src);
+        let ok: bool8 = sealed && bsp.valid && bsp.dual_core == h.dual && bsp.apic_id == 0u8 && (!h.dual || (h.partner_start <= h.ram_start && h.ram_start <= src.length
+            && |partner|::inspect(@src[h.partner_start..h.ram_start], h.step, bsp.x86_64_v2)));
         let media: bool8 = ok && d.valid && h.disk_start <= src.length && |payload|::validate(@src[STORAGE..FIXED], @src[h.disk_start..]);
         let disc: bool8 = d.disc_bytes == |b|::load_u64_le(src, 56u64);
         let ram: bool8 = media && h.ram_start <= h.vram_start && h.vram_start <= h.disk_start && h.disk_start <= src.length && |pages|::validate_bank(
@@ -218,7 +227,7 @@ machine supported<'m>(
 ) -> bool8
     reaches none
 {
-    !system.cores.dual && system.memory.ram.base == 0u64 && system.memory.rom.legacy && system.memory.rom.ignore_code_writes && |flash|::layout(
+    system.memory.ram.base == 0u64 && system.memory.rom.legacy && system.memory.rom.ignore_code_writes && |flash|::layout(
         system.memory.rom.code.length,
         system.memory.rom.vars.length
     ).valid && system.video.capacity == system.vram.length && system.disk.fixed_ports && (system.optical.present || system.disk.cd.media.length == system.disc.length)
@@ -232,7 +241,7 @@ public machine measure<'m>(
     let ram: u64 = |pages|::measure_bank(@system.memory.ram.data_bytes[..]);
     let vram: u64 = |pages|::measure(@system.vram[..]);
     let disks: u64 = |payload|::measure(@system.disk);
-    let total: u64 = FIXED +% system.memory.rom.code.length +% system.memory.rom.vars.length +% |hp|::measure(@system.timer) +% |virtio|::measure(@system.virtio) +% |ethernet|::measure(@system.network) +% ram +% vram +% disks;
+    let total: u64 = FIXED +% system.memory.rom.code.length +% system.memory.rom.vars.length +% |hp|::measure(@system.timer) +% |virtio|::measure(@system.virtio) +% |ethernet|::measure(@system.network) +% |partner|::length(system.cores.dual) +% ram +% vram +% disks;
     let ok: bool8 = supported(system) && |virtio|::supported(system) && |ethernet|::valid(@system.network, system.memory.ram.data_bytes.length)
         && ram != |pages|::INVALID && vram != |pages|::INVALID && disks <= MAX_IMAGE && total <= MAX_IMAGE;
     transition ok {
@@ -286,10 +295,29 @@ public machine save_serial<'m>(
 ) -> Status
     reaches none
 {
+    transition system.cores.dual {
+        true -> Status::Machine,
+        false -> save_scheduled(board, system, @board.processor, |partner|::Schedule { .. }, step, recent, out)
+    }
+}
+
+public machine save_scheduled<'m>(
+    board: @|pc|::Pc,
+    system: @|cold|::System<'m>,
+    ap: @|cpu|::Cpu,
+    schedule: |partner|::Schedule,
+    step: u64,
+    recent: u64,
+    out: @mutable [u8]
+) -> Status
+    reaches none
+{
     let timers: u64 = FIXED +% system.memory.rom.code.length +% system.memory.rom.vars.length;
     let transport: u64 = timers +% |hp|::measure(@system.timer);
     let nic: u64 = transport +% |virtio|::measure(@system.virtio);
-    let start: u64 = nic +% |ethernet|::measure(@system.network);
+    let second: u64 = nic +% |ethernet|::measure(@system.network);
+    let dual: bool8 = system.cores.dual;
+    let start: u64 = second +% |partner|::length(dual);
     let disks: u64 = |payload|::measure(@system.disk);
     let last: u64 = out.length -% disks;
     // The caller reserved the complete image. Size the smaller video
@@ -310,17 +338,21 @@ public machine save_serial<'m>(
         system.optical.present,
         system.virtio.bar != 0u32
     ));
-    let ready: bool8 = ordered && supported(system) && |virtio|::supported(system) && flash_ok && |fw_cfg|::valid_cursor(@board.config) && board.phase < 64u8
-        && system.pit_shift <= 4u8 && (system.pit_group as u64) < (1u64 <<% (system.pit_shift as u64));
+    let count: bool8 = board.config.dual == dual && board.processor.dual_core == dual && board.processor.apic_id == 0u8 && (!dual || (|cpu|::timestamp(@board.processor) == step
+        && ap.x86_64_v2 == board.processor.x86_64_v2));
+    let ready: bool8 = count && ordered && supported(system) && |virtio|::supported(system) && flash_ok && |fw_cfg|::valid_cursor(@board.config)
+        && board.phase < 64u8 && system.pit_shift <= 4u8 && (system.pit_group as u64) < (1u64 <<% (system.pit_shift as u64));
     let result: Status = match {
         !ready -> Status::Machine,
         out.length < FIXED || out.length > MAX_IMAGE || disks > out.length -> Status::Format,
+        dual && (second < FIXED || start < second || start > out.length || !|partner|::save(ap, @system.cores, schedule, step, @mutable out[second..start])) ->
+            Status::Cpu,
         !save_cpu(@board.processor, @mutable out[CPU..IO]) -> Status::Cpu,
         !|devices|::save(@board.devices, @board.pci, @mutable out[IO..IRQ]) -> Status::Ports,
         !|apic|::save(@system.local, @system.io, @mutable out[IRQ..VGA]) -> Status::Interrupts,
         !|video|::save(@system.video, @mutable out[VGA..STORAGE]) -> Status::Display,
         !|drives|::save(@system.disk, @system.sata, @system.optical, system.disc.length, @mutable out[STORAGE..FIXED]) -> Status::Storage,
-        timers >= FIXED && transport >= timers && transport <= out.length && nic >= transport && nic <= out.length && start >= nic && start <= out.length && split >= start && split <= out.length && split <= last && last <= out.length -> {
+        timers >= FIXED && transport >= timers && transport <= out.length && nic >= transport && nic <= out.length && second >= nic && second <= out.length && start >= second && start <= out.length && split >= start && split <= out.length && split <= last && last <= out.length -> {
             let ok: bool8 = |slice|::copy_bytes_range(system.memory.rom.code, out, 0u64, FIXED, system.memory.rom.code.length) && |slice|::copy_bytes_range(
                 @system.memory.rom.vars[..],
                 out,
@@ -330,7 +362,7 @@ public machine save_serial<'m>(
             ) && |hp|::save(@system.timer, @mutable out[timers..transport]) && |virtio|::save(@system.virtio, @mutable out[transport..nic]) && |ethernet|::save(
                 @system.network,
                 system.memory.ram.data_bytes.length,
-                @mutable out[nic..start]
+                @mutable out[nic..second]
             ) && |pages|::write_bank(@system.memory.ram.data_bytes[..], @mutable out[start..split]) && |pages|::save(
                 @system.vram[..],
                 @mutable out[split..last]
@@ -371,6 +403,7 @@ machine seal<'m>(
     // The selector occupies 16 bits. Zero at 90 preserves the original
     // six-file directory. A boot override binds both paths to the bus.
     out[90] = board.config.boot;
+    out[91] = bit(system.cores.dual) <<% 1u8;
     out[92] = board.phase;
     out[93] = system.pit_shift;
     out[94] = system.pit_group;
@@ -413,7 +446,7 @@ public machine restore_fresh<'m>(
 ) -> Status
     reaches none
 {
-    restore_candidate(board, system, src, false)
+    restore_candidate(board, system, src, false, false)
 }
 
 // Use only with a new, zero-filled RAM allocation. The sparse records
@@ -425,14 +458,36 @@ public machine restore_zeroed<'m>(
 ) -> Status
     reaches none
 {
-    restore_candidate(board, system, src, true)
+    restore_candidate(board, system, src, true, false)
+}
+
+// The AP and its interrupt state are private scratch until the whole
+// image passes validation. Discard the fresh board on any failure.
+public machine restore_scheduled<'m>(
+    board: @mutable |pc|::Pc,
+    system: @mutable |cold|::System<'m>,
+    ap: @mutable |cpu|::Cpu,
+    schedule: @mutable |partner|::Schedule,
+    src: @[u8],
+    zeroed: bool8
+) -> Status
+    reaches none
+{
+    let h: Header = header(src);
+    let valid: bool8 = h.valid && h.dual && h.partner_start <= h.ram_start && h.ram_start <= src.length && |cpu|::set_dual(@mutable board.processor, 0u8)
+        && |partner|::restore(@board.processor, ap, @mutable system.cores, schedule, h.step, @src[h.partner_start..h.ram_start]);
+    transition valid {
+        true -> restore_candidate(board, system, src, zeroed, true),
+        false -> Status::Cpu
+    }
 }
 
 machine restore_candidate<'m>(
     board: @mutable |pc|::Pc,
     system: @mutable |cold|::System<'m>,
     src: @[u8],
-    zeroed: bool8
+    zeroed: bool8,
+    dual: bool8
 ) -> Status
     reaches none
 {
@@ -444,19 +499,20 @@ machine restore_candidate<'m>(
     mutable network: |net|::Link = |net|::cold(system.network.device.bar != 0u32);
     let result: Status = match {
         !h.valid || src.length < FIXED -> Status::Format,
+        h.dual != dual || system.cores.dual != dual || board.processor.dual_core != dual || board.processor.apic_id != 0u8 -> Status::Machine,
         !supported(@$system) || h.ram != system.memory.ram.data_bytes.length || h.vram != system.vram.length || h.vars != system.memory.rom.vars.length || h.code != system.memory.rom.code.length ->
             Status::Machine,
         |b|::load_u64_le(src, 0u64) != |codec|::fnv1a_hash_bytes(@src[8..]) -> Status::Checksum,
         h.boot != 0u8 && !topology(src).valid -> Status::Storage,
         |b|::load_u64_le(src, 56u64) != system.disc.length || |b|::load_u64_le(src, 64u64) != |codec|::fnv1a_hash_bytes(system.disc) -> Status::Disc,
-        FIXED <= end && end <= src.length && end <= timers && timers <= h.transport_start && h.transport_start <= src.length && h.transport_start <= h.network_start && h.network_start <= src.length && h.network_start <= h.ram_start && h.ram_start <= src.length && h.ram_start <= h.vram_start && h.vram_start <= h.disk_start && h.disk_start <= src.length -> {
+        FIXED <= end && end <= src.length && end <= timers && timers <= h.transport_start && h.transport_start <= src.length && h.transport_start <= h.network_start && h.network_start <= src.length && h.network_start <= h.partner_start && h.partner_start <= h.ram_start && h.ram_start <= src.length && h.ram_start <= h.vram_start && h.vram_start <= h.disk_start && h.disk_start <= src.length -> {
             let ready: bool8 = |slice|::bytes_equal(@src[FIXED..end], system.memory.rom.code) && |pages|::validate_bank(h.ram, @src[h.ram_start..h.vram_start])
                 && |pages|::validate(h.vram, @src[h.vram_start..h.disk_start]);
             let status: Status = match {
                 !ready -> Status::Pages,
                 !|hp|::restore(@mutable timer, @src[timers..h.transport_start]) -> Status::Interrupts,
                 !|virtio|::restore(@mutable adapter, h.ram, @src[h.transport_start..h.network_start]) -> Status::Storage,
-                !|ethernet|::restore(@mutable network, h.ram, @src[h.network_start..h.ram_start]) -> Status::Machine,
+                !|ethernet|::restore(@mutable network, h.ram, @src[h.network_start..h.partner_start]) -> Status::Machine,
                 !|payload|::restore(@mutable system.disk, @src[STORAGE..FIXED], @src[h.disk_start..]) -> Status::Storage,
                 // A fresh OSAD arena gains its logical geometry during payload restore.
                 !|virtio|::supported(@$system) || (h.virtio && !|virtio|::valid_task(@system.disk.drive, @src[STORAGE + 256u64..STORAGE + 832u64])) ->
@@ -494,6 +550,7 @@ machine registers<'m>(
     next.config = board.config;
     next.config.selector = (|b|::load_u32_le(src, 88u64) & 65535u32) as u16;
     next.config.boot = src[90];
+    next.config.dual = system.cores.dual;
     next.config.cursor = |b|::load_u64_le(src, 80u64);
     next.phase = src[92];
     next.processor = board.processor;
@@ -503,11 +560,12 @@ machine registers<'m>(
     mutable io: |ioapic|::Controller = |ioapic|::reset();
     mutable display: |vga|::Controller = |vga|::reset(system.vram.length);
     let target: u64 = |b|::load_u64_le(src, 104u64);
-    let valid: bool8 = |fw_cfg|::valid_cursor(@next.config) && src[91] == 0u8 && next.phase < 64u8 && src[93] <= 4u8 && (src[94] as u64) < (1u64 <<% (src[93] as u64))
+    let valid: bool8 = |fw_cfg|::valid_cursor(@next.config) && next.phase < 64u8 && src[93] <= 4u8 && (src[94] as u64) < (1u64 <<% (src[93] as u64))
         && src[95] <= 1u8 && src[98] <= 1u8 && src[99] <= 1u8 && valid_flash(system.memory.rom.vars.length, target, src[96], src[97], src[98] == 1u8);
     let status: Status = match {
         !valid -> Status::Format,
         !(|processor|::restore(@mutable next.processor, @src[CPU..IO]) in |processor|::Status::Ok) -> Status::Cpu,
+        next.config.dual && |cpu|::timestamp(@next.processor) != |b|::load_u64_le(src, 16u64) -> Status::Cpu,
         !|devices|::restore(@mutable next.devices, @mutable next.pci, @src[IO..IRQ]) -> Status::Ports,
         !|apic|::restore(@mutable local, @mutable io, @src[IRQ..VGA]) -> Status::Interrupts,
         !|video|::restore(@mutable display, @src[VGA..STORAGE]) -> Status::Display,

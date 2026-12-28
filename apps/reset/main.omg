@@ -698,11 +698,15 @@ machine cold_media(
     // sector. A supplied VARS template is a private in-memory copy.
     mutable erased: [u8; 4096];
     |slice|::fill_bytes(@mutable erased[..], 0xFFu8);
-    let sata: bool8 = |choice|::sata(options);
-    let optical: bool8 = |choice|::sata_cd(options);
-    let msi: bool8 = |choice|::sata_msi(options);
-    let dma: bool8 = |choice|::piix_dma(options);
-    let virtio: bool8 = |choice|::virtio(options);
+    let hardware: |disk|::Profile = |disk|::Profile {
+        sata: |choice|::sata(options),
+        optical: |choice|::sata_cd(options),
+        msi: |choice|::sata_msi(options) || |choice|::nvme_msi(options),
+        nvme: |choice|::nvme(options),
+        dma: |choice|::piix_dma(options),
+        virtio: |choice|::virtio(options),
+        ..
+    };
     let code: i32 = match |pages|::allocate_bytes(|vga|::DEFAULT_BYTES) {
         |pages|::ZeroedAllocation::<u8>::Failed -> {
             |stderr|::ErrorConsole::write_line("cannot allocate video RAM");
@@ -712,30 +716,21 @@ machine cold_media(
             mutable buffer: |pages|::PageBuffer<u8> = move storage;
             let status: i32 = match {
                 options.length < 4u64 -> 2i32,
-                sata && !optical && media.length == 0u64 -> {
+                hardware.sata && !hardware.optical && media.length == 0u64 -> {
                     |stderr|::ErrorConsole::write_line("--ahci or --ahci-msi requires a primary raw disk or --sparse profile");
                     2i32
                 },
-                virtio && media.length < 2048u64 -> {
+                hardware.virtio && media.length < 2048u64 -> {
                     |stderr|::ErrorConsole::write_line("--virtio-blk requires a primary raw disk or --sparse profile");
                     2i32
                 },
+                hardware.nvme && media.length < 2048u64 -> {
+                    |stderr|::ErrorConsole::write_line("--nvme or --nvme-msi requires a primary raw disk or --sparse profile");
+                    2i32
+                },
                 secondary.length == 0u64 ->
-                    boot(
-                        primary,
-                        @mutable erased[..],
-                        ram,
-                        |pages|::as_mut_slice::<u8>(@mutable buffer),
-                        media,
-                        @options[4u64..],
-                        disc,
-                        sata,
-                        optical,
-                        msi,
-                        dma,
-                        virtio
-                    ),
-                _ -> boot(primary, secondary, ram, |pages|::as_mut_slice::<u8>(@mutable buffer), media, @options[4u64..], disc, sata, optical, msi, dma, virtio)
+                    boot(primary, @mutable erased[..], ram, |pages|::as_mut_slice::<u8>(@mutable buffer), media, @options[4u64..], disc, hardware),
+                _ -> boot(primary, secondary, ram, |pages|::as_mut_slice::<u8>(@mutable buffer), media, @options[4u64..], disc, hardware)
             };
             |pages|::release_plain::<u8>(move buffer);
             status
@@ -752,43 +747,26 @@ machine boot(
     media: @mutable [u8],
     options: @[u8],
     disc: @[u8],
-    sata: bool8,
-    optical: bool8,
-    msi: bool8,
-    dma: bool8,
-    virtio: bool8
+    hardware: |disk|::Profile
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
     let request: |choice|::Budget = |choice|::unpack(options);
     let status: i32 = match {
         request.gib == 0u64 -> {
-            mutable raw: |disk|::Profile = |disk|::Profile {
-                sata: sata && media.length != 0u64,
-                virtio: virtio,
-                dma: dma,
-                msi: msi,
-                optical: optical,
-                vars_out: |choice|::settings(options).vars_out,
-                ..
-            };
+            mutable raw: |disk|::Profile = hardware;
+            raw.sata = hardware.sata && media.length != 0u64;
+            raw.vars_out = |choice|::settings(options).vars_out;
             boot_media(code, vars, ram, vram, media, options, @mutable raw, "", disc)
         },
         media.length >= 16u64 && options.length >= |choice|::PROFILE -> {
-            mutable sparse: |disk|::Profile = |disk|::Profile {
-                sata: sata,
-                virtio: virtio,
-                dma: dma,
-                msi: msi,
-                optical: optical,
-                vars_out: |choice|::settings(@options[|choice|::PROFILE..]).vars_out,
-                sectors: request.gib <<% 21u64,
-                capacity: (|bytes|::load_u32_le(@media[..], 0u64) & 0x1fffffu32) as u64,
-                detached: (media[3] & 128u8) != 0u8,
-                allocated: |bytes|::load_u32_le(@media[..], 4u64) as u64,
-                output: request.output,
-                ..
-            };
+            mutable sparse: |disk|::Profile = hardware;
+            sparse.vars_out = |choice|::settings(@options[|choice|::PROFILE..]).vars_out;
+            sparse.sectors = request.gib <<% 21u64;
+            sparse.capacity = (|bytes|::load_u32_le(@media[..], 0u64) & 0x1fffffu32) as u64;
+            sparse.detached = (media[3] & 128u8) != 0u8;
+            sparse.allocated = |bytes|::load_u32_le(@media[..], 4u64) as u64;
+            sparse.output = request.output;
             let result: i32 = boot_media(code, vars, ram, vram, @mutable media[16..], @options[|choice|::PROFILE..], @mutable sparse, "", disc);
             // Return the final page count through the private arena prefix.
             |bytes|::store_u32_le(media, 4u64, (sparse.allocated & 0x1fffffu64) as u32);
@@ -970,9 +948,10 @@ machine resume_disks<'s>(
     mutable profile: |disk|::Profile = |disk|::Profile {
         sata: layout.sata,
         virtio: h.virtio,
+        nvme: h.nvme,
         dma: layout.dma,
         optical: layout.sata_cd,
-        msi: layout.msi,
+        msi: layout.msi || h.nvme_msi,
         v2: run.v2 || |snapshot|::processor_summary(image).x86_64_v2,
         vars_out: run.vars_out,
         ..
@@ -1102,6 +1081,7 @@ machine start_system<'s>(
         msi: profile.msi,
         dma: profile.dma,
         virtio: profile.virtio,
+        nvme: profile.nvme,
         pit_shift: profile.pit_shift,
         ..
     };
@@ -1123,9 +1103,9 @@ machine start_system<'s>(
         profile.v2,
         rdtscp,
         profile.days,
-        attached && !profile.sata && !profile.virtio
+        attached && !profile.sata && !profile.virtio && !profile.nvme
     );
-    board.config.boot = |order|::encode(action.boot, profile.sata, profile.optical, profile.virtio);
+    board.config.boot = |order|::storage(action.boot, profile.sata, profile.optical, profile.virtio, profile.nvme);
     let result: i32 = match {
         action.boot != 0u8 && (!attached || memory.disc.length == 0u64 || !|order|::valid(board.config.boot)) -> {
             |stderr|::ErrorConsole::write_line("--boot requires an optical image and a primary disk");
@@ -1248,7 +1228,44 @@ machine start_system<'s>(
                 },
                 false -> {}
             };
-            match profile.msi {
+            match profile.nvme {
+                true -> {
+                    |stderr|::ErrorConsole::write("NVMe commands=");
+                    |diag|::number(memory.express.issued);
+                    |stderr|::ErrorConsole::write(" errors=");
+                    |diag|::number(memory.express.errors);
+                    |stderr|::ErrorConsole::write(" read bytes=");
+                    |diag|::number(memory.express.read_bytes);
+                    |stderr|::ErrorConsole::write(" written bytes=");
+                    |diag|::number(memory.express.written_bytes);
+                    |stderr|::ErrorConsole::write(" high transfers=");
+                    |diag|::number(memory.express.high_transfers);
+                    |stderr|::ErrorConsole::write(" MSI delivered=");
+                    |diag|::number(memory.express.messages);
+                    |stderr|::ErrorConsole::write(" refused=");
+                    |diag|::number(memory.express.refused);
+                    |stderr|::ErrorConsole::write(" CSTS=");
+                    |diag|::number(memory.express.csts as u64);
+                    |stderr|::ErrorConsole::write(" BAR=");
+                    |diag|::number(memory.express.bar);
+                    match memory.express.errors != 0u64 {
+                        true -> {
+                            |stderr|::ErrorConsole::write(" error queue=");
+                            |diag|::number(memory.express.error_qid as u64);
+                            |stderr|::ErrorConsole::write(" opcode=");
+                            |diag|::number(memory.express.error_op as u64);
+                            |stderr|::ErrorConsole::write(" status=");
+                            |diag|::number(memory.express.error_code as u64);
+                            |stderr|::ErrorConsole::write(" dw10=");
+                            |diag|::number(memory.express.error_dw10 as u64);
+                        },
+                        false -> {}
+                    };
+                    |stderr|::ErrorConsole::write_line("");
+                },
+                false -> {}
+            };
+            match profile.msi && !profile.nvme {
                 true -> {
                     |stderr|::ErrorConsole::write("AHCI MSI delivered=");
                     |diag|::number(memory.sata.messages);

@@ -71,3 +71,84 @@ pending event request, queue mappings, phase and cursors. Restore
 checks bounds, queue overlap, bank boundaries and reserved fields
 before replacing the controller. A full CQ resumes its blocked SQ on
 the next valid acknowledgment.
+
+## Cold PC
+
+Use `--nvme` for INTx or `--nvme-msi` to offer a single MSI vector in
+the [reset](../../apps/reset/) or [desktop](../../apps/desktop/) app.
+The controller replaces the primary disk at PCI 00:03.0. An optional
+CD remains on the PIIX secondary channel. Attach a raw disk or
+[sparse image](../ata_stream/). Omit the controller flag on resume.
+`osfc --info` reports the saved profile as `storage=nvme` or
+`storage=nvme-msi`.
+
+### Reproduce the firmware handoff
+
+Build the [Cathedral ESP](../../tools/esp/) as `build/cathedral.raw`
+and prepare [Alpine with APIC](../fw_cfg/#check-the-pci-interrupt-route-under-linux)
+as `build/apic.iso`. Keep the ISO unchanged for every resume. With
+both devices present, `--boot=disk` asks OVMF to try NVMe first.
+
+```
+omega build --build-dir build/reset apps/reset/build.omg
+omega build --build-dir build/desktop apps/desktop/build.omg
+FW=/opt/homebrew/share/qemu
+CODE="$FW/edk2-x86_64-code.fd"
+VARS="$FW/edk2-i386-vars.fd"
+build/reset/osemu_reset --ram=512 --cpu=x86-64-v2 --nvme-msi --boot=disk \
+  --save-at=830000000 --map-iso build/apic.iso "$VARS" build/cathedral.raw \
+  < "$CODE" > build/fw.osfc 2> build/fw.log
+build/reset/osemu_reset --ram=512 --load --steps=1000000000 \
+  '--dialog=Ring-3 fault ok' --map-iso build/apic.iso < build/fw.osfc
+```
+
+On Homebrew QEMU 11.0.2 firmware, OVMF chose Boot0002 on
+`Pci(0x3,0x0)/NVMe(0x1,...)` and assigned BAR0 at 0x800000000.
+The snapshot recorded 78 commands and no errors. Resume reached
+`Ring-3 syscall ok` and `Ring-3 fault ok`. A hidden native desktop
+boot produced identical checkpoint bytes. Both runners also matched
+after 12 million more steps from this snapshot.
+
+```
+build/desktop/osemu_desktop --hidden --steps=830000000 --save --map-iso \
+  --boot --ram=512 --cpu=x86-64-v2 --nvme-msi --boot=disk \
+  --cdrom=build/apic.iso --disk=build/cathedral.raw "$CODE" "$VARS" > build/gui.osfc
+cmp build/fw.osfc build/gui.osfc
+build/reset/osemu_reset --ram=512 --load --save-at=12000000 \
+  --map-iso build/apic.iso < build/fw.osfc > build/control.osfc
+build/desktop/osemu_desktop --hidden --steps=12000000 --save --map-iso \
+  build/fw.osfc build/apic.iso > build/window.osfc
+cmp build/control.osfc build/window.osfc
+```
+
+### Exercise a sparse disk from Ubuntu
+
+Prepare a [private Ubuntu Server 24.04.4 ISO](../../docs/ubuntu-iso.md#cold-boot-into-the-initramfs)
+as `build/nvme.iso` with these GRUB lines and a trailing LF.
+
+```text
+linux /casper/vmlinuz console=ttyS0 nokaslr nosmp rdinit=/bin/sh ---
+initrd /casper/initrd
+boot
+```
+
+The command below creates a blank 64 GiB namespace with room for
+8 MiB of allocated pages. The guest attaches a loop device at the
+final sector, writes a marker, synchronizes, drops its page cache
+and reads the marker back. Run it only on the blank test disk.
+
+```
+build/reset/osemu_reset --ram=4096 --nvme-msi --boot=cd --steps=30000000000 \
+  '--shell=b=/bin/busybox; $b uname -mr; $b mkdir -p /proc /sys /dev; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b mount -t devtmpfs devtmpfs /dev; /sbin/modprobe nvme; /sbin/modprobe loop; $b sleep 2; $b cat /proc/partitions; if [ -b /dev/nvme0n1 ]; then if /sbin/losetup -o 68719476224 /dev/loop0 /dev/nvme0n1; then echo NVME-$((24*7)) > /dev/loop0; $b sync; echo 3 > /proc/sys/vm/drop_caches; read -r after < /dev/loop0; echo AFTER-$after; fi; fi; $b cat /proc/interrupts' \
+  --sparse=64,8 --map-iso build/nvme.iso "$VARS" < "$CODE" \
+  > build/nvme.serial 2> build/nvme.log
+```
+
+Linux 6.8.0-100-generic reported `67108864 nvme0n1` in KiB
+and `AFTER-NVME-168`. MSI used IRQ 16 with both queues sharing a
+vector. The INTx profile used IRQ 11. Linux reassigned the BAR below
+4 GiB and applied its [namespace identifier quirk](https://github.com/torvalds/linux/blob/v6.8/drivers/nvme/host/core.c#L1459-L1468).
+The mapped ISO run completed 30 NVMe commands with zero errors,
+six high-memory transfers, 24 KiB read and 4 KiB written. One 64 KiB
+OSAD page was allocated. Check the serial output for the returned
+marker and the NVMe diagnostics on stderr for the counters.

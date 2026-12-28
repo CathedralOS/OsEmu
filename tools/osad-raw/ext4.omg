@@ -1,0 +1,242 @@
+// Bounded, read-only ext4 subset. Physical block numbers are relative to
+// the selected filesystem. No partition or file offsets enter these parsers.
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+use gpt.omg;
+
+public const BAD: u64 = 0x100000000u64;
+public const MAX_FILE: u64 = 134217728u64;
+public const MAX_DIR: u64 = 1048576u64;
+
+public data Geometry [copy] {
+    size: u64;
+    blocks: u64;
+    inodes: u64;
+    per_group: u64;
+    inode_size: u64;
+    descriptor: u64;
+    table: u64;
+}
+
+public data Node [copy] {
+    valid: bool8;
+    dir: bool8;
+    size: u64;
+    root: [u8; 60];
+}
+
+public data Extent [copy] {
+    block: u64;
+    depth: u64;
+    count: u64;
+}
+
+machine word(
+    data: @[u8],
+    at: u64
+) -> u64
+    requires data.length >= 2u64 && at <= data.length - 2u64
+    reaches none
+{
+    (data[at] as u64) | ((data[at + 1u64] as u64) <<% 8u64)
+}
+
+public machine geometry(
+    header: @[u8],
+    sectors: u64
+) -> Geometry
+    requires header.length == 512u64
+    reaches none
+{
+    let shift: u64 = |b|::load_u32_le(header, 24u64) as u64;
+    let size: u64 = 1024u64 <<% shift;
+    let blocks: u64 = |b|::load_u32_le(header, 4u64) as u64;
+    let first: u64 = |b|::load_u32_le(header, 20u64) as u64;
+    let per_group: u64 = |b|::load_u32_le(header, 32u64) as u64;
+    let inodes: u64 = |b|::load_u32_le(header, 0u64) as u64;
+    let group: u64 = |b|::load_u32_le(header, 40u64) as u64;
+    let inode_size: u64 = word(header, 88u64);
+    let flags: u32 = |b|::load_u32_le(header, 96u64);
+    let descriptor: u64 = match (flags & 128u32) == 0u32 {
+        true -> 32u64,
+        false -> word(header, 254u64)
+    };
+    // Require file types and extent trees. Accept journal recovery,
+    // 64-bit descriptors, csum_seed and flex_bg. Reject meta_bg and bigalloc.
+    let ok: bool8 = |gpt|::ext4_blocks(header, sectors) && (flags & 0xFFFFDD7Bu32) == 0x42u32 && (|b|::load_u32_le(header, 100u64) & 512u32) == 0u32
+        && first <= 1u64 && (first == 1u64) == (size == 1024u64) && blocks > first + 1u64 && (descriptor == 32u64 || descriptor == 64u64) && ((flags & 128u32) == 0u32
+        || descriptor == 64u64) && (inode_size == 128u64 || inode_size == 256u64 || inode_size == 512u64) && group > 0u64 && group <= size *% 8u64
+        && per_group > 0u64 && per_group <= size *% 8u64 && inodes >= 2u64 && (inodes - 1u64) / group == (blocks - first - 1u64) / per_group;
+    transition ok {
+        true -> Geometry {
+                size: size,
+                blocks: blocks,
+                inodes: inodes,
+                per_group: group,
+                inode_size: inode_size,
+                descriptor: descriptor,
+                table: first +% 1u64
+            },
+        false -> Geometry { .. }
+    }
+}
+
+public machine inode_table(
+    desc: @[u8],
+    blocks: u64
+) -> u64
+    reaches none
+{
+    let table: u64 = match desc.length == 32u64 || desc.length == 64u64 {
+        true -> |b|::load_u32_le(desc, 8u64) as u64,
+        false -> 0u64
+    };
+    let ok: bool8 = table < blocks && (desc.length < 64u64 || |b|::load_u32_le(desc, 40u64) == 0u32);
+    transition ok {
+        true -> table,
+        false -> 0u64
+    }
+}
+
+public machine inode(
+    data: @[u8],
+    folder: bool8
+) -> Node
+    reaches none
+{
+    mutable n: Node = Node { .. };
+    match data.length >= 128u64 {
+        true -> {
+            let mode: u64 = word(data, 0u64) & 0xF000u64;
+            let flags: u32 = |b|::load_u32_le(data, 32u64);
+            let size: u64 = |b|::load_u32_le(data, 4u64) as u64;
+            let expected: bool8 = match folder {
+                true -> mode == 0x4000u64 && size > 0u64 && size <= MAX_DIR,
+                false -> mode == 0x8000u64 && size <= MAX_FILE
+            };
+            n.valid = expected && word(data, 26u64) > 0u64 && |b|::load_u32_le(data, 20u64) == 0u32 && |b|::load_u32_le(data, 108u64) == 0u32
+                && (flags & 0x10080804u32) == 0x80000u32 && |slice|::copy_bytes_range(data, @mutable n.root[..], 40u64, 0u64, 60u64);
+            n.dir = folder;
+            n.size = size;
+        },
+        false -> {}
+    };
+    n
+}
+
+// Return a child block at an interior node, or a data span at a leaf.
+// A zero block signals a hole, uninitialized data or invalid metadata.
+public machine map_block(
+    node: @[u8],
+    file_block: u64,
+    blocks: u64
+) -> Extent
+    reaches none
+{
+    let result: Extent = match node.length >= 12u64 && word(node, 0u64) == 0xF30Au64 {
+        true -> {
+            let count: u64 = word(node, 2u64);
+            let max: u64 = word(node, 4u64);
+            let depth: u64 = word(node, 6u64);
+            match count > 0u64 && count <= max && max <= (node.length - 12u64) / 12u64 && depth <= 5u64 {
+                true -> walk(@node[12..], count, depth, file_block, blocks, 0u64, Extent { .. }),
+                false -> Extent { .. }
+            }
+        },
+        false -> Extent { .. }
+    };
+    result
+
+    machine walk(
+        entries: @[u8],
+        left: u64,
+        depth: u64,
+        wanted: u64,
+        blocks: u64,
+        first: u64,
+        prior: Extent
+    ) -> Extent
+        terminates by left
+        reaches none
+    {
+        let logical: u64 = match entries.length >= 12u64 {
+            true -> |b|::load_u32_le(entries, 0u64) as u64,
+            false -> BAD
+        };
+        let span: u64 = match {
+            entries.length < 12u64 -> 0u64,
+            depth > 0u64 -> 1u64,
+            _ -> word(entries, 4u64)
+        };
+        let block: u64 = match {
+            entries.length < 12u64 -> 0u64,
+            depth > 0u64 && word(entries, 8u64) == 0u64 -> |b|::load_u32_le(entries, 4u64) as u64,
+            depth == 0u64 && word(entries, 6u64) == 0u64 -> |b|::load_u32_le(entries, 8u64) as u64,
+            _ -> 0u64
+        };
+        let valid: bool8 = logical >= first && logical < BAD && span > 0u64 && span <= 32768u64 && block > 0u64 && block < blocks && span <= blocks - block;
+        let delta: u64 = wanted -% logical;
+        let picked: Extent = match {
+            logical > wanted -> prior,
+            depth > 0u64 -> Extent { block: block, depth: depth, count: 1u64 },
+            delta < span -> Extent { block: block +% delta, depth: 0u64, count: span - delta },
+            _ -> Extent { .. }
+        };
+        transition {
+            !valid || entries.length < 12u64 || left == 0u64 -> Extent { .. },
+            left == 1u64 -> picked,
+            _ -> walk(@entries[12..], left - 1u64, depth, wanted, blocks, logical +% span, picked)
+        }
+    }
+}
+
+// Unused entries, htree index records and checksum tails have inode 0.
+public machine find(
+    block: @[u8],
+    name: @[u8],
+    folder: bool8
+) -> u64
+    terminates by block.length
+    reaches none
+{
+    let n: u64 = match block.length >= 8u64 {
+        true -> word(block, 4u64),
+        false -> 0u64
+    };
+    let len: u64 = match block.length >= 8u64 {
+        true -> block[6] as u64,
+        false -> 0u64
+    };
+    let ino: u64 = match block.length >= 8u64 {
+        true -> |b|::load_u32_le(block, 0u64) as u64,
+        false -> 0u64
+    };
+    let matches: bool8 = ino > 0u64 && block.length >= 8u64 && len <= block.length - 8u64 && |slice|::bytes_equal(@block[8..8u64 + len], name);
+    transition {
+        block.length == 0u64 -> 0u64,
+        block.length < 8u64 || n < 8u64 || n % 4u64 != 0u64 || n > block.length || len > n - 8u64 -> BAD,
+        matches && ((folder && block[7] == 2u8) || (!folder && block[7] == 1u8)) -> ino,
+        matches -> BAD,
+        _ -> find(@block[n..], name, folder)
+    }
+}
+
+public machine component(
+    path: @[u8],
+    at: u64
+) -> u64
+    requires at <= path.length
+    terminates by path.length - at
+    reaches none
+{
+    let bad: bool8 = at == 0u64 || at > 255u64 || |slice|::bytes_equal(@path[..at], ".") || |slice|::bytes_equal(@path[..at], "..");
+    let length: u64 = match bad {
+        true -> 0u64,
+        false -> at
+    };
+    transition {
+        at == path.length || path[at] == 47u8 -> length,
+        path[at] == 0u8 || at >= 255u64 -> 0u64,
+        _ -> component(path, at + 1u64)
+    }
+}

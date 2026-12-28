@@ -230,6 +230,51 @@ Test fixtures used the EFI applications on the Ubuntu 24.04.4 amd64 and
 profiles rejected the opposite architecture. A mixed image with an
 AArch64 shim and x86-64 GRUB also failed at the GRUB check.
 
+## Read a regular file from ext4
+
+The inspector can copy a guest file to standard output without mounting
+the filesystem, starting a VM or expanding the sparse disk. Use a
+private, new output file and check the exit status before using it.
+Shell redirection can truncate an existing file. A host I/O failure can
+leave a partial stream.
+
+```
+build/osad/osad_raw --read-ext4=/etc/alpine-release installed8.osad
+build/osad/osad_raw --read-ubuntu-root=/usr/lib/os-release install.osad
+build/osad/osad_raw --read-ubuntu-boot=/grub/grub.cfg install.osad >saved-grub.cfg
+```
+
+`--read-ext4` and `--read-ubuntu-boot` select GPT partition 2. The latter
+path is relative to the boot filesystem, so omit the `/boot` mount point.
+`--read-ubuntu-root` resolves the linear root LV in the guided layout.
+Use the path on that filesystem, even for links such as `/etc/os-release`
+that normally point elsewhere. Reads never follow symlinks.
+
+* Supply an absolute path of up to 4096 bytes and 32 components. Empty
+  components, `.` and `..` are rejected. Names are case-sensitive.
+* The reader accepts 1, 2 or 4 KiB blocks, 128, 256 or 512-byte inodes,
+  32 or 64-byte group descriptors and initialized extent trees. Directory
+  scans are limited to 1 MiB each. Regular files are limited to 128 MiB.
+  Holes, unwritten extents, encrypted or inline data, bigalloc and
+  meta_bg are unsupported.
+* The outer OSAD and partition checks precede filesystem reads. The
+  reader bounds each access to the selected volume and checks the
+  requested extent spans before streaming. It does not verify ext4
+  metadata checksums or replay the journal. A saved running VM may
+  hold newer data in memory.
+
+The two Alpine 3.22.2 lab disks yielded `/bin/busybox` with the same
+SHA-256 as the corresponding official amd64 and AArch64 minirootfs
+archives. During an ARM64 Ubuntu installer extraction, the saved root
+LV yielded `/etc/lsb-release` identifying Ubuntu 24.04.5 LTS.
+
+The parsers use the Linux kernel documentation for the ext4
+[superblock](https://docs.kernel.org/filesystems/ext4/super.html),
+[group descriptors](https://docs.kernel.org/filesystems/ext4/group_descr.html),
+[inodes](https://docs.kernel.org/filesystems/ext4/inodes.html),
+[extent trees](https://docs.kernel.org/filesystems/ext4/ifork.html)
+and [directories](https://docs.kernel.org/filesystems/ext4/directory.html).
+
 ## Tests
 
 ```

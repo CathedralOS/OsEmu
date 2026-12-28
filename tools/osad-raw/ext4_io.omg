@@ -1,0 +1,265 @@
+// Read only within the selected ext4 volume, using an already verified
+// OSAD. The filesystem may be mounted in the saved guest. Never replay
+// its journal or follow a symlink.
+use {omega}/language/core/authority/filesystem_authority.omg as access;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {system}/console/console.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use ext4.omg as e;
+use logical.omg;
+use probe.omg;
+
+public data Reader [copy] {
+    disk: |probe|::Disk;
+    g: |e|::Geometry;
+    start: u64;
+    sectors: u64;
+}
+
+public machine open(
+    disk: |probe|::Disk,
+    root: bool8
+) -> Reader
+    blocks?
+    reaches |access|::FilesystemContentRead
+{
+    let mapping: |logical|::Mapping = blocks? |probe|::filesystem(disk, root);
+    mutable header: [u8; 512];
+    let g: |e|::Geometry = match mapping.valid && mapping.lba <= disk.sectors && mapping.length <= disk.sectors - mapping.lba && mapping.length >= 3u64
+            && blocks? |probe|::read(disk, mapping.lba +% 2u64, @mutable header[..]) {
+        true -> |e|::geometry(@header[..], mapping.length),
+        false -> |e|::Geometry { .. }
+    };
+    Reader {
+        disk: disk,
+        g: g,
+        start: mapping.lba,
+        sectors: mapping.length
+    }
+}
+
+machine load(
+    v: Reader,
+    at: u64,
+    bytes: @mutable [u8]
+) -> bool8
+    blocks?
+    reaches |access|::FilesystemContentRead
+{
+    let offset: u64 = at >> 9u64;
+    let ok: bool8 = v.g.size > 0u64 && (at & 511u64) == 0u64 && offset < v.sectors && (bytes.length >> 9u64) <= v.sectors - offset && blocks? |probe|::read(
+        v.disk,
+        v.start +% offset,
+        bytes
+    );
+    ok
+}
+
+machine inode(
+    v: Reader,
+    number: u64,
+    folder: bool8
+) -> |e|::Node
+    blocks?
+    reaches |access|::FilesystemContentRead
+{
+    mutable sector: [u8; 512];
+    let idx: u64 = number -% 1u64;
+    let g: |e|::Geometry = v.g;
+    let ok: bool8 = idx < g.inodes && g.per_group > 0u64;
+    let desc: u64 = match ok && g.per_group > 0u64 {
+        true -> g.table *% g.size +% (idx / g.per_group) *% g.descriptor,
+        false -> 0u64
+    };
+    let off: u64 = desc & 511u64;
+    let end: u64 = off +% g.descriptor;
+    let table: u64 = match ok && off < end && end <= 512u64 && blocks? load(v, desc -% off, @mutable sector[..]) {
+        true -> |e|::inode_table(@sector[off..end], g.blocks),
+        false -> 0u64
+    };
+    let addr: u64 = match table != 0u64 && g.per_group > 0u64 {
+        true -> table *% g.size +% (idx % g.per_group) *% g.inode_size,
+        false -> 0u64
+    };
+    let pos: u64 = addr & 511u64;
+    let limit: u64 = pos +% g.inode_size;
+    let node: |e|::Node = match addr != 0u64 && pos < limit && limit <= 512u64 && blocks? load(v, addr -% pos, @mutable sector[..]) {
+        true -> |e|::inode(@sector[pos..limit], folder),
+        false -> |e|::Node { .. }
+    };
+    node
+}
+
+machine extent(
+    v: Reader,
+    root: @[u8],
+    index: u64
+) -> |e|::Extent
+    blocks?
+    reaches |access|::FilesystemContentRead
+{
+    let start: |e|::Extent = |e|::map_block(root, index, v.g.blocks);
+    blocks? descend(v, index, start, 5u64)
+
+    machine descend(
+        v: Reader,
+        index: u64,
+        entry: |e|::Extent,
+        left: u64
+    ) -> |e|::Extent
+        blocks?
+        terminates by left
+        reaches |access|::FilesystemContentRead
+    {
+        mutable page: [u8; 4096];
+        let width: u64 = v.g.size;
+        let child: |e|::Extent = match entry.block > 0u64 && entry.depth > 0u64 && left > 0u64 && width <= page.length && blocks? load(
+                v,
+                entry.block *% width,
+                @mutable page[..width]
+            ) {
+            true -> |e|::map_block(@page[..width], index, v.g.blocks),
+            false -> |e|::Extent { .. }
+        };
+        transition {
+            entry.depth == 0u64 -> entry,
+            left == 0u64 || child.block == 0u64 || child.depth +% 1u64 != entry.depth -> |e|::Extent { .. },
+            _ -> blocks? descend(v, index, child, left - 1u64)
+        }
+    }
+}
+
+machine lookup(
+    v: Reader,
+    dir: @|e|::Node,
+    name: @[u8],
+    folder: bool8,
+    index: u64
+) -> u64
+    blocks?
+    requires index < 1024u64
+    terminates by 1024u64 - index
+    reaches |access|::FilesystemContentRead
+{
+    mutable block: [u8; 4096];
+    let width: u64 = v.g.size;
+    let path: |e|::Extent = blocks? extent(v, @dir.root[..], index);
+    let found: u64 = match path.block > 0u64 && width <= block.length && blocks? load(v, path.block *% width, @mutable block[..width]) {
+        true -> |e|::find(@block[..width], name, folder),
+        false -> |e|::BAD
+    };
+    transition {
+        found != 0u64 -> found,
+        index >= 1023u64 || (index + 1u64) *% width >= dir.size -> 0u64,
+        _ -> blocks? lookup(v, dir, name, folder, index + 1u64)
+    }
+}
+
+public machine locate(
+    v: Reader,
+    path: @[u8]
+) -> |e|::Node
+    blocks?
+    reaches |access|::FilesystemContentRead
+{
+    transition v.g.size >= 1024u64 && path.length >= 2u64 && path.length <= 4096u64 && path[0] == 47u8 {
+        true -> blocks? walk(v, @path[1..], 2u64, 32u64),
+        false -> |e|::Node { .. }
+    }
+
+    machine walk(
+        v: Reader,
+        path: @[u8],
+        number: u64,
+        left: u64
+    ) -> |e|::Node
+        blocks?
+        terminates by left
+        reaches |access|::FilesystemContentRead
+    {
+        let n: u64 = |e|::component(path, 0u64);
+        let more: bool8 = n < path.length;
+        let dir: |e|::Node = blocks? inode(v, number, true);
+        let next: u64 = match left > 0u64 && n > 0u64 && n <= path.length && dir.valid && v.g.size > 0u64 && dir.size % v.g.size == 0u64 {
+            true -> blocks? lookup(v, @dir, @path[..n], more, 0u64),
+            false -> 0u64
+        };
+        transition {
+            next == 0u64 || next > v.g.inodes || left == 0u64 -> |e|::Node { .. },
+            n < path.length -> blocks? walk(v, @path[n + 1u64..], next, left - 1u64),
+            _ -> blocks? inode(v, next, false)
+        }
+    }
+}
+
+// Validate every referenced span before writing the first output byte.
+// A later host I/O error can still leave a partial stream.
+machine complete(
+    v: Reader,
+    node: @|e|::Node,
+    index: u64,
+    left: u64
+) -> bool8
+    blocks?
+    terminates by left
+    reaches |access|::FilesystemContentRead
+{
+    let path: |e|::Extent = blocks? extent(v, @node.root[..], index);
+    transition {
+        left == 0u64 -> true,
+        path.block == 0u64 || path.count == 0u64 -> false,
+        path.count >= left -> true,
+        _ -> blocks? complete(v, node, index +% path.count, left - path.count)
+    }
+}
+
+public machine extract(
+    v: Reader,
+    path: @[u8]
+) -> bool8
+    blocks?
+    reaches |access|::FilesystemContentRead + |process|::StandardOutput
+{
+    let node: |e|::Node = blocks? locate(v, path);
+    let width: u64 = v.g.size;
+    let ok: bool8 = node.valid && !node.dir && width > 0u64 && blocks? complete(v, @node, 0u64, (node.size +% (width - 1u64)) / width);
+    transition ok && node.size > 0u64 {
+        true -> blocks? output(v, @node, 0u64, node.size),
+        false -> ok
+    }
+
+    machine output(
+        v: Reader,
+        node: @|e|::Node,
+        index: u64,
+        left: u64
+    ) -> bool8
+        blocks?
+        terminates by left
+        reaches |access|::FilesystemContentRead + |process|::StandardOutput
+    {
+        mutable block: [u8; 4096];
+        let width: u64 = v.g.size;
+        let path: |e|::Extent = blocks? extent(v, @node.root[..], index);
+        let take: u64 = match left < width {
+            true -> left,
+            false -> width
+        };
+        let ok: bool8 = match path.block != 0u64 && width <= block.length && take > 0u64 && take <= block.length && blocks? load(
+                v,
+                path.block *% width,
+                @mutable block[..width]
+            ) {
+            true -> {
+                let result: |fs|::IoResult = |console|::Console::write_stdout_bytes(@block[..take]);
+                result in |fs|::IoResult::Ok && result.count == take
+            },
+            false -> false
+        };
+        transition {
+            !ok || take == 0u64 -> false,
+            take >= left -> true,
+            _ -> blocks? output(v, node, index +% 1u64, left - take)
+        }
+    }
+}

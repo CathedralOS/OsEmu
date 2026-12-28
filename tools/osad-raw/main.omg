@@ -11,6 +11,7 @@ use convert.omg;
 use format.omg as raw;
 use files.omg;
 use probe.omg;
+use ext4_io.omg;
 
 machine fail(
     message: @[u8]
@@ -27,7 +28,7 @@ machine convert_file(
     options: |raw|::Options
 ) -> i32
     blocks?
-    reaches |process|::StandardError + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+    reaches |process|::StandardOutput + |process|::StandardError + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
 {
     let size: u64 = blocks? |files|::size(source);
     mutable work: |convert|::Work = |convert|::Work { source: source, size: size, .. };
@@ -39,6 +40,20 @@ machine convert_file(
         options.qcow && !options.from_osad && !(status in |stream|::Status::Ok) -> fail("unsupported or invalid QCOW2 mapping, cluster or reference count"),
         status in |stream|::Status::Geometry && !options.from_osad -> fail("expected a raw disk of 4 to 4294967295 whole 512-byte sectors"),
         !(status in |stream|::Status::Ok) -> fail(|stream|::message(status)),
+        options.ext_path != 0u64 -> {
+            let d: |probe|::Disk = |probe|::Disk {
+                file: source,
+                sectors: work.cursor.layout.sectors,
+                records: work.cursor.records
+            };
+            let reader: |ext4_io|::Reader = blocks? |ext4_io|::open(d, options.ubuntu);
+            match {
+                reader.g.size == 0u64 -> fail("invalid or unsupported ext4 partition or Ubuntu LVM layout"),
+                !blocks? |ext4_io|::extract(reader, target) -> fail("cannot read the requested ext4 regular file or write its contents"),
+                blocks? |files|::size(source) != size -> fail("source size changed"),
+                _ -> 0i32
+            }
+        },
         options.probe -> {
             let d: |probe|::Disk = |probe|::Disk {
                 file: source,
@@ -111,7 +126,7 @@ machine run(
     options: |raw|::Options
 ) -> i32
     blocks?
-    reaches |process|::StandardError + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+    reaches |process|::StandardOutput + |process|::StandardError + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
 {
     let regular: bool8 = match |b|::no_nul(source) {
         true ->
@@ -141,9 +156,9 @@ machine run(
 
 public machine main()
     blocks?
-    reaches |process|::ProcessArguments + |process|::StandardError + |exit|::ProcessExit + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+    reaches |process|::ProcessArguments + |process|::StandardOutput + |process|::StandardError + |exit|::ProcessExit + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
 {
-    mutable flag: [u8; 32];
+    mutable flag: [u8; 4128];
     mutable source: [u8; 4096];
     mutable target: [u8; 4096];
     mutable more: [u8; 1];
@@ -151,17 +166,20 @@ public machine main()
     let b: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2u64, @mutable source[..]);
     let c: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(3u64, @mutable target [..]);
     let d: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(4u64, @mutable more[..]);
-    let options: |raw|::Options = match a in |args|::ArgumentRead::Ok && a.length <= 32u64 {
+    let options: |raw|::Options = match a in |args|::ArgumentRead::Ok && a.length <= flag.length {
         true -> |raw|::parse(@flag[..a.length]),
         false -> |raw|::Options { .. }
     };
     let valid: bool8 = options.valid && b in |args|::ArgumentRead::Ok && b.length > 0u64 && d in |args|::ArgumentRead::End;
     let code: i32 = match {
-        valid && b.length <= 4096u64 && options.probe && c in |args|::ArgumentRead::End -> blocks? run(@source[..b.length], "", options),
+        valid && b.length <= 4096u64 && options.ext_path > 0u64 && a.length <= flag.length && options.ext_path <= a.length && c in |args|::ArgumentRead::End ->
+            blocks? run(@source[..b.length], @flag[options.ext_path..a.length], options),
+        valid && b.length <= 4096u64 && options.probe && options.ext_path == 0u64 && c in |args|::ArgumentRead::End ->
+            blocks? run(@source[..b.length], "", options),
         valid && b.length <= 4096u64 && !options.probe && c in |args|::ArgumentRead::Ok && c.length > 0u64 && c.length <= 4096u64 ->
             blocks? run(@source[..b.length], @target [..c.length], options),
         _ ->
-            fail("usage: osad_raw --to-raw SOURCE.osad NEW.raw | --to-qcow2 SOURCE.osad NEW.qcow2 | --from-raw[=MIB] SOURCE.raw NEW.osad | --from-qcow2[=MIB] SOURCE.qcow2 NEW.osad | --check-gpt SOURCE.osad | --check-ubuntu-lvm SOURCE.osad | --check-ubuntu-efi[-arm64] SOURCE.osad | --check-uefi[-arm64] SOURCE.osad | --check-alpine[-arm64] SOURCE.osad")
+            fail("usage: osad_raw --to-raw SOURCE.osad NEW.raw | --to-qcow2 SOURCE.osad NEW.qcow2 | --from-raw[=MIB] SOURCE.raw NEW.osad | --from-qcow2[=MIB] SOURCE.qcow2 NEW.osad | --check-gpt SOURCE.osad | --check-ubuntu-lvm SOURCE.osad | --check-ubuntu-efi[-arm64] SOURCE.osad | --check-uefi[-arm64] SOURCE.osad | --check-alpine[-arm64] SOURCE.osad | --read-ext4=/PATH SOURCE.osad | --read-ubuntu-root=/PATH SOURCE.osad | --read-ubuntu-boot=/PATH SOURCE.osad")
     };
     |exit|::ProcessExit::exit_process(code);
 }

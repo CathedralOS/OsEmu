@@ -5,6 +5,7 @@ use gpt.omg;
 use lvm.omg;
 use logical.omg;
 use fat.omg;
+use ext4.omg;
 use {osemu_uefi}/tables.omg as checksum;
 use {osemu_ata}/sparse.omg;
 use {osemu_ata_stream}/stream.omg;
@@ -483,4 +484,128 @@ machine vendor_boot()
     check(!|fat|::handoff("search.fs_uuid abcdef12-abcd-1234-ABCD-123456789abc root\nset prefix=($root)/grub\n# configfile $prefix/grub.cfg"));
     check(!|fat|::handoff("search.fs_uuid abcdef12-abcd-1234-ABCD-123456789abc root\nconfigfile $prefix/grub.cfg\nset prefix=($root)/grub"));
     check(!|fat|::handoff("search.fs_uuid abcdef12-abcd-1234-ABCD-123456789abc root\nset prefix=($root)/grub\nconfigfile $prefix/grub.cfg.bak"));
+}
+
+machine extent_mapping()
+    satisfies RawTests::run
+{
+    mutable node: [u8; 60];
+    |b|::store_u32_le(@mutable node[..], 0u64, 0x0002F30Au32);
+    |b|::store_u32_le(@mutable node[..], 4u64, 4u32);
+    |b|::store_u32_le(@mutable node[..], 16u64, 3u32);
+    |b|::store_u32_le(@mutable node[..], 20u64, 7u32);
+    |b|::store_u32_le(@mutable node[..], 24u64, 4u32);
+    |b|::store_u32_le(@mutable node[..], 28u64, 1u32);
+    |b|::store_u32_le(@mutable node[..], 32u64, 15u32);
+    let first: |ext4|::Extent = |ext4|::map_block(@node[..], 1u64, 16u64);
+    check(first.block == 8u64 && first.count == 2u64 && first.depth == 0u64);
+    check(|ext4|::map_block(@node[..], 3u64, 16u64).block == 0u64);
+    check(|ext4|::map_block(@node[..], 4u64, 16u64).block == 15u64);
+    check(|ext4|::map_block(@node[..], 4u64, 15u64).block == 0u64);
+    node[24] = 2u8;
+    check(|ext4|::map_block(@node[..], 0u64, 16u64).block == 0u64);
+    node[24] = 4u8;
+    node[29] = 128u8;
+    check(|ext4|::map_block(@node[..], 4u64, 16u64).block == 0u64);
+    node[2] = 1u8;
+    node[6] = 1u8;
+    node[20] = 0u8;
+    check(|ext4|::map_block(@node[..], 4u64, 16u64).block == 3u64);
+    node[6] = 6u8;
+    check(|ext4|::map_block(@node[..], 4u64, 16u64).block == 0u64);
+}
+
+machine ext4_profile()
+    satisfies RawTests::run
+{
+    mutable h: [u8; 512];
+    |b|::store_u32_le(@mutable h[..], 0u64, 8192u32);
+    |b|::store_u32_le(@mutable h[..], 4u64, 32768u32);
+    |b|::store_u32_le(@mutable h[..], 24u64, 2u32);
+    |b|::store_u32_le(@mutable h[..], 32u64, 32768u32);
+    |b|::store_u32_le(@mutable h[..], 40u64, 8192u32);
+    |b|::store_u32_le(@mutable h[..], 56u64, 0xEF53u32);
+    |b|::store_u32_le(@mutable h[..], 88u64, 256u32);
+    |b|::store_u32_le(@mutable h[..], 96u64, 0x22C6u32);
+    h[254] = 64u8;
+    let g: |ext4|::Geometry = |ext4|::geometry(@h[..], 262144u64);
+    check(g.size == 4096u64 && g.descriptor == 64u64 && g.inode_size == 256u64 && g.per_group == 8192u64 && g.table == 1u64);
+    check(|ext4|::geometry(@h[..], 262145u64).size == 0u64);
+    h[254] = 32u8;
+    check(|ext4|::geometry(@h[..], 262144u64).size == 0u64);
+    h[96] = 0x46u8;
+    check(|ext4|::geometry(@h[..], 262144u64).descriptor == 32u64);
+    h[96] = 0x56u8;
+    check(|ext4|::geometry(@h[..], 262144u64).size == 0u64);
+    h[96] = 0x46u8;
+    h[101] = 2u8;
+    check(|ext4|::geometry(@h[..], 262144u64).size == 0u64);
+    h[101] = 0u8;
+    h[41] = 0u8;
+    check(|ext4|::geometry(@h[..], 262144u64).size == 0u64);
+    |slice|::fill_bytes(@mutable h[..], 0u8);
+    h[8] = 10u8;
+    check(|ext4|::inode_table(@h[..64], 20u64) == 10u64);
+    check(|ext4|::inode_table(@h[..64], 10u64) == 0u64);
+    h[40] = 1u8;
+    check(|ext4|::inode_table(@h[..64], 20u64) == 0u64);
+    check(|ext4|::inode_table(@h[..32], 20u64) == 10u64);
+}
+
+machine ext4_inodes()
+    satisfies RawTests::run
+{
+    mutable h: [u8; 256];
+    h[1] = 128u8;
+    h[5] = 16u8;
+    h[26] = 1u8;
+    h[34] = 8u8;
+    let file: |ext4|::Node = |ext4|::inode(@h[..], false);
+    check(file.valid && !file.dir && file.size == 4096u64);
+    check(!|ext4|::inode(@h[..], true).valid);
+    h[1] = 64u8;
+    check(|ext4|::inode(@h[..], true).valid);
+    h[1] = 160u8;
+    check(!|ext4|::inode(@h[..], true).valid && !|ext4|::inode(@h[..], false).valid);
+    h[1] = 128u8;
+    h[108] = 1u8;
+    check(!|ext4|::inode(@h[..], false).valid);
+    h[108] = 0u8;
+    h[26] = 0u8;
+    check(!|ext4|::inode(@h[..], false).valid);
+    h[26] = 1u8;
+    h[35] = 16u8;
+    check(!|ext4|::inode(@h[..], false).valid);
+}
+
+machine ext4_directories()
+    satisfies RawTests::run
+{
+    mutable block: [u8; 24];
+    block[4] = 12u8;
+    block[12] = 17u8;
+    block[16] = 12u8;
+    block[18] = 3u8;
+    block[19] = 2u8;
+    _ = |slice|::copy_bytes_range("etc", @mutable block[..], 0u64, 20u64, 3u64);
+    check(|ext4|::find(@block[..], "etc", true) == 17u64);
+    check(|ext4|::find(@block[..], "etc", false) == |ext4|::BAD);
+    check(|ext4|::find(@block[..], "etc2", true) == 0u64);
+    block[19] = 7u8;
+    check(|ext4|::find(@block[..], "etc", false) == |ext4|::BAD);
+    block[19] = 1u8;
+    check(|ext4|::find(@block[..], "etc", false) == 17u64);
+    block[18] = 5u8;
+    check(|ext4|::find(@block[..], "etc", false) == |ext4|::BAD);
+    block[4] = 0u8;
+    check(|ext4|::find(@block[..], "etc", false) == |ext4|::BAD);
+    check(|ext4|::find(@block[..3], "etc", false) == |ext4|::BAD);
+    check(|ext4|::component("etc/alpine-release", 0u64) == 3u64);
+    check(|ext4|::component("..", 0u64) == 0u64 && |ext4|::component("./next", 0u64) == 0u64 && |ext4|::component("/next", 0u64) == 0u64);
+    check(|ext4|::component(".config", 0u64) == 7u64);
+    check(!|raw|::parse("--read-ext4=etc/alpine-release").valid);
+    check(!|raw|::parse("--read-ubuntu-root=/").valid);
+    check(|raw|::parse("--read-ubuntu-root=/usr/lib/os-release").ubuntu);
+    check(|raw|::parse("--read-ubuntu-boot=/grub/grub.cfg").ext_path == 19u64);
+    check(|raw|::parse("--read-ext4=/etc/alpine-release").ext_path == 12u64);
 }

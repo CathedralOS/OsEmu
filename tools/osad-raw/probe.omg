@@ -59,7 +59,7 @@ machine lookup(
     }
 }
 
-machine read(
+public machine read(
     d: Disk,
     lba: u64,
     dst: @mutable [u8]
@@ -278,7 +278,8 @@ machine vendor(
 
 machine ubuntu(
     d: Disk,
-    layout: |gpt|::Layout
+    layout: |gpt|::Layout,
+    output: @mutable |logical|::Mapping
 ) -> Status
     blocks?
     reaches |access|::FilesystemContentRead
@@ -316,7 +317,44 @@ machine ubuntu(
             Status::Ok,
         _ -> Status::Logical
     };
+    match result in Status::Ok {
+        true -> {
+            output.valid = true;
+            output.lba = layout.volume +% root.lba;
+            output.length = root.length;
+        },
+        false -> {}
+    };
     result
+}
+
+// Return absolute disk sectors. The Ubuntu root path follows only the
+// single linear mapping already checked by the guided-install probe.
+public machine filesystem(
+    d: Disk,
+    root: bool8
+) -> |logical|::Mapping
+    blocks?
+    reaches |access|::FilesystemContentRead
+{
+    let layout: |gpt|::Layout = blocks? partitions(d);
+    mutable output: |logical|::Mapping = |logical|::Mapping { .. };
+    match layout.valid && layout.root_length >= 3u64 {
+        true -> {
+            match root {
+                true -> {
+                    _ = blocks? ubuntu(d, layout, @mutable output);
+                },
+                false -> {
+                    output.valid = true;
+                    output.lba = layout.root;
+                    output.length = layout.root_length;
+                }
+            };
+        },
+        false -> {}
+    };
+    output
 }
 
 public machine check(
@@ -330,11 +368,12 @@ public machine check(
     mutable bytes: [u8; 512];
     let boot: bool8 = layout.valid && !options.gpt_only && layout.esp != 0u64 && blocks? read(d, layout.esp, @mutable bytes[..]);
     let v: |fat|::Volume = |fat|::decode(@bytes[..], layout);
+    mutable output: |logical|::Mapping = |logical|::Mapping { .. };
     let outcome: Status = match {
         !layout.valid -> Status::Gpt,
         options.gpt_only -> Status::Ok,
         !boot || v.unit == 0u64 -> Status::Fat,
-        options.ubuntu -> blocks? ubuntu(d, layout),
+        options.ubuntu -> blocks? ubuntu(d, layout, @mutable output),
         options.ubuntu_efi -> blocks? vendor(d, v, options.arm64),
         !blocks? loader(d, v, options.arm64) -> Status::Loader,
         options.alpine && (layout.root_length < 3u64 || !blocks? read(d, layout.root +% 2u64, @mutable bytes[..])) -> Status::Root,

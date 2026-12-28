@@ -1,4 +1,5 @@
 use ports.omg;
+use pit.omg;
 use pic.omg;
 
 public trait DeviceTests {
@@ -171,4 +172,106 @@ machine test_pic_secondary_requires_both_eoi()
     send(@mutable pc, 0x20u16, 0x20u8);
     check(|ports|::interrupt(@pc));
     check(|ports|::acknowledge(@mutable pc) == 0x2Fu8);
+}
+
+machine test_cathedral_timer()
+    satisfies DeviceTests::run
+{
+    // Cathedral's timer provider remaps the two PICs, masks all lines, then
+    // programs a 11932-clock mode 2 divisor before unmasking only IRQ0.
+    mutable pc: |ports|::Devices = |ports|::reset();
+    remap(@mutable pc);
+    send(@mutable pc, 0x21u16, 0xFFu8);
+    send(@mutable pc, 0xA1u16, 0xFFu8);
+    send(@mutable pc, 0x43u16, 0x34u8);
+    send(@mutable pc, 0x40u16, 0x9Cu8);
+    check(|pit|::until_irq0(@pc.pit) == 0u64);
+    send(@mutable pc, 0x40u16, 0x2Eu8);
+    check(|pit|::until_irq0(@pc.pit) == 11933u64);
+    send(@mutable pc, 0x21u16, 0xFEu8);
+    |ports|::tick(@mutable pc, 11932u64);
+    check(!|ports|::interrupt(@pc));
+    check(|pit|::until_irq0(@pc.pit) == 1u64);
+    |ports|::tick(@mutable pc, 1u64);
+    check(|ports|::interrupt(@pc));
+    check(|ports|::acknowledge(@mutable pc) == 0x20u8);
+    check(|pit|::until_irq0(@pc.pit) == 11932u64);
+    |ports|::tick(@mutable pc, 35796u64);
+    check(!|ports|::interrupt(@pc));
+    send(@mutable pc, 0x20u16, 0x20u8);
+    check(|ports|::interrupt(@pc));
+    check(|ports|::acknowledge(@mutable pc) == 0x20u8);
+    send(@mutable pc, 0x20u16, 0x20u8);
+    check(!|ports|::interrupt(@pc));
+}
+
+machine test_pit_readback_and_reload()
+    satisfies DeviceTests::run
+{
+    mutable pc: |ports|::Devices = |ports|::reset();
+    send(@mutable pc, 0x43u16, 0x34u8);
+    send(@mutable pc, 0x40u16, 0x01u8);
+    send(@mutable pc, 0x40u16, 0x02u8);
+    send(@mutable pc, 0x43u16, 0xE2u8);
+    check(|ports|::read(@mutable pc, 0x40u16).value == 0xF4u8);
+    |ports|::tick(@mutable pc, 1u64);
+    send(@mutable pc, 0x43u16, 0xC2u8);
+    |ports|::tick(@mutable pc, 2u64);
+    send(@mutable pc, 0x43u16, 0xC2u8);
+    check(|ports|::read(@mutable pc, 0x40u16).value == 0xB4u8);
+    check(|ports|::read(@mutable pc, 0x40u16).value == 1u8);
+    check(|ports|::read(@mutable pc, 0x40u16).value == 2u8);
+    check(|ports|::read(@mutable pc, 0x40u16).value == 0xFFu8);
+    check(|ports|::read(@mutable pc, 0x40u16).value == 1u8);
+    send(@mutable pc, 0x40u16, 4u8);
+    send(@mutable pc, 0x40u16, 0u8);
+    check(|pit|::until_irq0(@pc.pit) == 511u64);
+    |ports|::tick(@mutable pc, 510u64);
+    send(@mutable pc, 0x43u16, 0xC2u8);
+    check(|ports|::read(@mutable pc, 0x40u16).value == 0x74u8);
+    check(|ports|::read(@mutable pc, 0x40u16).value == 1u8);
+    check(|ports|::read(@mutable pc, 0x40u16).value == 0u8);
+    |ports|::tick(@mutable pc, 1u64);
+    check(|pit|::until_irq0(@pc.pit) == 4u64);
+}
+
+machine test_pit_one_shot_and_zero_divisor()
+    satisfies DeviceTests::run
+{
+    mutable pc: |ports|::Devices = |ports|::reset();
+    send(@mutable pc, 0x21u16, 0xFEu8);
+    send(@mutable pc, 0x43u16, 0x30u8);
+    send(@mutable pc, 0x40u16, 0u8);
+    send(@mutable pc, 0x40u16, 0u8);
+    |ports|::tick(@mutable pc, 65536u64);
+    check(!|ports|::interrupt(@pc));
+    check(|pit|::until_irq0(@pc.pit) == 1u64);
+    |ports|::tick(@mutable pc, 1u64);
+    check(|ports|::interrupt(@pc));
+    check(|ports|::acknowledge(@mutable pc) == 8u8);
+    check(|pit|::until_irq0(@pc.pit) == 0u64);
+    send(@mutable pc, 0x20u16, 0x20u8);
+    |ports|::tick(@mutable pc, 0xFFFF_FFFF_FFFF_FFFFu64);
+    check(!|ports|::interrupt(@pc));
+}
+
+machine test_pit_square_wave_and_gate()
+    satisfies DeviceTests::run
+{
+    mutable pc: |ports|::Devices = |ports|::reset();
+    send(@mutable pc, 0x43u16, 0x96u8);
+    send(@mutable pc, 0x42u16, 5u8);
+    |ports|::tick(@mutable pc, 500u64);
+    check(|ports|::read(@mutable pc, 0x61u16).value == 0x20u8);
+    send(@mutable pc, 0x61u16, 3u8);
+    |ports|::tick(@mutable pc, 3u64);
+    check(|ports|::read(@mutable pc, 0x61u16).value == 0x23u8);
+    check(|ports|::read(@mutable pc, 0x42u16).value == 0u8);
+    |ports|::tick(@mutable pc, 1u64);
+    check(|ports|::read(@mutable pc, 0x61u16).value == 3u8);
+    check(|ports|::read(@mutable pc, 0x42u16).value == 4u8);
+    |ports|::tick(@mutable pc, 2u64);
+    check(|ports|::read(@mutable pc, 0x61u16).value == 0x23u8);
+    check(!|ports|::write(@mutable pc, 0x43u16, 0x35u8).handled);
+    check(!|ports|::write(@mutable pc, 0x43u16, 0x38u8).handled);
 }

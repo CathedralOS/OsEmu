@@ -2,10 +2,12 @@
 // 0xff responses. The board owns host output, elapsed time and IRQ delivery.
 use uart.omg;
 use pic.omg;
+use pit.omg;
 
 public data Devices [copy] {
     com1: |uart|::Uart;
     pic: |pic|::Pair;
+    pit: |pit|::Timer;
 }
 
 public data Read [copy] {
@@ -23,7 +25,11 @@ public machine reset(
 ) -> Devices
     reaches none
 {
-    Devices { com1: |uart|::reset(), pic: |pic|::reset() }
+    Devices {
+        com1: |uart|::reset(),
+        pic: |pic|::reset(),
+        pit: |pit|::reset()
+    }
 }
 
 machine sync_com1(
@@ -55,6 +61,10 @@ public machine read(
             sync_com1(devices);
             Read { handled: true, value: value }
         },
+        (port >= 0x40u16 && port <= 0x42u16) || port == 0x61u16 -> Read {
+                handled: true,
+                value: |pit|::read(@mutable devices.pit, port)
+            },
         pic_port(port) -> Read { handled: true, value: |pic|::read(@devices.pic, port) },
         _ -> Read { handled: false, value: 0xFFu8 }
     };
@@ -73,6 +83,10 @@ public machine write(
             let sent: bool8 = |uart|::write(@mutable devices.com1, port & 7u16, value);
             sync_com1(devices);
             Write { handled: true, transmitted: sent, value: value }
+        },
+        (port >= 0x40u16 && port <= 0x43u16) || port == 0x61u16 -> {
+            let ok: bool8 = |pit|::write(@mutable devices.pit, port, value);
+            Write { handled: ok, transmitted: false, value: value }
         },
         pic_port(port) -> {
             let ok: bool8 = |pic|::write(@mutable devices.pic, port, value);
@@ -108,4 +122,22 @@ public machine acknowledge(
     reaches none
 {
     |pic|::acknowledge(@mutable devices.pic)
+}
+
+// Advance a whole number of PIT input clocks. Multiple rising edges leave
+// exactly one request pending in the edge-triggered 8259A.
+public machine tick(
+    devices: @mutable Devices,
+    pit_clocks: u64
+)
+    reaches none
+{
+    let pulse: bool8 = |pit|::tick(@mutable devices.pit, pit_clocks);
+    match pulse {
+        true -> {
+            _ = |pic|::set_irq(@mutable devices.pic, 0u8, true);
+            _ = |pic|::set_irq(@mutable devices.pic, 0u8, false);
+        },
+        false -> {}
+    };
 }

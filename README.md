@@ -29,3 +29,7 @@ explicit unhandled result.
 ```
 omega build --compare-tests devices/build.omg
 ```
+
+The [8254](devices/pit.omg) runs on explicit 1,193,182 Hz input clocks.
+Its binary modes 0, 2 and 3 support counter latching and read-back. IRQ0
+feeds the primary PIC. Callers choose when to advance time with `ports.tick`.

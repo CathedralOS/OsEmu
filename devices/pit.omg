@@ -1,0 +1,412 @@
+// 8254 binary counters. All durations are input clocks, not CPU cycles.
+// The counting element receives a newly programmed divisor on a clock edge.
+// Catch-up reports whether OUT rose at least once since the previous sample.
+public const INPUT_HZ: u64 = 1_193_182u64;
+
+data Counter [copy] {
+    control: u8;
+    mode: u8;
+    low: u8;
+    write_high: bool8;
+    read_high: bool8;
+    reload: u64;
+    period: u64;
+    phase: u64;
+    expired: bool8;
+    load_next: bool8;
+    null_count: bool8;
+    count_latched: bool8;
+    saved_count: u16;
+    status_latched: bool8;
+    saved_status: u8;
+}
+
+public data Timer [copy] {
+    system: Counter;
+    refresh: Counter;
+    speaker: Counter;
+    port_b: u8;
+}
+
+machine idle(
+    control: u8,
+    mode: u8
+) -> Counter
+    reaches none
+{
+    Counter {
+        control: control,
+        mode: mode,
+        low: 0u8,
+        write_high: false,
+        read_high: false,
+        reload: 0u64,
+        period: 0u64,
+        phase: 0u64,
+        expired: false,
+        load_next: false,
+        null_count: true,
+        count_latched: false,
+        saved_count: 0u16,
+        status_latched: false,
+        saved_status: 0u8
+    }
+}
+
+public machine reset(
+) -> Timer
+    reaches none
+{
+    let counter: Counter = idle(0x30u8, 0u8);
+    Timer {
+        system: counter,
+        refresh: counter,
+        speaker: counter,
+        port_b: 0u8
+    }
+}
+
+machine output(
+    counter: @Counter,
+    gate: bool8
+) -> bool8
+    reaches none
+{
+    transition {
+        counter.mode == 0u8 -> counter.expired,
+        counter.period == 0u64 || !gate -> true,
+        counter.mode == 2u8 -> counter.phase != counter.period -% 1u64,
+        _ -> counter.phase < ((counter.period +% 1u64) >> 1u64)
+    }
+}
+
+machine count(
+    counter: @Counter
+) -> u16
+    reaches none
+{
+    let period: u64 = counter.period;
+    let high_clocks: u64 = (period +% 1u64) >> 1u64;
+    let within: u64 = match counter.phase < high_clocks {
+        true -> counter.phase,
+        false -> counter.phase -% high_clocks
+    };
+    // Mode 3 decrements by two and reloads the even part at each transition.
+    let current: u64 = match counter.mode == 3u8 {
+        true -> (period & 0x1FFFEu64) -% (within <<% 1u64),
+        false -> period -% counter.phase
+    };
+    (current & 0xFFFFu64) as u16
+}
+
+machine latch(
+    counter: @mutable Counter,
+    gate: bool8,
+    command: u8
+)
+    reaches none
+{
+    match (command & 0x20u8) == 0u8 && !counter.count_latched {
+        true -> {
+            let value: u16 = count(counter);
+            counter.saved_count = value;
+            counter.count_latched = true;
+        },
+        false -> {}
+    };
+    match (command & 0x10u8) == 0u8 && !counter.status_latched {
+        true -> {
+            let out_bit: u8 = match output(counter, gate) {
+                true -> 0x80u8,
+                false -> 0u8
+            };
+            let null_bit: u8 = match counter.null_count {
+                true -> 0x40u8,
+                false -> 0u8
+            };
+            counter.saved_status = out_bit | null_bit | counter.control;
+            counter.status_latched = true;
+        },
+        false -> {}
+    };
+}
+
+machine configure(
+    counter: @mutable Counter,
+    gate: bool8,
+    value: u8
+) -> bool8
+    reaches none
+{
+    let raw: u8 = (value >> 1u8) & 7u8;
+    let mode: u8 = match raw >= 6u8 {
+        true -> raw & 3u8,
+        false -> raw
+    };
+    let ok: bool8 = match {
+        (value & 0x30u8) == 0u8 -> {
+            latch(counter, gate, 0x10u8);
+            true
+        },
+        (value & 1u8) != 0u8 || (mode != 0u8 && mode != 2u8 && mode != 3u8) -> false,
+        _ -> {
+            $counter = idle(value & 0x3Fu8, mode);
+            true
+        }
+    };
+    ok
+}
+
+machine program(
+    counter: @mutable Counter,
+    value: u8
+) -> bool8
+    reaches none
+{
+    let access: u8 = counter.control & 0x30u8;
+    let ok: bool8 = match access == 0x30u8 && !counter.write_high {
+        true -> {
+            counter.low = value;
+            counter.write_high = true;
+            match counter.mode == 0u8 {
+                true -> {
+                    counter.period = 0u64;
+                    counter.load_next = false;
+                    counter.expired = false;
+                },
+                false -> {}
+            };
+            true
+        },
+        false -> {
+            let high: u64 = (value as u64) <<% 8u64;
+            let raw: u64 = match access {
+                0x10u8 -> value as u64,
+                0x20u8 -> high,
+                _ -> high | (counter.low as u64)
+            };
+            let valid: bool8 = counter.mode == 0u8 || raw != 1u64;
+            match valid {
+                true -> {
+                    counter.reload = match raw == 0u64 {
+                        true -> 65536u64,
+                        false -> raw
+                    };
+                    counter.null_count = true;
+                    counter.load_next = counter.period == 0u64 || counter.mode == 0u8 || counter.load_next;
+                    counter.expired = false;
+                    counter.write_high = false;
+                },
+                false -> {}
+            };
+            valid
+        }
+    };
+    ok
+}
+
+machine sample(
+    counter: @mutable Counter
+) -> u8
+    reaches none
+{
+    let result: u8 = match counter.status_latched {
+        true -> {
+            counter.status_latched = false;
+            counter.saved_status
+        },
+        false -> {
+            let value: u16 = match counter.count_latched {
+                true -> counter.saved_count,
+                false -> count(counter)
+            };
+            let access: u8 = counter.control & 0x30u8;
+            let high: bool8 = counter.read_high || access == 0x20u8;
+            counter.read_high = access == 0x30u8 && !high;
+            counter.count_latched = counter.count_latched && counter.read_high;
+            match high {
+                true -> (value >> 8u16) as u8,
+                false -> (value & 0xFFu16) as u8
+            }
+        }
+    };
+    result
+}
+
+machine readback(
+    timer: @mutable Timer,
+    value: u8
+) -> bool8
+    reaches none
+{
+    let gate: bool8 = (timer.port_b & 1u8) != 0u8;
+    match (value & 2u8) != 0u8 {
+        true -> latch(@mutable timer.system, true, value),
+        false -> {}
+    };
+    match (value & 4u8) != 0u8 {
+        true -> latch(@mutable timer.refresh, true, value),
+        false -> {}
+    };
+    match (value & 8u8) != 0u8 {
+        true -> latch(@mutable timer.speaker, gate, value),
+        false -> {}
+    };
+    true
+}
+
+public machine write(
+    timer: @mutable Timer,
+    port: u16,
+    value: u8
+) -> bool8
+    reaches none
+{
+    let gate: bool8 = (timer.port_b & 1u8) != 0u8;
+    let ok: bool8 = match {
+        port == 0x40u16 -> program(@mutable timer.system, value),
+        port == 0x41u16 -> program(@mutable timer.refresh, value),
+        port == 0x42u16 -> program(@mutable timer.speaker, value),
+        port == 0x61u16 -> {
+            match !gate && (value & 1u8) != 0u8 && timer.speaker.mode != 0u8 && timer.speaker.reload != 0u64 {
+                true -> {
+                    timer.speaker.load_next = true;
+                },
+                false -> {}
+            };
+            timer.port_b = value & 15u8;
+            true
+        },
+        port != 0x43u16 -> false,
+        value < 0x40u8 -> configure(@mutable timer.system, true, value),
+        value < 0x80u8 -> configure(@mutable timer.refresh, true, value),
+        value < 0xC0u8 -> configure(@mutable timer.speaker, gate, value),
+        (value & 1u8) == 0u8 -> readback(timer, value),
+        _ -> false
+    };
+    ok
+}
+
+public machine read(
+    timer: @mutable Timer,
+    port: u16
+) -> u8
+    reaches none
+{
+    let gate: bool8 = (timer.port_b & 1u8) != 0u8;
+    let result: u8 = match port {
+        0x40u16 -> sample(@mutable timer.system),
+        0x41u16 -> sample(@mutable timer.refresh),
+        0x42u16 -> sample(@mutable timer.speaker),
+        0x61u16 -> {
+            let bit: u8 = match output(@timer.speaker, gate) {
+                true -> 0x20u8,
+                false -> 0u8
+            };
+            timer.port_b | bit
+        },
+        _ -> 0xFFu8
+    };
+    result
+}
+
+machine periodic(
+    counter: @mutable Counter,
+    period: u64,
+    clocks: u64
+) -> bool8
+    requires period > 0u64
+    reaches none
+{
+    let crossed: bool8 = clocks >= period -% counter.phase;
+    counter.phase = (counter.phase +% (clocks % period)) % period;
+    crossed
+}
+
+machine advance(
+    counter: @mutable Counter,
+    elapsed: u64,
+    gate: bool8
+) -> bool8
+    reaches none
+{
+    mutable clocks: u64 = elapsed;
+    match counter.load_next && clocks > 0u64 && (gate || counter.mode == 0u8) {
+        true -> {
+            counter.period = counter.reload;
+            counter.phase = 0u64;
+            counter.null_count = false;
+            counter.load_next = false;
+            clocks = clocks -% 1u64;
+        },
+        false -> {}
+    };
+    let period: u64 = counter.period;
+    let edge: bool8 = match {
+        !gate || clocks == 0u64 || period == 0u64 -> false,
+        counter.mode == 0u8 -> {
+            let fired: bool8 = !counter.expired && clocks >= period -% counter.phase;
+            counter.expired = counter.expired || fired;
+            counter.phase = (counter.phase +% clocks) & 0xFFFFu64;
+            fired
+        },
+        counter.null_count && counter.reload > 0u64 -> {
+            // Mode 2 reloads at the next cycle, mode 3 at the next half cycle.
+            let reload: u64 = counter.reload;
+            let half: u64 = (period +% 1u64) >> 1u64;
+            let falling: bool8 = counter.mode == 3u8 && counter.phase < half;
+            let boundary: u64 = match falling {
+                true -> half,
+                false -> period
+            };
+            let remaining: u64 = boundary -% counter.phase;
+            match clocks < remaining {
+                true -> {
+                    counter.phase = counter.phase +% clocks;
+                    false
+                },
+                false -> {
+                    counter.phase = match falling {
+                        true -> (reload +% 1u64) >> 1u64,
+                        false -> 0u64
+                    };
+                    counter.period = reload;
+                    counter.null_count = false;
+                    let crossed: bool8 = periodic(counter, reload, clocks -% remaining);
+                    !falling || crossed
+                }
+            }
+        },
+        _ -> periodic(counter, period, clocks)
+    };
+    edge
+}
+
+public machine tick(
+    timer: @mutable Timer,
+    clocks: u64
+) -> bool8
+    reaches none
+{
+    let gate: bool8 = (timer.port_b & 1u8) != 0u8;
+    _ = advance(@mutable timer.refresh, clocks, true);
+    _ = advance(@mutable timer.speaker, clocks, gate);
+    advance(@mutable timer.system, clocks, true)
+}
+
+// Returns zero when no system timer edge is scheduled. This is the next
+// rising edge, irrespective of the PIC mask and the processor's IF flag.
+public machine until_irq0(
+    timer: @Timer
+) -> u64
+    reaches none
+{
+    let counter: @Counter = @timer.system;
+    let half: u64 = (counter.period +% 1u64) >> 1u64;
+    transition {
+        counter.load_next -> 1u64 +% counter.reload,
+        counter.period == 0u64 || counter.expired -> 0u64,
+        counter.null_count && counter.mode == 3u8 && counter.phase < half -> (half -% counter.phase) +% (counter.reload >> 1u64),
+        _ -> counter.period -% counter.phase
+    }
+}

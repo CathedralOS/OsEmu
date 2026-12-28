@@ -90,7 +90,7 @@ public machine header(
         let start: u64 = transport +% block;
         let split: u64 = start +% |b|::load_u64_le(src, 72u64);
         let disks: u64 = |b|::load_u64_le(src, 112u64);
-        let ok: bool8 = |b|::load_u64_le(src, 8u64) == MAGIC && |flash|::layout(code, vars).valid && |pages|::supported(ram) && |pages|::supported(vram)
+        let ok: bool8 = |b|::load_u64_le(src, 8u64) == MAGIC && |flash|::layout(code, vars).valid && |pages|::large_bank(ram) && |pages|::supported(vram)
             && split >= start && split <= src.length && src.length <= MAX_IMAGE && disks <= src.length -% split && (timers == 0u64 || timers == |hp|::SIZE)
             && (block == 0u64 || block == |virtio|::SIZE) && |b|::load_u64_le(src, 120u64) <= 0xFFFFFFFFFFu64;
         Header {
@@ -157,7 +157,7 @@ public machine measure<'m>(
 ) -> u64
     reaches none
 {
-    let ram: u64 = |pages|::measure(@system.memory.ram.data_bytes[..]);
+    let ram: u64 = |pages|::measure_bank(@system.memory.ram.data_bytes[..]);
     let vram: u64 = |pages|::measure(@system.vram[..]);
     let disks: u64 = |payload|::measure(@system.disk);
     let total: u64 = FIXED +% system.memory.rom.code.length +% system.memory.rom.vars.length +% |hp|::measure(@system.timer) +% |virtio|::measure(@system.virtio) +% ram +% vram +% disks;
@@ -217,7 +217,7 @@ public machine save_serial<'m>(
     let timers: u64 = FIXED +% system.memory.rom.code.length +% system.memory.rom.vars.length;
     let transport: u64 = timers +% |hp|::measure(@system.timer);
     let start: u64 = transport +% |virtio|::measure(@system.virtio);
-    let split: u64 = start +% |pages|::measure(@system.memory.ram.data_bytes[..]);
+    let split: u64 = start +% |pages|::measure_bank(@system.memory.ram.data_bytes[..]);
     let disks: u64 = |payload|::measure(@system.disk);
     let last: u64 = out.length -% disks;
     let flash_ok: bool8 = valid_flash(
@@ -245,8 +245,10 @@ public machine save_serial<'m>(
                 FIXED +% system.memory.rom.code.length,
                 system.memory.rom.vars.length
             ) && |hp|::save(@system.timer, @mutable out[timers..transport]) && |virtio|::save(@system.virtio, @mutable out[transport..start])
-                && |pages|::save(@system.memory.ram.data_bytes[..], @mutable out[start..split]) && |pages|::save(@system.vram[..], @mutable out[split..last])
-                && |payload|::save(@system.disk, @mutable out[last..]);
+                && |pages|::save_bank(@system.memory.ram.data_bytes[..], @mutable out[start..split]) && |pages|::save(
+                @system.vram[..],
+                @mutable out[split..last]
+            ) && |payload|::save(@system.disk, @mutable out[last..]);
             match ok {
                 true -> seal(board, system, step, split - start, recent, out),
                 false -> Status::Pages
@@ -322,6 +324,29 @@ public machine restore_fresh<'m>(
 ) -> Status
     reaches none
 {
+    restore_candidate(board, system, src, false)
+}
+
+// Use only with a new, zero-filled RAM allocation. The sparse records
+// can then be overlaid without dirtying every untouched guest page.
+public machine restore_zeroed<'m>(
+    board: @mutable |pc|::Pc,
+    system: @mutable |cold|::System<'m>,
+    src: @[u8]
+) -> Status
+    reaches none
+{
+    restore_candidate(board, system, src, true)
+}
+
+machine restore_candidate<'m>(
+    board: @mutable |pc|::Pc,
+    system: @mutable |cold|::System<'m>,
+    src: @[u8],
+    zeroed: bool8
+) -> Status
+    reaches none
+{
     let h: Header = header(src);
     let end: u64 = FIXED +% h.code;
     let timers: u64 = end +% h.vars;
@@ -334,7 +359,7 @@ public machine restore_fresh<'m>(
         |b|::load_u64_le(src, 0u64) != |codec|::fnv1a_hash_bytes(@src[8..]) -> Status::Checksum,
         |b|::load_u64_le(src, 56u64) != system.disc.length || |b|::load_u64_le(src, 64u64) != |codec|::fnv1a_hash_bytes(system.disc) -> Status::Disc,
         FIXED <= end && end <= src.length && end <= timers && timers <= h.transport_start && h.transport_start <= src.length && h.transport_start <= h.ram_start && h.ram_start <= src.length && h.ram_start <= h.vram_start && h.vram_start <= h.disk_start && h.disk_start <= src.length -> {
-            let ready: bool8 = |slice|::bytes_equal(@src[FIXED..end], system.memory.rom.code) && |pages|::validate(h.ram, @src[h.ram_start..h.vram_start])
+            let ready: bool8 = |slice|::bytes_equal(@src[FIXED..end], system.memory.rom.code) && |pages|::validate_bank(h.ram, @src[h.ram_start..h.vram_start])
                 && |pages|::validate(h.vram, @src[h.vram_start..h.disk_start]);
             let status: Status = match {
                 !ready -> Status::Pages,
@@ -351,7 +376,7 @@ public machine restore_fresh<'m>(
                     system.timer = timer;
                     system.virtio = adapter;
                     _ = |slice|::copy_bytes_range(src, system.memory.rom.vars, end, 0u64, h.vars);
-                    _ = |pages|::restore(system.memory.ram.data_bytes, @src[h.ram_start..h.vram_start]);
+                    _ = |pages|::restore_bank(system.memory.ram.data_bytes, @src[h.ram_start..h.vram_start], zeroed);
                     _ = |pages|::restore(system.vram, @src[h.vram_start..h.disk_start]);
                 },
                 false -> {}

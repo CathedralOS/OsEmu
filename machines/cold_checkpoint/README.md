@@ -2,7 +2,7 @@
 
 The Omega reset runner saves a running machine after the reset CPU has
 handed execution to the long-mode core. OSFC v1 supports 64 through
-4096 MiB of RAM, the reset runner's 16 MiB VGA card, PIIX and AHCI
+16384 MiB of RAM, the reset runner's 16 MiB VGA card, PIIX and AHCI
 including MSI, raw disks and sparse primary storage. Legacy VirtIO
 block supports a raw or sparse primary and both RAM banks. Use the same
 OsEmu and Silicon builds when comparing runs.
@@ -90,6 +90,25 @@ A separate 4 GiB
 [high-memory ROM test](../../devices/fw_cfg/#high-memory) saved at step
 38,119 with `--tsc-per-pit=1024`. Restoring its 133,448-byte checkpoint
 emitted `B` and retired 0x4000037 instructions before the debug exit.
+
+### Check offsets above 4 GiB
+
+The 5 GiB ROM writes to physical 0x17ffffff8. The address packs to
+0x13ffffff8 in the RAM allocation. Its final page record therefore
+needs all 64 bits of the OSFC offset field.
+
+```
+omega run --target windows_x86_64 tools/smoke-rom/build.omg -- --wide-cpu > build/wide.rom
+build/reset/osemu_reset --ram=5120 --save-at=38119 < build/wide.rom > build/wide.osfc
+build/reset/osemu_reset --ram=5120 --load < build/wide.osfc
+```
+
+The 133,448-byte image resumed to `B` and the debug exit after
+0x4000037 retired instructions. QEMU with `-m 5120M` and the same
+3 GiB low bank also emitted `B`. Saving scans the entire RAM bank.
+The runner restores only populated pages into new zeroed RAM. On
+macOS this restore peaked at 20,185,088 resident bytes. The **8 GiB
+limit on serialized size** includes RAM, VRAM, flash and disk data.
 
 ## Resume with writable media
 
@@ -277,5 +296,7 @@ The next active slice recomputes the fetch aperture, A20 and PAM
 mapping. Decoded host cache entries are never deserialized. Restore
 checks all page streams and device candidates before publishing state.
 Call `restore_fresh` with private disk backing and discard it on failure.
+Use `restore_zeroed` only with private disks and new, zero-filled
+RAM. The in-place API and `restore_fresh` clear omitted RAM pages.
 Task file checks can need bytes from the restored media. The original
 in-place `restore` interface accepts diskless machines only.

@@ -97,6 +97,18 @@ machine share(
     target.phase = source.phase;
 }
 
+machine halted(
+    boot: @|reset|::State,
+    board: @|pc|::Pc
+) -> bool8
+    reaches none
+{
+    transition boot.long_mode {
+        true -> board.processor.halted,
+        false -> boot.cpu.halted
+    }
+}
+
 machine runnable(
     boot: @|reset|::State,
     board: @|pc|::Pc,
@@ -105,11 +117,23 @@ machine runnable(
 ) -> bool8
     reaches none
 {
-    let wake: bool8 = (local.nmi_pending && |cpu|::nmi_ready(@board.processor)) || (|cpu|::interrupt_ready(@board.processor) && (pic || |lapic|::pending(local)));
+    let idle: bool8 = halted(boot, board);
     transition {
         boot.wait_for_sipi -> false,
-        !boot.long_mode -> !boot.cpu.halted,
-        _ -> !board.processor.halted || wake
+        !idle -> true,
+        boot.long_mode -> wake(@board.processor, local, pic),
+        (boot.efer & 0x400u64) != 0u64 -> false,
+        _ -> wake(@boot.cpu, local, pic)
+    }
+
+    machine wake(
+        cpu: @|cpu|::Cpu,
+        local: @|lapic|::Local,
+        pic: bool8
+    ) -> bool8
+        reaches none
+    {
+        (local.nmi_pending && |cpu|::nmi_ready(cpu)) || (|cpu|::interrupt_ready(cpu) && (pic || |lapic|::pending(local)))
     }
 }
 
@@ -173,7 +197,7 @@ public machine issue<'m>(
     requires limit > 0u64
     reaches |process|::StandardError
 {
-    match bsp.long_mode && board.processor.halted && (pair.boot.wait_for_sipi || (pair.boot.long_mode && pair.ap.processor.halted)) {
+    match halted(@$bsp, @$board) && (pair.boot.wait_for_sipi || halted(@pair.boot, @pair.ap)) {
         true -> |cold|::synchronize(@$board, memory),
         false -> {}
     };

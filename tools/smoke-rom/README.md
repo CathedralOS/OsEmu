@@ -30,6 +30,32 @@ instructions. The saved CPU had retired 28. QEMU returned 33 for
 the same debug exit. All three wrote `P4` without a newline.
 The native and Psi ROMs matched byte for byte.
 
+## Wake a halted 32-bit processor
+
+With both PICs masked, the firmware installs a 32-bit IDT gate, arms
+the local APIC timer and executes STI and HLT. The handler acknowledges
+the interrupt and sends `T` to COM1. The caller sends `3` after IRETD.
+
+```
+omega build --build-dir build/smoke tools/smoke-rom/build.omg
+build/smoke/smoke_rom --timer32 >build/timer.rom
+build/reset/osemu_reset --steps=20000 <build/timer.rom >build/timer.out
+build/reset/osemu_reset --smp=2 --steps=250000 <build/timer.rom >build/pair.out
+build/reset/osemu_reset --save-at=14366 <build/timer.rom >build/timer.osfc
+build/reset/osemu_reset --load --steps=24 <build/timer.osfc >build/resume.out
+qemu-system-x86_64 -machine pc -accel tcg -cpu max -m 256M \
+  -nodefaults -monitor none -display none -serial stdio -no-reboot \
+  -bios build/timer.rom -device isa-debug-exit,iobase=0xf4,iosize=4 >build/qemu.out
+cmp build/timer.out build/qemu.out
+cmp build/pair.out build/qemu.out
+cmp build/resume.out build/qemu.out
+```
+
+All four wrote `T3`. QEMU exited with status 33. OsEmu reported
+36 retired instructions. With two cores the shared scheduler counted
+the idle clocks while AP1 waited for SIPI. With one core the runner
+advanced to the timer deadline during HLT.
+
 ## Start a second CPU
 
 Generate a ROM, start OsEmu at its reset vector, then run the same

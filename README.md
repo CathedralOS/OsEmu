@@ -31,7 +31,7 @@ The [legacy BIOS path](docs/seabios.md) boots the same stock ISO
 through SeaBIOS and ISOLINUX. With a serial SYSLINUX configuration
 it reaches an Alpine root shell and resumes from a checkpoint.
 The same PC also runs [IA32 OVMF](docs/ia32.md) through the UEFI
-shell using 32-bit PAE paging.
+shell using 32-bit PAE paging. A restored shell accepts serial commands.
 An [Alpine installation](docs/alpine-disk.md) on a 256 GiB sparse SATA
 disk booted without the CD to a login prompt in OsEmu and QEMU.
 Direct Linux boots also reached shells with Alpine and Ubuntu Base on
@@ -62,7 +62,7 @@ an in-memory DHCPv4, DNS, ARP and ICMP peer. Cold PCs can use VirtIO
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `932e3a8` or newer for the processors and checkpoints.
+directories. Use Silicon `3348a4d` or newer for the processors and checkpoints.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```

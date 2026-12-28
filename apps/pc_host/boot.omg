@@ -5,6 +5,7 @@ use {osemu_pc}/platform.omg as cold;
 use {osemu_pc}/reboot.omg;
 use {osemu_rtc}/calendar.omg;
 use {osemu_devices}/ports.omg;
+use {osemu_lapic}/lapic.omg;
 use {osemu_pc}/pc.omg;
 use {osemu_diagnostics}/stop.omg as diag;
 use {osemu_inspect}/window.omg;
@@ -100,12 +101,24 @@ machine bootstrap<'m>(
 ) -> |pc|::Event
     reaches |process|::StandardError
 {
-    let legacy: bool8 = (state.efer & 0x400u64) == 0u64 && memory.cores.active == 0u8;
-    let irq: bool8 = legacy && |cpu|::interrupt_ready(@state.cpu) && |ports|::interrupt(@board.devices);
+    let legacy: bool8 = (state.efer & 0x400u64) == 0u64;
+    |cold|::synchronize(@$board, memory);
+    let nmi: bool8 = legacy && memory.local.nmi_pending && |cpu|::nmi_ready(@state.cpu);
+    let ready: bool8 = legacy && |cpu|::interrupt_ready(@state.cpu);
+    let local: bool8 = ready && |lapic|::pending(@memory.local);
+    let pic: bool8 = ready && memory.cores.active == 0u8 && |ports|::interrupt(@board.devices);
     mutable word: u64 = 0u64;
     let reason: |cpu|::Exit = match {
-        irq -> {
-            let vector: u8 = |ports|::acknowledge(@mutable board.devices);
+        nmi || local || pic -> {
+            let vector: u8 = match {
+                nmi -> {
+                    memory.local.nmi_pending = false;
+                    state.cpu.nmi_blocked = true;
+                    2u8
+                },
+                local -> |lapic|::acknowledge(@mutable memory.local),
+                _ -> |ports|::acknowledge(@mutable board.devices)
+            };
             let ip: u64 = state.cpu.rip;
             |reset|::interrupt::<|cold|::System<'m>, |cold|::SystemBus::<'m>>(state, memory, vector, 2u8, ip, false)
         },
@@ -141,11 +154,12 @@ machine bootstrap<'m>(
             outcome
         },
         reason in |cpu|::Exit::Out -> |cold|::dispatch(board, memory, reason),
-        legacy && reason in |cpu|::Exit::Halted && |cpu|::interrupt_ready(@state.cpu) -> {
+        // Dual-core time advances only through the shared scheduler.
+        legacy && !memory.cores.dual && reason in |cpu|::Exit::Halted -> {
             board.processor = state.cpu;
             let awake: bool8 = |cold|::wake(board, memory);
             state.cpu = board.processor;
-            match awake && |ports|::interrupt(@board.devices) {
+            match awake {
                 true -> |pc|::Event::Continue,
                 false -> |pc|::Event::Stop { reason: reason }
             }
@@ -207,7 +221,7 @@ public machine stopped<'p, 'a>(
         |cpu|::Exit::Out { port, width, value } -> port == 244u16 && (width == 1u8 || width == 4u8) && value == 16u32,
         _ -> false
     };
-    match reason in |cpu|::Exit::Unsupported {
+    match reason in |cpu|::Exit::Unsupported || reason in |cpu|::Exit::BusFault || reason in |cpu|::Exit::GeneralProtection || reason in |cpu|::Exit::GateFault {
         true -> {
             mutable view: Peek = Peek { map: map };
             let cs: |window|::Segment = |window|::Segment {

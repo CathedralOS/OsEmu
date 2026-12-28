@@ -1,0 +1,182 @@
+// A checkpoint at a pc.step boundary. Firmware, disks and host front-end
+// state are deliberately outside the RAM-only board profile.
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {osemu_core}/memory.omg as mem;
+use {osemu_pc}/pc.omg;
+use {osemu_devices}/checkpoint.omg as io;
+use {silicon_core}/binary_codec.omg as codec;
+use {silicon_x86}/checkpoint.omg as processor;
+use pages.omg;
+
+const MAGIC: u64 = 0x0040_0001_5043_534Fu64;
+const HEADER: u64 = 64u64;
+const DEVICES: u64 = HEADER + |processor|::SIZE;
+public const FIXED: u64 = DEVICES + |io|::SIZE;
+
+public data Status [copy] {
+    case Ok;
+    case UnsupportedBoard;
+    case Size;
+    case Header;
+    case Memory;
+    case Checksum;
+    case Cpu;
+    case Devices;
+    case Pages;
+}
+
+public data Result [copy] {
+    status: Status;
+    step: u64;
+}
+
+machine supported(
+    board: @|pc|::Pc
+) -> bool8
+    reaches none
+{
+    !board.config.valid && board.config.ram_bytes == 0u64 && board.config.selector == 0u16 && board.config.cursor == 0u64 && board.phase < 64u8
+}
+
+public machine measure<'a>(
+    ram: @|mem|::Ram<'a>
+) -> u64
+    reaches none
+{
+    let size: u64 = |pages|::measure(@ram.data_bytes[..]);
+    transition size <= |pages|::INVALID - FIXED && ram.base <= |pages|::INVALID - ram.data_bytes.length {
+        true -> FIXED + size,
+        false -> 0u64
+    }
+}
+
+public machine save<'a>(
+    board: @|pc|::Pc,
+    ram: @|mem|::Ram<'a>,
+    step: u64,
+    output: @mutable [u8]
+) -> Status
+    reaches none
+{
+    let result: Status = match {
+        !supported(board) -> Status::UnsupportedBoard,
+        output.length < FIXED || measure(ram) != output.length -> Status::Size,
+        _ -> encode(board, ram, step, output)
+    };
+    result
+
+    machine encode<'a>(
+        board: @|pc|::Pc,
+        ram: @|mem|::Ram<'a>,
+        step: u64,
+        out: @mutable [u8]
+    ) -> Status
+        requires out.length >= FIXED
+        reaches none
+    {
+        |bytes|::store_u64_le(out, 0u64, 0u64);
+        |bytes|::store_u64_le(out, 8u64, MAGIC);
+        |bytes|::store_u64_le(out, 16u64, ram.base);
+        |bytes|::store_u64_le(out, 24u64, ram.data_bytes.length);
+        |bytes|::store_u64_le(out, 32u64, step);
+        |bytes|::store_u64_le(out, 40u64, board.phase as u64);
+        |bytes|::store_u64_le(out, 48u64, |processor|::SIZE);
+        |bytes|::store_u64_le(out, 56u64, |io|::SIZE);
+        let cpu: |processor|::Status = |processor|::save(@board.processor, @mutable out[HEADER..DEVICES]);
+        let status: Status = match {
+            !(cpu in |processor|::Status::Ok) -> Status::Cpu,
+            !|io|::save(@board.devices, @board.pci, @mutable out[DEVICES..FIXED]) -> Status::Devices,
+            !|pages|::save(@ram.data_bytes[..], @mutable out[FIXED..]) -> Status::Pages,
+            _ -> seal(out)
+        };
+        status
+    }
+
+    machine seal(
+        out: @mutable [u8]
+    ) -> Status
+        requires out.length >= FIXED
+        reaches none
+    {
+        let check: u64 = |codec|::fnv1a_hash_bytes(@out[8u64..out.length]);
+        |bytes|::store_u64_le(out, 0u64, check);
+        Status::Ok
+    }
+}
+
+// Restore into a board initialized with the same CPU profile. Keep all
+// mutable candidates private until the final RAM record has been checked.
+public machine restore<'a>(
+    board: @mutable |pc|::Pc,
+    ram: @mutable |mem|::Ram<'a>,
+    input: @[u8]
+) -> Result
+    reaches none
+{
+    let result: Result = match {
+        !supported(board) -> failure(Status::UnsupportedBoard),
+        input.length < FIXED -> failure(Status::Size),
+        _ -> decode(board, ram, input)
+    };
+    result
+
+    machine decode<'a>(
+        board: @mutable |pc|::Pc,
+        ram: @mutable |mem|::Ram<'a>,
+        src: @[u8]
+    ) -> Result
+        requires src.length >= FIXED
+        reaches none
+    {
+        let phase: u64 = |bytes|::load_u64_le(src, 40u64);
+        let header: bool8 = |bytes|::load_u64_le(src, 8u64) == MAGIC && |bytes|::load_u64_le(src, 48u64) == |processor|::SIZE && |bytes|::load_u64_le(
+            src,
+            56u64
+        ) == |io|::SIZE && phase < 64u64;
+        let matches: bool8 = |bytes|::load_u64_le(src, 16u64) == ram.base && |bytes|::load_u64_le(src, 24u64) == ram.data_bytes.length && ram.base <= |pages|::INVALID - ram.data_bytes.length;
+        let result: Result = match {
+            !header -> failure(Status::Header),
+            !matches -> failure(Status::Memory),
+            |bytes|::load_u64_le(src, 0u64) != |codec|::fnv1a_hash_bytes(@src[8u64..src.length]) -> failure(Status::Checksum),
+            _ -> apply(board, ram, src, (phase & 63u64) as u8)
+        };
+        result
+    }
+
+    machine apply<'a>(
+        board: @mutable |pc|::Pc,
+        ram: @mutable |mem|::Ram<'a>,
+        src: @[u8],
+        phase: u8
+    ) -> Result
+        requires src.length >= FIXED
+        reaches none
+    {
+        mutable candidate: |pc|::Pc = |pc|::start(0u64);
+        candidate.processor = board.processor;
+        candidate.phase = phase;
+        let cpu: |processor|::Status = |processor|::restore(@mutable candidate.processor, @src[HEADER..DEVICES]);
+        let status: Status = match {
+            !(cpu in |processor|::Status::Ok) -> Status::Cpu,
+            !|io|::restore(@mutable candidate.devices, @mutable candidate.pci, @src[DEVICES..FIXED]) -> Status::Devices,
+            !|pages|::restore(ram.data_bytes, @src[FIXED..src.length]) -> Status::Pages,
+            _ -> Status::Ok
+        };
+        let result: Result = match status in Status::Ok {
+            true -> {
+                $board = candidate;
+                Result { status: status, step: |bytes|::load_u64_le(src, 32u64) }
+            },
+            false -> failure(status)
+        };
+        result
+    }
+
+    machine failure(
+        status: Status
+    ) -> Result
+        reaches none
+    {
+        Result { status: status, step: 0u64 }
+    }
+}

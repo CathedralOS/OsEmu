@@ -1,4 +1,9 @@
 use pages.omg;
+use checkpoint.omg as snap;
+use {osemu_pc}/pc.omg;
+use {osemu_core}/memory.omg as mem;
+use {osemu_devices}/ports.omg;
+use {silicon_core}/binary_codec.omg as codec;
 use {omega}/language/core/collections/slice.omg;
 use {omega}/language/core/collections/byte_observation.omg as bytes;
 
@@ -67,4 +72,115 @@ machine test_reject_before_writing()
     expect(!|pages|::restore(@mutable bank.bytes[..], @bank.output[..]));
     expect(bank.bytes[0] == 0u8 && bank.bytes[23] == 0x42u8);
     expect(|pages|::measure(@bank.bytes[0..45]) == |pages|::INVALID);
+}
+
+data Capture {
+    ram: [u8; 8192];
+    first: [u8; 6904];
+    next: [u8; 6904];
+}
+
+machine resume_uart()
+    satisfies CheckpointTests::run
+{
+    mutable data: Capture = Capture { .. };
+    let program: [u8; 8] = [0xBAu8, 0xF8u8, 3u8, 0u8, 0u8, 0xECu8, 0xEEu8, 0xF4u8];
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable data.ram[..] };
+    mutable board: |pc|::Pc = |pc|::direct_linux(0u64, 256u64);
+    expect(|mem|::load(@mutable ram, 0u64, @program[..]));
+    expect(|pc|::step(@mutable board, @mutable ram) in |pc|::Event::Continue);
+    expect(|ports|::receive(@mutable board.devices, 75u8));
+    board.phase = 63u8;
+    expect(|snap|::measure(@ram) == 6904u64);
+    expect(|snap|::save(@board, @ram, 77u64, @mutable data.first[..]) in |snap|::Status::Ok);
+    echo(@mutable board, @mutable ram);
+    expect(|snap|::save(@board, @ram, 79u64, @mutable data.next[..]) in |snap|::Status::Ok);
+    board = |pc|::start(33u64);
+    |slice|::fill_bytes(ram.data_bytes, 255u8);
+    let result: |snap|::Result = |snap|::restore(@mutable board, @mutable ram, @data.first[..]);
+    expect(result.status in |snap|::Status::Ok && result.step == 77u64);
+    expect(board.phase == 63u8 && board.pci.chipset.present && board.processor.rip == 5u64);
+    echo(@mutable board, @mutable ram);
+    expect(|snap|::save(@board, @ram, 79u64, @mutable data.first[..]) in |snap|::Status::Ok);
+    expect(|slice|::bytes_equal(@data.first[..], @data.next[..]));
+
+    machine echo<'a>(
+        board: @mutable |pc|::Pc,
+        ram: @mutable |mem|::Ram<'a>
+    )
+        crashes? Trap
+    {
+        |pc|::active_step(board);
+        expect(|pc|::step(board, ram) in |pc|::Event::Continue);
+        |pc|::active_step(board);
+        let event: |pc|::Event = |pc|::step(board, ram);
+        expect(event in |pc|::Event::Transmit && event.byte == 75u8 && board.phase == 1u8);
+    }
+}
+
+machine reseal(
+    buffer: @mutable [u8]
+)
+    requires buffer.length >= 8u64
+    reaches none
+{
+    let check: u64 = |codec|::fnv1a_hash_bytes(@buffer[8u64..buffer.length]);
+    |bytes|::store_u64_le(buffer, 0u64, check);
+}
+
+machine restore_atomic()
+    satisfies CheckpointTests::run
+{
+    mutable data: Capture = Capture { .. };
+    data.ram[123] = 99u8;
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable data.ram[..] };
+    mutable board: |pc|::Pc = |pc|::start(13u64);
+    expect(|snap|::save(@board, @ram, 7u64, @mutable data.first[..]) in |snap|::Status::Ok);
+    board.devices.post = 4u8;
+    board.processor.rip = 9u64;
+    board.phase = 19u8;
+    |slice|::fill_bytes(ram.data_bytes, 42u8);
+    expect(|snap|::restore(@mutable board, @mutable ram, @data.first[0..119]).status in |snap|::Status::Size);
+    data.first[40] = 64u8;
+    expect(|snap|::restore(@mutable board, @mutable ram, @data.first[..]).status in |snap|::Status::Header);
+    data.first[40] = 0u8;
+    data.first[16] = 1u8;
+    expect(|snap|::restore(@mutable board, @mutable ram, @data.first[..]).status in |snap|::Status::Memory);
+    data.first[16] = 0u8;
+    data.first[2800] = 1u8;
+    expect(|snap|::restore(@mutable board, @mutable ram, @data.first[..]).status in |snap|::Status::Checksum);
+    reseal(@mutable data.first[..]);
+    expect(|snap|::restore(@mutable board, @mutable ram, @data.first[..]).status in |snap|::Status::Pages);
+    data.first[2112] = 0u8;
+    reseal(@mutable data.first[..]);
+    expect(|snap|::restore(@mutable board, @mutable ram, @data.first[..]).status in |snap|::Status::Devices);
+    data.first[64] = 0u8;
+    reseal(@mutable data.first[..]);
+    expect(|snap|::restore(@mutable board, @mutable ram, @data.first[..]).status in |snap|::Status::Cpu);
+    expect(board.processor.rip == 9u64 && board.phase == 19u8 && board.devices.post == 4u8);
+    expect(|snap|::measure(@ram) == 11008u64);
+    board = |pc|::power_on();
+    expect(|snap|::restore(@mutable board, @mutable ram, @data.first[..]).status in |snap|::Status::UnsupportedBoard);
+    expect(|snap|::save(@board, @ram, 0u64, @mutable data.first[..]) in |snap|::Status::UnsupportedBoard);
+}
+
+machine resume_irq()
+    satisfies CheckpointTests::run
+{
+    mutable data: Capture = Capture { .. };
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable data.ram[..] };
+    mutable board: |pc|::Pc = |pc|::start(0u64);
+    _ = |ports|::write(@mutable board.devices, 0x21u16, 0xEFu8);
+    _ = |ports|::write(@mutable board.devices, 0x3F9u16, 1u8);
+    _ = |ports|::write(@mutable board.devices, 0x3FCu16, 8u8);
+    expect(|ports|::receive(@mutable board.devices, 66u8));
+    expect(|ports|::interrupt(@board.devices));
+    expect(|snap|::save(@board, @ram, 89u64, @mutable data.first[0..2800]) in |snap|::Status::Ok);
+    expect(|ports|::acknowledge(@mutable board.devices) == 12u8);
+    expect(!|ports|::interrupt(@board.devices));
+    expect(|snap|::restore(@mutable board, @mutable ram, @data.first[0..2800]).status in |snap|::Status::Ok);
+    expect(|ports|::interrupt(@board.devices));
+    expect(|ports|::acknowledge(@mutable board.devices) == 12u8);
+    expect(!|ports|::interrupt(@board.devices));
+    expect(|ports|::read(@mutable board.devices, 0x3F8u16).value == 66u8);
 }

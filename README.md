@@ -63,8 +63,14 @@ board and ordered external inputs. It records serial and debug bytes,
 execution checkpoints and the first stop. Playback checks for divergence
 against the same starting state. A trace contains no guest RAM or disks.
 
+The [checkpoint package](machines/checkpoint/) saves a RAM-backed PC at
+a step boundary. It includes the CPU, RAM, device state, chipset, clock
+phase and caller's step number. Cold firmware, attached storage and
+host-side input schedules are outside this format.
+
 ```
 omega build --compare-tests machines/replay/build.omg
+omega build --compare-tests machines/checkpoint/build.omg
 omega build --compare-tests machines/timeline/build.omg
 ```
 

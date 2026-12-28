@@ -8,6 +8,8 @@ use {osemu_ata}/sparse.omg;
 use {osemu_ahci}/ahci.omg;
 use task_file.omg as pio;
 use ports.omg;
+use ide_dma.omg;
+use {osemu_ide}/bus_master.omg as bm;
 use {osemu_atapi}/atapi.omg;
 use {omega}/language/core/collections/byte_observation.omg as b;
 use {omega}/language/core/collections/slice.omg;
@@ -33,7 +35,7 @@ machine empty_drive<'d>(
     reaches none
 {
     let t: |ata|::Controller = drive.controller;
-    drive.media.length == 0u64 && drive.layout.mode in |sparse|::Mode::Raw && !t.standby && !t.extended && t.count_high == 0u8 && t.lba_high == 0u32
+    drive.media.length == 0u64 && drive.layout.mode in |sparse|::Mode::Raw && !t.dma && !t.standby && !t.extended && t.count_high == 0u8 && t.lba_high == 0u32
         && t.control == 0u8 && t.features == 0u8 && t.transfer == 0u8 && t.head == 0xa0u8 && t.count == 1u8 && t.lba == 1u64 && t.status == 0x50u8
         && t.error == 1u8 && !t.irq && t.phase == |ata|::Phase::Idle && t.cursor == 0u64
 }
@@ -80,6 +82,7 @@ machine header<'d>(
     out[20] = bit(optical.present);
     out[21] = bit(sata.wide);
     out[22] = bit(sata.msi.present);
+    out[23] = bit(disk.master.present);
     |b|::store_u64_le(@mutable out[..], 24u64, primary);
     |b|::store_u64_le(@mutable out[..], 32u64, second);
     let media: bool8 = match optical.present {
@@ -88,8 +91,13 @@ machine header<'d>(
                 && sata.present == (primary > 0u64),
         false -> |ports|::inactive(optical) && disk.cd.media.length == disc_bytes && (disk.has_cd || disc_bytes == 0u64)
     };
-    media && (primary != 0u64 || empty_drive(@disk.drive)) && (disk.second in |ide|::Secondary::Absent || (second != 0u64 && !disk.has_cd)) && (!sata.present
-        || primary > 0u64) && (sata.present || optical.present || |ports|::inactive(sata))
+    let paired: bool8 = match disk.second in |ide|::Secondary::Disk {
+        true -> disk.second.data.bus_master == disk.master.present,
+        false -> true
+    };
+    let wired: bool8 = paired && disk.master.present == disk.drive.bus_master && (!disk.master.present || (!sata.present && !optical.present));
+    media && wired && (primary != 0u64 || empty_drive(@disk.drive)) && (disk.second in |ide|::Secondary::Absent || (second != 0u64 && !disk.has_cd))
+        && (!sata.present || primary > 0u64) && (sata.present || optical.present || |ports|::inactive(sata))
 }
 
 machine drives<'d>(
@@ -132,7 +140,12 @@ public machine save<'d>(
         false -> |pio|::State { .. }
     };
     let ok: bool8 = out.length == SIZE && header(disk, sata, optical, disc_bytes, @mutable record) && piix(@ctl, disk.has_cd, @mutable record[64..240])
-        && drives(disk, sata.present, @primary, @secondary, @mutable record) && |ports|::encode(sata, optical, disc_bytes, @mutable record);
+        && drives(disk, sata.present, @primary, @secondary, @mutable record) && |ports|::encode(sata, optical, disc_bytes, @mutable record) && |ide_dma|::pack(
+        @disk.master,
+        primary.task.dma,
+        secondary.task.dma,
+        @mutable record
+    );
     ok && |slice|::copy_bytes_range(@record[..], out, 0u64, 0u64, SIZE)
 }
 
@@ -164,7 +177,9 @@ public machine restore<'d>(
         true -> |ports|::unpack(@src[1664..1920]),
         false -> $optical
     };
-    let topology: bool8 = first.present == sata.present && first.wide == sata.wide && first.msi.present == sata.msi.present && second.present == optical.present;
+    let master: |bm|::Adapter = |ide_dma|::unpack(src);
+    let topology: bool8 = master.present == disk.master.present && first.present == sata.present && first.wide == sata.wide && first.msi.present == sata.msi.present
+        && second.present == optical.present;
     let ok: bool8 = src.length == SIZE && header(@$disk, @$sata, @$optical, disc_bytes, @mutable record) && |cd|::restore(@mutable ctl, @src[64..240])
         && ctl.fixed_ports == disk.fixed_ports && piix(@ctl, disk.has_cd, @mutable record[64..240]) && drives(
         @$disk,
@@ -172,12 +187,18 @@ public machine restore<'d>(
         @primary,
         @secondary,
         @mutable record
-    ) && topology && |ports|::encode(@first, @second, disc_bytes, @mutable record) && |slice|::bytes_equal(src, @record[..]);
+    ) && topology && |ports|::encode(@first, @second, disc_bytes, @mutable record) && |ide_dma|::pack(
+        @master,
+        primary.task.dma,
+        secondary.task.dma,
+        @mutable record
+    ) && |slice|::bytes_equal(src, @record[..]);
     match ok {
         true -> {
             disk.command = ctl.command;
             disk.timing = ctl.timing;
             disk.slave_timing = ctl.slave_timing;
+            disk.master = master;
             disk.cd.controller = ctl.cd.controller;
             $sata = first;
             $optical = second;

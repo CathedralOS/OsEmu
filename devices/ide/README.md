@@ -46,7 +46,7 @@ Short ATAPI transfers pad the end of a phase with zeroes. Empty positions
 return zero on probes and ignore writes.
 
 After each handled access, including a configuration change, drive IRQ14
-from `ide.interrupt` and IRQ15 from `ide.cd_interrupt`. Each status register
+from `ide.interrupt` and IRQ15 from `ide.secondary_interrupt`. Each status register
 acknowledges only its own interrupt. Reading alternate status preserves
 it. Disabling either channel gates its interrupt and preserves the
 pending transfer. For SeaBIOS builds that read
@@ -54,9 +54,65 @@ pending transfer. For SeaBIOS builds that read
 set bits 1–0 of [CMOS byte 39h](https://github.com/coreboot/seabios/blob/master/src/hw/rtc.h)
 to [1 for LBA translation](https://github.com/coreboot/seabios/blob/master/src/block.h).
 
+## Bus-master IDE
+
+Call `ide.offer_dma` once before boot for a PIIX4 with bus mastering.
+Both attached ATA masters then support MWDMA0–2 and UDMA0–2.
+An ATAPI drive still transfers data through PIO. Use `ide.read` and
+`ide.write_with_ram` for *all* accesses in this profile. Supply the
+contiguous DMA-visible guest RAM at physical address zero. This
+controller has a 32-bit address space. Do not include a packed high
+memory bank in that slice.
+
+PCI command bit 0 enables BAR4 I/O decode. Bit 2 permits DMA.
+The default 16-byte aperture starts at `0xc080` and can be relocated.
+The primary channel occupies the first eight ports and the secondary
+occupies the last eight. The channel registers are as follows.
+
+| Offset | Meaning |
+| --- | --- |
+| 0 | Bit 0 starts the engine. Bit 3 selects disk to RAM |
+| 2 | Bit 0 is active. Write one to clear error and interrupt bits 1 and 2. Bits 5–6 hold software DMA flags |
+| 4 | Dword-aligned physical region descriptor table pointer |
+
+The [engine](bus_master.omg) accepts either order of START and the
+ATA command. It processes READ DMA (C8h), WRITE DMA (CAh), READ DMA
+EXT (25h) and WRITE DMA EXT (35h). The [descriptor walk](prd.omg)
+checks the complete transfer before copying. Each descriptor holds a
+32-bit address, a 16-bit even byte count with zero meaning 64 KiB,
+and an end marker at bit 31 of the second dword. The table must fit
+within one 64 KiB window. Each data region must be word-aligned and
+stay in its own 64 KiB window. The regions must total the entire
+request, at most 32 MiB, without touching the descriptor table.
+Invalid descriptors, wrong direction or a disabled bus master leave
+RAM and disk data unchanged. The bus-master interrupt latch and ATA
+interrupt acknowledgement are independent.
+
+### Direct Linux check
+
+Use the [Alpine virt kernel and full initramfs](../ahci/#check-guest-dma)
+for `$KERNEL` and `$INITRD`. The runner attaches a private writable
+copy of the 64 KiB smoke ROM as a disposable disk. It discards changes
+on exit. Use `--piix-dma=KERNEL_ARGUMENTS` for an explicit command
+line or `--piix-dma-shell=COMMAND` to enter the initramfs shell.
+
+```
+omega build --build-dir build/linux-dma apps/linux/build.omg
+omega run --target windows_x86_64 tools/smoke-rom/build.omg > build/smoke.rom
+build/linux-dma/osemu_linux \
+  '--piix-dma-shell=b=/bin/busybox; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b mount -t devtmpfs devtmpfs /dev; $b modprobe sd_mod; $b cat /proc/partitions; if [ -b /dev/sda ]; then echo MASTER-$((6*7)) | $b dd of=/dev/sda bs=512 seek=23; $b sync; echo 3 > /proc/sys/vm/drop_caches; $b dd if=/dev/sda bs=512 skip=23 count=1 | $b hexdump -C; fi; echo DONE' \
+  "$INITRD" build/smoke.rom < "$KERNEL" > build/dma.serial 2> build/dma.log
+```
+
+Alpine reported `ata_piix`, UDMA/33, bus-master ports `0xc080` and
+`0xc088`, and IRQs 14 and 15. After a write to sector 23, sync and
+page cache drop, the guest read back `MASTER-42` and LF. The controller
+transferred 12,288 bytes to memory and 4,096 bytes to disk with zero
+errors. The UDMA control and timing register was `0x00020001`.
+
 ## Scope and checks
 
-This PIO-only profile leaves programming-interface bit 7 clear and exposes
+The default PIO-only profile leaves programming-interface bit 7 clear and exposes
 no bus-master BAR, DMA or UDMA controls. IDETIM and SIDETIM retain writable
 timing bits without introducing transfer latency. Native PCI IDE mode,
 CHS and host persistence are outside this implementation. See the

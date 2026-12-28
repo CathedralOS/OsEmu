@@ -1,0 +1,245 @@
+// PIIX4 compatibility-mode bus-master registers. The task file and
+// START may arrive in either order. Complete synchronously when both
+// are ready. Never retain references to guest RAM or a host service.
+use prd.omg;
+use {osemu_ata}/ata.omg;
+use {osemu_ata}/sparse.omg;
+
+public const BASE: u16 = 0xc080u16;
+
+public data Channel [copy] {
+    command: u8;
+    status: u8;
+    table: u32;
+    reads: u64;
+    writes: u64;
+    errors: u64;
+}
+
+public data Adapter [copy] {
+    present: bool8;
+    enabled: bool8;
+    base: u16;
+    timing: u32;
+    first: Channel;
+    second: Channel;
+}
+
+public machine ports(
+    adapter: @Adapter,
+    port: u16,
+    width: u8
+) -> bool8
+    reaches none
+{
+    let lane: bool8 = width == 1u8 || (width == 2u8 && (port & 1u16) == 0u16) || (width == 4u8 && (port & 3u16) == 0u16);
+    adapter.present && adapter.base != 0u16 && (port & 0xfff0u16) == adapter.base && lane
+}
+
+machine mask(
+    width: u8
+) -> u32
+    reaches none
+{
+    transition width {
+        1u8 -> 255u32,
+        2u8 -> 65535u32,
+        _ -> 0xffffffffu32
+    }
+}
+
+public machine read(
+    ch: @Channel,
+    port: u16,
+    width: u8
+) -> u32
+    reaches none
+{
+    let word: u32 = match (port & 4u16) != 0u16 {
+        true -> ch.table,
+        false -> (ch.command as u32) | ((ch.status as u32) <<% 16u32)
+    };
+    (word >>((port & 3u16) *% 8u16)) & mask(width)
+}
+
+public machine write(
+    ch: @mutable Channel,
+    port: u16,
+    width: u8,
+    value: u32
+)
+    reaches none
+{
+    let shift: u16 = (port & 3u16) *% 8u16;
+    let bits: u32 = mask(width) <<% shift;
+    let data: u32 = (value <<% shift) & bits;
+    match (port & 4u16) != 0u16 {
+        true -> {
+            ch.table = ((ch.table & (bits ^ 0xffffffffu32)) | data) & 0xfffffffcu32;
+        },
+        false -> {
+            // Bits 5/6 are software-maintained per-device DMA flags.
+            // Error and interrupt are independent write-one-to-clear bits.
+            match (bits & 0xff0000u32) != 0u32 {
+                true -> {
+                    let byte: u8 = ((data >> 16u32) & 255u32) as u8;
+                    ch.status = (ch.status & 1u8) | (ch.status & 6u8 & (byte ^ 255u8)) | (byte & 0x60u8);
+                },
+                false -> {}
+            };
+            match (bits & 255u32) != 0u32 {
+                true -> {
+                    let next: u8 = (data & 9u32) as u8;
+                    match {
+                        (next & 1u8) == 0u8 -> {
+                            ch.status = ch.status & 0xfeu8;
+                        },
+                        (ch.command & 1u8) == 0u8 -> {
+                            ch.status = ch.status | 1u8;
+                        },
+                        _ -> {}
+                    };
+                    ch.command = next;
+                },
+                false -> {}
+            };
+        }
+    };
+}
+
+public machine observe(
+    ch: @mutable Channel,
+    before: bool8,
+    after: bool8
+)
+    reaches none
+{
+    match !before && after {
+        true -> {
+            ch.status = ch.status | 4u8;
+        },
+        false -> {}
+    };
+}
+
+public machine run<'d>(
+    ch: @mutable Channel,
+    drive: @mutable |ata|::Drive<'d>,
+    ram: @mutable [u8],
+    enabled: bool8
+)
+    reaches none
+{
+    match drive.controller.dma && (ch.status & 1u8) != 0u8 {
+        true -> {
+            let first: u64 = |ata|::address(@drive.controller);
+            let count: u64 = |ata|::remaining(@drive.controller);
+            let bytes: u64 = count <<% 9u64;
+            let read: bool8 = drive.controller.phase == |ata|::Phase::ReadSectors;
+            let valid: bool8 = enabled && drive.bus_master && ((ch.command & 8u8) != 0u8) == read && (read || drive.controller.phase == |ata|::Phase::WriteSectors)
+                && |ata|::in_range(|ata|::sectors(drive), first, count, drive.controller.extended) && |prd|::valid(@ram[..], ch.table, bytes);
+            let ok: bool8 = valid && transfer(drive, ram, ch.table, first, count, read);
+            |ata|::complete_dma(@mutable drive.controller, ok);
+            ch.status = (ch.status & 0xfeu8) | 4u8;
+            match {
+                !ok -> {
+                    ch.status = ch.status | 2u8;
+                    ch.errors = ch.errors +% 1u64;
+                },
+                read -> {
+                    ch.reads = ch.reads +% bytes;
+                },
+                _ -> {
+                    ch.writes = ch.writes +% bytes;
+                }
+            };
+        },
+        false -> {}
+    };
+}
+
+machine transfer<'d>(
+    d: @mutable |ata|::Drive<'d>,
+    ram: @mutable [u8],
+    table: u32,
+    first: u64,
+    count: u64,
+    read: bool8
+) -> bool8
+    reaches none
+{
+    mutable cursor: |prd|::Cursor = |prd|::Cursor { at: table as u64, .. };
+    let start: u64 = first <<% 9u64;
+    let end: u64 = start +% (count <<% 9u64);
+    let layout: |sparse|::Layout = d.layout;
+    let sparse: bool8 = layout.mode in |sparse|::Mode::Sparse;
+    let result: bool8 = match {
+        !sparse && start < end && end <= d.media.length -> |prd|::transfer(@mutable cursor, ram, @mutable d.media[start..end], read),
+        !sparse -> false,
+        !read && !|sparse|::room(@d.media[..], layout, first, count) -> false,
+        read && !readable(@d.media[..], layout, first, count) -> false,
+        _ -> pages(@mutable cursor, ram, d, first, count, read)
+    };
+    result
+}
+
+machine readable(
+    src: @[u8],
+    d: |sparse|::Layout,
+    first: u64,
+    count: u64
+) -> bool8
+    reaches none
+{
+    let need: u64 = |sparse|::required(d.sectors, d.capacity);
+    let last: u64 = (first +% count -% 1u64) >> 7u64;
+    let n: u64 = last -% (first >> 7u64) +% 1u64;
+    need > 0u64 && need <= src.length && d.table == |sparse|::pages(d.sectors) *% 4u64 && d.allocated <= d.capacity && n <= 513u64 && valid(
+        src,
+        d,
+        first >> 7u64,
+        n
+    )
+
+    machine valid(
+        src: @[u8],
+        d: |sparse|::Layout,
+        at: u64,
+        left: u64
+    ) -> bool8
+        terminates by left
+        reaches none
+    {
+        let slot: u64 = |sparse|::slot(src, d, at);
+        transition {
+            slot > d.allocated -> false,
+            left <= 1u64 -> true,
+            _ -> valid(src, d, at +% 1u64, left - 1u64)
+        }
+    }
+}
+
+machine pages<'d>(
+    cursor: @mutable |prd|::Cursor,
+    ram: @mutable [u8],
+    d: @mutable |ata|::Drive<'d>,
+    lba: u64,
+    left: u64,
+    read: bool8
+) -> bool8
+    terminates by left
+    reaches none
+{
+    mutable sector: [u8; 512];
+    let ok: bool8 = left > 0u64 && (!read || |sparse|::read(@d.media[..], d.layout, lba, @mutable sector[..])) && |prd|::transfer(
+        cursor,
+        ram,
+        @mutable sector[..],
+        read
+    ) && (read || |sparse|::write(d.media, @mutable d.layout, lba, @sector[..]));
+    transition {
+        !ok -> false,
+        left <= 1u64 -> true,
+        _ -> pages(cursor, ram, d, lba +% 1u64, left - 1u64, read)
+    }
+}

@@ -2,6 +2,7 @@
 // task file supplies the primary master. IRQ15 serves ATA or ATAPI.
 use {osemu_ata}/ata.omg;
 use {osemu_atapi}/atapi.omg;
+use bus_master.omg as bm;
 
 public const CONFIG_ADDRESS: u32 = 0x8000_0900u32;
 public const IRQ: u8 = 14u8;
@@ -25,6 +26,7 @@ public data Controller<'disk> {
     command: u32;
     timing: u32;
     slave_timing: u32;
+    master: |bm|::Adapter;
 }
 
 public data Read [copy] {
@@ -45,7 +47,8 @@ public machine attach<'disk>(
         fixed_ports: false,
         command: 0u32,
         timing: 0u32,
-        slave_timing: 0u32
+        slave_timing: 0u32,
+        master: |bm|::Adapter { .. }
     }
 }
 
@@ -63,7 +66,8 @@ public machine attach_pair<'disk>(
         fixed_ports: false,
         command: 0u32,
         timing: 0u32,
-        slave_timing: 0u32
+        slave_timing: 0u32,
+        master: |bm|::Adapter { .. }
     }
 }
 
@@ -94,8 +98,25 @@ public machine attach_cd<'disk>(
         fixed_ports: false,
         command: 0u32,
         timing: 0u32,
-        slave_timing: 0u32
+        slave_timing: 0u32,
+        master: |bm|::Adapter { .. }
     }
+}
+
+// Opt in before exposing the function to the guest. ATAPI stays PIO.
+public machine offer_dma<'d>(
+    ctl: @mutable Controller<'d>
+)
+    reaches none
+{
+    ctl.master = |bm|::Adapter { present: true, base: |bm|::BASE, .. };
+    ctl.drive.bus_master = true;
+    match ctl.second in Secondary::Disk {
+        true -> {
+            ctl.second.data.bus_master = true;
+        },
+        false -> {}
+    };
 }
 
 machine lane(
@@ -125,15 +146,42 @@ machine header<'disk>(
 ) -> u32
     reaches none
 {
-    // The PIO profile intentionally leaves the DMA programming-interface
-    // bit clear and omits BAR4, the bus-master command and UDMA registers.
+    let command: u32 = match ctl.master.enabled {
+        true -> ctl.command | 4u32,
+        false -> ctl.command
+    };
     transition offset {
         0u8 -> 0x7111_8086u32,
-        4u8 -> 0x0280_0000u32 | ctl.command,
-        8u8 -> 0x0101_0000u32,
+        4u8 -> 0x0280_0000u32 | command,
+        8u8 -> interface(ctl.master.present),
+        0x20u8 -> bar(ctl.master.present, ctl.master.base),
         0x40u8 -> ctl.timing,
         0x44u8 -> ctl.slave_timing,
+        0x48u8 -> ctl.master.timing,
         _ -> 0u32
+    }
+
+    machine interface(
+        present: bool8
+    ) -> u32
+        reaches none
+    {
+        transition present {
+            true -> 0x0101_8000u32,
+            false -> 0x0101_0000u32
+        }
+    }
+
+    machine bar(
+        present: bool8,
+        base: u16
+    ) -> u32
+        reaches none
+    {
+        transition present {
+            true -> (base as u32) | 1u32,
+            false -> 0u32
+        }
     }
 }
 
@@ -172,6 +220,13 @@ public machine config_write<'disk>(
         !valid -> {},
         field == 4u8 -> {
             ctl.command = merged & 1u32;
+            ctl.master.enabled = ctl.master.present && (merged & 4u32) != 0u32;
+        },
+        ctl.master.present && field == 0x20u8 -> {
+            ctl.master.base = (merged & 0xfff0u32) as u16;
+        },
+        ctl.master.present && field == 0x48u8 -> {
+            ctl.master.timing = merged & 0x3333000fu32;
         },
         field == 0x40u8 -> {
             // IDETIM[11:10] are reserved on each channel.
@@ -270,7 +325,7 @@ public machine claims<'disk>(
     reaches none
 {
     let target: Target = decode(ctl, port, width);
-    !(target in Target::Unclaimed)
+    !(target in Target::Unclaimed) || ((ctl.command & 1u32) != 0u32 && |bm|::ports(@ctl.master, port, width))
 }
 
 public machine read<'disk>(
@@ -280,8 +335,18 @@ public machine read<'disk>(
 ) -> Read
     reaches none
 {
+    let primary: bool8 = ctl.master.present && interrupt(ctl);
+    let secondary: bool8 = ctl.master.present && secondary_interrupt(ctl);
     let reply: Read = match decode(ctl, port, width) {
-        Target::Unclaimed -> Read { .. },
+        Target::Unclaimed -> {
+            let ok: bool8 = (ctl.command & 1u32) != 0u32 && |bm|::ports(@ctl.master, port, width);
+            let data: u32 = match {
+                !ok -> 0u32,
+                (port & 8u16) != 0u16 -> |bm|::read(@ctl.master.second, port, width),
+                _ -> |bm|::read(@ctl.master.first, port, width)
+            };
+            Read { handled: ok, value: data }
+        },
         Target::Empty -> Read { handled: true, value: 0u32 },
         Target::Second ->
             match ctl.second in Secondary::Disk {
@@ -295,6 +360,7 @@ public machine read<'disk>(
         Target::Pair -> disk_read(@mutable ctl.drive, |ata|::DATA, 4u8),
         Target::Single { translated } -> disk_read(@mutable ctl.drive, translated, width)
     };
+    latch(ctl, primary, secondary);
     reply
 }
 
@@ -328,8 +394,18 @@ public machine write<'disk>(
 ) -> bool8
     reaches none
 {
+    let primary: bool8 = ctl.master.present && interrupt(ctl);
+    let secondary: bool8 = ctl.master.present && secondary_interrupt(ctl);
     let handled: bool8 = match decode(ctl, port, width) {
-        Target::Unclaimed -> false,
+        Target::Unclaimed -> {
+            let ok: bool8 = (ctl.command & 1u32) != 0u32 && |bm|::ports(@ctl.master, port, width);
+            match {
+                !ok -> {},
+                (port & 8u16) != 0u16 -> |bm|::write(@mutable ctl.master.second, port, width, value),
+                _ -> |bm|::write(@mutable ctl.master.first, port, width, value)
+            };
+            ok
+        },
         Target::Empty -> true,
         Target::Second ->
             match ctl.second in Secondary::Disk {
@@ -339,6 +415,49 @@ public machine write<'disk>(
         Target::Optical -> |atapi|::write(@mutable ctl.cd, port, width, value),
         Target::Pair -> disk_write(@mutable ctl.drive, |ata|::DATA, 4u8, value),
         Target::Single { translated } -> disk_write(@mutable ctl.drive, translated, width, value)
+    };
+    latch(ctl, primary, secondary);
+    handled
+}
+
+machine latch<'d>(
+    ctl: @mutable Controller<'d>,
+    primary: bool8,
+    secondary: bool8
+)
+    reaches none
+{
+    match ctl.master.present {
+        true -> {
+            let first: bool8 = interrupt(ctl);
+            let second: bool8 = secondary_interrupt(ctl);
+            |bm|::observe(@mutable ctl.master.first, primary, first);
+            |bm|::observe(@mutable ctl.master.second, secondary, second);
+        },
+        false -> {}
+    };
+}
+
+public machine write_with_ram<'d>(
+    ctl: @mutable Controller<'d>,
+    ram: @mutable [u8],
+    port: u16,
+    width: u8,
+    value: u32
+) -> bool8
+    reaches none
+{
+    let handled: bool8 = write(ctl, port, width, value);
+    let enabled: bool8 = ctl.master.enabled && (ctl.command & 1u32) != 0u32;
+    match handled && ctl.master.present {
+        true -> {
+            |bm|::run(@mutable ctl.master.first, @mutable ctl.drive, ram, enabled);
+            match ctl.second in Secondary::Disk {
+                true -> |bm|::run(@mutable ctl.master.second, @mutable ctl.second.data, ram, enabled),
+                false -> {}
+            };
+        },
+        false -> {}
     };
     handled
 }

@@ -1,0 +1,95 @@
+// OSST offsets 1920..1999 retain PCI programming and both IDE bus
+// masters. Descriptors themselves are part of the enclosing RAM image.
+use {osemu_ide}/bus_master.omg as bm;
+use {omega}/language/core/collections/byte_observation.omg as b;
+
+machine encode(
+    ch: @|bm|::Channel,
+    pending: bool8,
+    out: @mutable [u8]
+) -> bool8
+    requires out.length == 32u64
+    reaches none
+{
+    out[0] = ch.command;
+    out[1] = ch.status;
+    |b|::store_u32_le(out, 4u64, ch.table);
+    |b|::store_u64_le(out, 8u64, ch.reads);
+    |b|::store_u64_le(out, 16u64, ch.writes);
+    |b|::store_u64_le(out, 24u64, ch.errors);
+    // A synchronous transfer cannot be captured with both START active
+    // and a waiting DMA task. Either side may be ready independently.
+    (ch.command & 9u8) == ch.command && (ch.status & 0x67u8) == ch.status && (ch.table & 3u32) == 0u32 && ((ch.reads | ch.writes) & 511u64) == 0u64
+        && ((ch.status & 1u8) == 0u8 || ((ch.command & 1u8) != 0u8 && !pending))
+}
+
+public machine pack(
+    dma: @|bm|::Adapter,
+    first: bool8,
+    second: bool8,
+    out: @mutable [u8; 2048]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match dma.present {
+        true -> {
+            out[1920] = match dma.enabled {
+                true -> 1u8,
+                false -> 0u8
+            };
+            |b|::store_u32_le(@mutable out[..], 1924u64, dma.base as u32);
+            |b|::store_u32_le(@mutable out[..], 1928u64, dma.timing);
+            (dma.base & 15u16) == 0u16 && (dma.timing & 0x3333000fu32) == dma.timing && encode(@dma.first, first, @mutable out[1936..1968]) && encode(
+                @dma.second,
+                second,
+                @mutable out[1968..2000]
+            )
+        },
+        false -> !first && !second && !dma.enabled && dma.base == 0u16 && dma.timing == 0u32 && empty(@dma.first) && empty(@dma.second)
+    };
+    ok
+
+    machine empty(
+        ch: @|bm|::Channel
+    ) -> bool8
+        reaches none
+    {
+        ch.command == 0u8 && ch.status == 0u8 && ch.table == 0u32 && ch.reads == 0u64 && ch.writes == 0u64 && ch.errors == 0u64
+    }
+}
+
+public machine unpack(
+    src: @[u8]
+) -> |bm|::Adapter
+    reaches none
+{
+    let adapter: |bm|::Adapter = match src.length == 2048u64 && src[23] == 1u8 {
+        true ->
+            |bm|::Adapter {
+                present: true,
+                enabled: src[1920] == 1u8,
+                base: (|b|::load_u32_le(src, 1924u64) & 65535u32) as u16,
+                timing: |b|::load_u32_le(src, 1928u64),
+                first: channel(@src[1936..1968]),
+                second: channel(@src[1968..2000])
+            },
+        false -> |bm|::Adapter { .. }
+    };
+    adapter
+
+    machine channel(
+        src: @[u8]
+    ) -> |bm|::Channel
+        requires src.length == 32u64
+        reaches none
+    {
+        |bm|::Channel {
+            command: src[0],
+            status: src[1],
+            table: |b|::load_u32_le(src, 4u64),
+            reads: |b|::load_u64_le(src, 8u64),
+            writes: |b|::load_u64_le(src, 16u64),
+            errors: |b|::load_u64_le(src, 24u64)
+        }
+    }
+}

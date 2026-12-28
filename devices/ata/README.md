@@ -69,7 +69,12 @@ The reset runner and OSAD codec use lower slot limits.
 
 The [AHCI controller](../ahci/#discard-and-flush) can explicitly
 release a whole page with ATA TRIM. PIIX and AHCI can reopen the
-same OSAD image. The PIO path does not advertise DMA or TRIM.
+same OSAD image. The default PIO path does not advertise DMA or TRIM.
+The [PIIX bus-master profile](../ide/#bus-master-ide) enables READ
+and WRITE DMA, their extended commands, and negotiated transfer modes
+through UDMA/33. Pending DMA tasks reject PIO data transfers. The
+bus master validates the descriptor table, completes the transfer
+and then signals ATA status and INTRQ.
 
 The controller checks an entire command before asserting DRQ. A request
 past the logical end returns IDNF. If the command would need more slots
@@ -82,7 +87,7 @@ and cold boot examples.
 
 Operations complete synchronously. FLUSH CACHE acknowledges completion
 to the supplied in-memory image. Persistence across host failure requires
-a separate storage provider. The current profile omits CHS, DMA,
+a separate storage provider. The ISA profile omits CHS, DMA,
 ATAPI, a second device, media latency and write caching. Unsupported
 commands set the guest error register. Unsupported access widths and
 ports propagate to the caller.

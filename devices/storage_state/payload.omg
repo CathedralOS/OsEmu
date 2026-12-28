@@ -34,6 +34,7 @@ public data Layout [copy] {
     sata_cd: bool8;
     wide: bool8;
     msi: bool8;
+    dma: bool8;
 }
 
 machine geometry(
@@ -102,12 +103,12 @@ public machine header(
         let first: Disk = slot(@src[256..832], |b|::load_u64_le(src, 24u64));
         let second: Disk = slot(@src[832..1408], |b|::load_u64_le(src, 32u64));
         let disc: u64 = |b|::load_u64_le(src, 8u64);
-        let flags: u8 = src[16] | src[17] | src[18] | src[19] | src[20] | src[21] | src[22];
-        let valid: bool8 = |b|::load_u32_le(src, 0u64) == |record|::MAGIC && |b|::load_u32_le(src, 4u64) == |record|::FORMAT && flags <= 1u8 && src[23] == 0u8
-            && |stream|::zeros(@src[40..64], 0u64) && first.valid && second.valid && (src[17] == 1u8) == (second.sectors != 0u64) && (src[19] == 0u8
-            || first.sectors != 0u64) && (src[20] == 0u8 || (src[19] == 1u8) == (first.sectors != 0u64)) && (src[22] == 0u8 || (src[19] | src[20]) != 0u8)
-            && (src[16] == 0u8 || src[20] == 0u8) && ((src[16] | src[20]) == 0u8 || second.sectors == 0u64) && (disc == 0u64 || ((src[16] | src[20]) == 1u8
-            && |atapi|::valid_media(disc)));
+        let flags: u8 = src[16] | src[17] | src[18] | src[19] | src[20] | src[21] | src[22] | src[23];
+        let valid: bool8 = |b|::load_u32_le(src, 0u64) == |record|::MAGIC && |b|::load_u32_le(src, 4u64) == |record|::FORMAT && flags <= 1u8 && (src[23] == 0u8
+            || (src[19] | src[20]) == 0u8) && |stream|::zeros(@src[40..64], 0u64) && first.valid && second.valid && (src[17] == 1u8) == (second.sectors != 0u64)
+            && (src[19] == 0u8 || first.sectors != 0u64) && (src[20] == 0u8 || (src[19] == 1u8) == (first.sectors != 0u64)) && (src[22] == 0u8
+            || (src[19] | src[20]) != 0u8) && (src[16] == 0u8 || src[20] == 0u8) && ((src[16] | src[20]) == 0u8 || second.sectors == 0u64) && (disc == 0u64
+            || ((src[16] | src[20]) == 1u8 && |atapi|::valid_media(disc)));
         transition valid {
             true ->
                 Layout {
@@ -121,7 +122,8 @@ public machine header(
                     sata: src[19] == 1u8,
                     sata_cd: src[20] == 1u8,
                     wide: src[21] == 1u8,
-                    msi: src[22] == 1u8
+                    msi: src[22] == 1u8,
+                    dma: src[23] == 1u8
                 },
             false -> Layout { .. }
         }
@@ -261,7 +263,7 @@ public machine restore<'d>(
         false -> h.second.bytes == 0u64
     };
     let disc: bool8 = disk.has_cd == h.ide_cd && (!disk.has_cd || disk.cd.media.length == h.disc_bytes);
-    let ready: bool8 = h.valid && pair && disc && disk.fixed_ports == h.fixed_ports && fits(h.first, disk.drive.media.length);
+    let ready: bool8 = h.valid && pair && disc && disk.master.present == h.dma && disk.fixed_ports == h.fixed_ports && fits(h.first, disk.drive.media.length);
     let done: bool8 = ready && split <= src.length && validate(osst, src) && install(@mutable disk.drive, h.first, @src[..split]);
     transition done && split <= src.length && disk.second in |ide|::Secondary::Disk {
         true -> install(@mutable disk.second.data, h.second, @src[split..]),

@@ -90,8 +90,9 @@ machine valid<'d>(
         |sparse|::Mode::Raw -> !state.exhausted && d.layout.sectors == 0u64 && d.layout.table == 0u64 && d.layout.capacity == 0u64 && d.layout.allocated == 0u64,
         _ -> false
     };
-    let mode: bool8 = t.transfer <= 1u8 || (t.transfer >= 8u8 && t.transfer <= 12u8);
-    let banks: bool8 = t.lba <= |sparse|::LBA28_SECTORS && t.lba_high <= 0xffffffu32 && (!t.extended || t.phase == |ata|::Phase::ReadSectors || t.phase == |ata|::Phase::WriteSectors);
+    let media: bool8 = t.phase == |ata|::Phase::ReadSectors || t.phase == |ata|::Phase::WriteSectors;
+    let mode: bool8 = |ata|::mode(t.transfer, d.bus_master) && (!t.dma || (media && d.bus_master && !t.irq && t.cursor == 0u64));
+    let banks: bool8 = t.lba <= |sparse|::LBA28_SECTORS && t.lba_high <= 0xffffffu32 && (!t.extended || media);
     state.valid && geometry && total > 0u64 && banks && (t.head & 15u8) == 0u8 && mode && (!attached_to_sata || (ready(@t) && !t.standby && t.control == 0u8))
         && transfer(d, @t, total)
 }
@@ -154,6 +155,10 @@ public machine encode<'d>(
         true -> 1u8,
         false -> 0u8
     };
+    out[57] = match t.dma {
+        true -> 1u8,
+        false -> 0u8
+    };
     valid(d, state, attached_to_sata) && (n == 0u64 || |slice|::copy_bytes_range(@t.staging[..], out, 0u64, 64u64, n))
 }
 
@@ -182,6 +187,7 @@ public machine decode<'d>(
         irq: src[9] == 1u8,
         extended: src[11] == 1u8,
         standby: src[56] == 1u8,
+        dma: src[57] == 1u8,
         count_high: src[12],
         lba_high: (src[13] as u32) | ((src[14] as u32) <<% 8u32) | ((src[15] as u32) <<% 16u32),
         lba: |b|::load_u64_le(src, 16u64),

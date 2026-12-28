@@ -45,7 +45,10 @@ public machine step<'m, 'd>(
     reaches none
 {
     let reason: |cpu|::Exit = |pc|::issue::<|mem|::Ram<'m>, |mem|::RamBus::<'m>>(board, ram);
-    let event: |pc|::Event = dispatch(board, disk, reason);
+    let event: |pc|::Event = match disk.master.present && ram.base == 0u64 {
+        true -> dispatch_with_ram(board, disk, ram.data_bytes, reason),
+        false -> dispatch(board, disk, reason)
+    };
     |pc|::finish_input::<|mem|::Ram<'m>, |mem|::RamBus::<'m>>(board, ram, event)
 }
 
@@ -59,13 +62,28 @@ public machine active_slice<'m, 'd>(
     reaches none
 {
     let issued: |pc|::Issued = |pc|::active_issue(board, ram, limit);
-    let event: |pc|::Event = dispatch(board, disk, issued.reason);
+    let event: |pc|::Event = match disk.master.present && ram.base == 0u64 {
+        true -> dispatch_with_ram(board, disk, ram.data_bytes, issued.reason),
+        false -> dispatch(board, disk, issued.reason)
+    };
     |pc|::finish_slice(board, ram, event, issued.steps)
 }
 
 public machine dispatch<'d>(
     board: @mutable |pc|::Pc,
     disk: @mutable |ide|::Controller<'d>,
+    reason: |cpu|::Exit
+) -> |pc|::Event
+    reaches none
+{
+    mutable empty: [u8; 1];
+    dispatch_with_ram(board, disk, @mutable empty[..0], reason)
+}
+
+public machine dispatch_with_ram<'d>(
+    board: @mutable |pc|::Pc,
+    disk: @mutable |ide|::Controller<'d>,
+    ram: @mutable [u8],
     reason: |cpu|::Exit
 ) -> |pc|::Event
     reaches none
@@ -91,7 +109,7 @@ public machine dispatch<'d>(
         |cpu|::Exit::Out { port, width, value } ->
             match {
                 selected(address, |ide|::CONFIG_ADDRESS, port, width) -> |ide|::config_write(disk, offset(address, port), width, value),
-                |ide|::claims(disk, port, width) -> |ide|::write(disk, port, width, value),
+                |ide|::claims(disk, port, width) -> |ide|::write_with_ram(disk, ram, port, width, value),
                 _ -> false
             },
         _ -> false

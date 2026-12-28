@@ -1,0 +1,301 @@
+use prd.omg;
+use ide.omg;
+use bus_master.omg as master;
+use {osemu_ata}/ata.omg;
+use {osemu_ata}/sparse.omg;
+use {omega}/language/core/collections/byte_observation.omg as b;
+
+public trait DmaTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine configure<'d>(
+    disk: @mutable |ide|::Controller<'d>
+)
+    crashes? Trap
+{
+    |ide|::offer_dma(disk);
+    check(|ide|::config_write(disk, 4u8, 2u8, 5u32));
+    check(|ide|::config_write(disk, 0x40u8, 4u8, 0x80008000u32));
+}
+
+machine put<'d>(
+    d: @mutable |ide|::Controller<'d>,
+    ram: @mutable [u8],
+    port: u16,
+    value: u32
+)
+    crashes? Trap
+{
+    check(|ide|::write_with_ram(d, ram, port, 1u8, value))
+}
+
+machine issue<'d>(
+    d: @mutable |ide|::Controller<'d>,
+    ram: @mutable [u8],
+    base: u16,
+    cmd: u32,
+    lba: u32
+)
+    crashes? Trap
+{
+    put(d, ram, base +% 6u16, 0xe0u32);
+    put(d, ram, base +% 2u16, 0u32);
+    put(d, ram, base +% 3u16, 0u32);
+    put(d, ram, base +% 4u16, 0u32);
+    put(d, ram, base +% 5u16, 0u32);
+    put(d, ram, base +% 2u16, 1u32);
+    put(d, ram, base +% 3u16, lba);
+    put(d, ram, base +% 4u16, 0u32);
+    put(d, ram, base +% 5u16, 0u32);
+    put(d, ram, base +% 7u16, cmd);
+}
+
+machine dma_pci()
+    satisfies DmaTests::run
+{
+    mutable a: [u8; 2048];
+    mutable ram: [u8; 4096];
+    mutable d: |ide|::Controller = |ide|::attach(@mutable a[..]);
+    check(|ide|::config_read(@d, 9u8, 1u8) == 0u32 && |ide|::config_read(@d, 32u8, 4u8) == 0u32);
+    |ide|::offer_dma(@mutable d);
+    check(|ide|::config_read(@d, 9u8, 1u8) == 0x80u32 && |ide|::config_read(@d, 32u8, 4u8) == 0xc081u32);
+    check(!|ide|::claims(@d, |master|::BASE, 1u8));
+    check(|ide|::config_write(@mutable d, 32u8, 4u8, 0xffffffffu32));
+    check(|ide|::config_read(@d, 32u8, 4u8) == 0xfff1u32);
+    check(|ide|::config_write(@mutable d, 32u8, 2u8, 0x8019u32));
+    check(|ide|::config_read(@d, 32u8, 4u8) == 0x8011u32);
+    check(|ide|::config_write(@mutable d, 4u8, 2u8, 5u32) && |ide|::config_read(@d, 4u8, 2u8) == 5u32);
+    check(!|ide|::claims(@d, |master|::BASE, 1u8) && |ide|::claims(@d, 0x801fu16, 1u8));
+    check(!|ide|::claims(@d, 0x8015u16, 2u8) && !|ide|::claims(@d, 0x8020u16, 1u8));
+    check(|ide|::config_write(@mutable d, 0x48u8, 4u8, 0xffffffffu32));
+    check(|ide|::config_read(@d, 0x48u8, 4u8) == 0x3333000fu32);
+    put(@mutable d, @mutable ram[..], 0x8014u16, 0xffu32);
+    check(|ide|::write_with_ram(@mutable d, @mutable ram[..], 0x8016u16, 2u8, 0xabcdu32));
+    check(|ide|::read(@mutable d, 0x8014u16, 4u8).value == 0xabcd00fcu32);
+    check(|ide|::read(@mutable d, 0x801cu16, 4u8).value == 0u32);
+}
+
+machine dma_two_masters()
+    satisfies DmaTests::run
+{
+    mutable a: [u8; 2048];
+    mutable b1: [u8; 2048];
+    mutable ram: [u8; 4096];
+    b1[512] = 0x42u8;
+    b1[1023] = 0x71u8;
+    mutable d: |ide|::Controller = |ide|::attach_pair(@mutable a[..], @mutable b1[..]);
+    configure(@mutable d);
+    |b|::store_u32_le(@mutable ram[..], 64u64, 2048u32);
+    |b|::store_u32_le(@mutable ram[..], 68u64, 0x80000200u32);
+    put(@mutable d, @mutable ram[..], 0xc08cu16, 64u32);
+    // Start bus master before submitting the ATA command.
+    put(@mutable d, @mutable ram[..], 0xc088u16, 9u32);
+    check(|ide|::read(@mutable d, 0xc08au16, 1u8).value == 1u32);
+    issue(@mutable d, @mutable ram[..], 0x170u16, 0x25u32, 1u32);
+    check(ram[2048] == 0x42u8 && ram[2559] == 0x71u8 && d.master.second.reads == 512u64);
+    check(|ide|::secondary_interrupt(@d) && !|ide|::interrupt(@d));
+    check(|ide|::read(@mutable d, 0x177u16, 1u8).value == 0x50u32 && !|ide|::secondary_interrupt(@d));
+    check(|ide|::read(@mutable d, 0xc08au16, 1u8).value == 4u32);
+    put(@mutable d, @mutable ram[..], 0xc08au16, 0x24u32);
+    check(|ide|::read(@mutable d, 0xc08au16, 1u8).value == 0x20u32);
+    put(@mutable d, @mutable ram[..], 0xc084u16, 64u32);
+    issue(@mutable d, @mutable ram[..], 0x1f0u16, 0xcau32, 3u32);
+    check(d.drive.controller.dma && !|ide|::interrupt(@d));
+    put(@mutable d, @mutable ram[..], 0xc080u16, 1u32);
+    check(!d.drive.controller.dma && d.master.first.writes == 512u64 && |ide|::interrupt(@d));
+    check(d.drive.media.length == 2048u64 && d.drive.media[1536] == 0x42u8 && d.drive.media[2047] == 0x71u8);
+    // Bus-master W1C is independent of ATA status acknowledgment.
+    put(@mutable d, @mutable ram[..], 0xc082u16, 4u32);
+    check(|ide|::interrupt(@d) && d.master.first.status == 0u8);
+    check(|ide|::read(@mutable d, 0x1f7u16, 1u8).value == 0x50u32 && !|ide|::interrupt(@d));
+    check(d.drive.controller.lba == 4u64 && d.drive.controller.count == 0u8);
+}
+
+machine dma_sparse()
+    satisfies DmaTests::run
+{
+    mutable a: [u8; 65544];
+    mutable ram: [u8; 4096];
+    mutable sector: [u8; 512];
+    mutable d: |ide|::Controller = |ide|::attach(@mutable a[..]);
+    configure(@mutable d);
+    check(|ide|::blank_primary(@mutable d, 256u64));
+    |b|::store_u32_le(@mutable ram[..], 64u64, 2048u32);
+    |b|::store_u32_le(@mutable ram[..], 68u64, 0x80000200u32);
+    ram[2049] = 0x91u8;
+    put(@mutable d, @mutable ram[..], 0xc084u16, 64u32);
+    issue(@mutable d, @mutable ram[..], 0x1f0u16, 0x35u32, 255u32);
+    check(d.drive.controller.extended && d.drive.controller.dma && d.drive.layout.allocated == 0u64);
+    put(@mutable d, @mutable ram[..], 0xc080u16, 1u32);
+    check(|sparse|::read(@d.drive.media[..], d.drive.layout, 255u64, @mutable sector[..]) && sector[1] == 0x91u8);
+    check(d.drive.controller.phase == |ata|::Phase::Idle && d.drive.layout.allocated == 1u64);
+    put(@mutable d, @mutable ram[..], 0xc080u16, 0u32);
+    ram[2049] = 0u8;
+    issue(@mutable d, @mutable ram[..], 0x1f0u16, 0xc8u32, 255u32);
+    put(@mutable d, @mutable ram[..], 0xc080u16, 9u32);
+    check(ram[2049] == 0x91u8 && d.master.first.reads == 512u64);
+    put(@mutable d, @mutable ram[..], 0xc080u16, 0u32);
+    issue(@mutable d, @mutable ram[..], 0x1f0u16, 0x35u32, 0u32);
+    check(d.drive.layout.exhausted && !d.drive.controller.dma && d.drive.controller.status == 0x51u8);
+    check(|sparse|::read(@d.drive.media[..], d.drive.layout, 0u64, @mutable sector[..]) && sector[1] == 0u8);
+}
+
+machine dma_identify()
+    satisfies DmaTests::run
+{
+    mutable data: [u8; 2048];
+    mutable ram: [u8; 4096];
+    mutable d: |ide|::Controller = |ide|::attach(@mutable data[..]);
+    configure(@mutable d);
+    put(@mutable d, @mutable ram[..], 0x1f1u16, 3u32);
+    put(@mutable d, @mutable ram[..], 0x1f2u16, 0x42u32);
+    put(@mutable d, @mutable ram[..], 0x1f7u16, 0xefu32);
+    check(d.drive.controller.transfer == 0x42u8);
+    put(@mutable d, @mutable ram[..], 0x1f2u16, 0x43u32);
+    put(@mutable d, @mutable ram[..], 0x1f7u16, 0xefu32);
+    check(d.drive.controller.status == 0x51u8 && d.drive.controller.transfer == 0x42u8);
+    put(@mutable d, @mutable ram[..], 0x1f7u16, 0xecu32);
+    words(@mutable d, 256u64);
+    issue(@mutable d, @mutable ram[..], 0x1f0u16, 0xc8u32, 0u32);
+    check(|ide|::read(@mutable d, 0x1f0u16, 2u8).value == 0xffffu32);
+    check(d.drive.controller.status == 0x51u8 && !d.drive.controller.dma);
+    issue(@mutable d, @mutable ram[..], 0x1f0u16, 0xc8u32, 0u32);
+    put(@mutable d, @mutable ram[..], 0x3f6u16, 4u32);
+    put(@mutable d, @mutable ram[..], 0x3f6u16, 0u32);
+    check(!d.drive.controller.dma && d.drive.bus_master && d.drive.controller.transfer == 0u8);
+
+    machine words<'d>(
+        d: @mutable |ide|::Controller<'d>,
+        left: u64
+    )
+        requires left > 0u64 && left <= 256u64
+        terminates by left
+        crashes? Trap
+    {
+        let value: u32 = |ide|::read(d, 0x1f0u16, 2u8).value;
+        match 256u64 - left {
+            49u64 -> check(value == 0xb00u32),
+            53u64 -> check(value == 6u32),
+            63u64 -> check(value == 7u32),
+            88u64 -> check(value == 0x407u32),
+            _ -> {}
+        };
+        transition left > 1u64 {
+            true -> words(d, left - 1u64),
+            false -> {}
+        }
+    }
+}
+
+machine dma_refusal()
+    satisfies DmaTests::run
+{
+    mutable a: [u8; 2048];
+    mutable ram: [u8; 4096];
+    a[0] = 0x44u8;
+    ram[2048] = 0x88u8;
+    mutable d: |ide|::Controller = |ide|::attach(@mutable a[..]);
+    configure(@mutable d);
+    |b|::store_u32_le(@mutable ram[..], 64u64, 2048u32);
+    |b|::store_u32_le(@mutable ram[..], 68u64, 256u32);
+    |b|::store_u32_le(@mutable ram[..], 72u64, 4096u32);
+    |b|::store_u32_le(@mutable ram[..], 76u64, 0x80000100u32);
+    put(@mutable d, @mutable ram[..], 0xc084u16, 64u32);
+    issue(@mutable d, @mutable ram[..], 0x1f0u16, 0xc8u32, 0u32);
+    put(@mutable d, @mutable ram[..], 0xc080u16, 9u32);
+    check(ram[2048] == 0x88u8 && d.master.first.errors == 1u64 && d.master.first.status == 6u8);
+    check(|ide|::read(@mutable d, 0x1f7u16, 1u8).value == 0x51u32 && d.drive.controller.error == 4u8);
+    put(@mutable d, @mutable ram[..], 0xc082u16, 2u32);
+    check(d.master.first.status == 4u8);
+    put(@mutable d, @mutable ram[..], 0xc080u16, 0u32);
+    issue(@mutable d, @mutable ram[..], 0x1f0u16, 0x35u32, 0u32);
+    put(@mutable d, @mutable ram[..], 0xc080u16, 1u32);
+    check(d.drive.media.length == 2048u64 && d.drive.media[0] == 0x44u8 && d.master.first.errors == 2u64);
+    |b|::store_u32_le(@mutable ram[..], 72u64, 3072u32);
+    put(@mutable d, @mutable ram[..], 0xc080u16, 0u32);
+    issue(@mutable d, @mutable ram[..], 0x1f0u16, 0x35u32, 0u32);
+    put(@mutable d, @mutable ram[..], 0xc080u16, 9u32);
+    check(d.master.first.errors == 3u64);
+    check(|ide|::config_write(@mutable d, 4u8, 2u8, 1u32));
+    put(@mutable d, @mutable ram[..], 0xc080u16, 0u32);
+    issue(@mutable d, @mutable ram[..], 0x1f0u16, 0x35u32, 0u32);
+    put(@mutable d, @mutable ram[..], 0xc080u16, 1u32);
+    check(d.master.first.errors == 4u64 && d.master.first.reads == 0u64 && d.master.first.writes == 0u64);
+    check(d.drive.media.length == 2048u64 && d.drive.media[0] == 0x44u8);
+}
+
+machine physical_regions()
+    satisfies DmaTests::run
+{
+    mutable ram: [u8; 131072];
+    // Zero count is 64 KiB. A PRD must not span a 64 KiB boundary.
+    |b|::store_u32_le(@mutable ram[..], 8u64, 65536u32);
+    |b|::store_u32_le(@mutable ram[..], 12u64, 0x80000000u32);
+    check(|prd|::valid(@ram[..], 8u32, 65536u64));
+    check(!|prd|::valid(@ram[..], 8u32, 0u64) && !|prd|::valid(@ram[..], 8u32, 65534u64));
+    check(!|prd|::valid(@ram[..], 10u32, 65536u64) && !|prd|::valid(@ram[..], 0xfffffffcu32, 65536u64));
+    |b|::store_u32_le(@mutable ram[..], 8u64, 65534u32);
+    check(!|prd|::valid(@ram[..], 8u32, 65536u64));
+    |b|::store_u32_le(@mutable ram[..], 8u64, 65537u32);
+    |b|::store_u32_le(@mutable ram[..], 12u64, 0x80000200u32);
+    check(!|prd|::valid(@ram[..], 8u32, 512u64));
+    |b|::store_u32_le(@mutable ram[..], 8u64, 65536u32);
+    |b|::store_u32_le(@mutable ram[..], 12u64, 0x80000201u32);
+    check(!|prd|::valid(@ram[..], 8u32, 513u64));
+    |b|::store_u32_le(@mutable ram[..], 12u64, 0x80010200u32);
+    check(!|prd|::valid(@ram[..], 8u32, 512u64));
+    |b|::store_u32_le(@mutable ram[..], 12u64, 512u32);
+    check(!|prd|::valid(@ram[..], 8u32, 512u64));
+    // Reject physical overflow and PRD table rollover.
+    |b|::store_u32_le(@mutable ram[..], 8u64, 0xfffffffeu32);
+    |b|::store_u32_le(@mutable ram[..], 12u64, 0x80000200u32);
+    check(!|prd|::valid(@ram[..], 8u32, 512u64));
+    |b|::store_u32_le(@mutable ram[..], 65532u64, 0u32);
+    |b|::store_u32_le(@mutable ram[..], 65536u64, 0x80000200u32);
+    check(!|prd|::valid(@ram[..], 65532u32, 512u64));
+}
+
+machine split_descriptor()
+    satisfies DmaTests::run
+{
+    mutable ram: [u8; 4096];
+    mutable bytes: [u8; 512];
+    |b|::store_u32_le(@mutable ram[..], 64u64, 72u32);
+    |b|::store_u32_le(@mutable ram[..], 68u64, 2u32);
+    |b|::store_u32_le(@mutable ram[..], 72u64, 2048u32);
+    |b|::store_u32_le(@mutable ram[..], 76u64, 0x800003feu32);
+    // The first payload would overwrite the second descriptor.
+    check(!|prd|::valid(@ram[..], 64u32, 1024u64));
+    |b|::store_u32_le(@mutable ram[..], 64u64, 4094u32);
+    check(|prd|::valid(@ram[..], 64u32, 1024u64));
+    mutable cursor: |prd|::Cursor = |prd|::Cursor { at: 64u64, .. };
+    bytes[0] = 0xaau8;
+    bytes[2] = 0xbbu8;
+    bytes[511] = 0xccu8;
+    check(|prd|::transfer(@mutable cursor, @mutable ram[..], @mutable bytes[..], true));
+    check(cursor.at == 72u64 && cursor.offset == 510u64);
+    check(ram[4094] == 0xaau8 && ram[2048] == 0xbbu8 && ram[2557] == 0xccu8);
+    ram[2558] = 0x11u8;
+    ram[3069] = 0x22u8;
+    check(|prd|::transfer(@mutable cursor, @mutable ram[..], @mutable bytes[..], false));
+    check(cursor.at == 80u64 && cursor.offset == 0u64 && bytes[0] == 0x11u8 && bytes[511] == 0x22u8);
+}

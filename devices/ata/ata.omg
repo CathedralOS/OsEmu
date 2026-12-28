@@ -33,6 +33,7 @@ public data Controller [copy] {
     lba_high: u32;
     extended: bool8;
     standby: bool8;
+    dma: bool8;
     status: u8;
     error: u8;
     irq: bool8;
@@ -45,6 +46,7 @@ public data Drive<'disk> {
     controller: Controller;
     media: @'disk mutable [u8];
     layout: |sparse|::Layout;
+    bus_master: bool8;
 }
 
 public data Read [copy] {
@@ -82,6 +84,7 @@ machine reset(
         lba_high: 0u32,
         extended: false,
         standby: false,
+        dma: false,
         status: status,
         error: 1u8,
         irq: false,
@@ -180,22 +183,36 @@ machine abort(
 {
     task.phase = Phase::Idle;
     task.extended = false;
+    task.dma = false;
     task.status = READY | 1u8;
     task.error = error;
     task.irq = true;
     task.cursor = 0u64;
 }
 
+public machine mode(
+    value: u8,
+    dma: bool8
+) -> bool8
+    reaches none
+{
+    value <= 1u8 || (value >= 8u8 && value <= 12u8) || (dma && ((value >= 0x20u8 && value <= 0x22u8) || (value >= 0x40u8 && value <= 0x42u8)))
+}
+
 machine begin(
     task: @mutable Controller,
     command: u8,
-    sectors: u64
+    sectors: u64,
+    bus_master: bool8
 )
     reaches none
 {
-    task.extended = command == 0x24u8 || command == 0x34u8;
-    let read: bool8 = command == 0x20u8 || command == 0x24u8;
-    let write: bool8 = command == 0x30u8 || command == 0x34u8;
+    let dma_read: bool8 = bus_master && (command == 0xc8u8 || command == 0x25u8);
+    let dma_write: bool8 = bus_master && (command == 0xcau8 || command == 0x35u8);
+    task.dma = dma_read || dma_write;
+    task.extended = command == 0x24u8 || command == 0x34u8 || command == 0x25u8 || command == 0x35u8;
+    let read: bool8 = dma_read || command == 0x20u8 || command == 0x24u8;
+    let write: bool8 = dma_write || command == 0x30u8 || command == 0x34u8;
     let valid: bool8 = in_range(sectors, address(task), remaining(task), task.extended);
     task.error = 0u8;
     task.cursor = 0u64;
@@ -222,7 +239,7 @@ machine begin(
         },
         // SET FEATURES, set transfer mode. PIO timings are synchronous
         // at the port boundary. Reject unadvertised DMA modes.
-        command == 0xEFu8 && task.features == 3u8 && (task.count <= 1u8 || (task.count >= 8u8 && task.count <= 12u8)) -> {
+        command == 0xEFu8 && task.features == 3u8 && mode(task.count, bus_master) -> {
             task.transfer = task.count;
             task.phase = Phase::Idle;
             task.status = READY;
@@ -232,11 +249,59 @@ machine begin(
         read -> {
             task.phase = Phase::ReadSectors;
             task.status = DATA_READY;
+            task.irq = !dma_read;
         },
         _ -> {
             task.phase = Phase::WriteSectors;
             task.status = DATA_READY;
             task.irq = false;
+        }
+    };
+}
+
+machine move_address(
+    task: @mutable Controller,
+    next: u64
+)
+    reaches none
+{
+    match task.extended {
+        true -> {
+            task.lba = (task.lba & 0x0f00_0000u64) | (next & 0xffffffu64);
+            task.lba_high = ((next >> 24u64) & 0xffffffu64) as u32;
+        },
+        false -> {
+            task.lba = next & |sparse|::LBA28_SECTORS;
+        }
+    };
+}
+
+// Only the owning bus master can complete a pending DMA task. The PRD
+// engine transfers the full request synchronously after validation.
+public machine complete_dma(
+    task: @mutable Controller,
+    success: bool8
+)
+    reaches none
+{
+    match {
+        !task.dma -> {},
+        !success -> abort(task, ABORT),
+        _ -> {
+            let next: u64 = address(task) +% remaining(task);
+            move_address(task, next);
+            task.count = 0u8;
+            match task.extended {
+                true -> {
+                    task.count_high = 0u8;
+                },
+                false -> {}
+            };
+            task.extended = false;
+            task.dma = false;
+            task.irq = true;
+            task.phase = Phase::Idle;
+            task.status = READY;
         }
     };
 }
@@ -254,20 +319,12 @@ machine advance(
             match task.phase != Phase::Identify {
                 true -> {
                     let next: u64 = address(task) +% 1u64;
-                    match task.extended {
+                    move_address(task, next);
+                    match task.extended && task.count == 0u8 {
                         true -> {
-                            task.lba = (task.lba & 0x0f00_0000u64) | (next & 0xffffffu64);
-                            task.lba_high = ((next >> 24u64) & 0xffffffu64) as u32;
-                            match task.count == 0u8 {
-                                true -> {
-                                    task.count_high = task.count_high -% 1u8;
-                                },
-                                false -> {}
-                            };
+                            task.count_high = task.count_high -% 1u8;
                         },
-                        false -> {
-                            task.lba = next & |sparse|::LBA28_SECTORS;
-                        }
+                        false -> {}
                     };
                     task.count = task.count -% 1u8;
                     task.irq = task.irq || !done || task.phase == Phase::WriteSectors;
@@ -298,12 +355,15 @@ machine receive_word<'disk>(
     let offset: u64 = (lba <<% 9u64) | (cursor <<% 1u64);
     let high: u64 = offset +% 1u64;
     let value: u16 = match {
-        cursor >= 256u64 -> {
+        cursor >= 256u64 || drive.controller.dma -> {
             abort(@mutable drive.controller, ABORT);
             0xFFFFu16
         },
         drive.controller.phase == Phase::Identify -> {
-            let result: u16 = |identify|::word(cursor, total);
+            let result: u16 = match drive.bus_master {
+                true -> |identify|::dma_word(cursor, total, drive.controller.transfer),
+                false -> |identify|::word(cursor, total)
+            };
             advance(@mutable drive.controller);
             result
         },
@@ -361,7 +421,7 @@ machine send_word(
     let high: u64 = low +% 1u64;
     let lba: u64 = address(task);
     match {
-        task.phase != Phase::WriteSectors || cursor >= 256u64 -> abort(task, ABORT),
+        task.dma || task.phase != Phase::WriteSectors || cursor >= 256u64 -> abort(task, ABORT),
         lba >= total -> abort(task, NO_SECTOR),
         low < 512u64 && high < 512u64 -> {
             task.staging[low] = (value & 0xFFu32) as u8;
@@ -411,7 +471,8 @@ machine register_write(
     task: @mutable Controller,
     port: u16,
     value: u8,
-    sectors: u64
+    sectors: u64,
+    bus_master: bool8
 )
     reaches none
 {
@@ -461,7 +522,7 @@ machine register_write(
             task.lba_high = (task.lba_high & 0x00ffffu32) | ((task.lba & 0xff0000u64) as u32);
             task.lba = (task.lba & 0x0F00_FFFFu64) | (byte <<% 16u64);
         },
-        port == STATUS -> begin(task, value, sectors),
+        port == STATUS -> begin(task, value, sectors, bus_master),
         _ -> {}
     };
 }
@@ -504,7 +565,8 @@ public machine write<'disk>(
         data_word && (drive.controller.head & 0x10u8) == 0u8 && (drive.controller.control & 4u8) == 0u8 ->
             send_word(@mutable drive.controller, drive.media, @mutable drive.layout, total, value),
         task_byte -> {
-            register_write(@mutable drive.controller, port, (value & 255u32) as u8, total);
+            let dma: bool8 = drive.bus_master;
+            register_write(@mutable drive.controller, port, (value & 255u32) as u8, total, dma);
             match port == STATUS && drive.controller.phase == Phase::WriteSectors && drive.layout.mode in |sparse|::Mode::Sparse {
                 true -> {
                     let amount: u64 = remaining(@drive.controller);

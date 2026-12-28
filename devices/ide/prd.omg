@@ -1,0 +1,140 @@
+// Bus-master IDE uses a physically contiguous table of eight-byte PRDs.
+// Both the table and each data region must stay inside one 64 KiB window.
+// The caller supplies only the contiguous, DMA-visible low RAM bank.
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+
+public data Cursor [copy] {
+    at: u64;
+    offset: u64;
+}
+
+data Entry [copy] {
+    start: u64;
+    size: u64;
+    last: bool8;
+}
+
+machine entry(
+    ram: @[u8],
+    at: u64
+) -> Entry
+    reaches none
+{
+    let value: Entry = match at <= 0xfffffff8u64 && at + 8u64 <= ram.length {
+        true -> {
+            let start: u64 = |b|::load_u32_le(ram, at) as u64;
+            let word: u32 = |b|::load_u32_le(ram, at + 4u64);
+            let count: u64 = (word & 65535u32) as u64;
+            let size: u64 = match count == 0u64 {
+                true -> 65536u64,
+                false -> count
+            };
+            let valid: bool8 = (word & 0x7fff0001u32) == 0u32 && (start & 1u64) == 0u64 && (start & 65535u64) +% size <= 65536u64 && start +% size <= ram.length;
+            match valid {
+                true -> Entry {
+                        start: start,
+                        size: size,
+                        last: (word & 0x80000000u32) != 0u32
+                    },
+                false -> Entry { .. }
+            }
+        },
+        false -> Entry { .. }
+    };
+    value
+}
+
+// Require the end marker and exact byte count. A second pass checks the
+// complete table for aliasing, including overwrites of future descriptors.
+public machine valid(
+    ram: @[u8],
+    table: u32,
+    bytes: u64
+) -> bool8
+    reaches none
+{
+    let first: u64 = table as u64;
+    let slots: u64 = (65536u64 -% (first & 65535u64)) >> 3u64;
+    let limit: u64 = match (table & 3u32) == 0u32 && bytes > 0u64 && bytes <= 0x2000000u64 {
+        true -> walk(ram, first, first, first, bytes, slots),
+        false -> 0u64
+    };
+    limit > first && walk(ram, first, first, limit, bytes, slots) == limit
+
+    machine walk(
+        ram: @[u8],
+        at: u64,
+        first: u64,
+        limit: u64,
+        bytes: u64,
+        slots: u64
+    ) -> u64
+        terminates by slots
+        reaches none
+    {
+        let e: Entry = entry(ram, at);
+        transition {
+            slots == 0u64 || e.size == 0u64 || e.size > bytes -> 0u64,
+            limit > first && e.start < limit && e.start +% e.size > first -> 0u64,
+            e.last && e.size == bytes -> at +% 8u64,
+            e.last || e.size == bytes -> 0u64,
+            _ -> walk(ram, at +% 8u64, first, limit, bytes - e.size, slots - 1u64)
+        }
+    }
+}
+
+// Continue a validated list across sector boundaries. A descriptor may
+// end partway through the current sector or span many complete sectors.
+public machine transfer(
+    c: @mutable Cursor,
+    ram: @mutable [u8],
+    data: @mutable [u8],
+    to_memory: bool8
+) -> bool8
+    reaches none
+{
+    step(c, ram, data, to_memory, 0u64)
+
+    machine step(
+        c: @mutable Cursor,
+        ram: @mutable [u8],
+        data: @mutable [u8],
+        to_memory: bool8,
+        pos: u64
+    ) -> bool8
+        requires pos <= data.length
+        terminates by data.length - pos
+        reaches none
+    {
+        let e: Entry = entry(@ram[..], c.at);
+        let left: u64 = data.length - pos;
+        let segment: u64 = e.size -% c.offset;
+        let amount: u64 = match segment < left {
+            true -> segment,
+            false -> left
+        };
+        let address: u64 = e.start +% c.offset;
+        let copied: bool8 = match {
+            c.offset >= e.size || amount == 0u64 -> false,
+            to_memory -> |slice|::copy_bytes_range(@data[..], ram, pos, address, amount),
+            _ -> |slice|::copy_bytes_range(@ram[..], data, address, pos, amount)
+        };
+        match {
+            !copied -> {},
+            amount == segment -> {
+                c.at = c.at +% 8u64;
+                c.offset = 0u64;
+            },
+            _ -> {
+                c.offset = c.offset +% amount;
+            }
+        };
+        transition {
+            !copied || amount == 0u64 || amount > left -> false,
+            amount == left -> true,
+            e.last -> false,
+            _ -> step(c, ram, data, to_memory, pos + amount)
+        }
+    }
+}

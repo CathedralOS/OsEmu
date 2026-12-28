@@ -135,6 +135,24 @@ files unchanged. Tests resume a queued read, retain the failed tag
 on an out-of-range request, avoid repeating a delivered MSI and
 preserve the sense data from a failed optical eject.
 
+## PIIX DMA recovery
+
+OSST byte 23 identifies the optional [bus-master adapter](../ide/#bus-master-ide).
+Call `ide.offer_dma` before restoring the payload if
+`payload.header(osst).dma` is set. This topology excludes SATA. Its
+PCI enable, BAR and timing occupy bytes 1920–1935. Bytes 1936–1967
+and 1968–1999 contain the two channel registers, descriptor pointers
+and counters. ATA slot byte 57 distinguishes a pending DMA request
+from a PIO transfer. The standalone OSCD record excludes bus mastering.
+
+The controller waits for START or the ATA command. Once both have
+arrived the transfer is synchronous. Restore rejects a state with
+both sides waiting on one channel or any partially transferred DMA
+sector. A descriptor table stays in guest RAM and is checked on
+the next transfer. Restore itself never processes descriptors.
+The [test](tests.omg) captures both channels waiting in opposite
+orders, rejects malformed pointers and resumes both transfers.
+
 ```
 omega build --compare-tests devices/storage_state/build.omg
 ```

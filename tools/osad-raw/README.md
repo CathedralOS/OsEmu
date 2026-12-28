@@ -121,25 +121,29 @@ not open device nodes or replace existing images.
 ## Check an installation
 
 Check a trusted OSAD in place without creating a raw image. Keep the
-source unchanged while the command runs. All four modes stream and validate
+source unchanged while the command runs. All check modes stream and validate
 the entire OSAD, then search the sorted page records for the required
 sectors. The memory footprint is independent of disk size. Each command
 takes one source path, emits a diagnostic to stderr and returns zero on
 success or 2 on failure.
 
 ```
+build/osad/osad_raw --check-gpt build/system.osad
 build/osad/osad_raw --check-uefi build/system.osad
 build/osad/osad_raw --check-alpine build/system.osad
 build/osad/osad_raw --check-uefi-arm64 build/arm64/edk/installed8.osad
 build/osad/osad_raw --check-alpine-arm64 build/arm64/edk/installed8.osad
 ```
 
-`--check-uefi` checks the protective MBR entry and the primary and
+`--check-gpt` checks the protective MBR entry and the primary and
 backup GPT headers and matching partition arrays, including CRCs,
 partition bounds, overlaps and duplicate partition identifiers. It
 expects the 92-byte GPT v1 headers and two arrays of 128 entries of
 128 bytes each, at LBA 2 and 32 sectors before the backup header.
-It follows the short names for `EFI/BOOT/BOOTX64.EFI` in a single
+This profile allows at most one EFI System Partition. It can check a
+partitioning checkpoint before formatting or installing a bootloader.
+
+`--check-uefi` also follows the short names for `EFI/BOOT/BOOTX64.EFI` in a single
 FAT32 ESP with 512-byte sectors and two mirrored FATs. It compares
 accessed FAT sectors, checks the loader's cluster chain against its
 file length and reads the PE32+ x86-64 EFI application fields from

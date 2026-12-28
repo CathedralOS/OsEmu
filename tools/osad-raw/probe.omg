@@ -8,6 +8,7 @@ use {osemu_ata_stream}/stream.omg;
 use gpt.omg;
 use fat.omg;
 use files.omg;
+use format.omg as raw;
 
 public data Disk [copy] {
     file: |fs|::File;
@@ -220,23 +221,23 @@ machine loader(
 
 public machine check(
     d: Disk,
-    alpine: bool8,
-    arm64: bool8
+    options: |raw|::Options
 ) -> Status
     blocks?
     reaches |access|::FilesystemContentRead
 {
     let layout: |gpt|::Layout = blocks? partitions(d);
     mutable bytes: [u8; 512];
-    let boot: bool8 = layout.valid && layout.esp != 0u64 && blocks? read(d, layout.esp, @mutable bytes[..]);
+    let boot: bool8 = layout.valid && !options.gpt_only && layout.esp != 0u64 && blocks? read(d, layout.esp, @mutable bytes[..]);
     let v: |fat|::Volume = |fat|::decode(@bytes[..], layout);
     let outcome: Status = match {
         !layout.valid -> Status::Gpt,
+        options.gpt_only -> Status::Ok,
         !boot || v.unit == 0u64 -> Status::Fat,
-        !blocks? loader(d, v, arm64) -> Status::Loader,
-        alpine && (layout.root_length < 3u64 || !blocks? read(d, layout.root +% 2u64, @mutable bytes[..])) -> Status::Root,
-        alpine && arm64 && !|gpt|::ext4(@bytes[..], layout) -> Status::Root,
-        alpine && !arm64 && (d.sectors != 536870912u64 || !|gpt|::alpine(@bytes[..], layout)) -> Status::Root,
+        !blocks? loader(d, v, options.arm64) -> Status::Loader,
+        options.alpine && (layout.root_length < 3u64 || !blocks? read(d, layout.root +% 2u64, @mutable bytes[..])) -> Status::Root,
+        options.alpine && options.arm64 && !|gpt|::ext4(@bytes[..], layout) -> Status::Root,
+        options.alpine && !options.arm64 && (d.sectors != 536870912u64 || !|gpt|::alpine(@bytes[..], layout)) -> Status::Root,
         _ -> Status::Ok
     };
     outcome

@@ -1,4 +1,4 @@
-# SeaBIOS and the Alpine bootloader
+# Boot Alpine through SeaBIOS and ISOLINUX
 
 This run starts at the x86 reset vector with a stock 256 KiB SeaBIOS ROM.
 SeaBIOS discovers the PIIX IDE controller, reads the El Torito catalog
@@ -75,6 +75,36 @@ the other path. The private copy had SHA-256
 I compared its GRUB configuration with the original and verified that
 rewriting the stock ISO with its own GRUB text preserved every byte.
 
+## Log in and resume
+
+Use Silicon `bc4b432` or later. Set the virtual RTC explicitly to
+avoid OpenRC clock skew warnings. This run uses the private copy,
+512 MiB of RAM and the same unmodified ROM.
+
+```
+build/reset/osemu_reset --ram=512 --rtc=2026-12-28 --progress=1000000000 \
+  --steps=14000000000 \
+  $'--save-dialog=localhost login:\nroot\n# \nuname -m; cat /etc/alpine-release; rc-status; echo BIOS-$((6*7))\nBIOS-42' \
+  --map-iso build/serial.iso < "$ROM" >build/shell.osfc 2>build/shell.log
+build/reset/osemu_reset --ram=512 --load --steps=300000000 \
+  $'--send=cat /sys/devices/system/clocksource/clocksource0/current_clocksource; cat /proc/cmdline; echo SAVE-$((9*8))\nSAVE-72' \
+  --map-iso build/serial.iso <build/shell.osfc >build/replay.log 2>build/replay.debug
+```
+
+Linux entered 64-bit code at `0x100200`. SeaBIOS programmed PMBA at
+`0x600` and the kernel reported the ACPI PM timer at `0x608`. The live
+system reported kernel `6.12.51-0-virt`, architecture `x86_64`, Alpine
+`3.22.2`, runlevel `default` and `firstboot` started. The marker
+`BIOS-42` stopped the run at step `0x1ba07553a` with a 138,064,464-byte
+checkpoint. Two separate restores produced identical diagnostics and
+409 bytes of identical serial output, including `tsc`, the kernel
+command line and `SAVE-72`.
+
+Repeating the QEMU command above with `-m 512` and `-cdrom build/serial.iso`
+also reached `localhost login:` on ttyS0 with that kernel and Alpine
+release. The serial streams matched through byte 245. QEMU switched
+to the kernel console partway through the last ISOLINUX status line.
+
 ## Scope
 
 The PIC can interrupt the bootstrap processor in real mode and through
@@ -82,7 +112,6 @@ same-segment, ring-zero, flat 32-bit interrupt gates. The timer wakes
 ISOLINUX from HLT, allowing its default entry to load the kernel and
 initramfs. The instruction bytes at physical `0x10a73` matched the
 early FPU probe at offset `0xa73` of the disc's `boot/vmlinuz-virt`.
-This milestone does not establish a login. The existing
-[OVMF route](reset-frame.md#exercise-the-live-system) reaches OpenRC.
+The [OVMF route](reset-frame.md#exercise-the-live-system) uses GRUB.
 Legacy paging, privilege-changing protected gates and SMM remain outside
 this bootstrap profile. PC firmware checkpoints require long mode.

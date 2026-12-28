@@ -21,14 +21,15 @@ The [osfc tool](tools/osfc/) inspects checkpoints and extracts embedded disks.
 let large sparse disks grow independently of the checkpoint size limit.
 The [disk converter](tools/osad-raw/) exchanges raw and standalone
 QCOW2 images with QEMU.
-The [boot media checker](tools/boot-media/) inspects x64 and ARM64
-UEFI boot images on local installer ISOs.
+The [boot media checker](tools/boot-media/) inspects x86 BIOS and
+x64 or ARM64 UEFI boot images on local installer ISOs.
 For serial guests,
 [terminal_grid](tools/terminal/) renders the current screen from a UART log.
 The [Alpine live CD](docs/reset-frame.md#exercise-the-live-system) boots
 through OVMF and GRUB, starts OpenRC and accepts a serial login.
 The [legacy BIOS path](docs/seabios.md) boots the same stock ISO
-through SeaBIOS and ISOLINUX into the kernel's 16-bit setup code.
+through SeaBIOS and ISOLINUX. With a serial SYSLINUX configuration
+it reaches an Alpine root shell and resumes from a checkpoint.
 An [Alpine installation](docs/alpine-disk.md) on a 256 GiB sparse SATA
 disk booted without the CD to a login prompt in OsEmu and QEMU.
 Direct Linux boots also reached shells with Alpine and Ubuntu Base on
@@ -59,7 +60,7 @@ an in-memory DHCPv4, ARP and ICMP peer. Cold PCs can use VirtIO
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `b9d3533` or newer for the processors and checkpoints.
+directories. Use Silicon `bc4b432` or newer for the processors and checkpoints.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```

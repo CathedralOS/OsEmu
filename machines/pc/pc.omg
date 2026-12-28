@@ -109,6 +109,81 @@ public machine active_step(
     }
 }
 
+public data Advance {
+    event: Event;
+    steps: u64;
+}
+
+// Only for this RAM bus. All CPU exits except Budget end the sequence.
+// Tick before issuing and stop before the next tick. Any pending PIC line
+// forces single steps even with IF clear or an interrupt shadow, since an
+// instruction here can make the line serviceable on the following attempt.
+public machine active_slice<'m>(
+    pc: @mutable Pc,
+    ram: @mutable |mem|::Ram<'m>,
+    limit: u64
+) -> Advance
+    requires limit > 0u64
+    reaches none
+{
+    active_step(pc);
+    let window: u64 = 64u64 - ((pc.phase & 63u8) as u64);
+    let pending: bool8 = |ports|::interrupt(@pc.devices);
+    transition {
+        pending || window <= 1u64 || limit == 1u64 -> single(pc, ram),
+        window < limit -> batch(pc, ram, window, 0u64),
+        _ -> batch(pc, ram, limit, 0u64)
+    }
+
+    machine single<'a>(
+        pc: @mutable Pc,
+        ram: @mutable |mem|::Ram<'a>
+    ) -> Advance
+        ensures result.steps == 1u64
+        reaches none
+    {
+        let event: Event = step(pc, ram);
+        Advance { event: event, steps: 1u64 }
+    }
+
+    machine batch<'a>(
+        pc: @mutable Pc,
+        ram: @mutable |mem|::Ram<'a>,
+        budget: u64,
+        done: u64
+    ) -> Advance
+        requires done < budget
+        ensures result.steps > 0u64 && result.steps <= budget
+        terminates by budget - done
+        reaches none
+    {
+        // REP iterations and exceptions delivered through the IDT count as
+        // attempts even when the guest retirement counter does not change.
+        let reason: |cpu|::Exit = |cpu|::run::<|mem|::Ram<'a>, |mem|::RamBus::<'a>>(@mutable pc.processor, ram, 1u64);
+        let steps: u64 = done + 1u64;
+        transition {
+            reason in |cpu|::Exit::Budget && steps < budget -> batch(pc, ram, budget, steps),
+            _ -> finish(pc, ram, reason, steps)
+        }
+    }
+
+    machine finish<'a>(
+        pc: @mutable Pc,
+        ram: @mutable |mem|::Ram<'a>,
+        reason: |cpu|::Exit,
+        steps: u64
+    ) -> Advance
+        requires steps > 0u64
+        ensures result.steps == steps
+        reaches none
+    {
+        pc.phase = (pc.phase +% (((steps - 1u64) & 63u64) as u8)) & 63u8;
+        let event: Event = dispatch(pc, reason);
+        let final_event: Event = finish_input::<|mem|::Ram<'a>, |mem|::RamBus::<'a>>(pc, ram, event);
+        Advance { event: final_event, steps: steps }
+    }
+}
+
 public machine pic_deadline(
     pc: @Pc
 ) -> u64

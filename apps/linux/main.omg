@@ -357,17 +357,31 @@ machine execute<'a, 's, 'd, 'v>(
     terminates by left
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
-    let event: |pc|::Event = match left == 0u64 {
-        true -> |pc|::Event::Stop { reason: |cpu|::Exit::Budget },
-        false -> {
+    // A step checkpoint may fall anywhere in a timer period. Console
+    // injection and storage adapters keep their per-attempt callbacks.
+    let done: u64 = BUDGET - left;
+    let limit: u64 = match plan.save && plan.step > done && plan.step <= BUDGET {
+        true -> plan.step - done,
+        false -> left
+    };
+    let progress: |pc|::Advance = match {
+        left == 0u64 -> |pc|::Advance {
+                steps: 0u64,
+                event: |pc|::Event::Stop { reason: |cpu|::Exit::Budget }
+            },
+        limit > 0u64 && !console.active && plan.media in |flags|::Storage::None -> |pc|::active_slice(board, ram, limit),
+        _ -> {
             |pc|::active_step(board);
-            match plan.media {
+            let one: |pc|::Event = match plan.media {
                 |flags|::Storage::None -> |pc|::step(board, ram),
                 |flags|::Storage::Virtio -> |virtio|::step(board, ram, drive),
                 _ -> |piix|::step(board, ram, disk)
-            }
+            };
+            |pc|::Advance { steps: 1u64, event: one }
         }
     };
+    let steps: u64 = progress.steps;
+    let event: |pc|::Event = progress.event;
     match event {
         |pc|::Event::Transmit { byte } -> {
             match plan.save {
@@ -389,10 +403,10 @@ machine execute<'a, 's, 'd, 'v>(
     transition {
         event in |pc|::Event::Reset -> |diag|::reset(),
         event in |pc|::Event::Stop && !wake -> stopped(event.reason, @board.processor, @$ram),
-        plan.save && left > 0u64 && (console.done || (before_input && console.active) || plan.step == BUDGET - (left - 1u64)) ->
-            |capture|::emit(board, ram, drive, BUDGET - (left - 1u64)),
+        plan.save && steps > 0u64 && steps <= left && (console.done || (before_input && console.active) || plan.step == BUDGET - (left - steps)) ->
+            |capture|::emit(board, ram, drive, BUDGET - (left - steps)),
         console.done -> 0i32,
-        left > 0u64 -> execute(board, ram, console, left - 1u64, plan, disk, drive),
+        steps > 0u64 && steps <= left -> execute(board, ram, console, left - steps, plan, disk, drive),
         _ -> 1i32
     }
 }

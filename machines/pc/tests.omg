@@ -60,6 +60,106 @@ machine serial_poll_and_halt()
     expect(!|pc|::wake_on_irq(@mutable board));
 }
 
+machine active_timer_edge()
+    satisfies PcTests::run
+{
+    mutable code: [u8; 3] = [0x90, 0x90, 0xF4];
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable code[..] };
+    mutable board: |pc|::Pc = |pc|::start(0u64);
+    board.processor.rflags = 0x202u64;
+    _ = |ports|::write(@mutable board.devices, 0x43u16, 0x30u8);
+    _ = |ports|::write(@mutable board.devices, 0x40u16, 1u8);
+    _ = |ports|::write(@mutable board.devices, 0x40u16, 0u8);
+    _ = |ports|::write(@mutable board.devices, 0x21u16, 0xFEu8);
+    |pc|::tick(@mutable board, 1u64);
+    board.phase = 61u8;
+    let before: |pc|::Advance = |pc|::active_slice(@mutable board, @mutable ram, 99u64);
+    expect(before.steps == 2u64 && before.event in |pc|::Event::Continue && board.phase == 63u8);
+    expect(board.processor.rip == 2u64 && !|ports|::interrupt(@board.devices));
+    let edge: |pc|::Advance = |pc|::active_slice(@mutable board, @mutable ram, 99u64);
+    expect(edge.steps == 1u64 && edge.event in |pc|::Event::Stop && edge.event.reason in |cpu|::Exit::Interrupt);
+    expect(board.phase == 0u8 && !board.processor.halted && board.processor.retired == 2u64);
+}
+
+machine active_pending_irq_shadows()
+    satisfies PcTests::run
+{
+    // Pending while IF is clear. STI and then MOV SS each defer this IRQ.
+    mutable code: [u8; 5] = [0xFB, 0x8E, 0xD0, 0x90, 0xF4];
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable code[..] };
+    mutable board: |pc|::Pc = |pc|::start(0u64);
+    board.devices.pic.primary.pending = 1u8;
+    board.devices.pic.primary.mask = 0xFEu8;
+    let sti: |pc|::Advance = |pc|::active_slice(@mutable board, @mutable ram, 8u64);
+    expect(sti.steps == 1u64 && board.processor.rip == 1u64 && board.processor.interrupt_shadow);
+    let ss: |pc|::Advance = |pc|::active_slice(@mutable board, @mutable ram, 8u64);
+    expect(ss.steps == 1u64 && board.processor.rip == 3u64 && board.processor.interrupt_shadow);
+    let nop: |pc|::Advance = |pc|::active_slice(@mutable board, @mutable ram, 8u64);
+    expect(nop.steps == 1u64 && board.processor.rip == 4u64 && !board.processor.interrupt_shadow);
+    let irq: |pc|::Advance = |pc|::active_slice(@mutable board, @mutable ram, 8u64);
+    expect(irq.steps == 1u64 && irq.event in |pc|::Event::Stop && irq.event.reason in |cpu|::Exit::Interrupt);
+    expect(board.phase == 4u8 && board.processor.rip == 4u64 && board.processor.retired == 3u64);
+}
+
+machine active_rep_and_sti_halt()
+    satisfies PcTests::run
+{
+    mutable code: [u8; 8] = [0xF3, 0xAA, 0xFB, 0xF4, 0, 0, 0, 0];
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable code[..] };
+    mutable board: |pc|::Pc = |pc|::start(0u64);
+    board.processor.gpr[0] = 42u64;
+    board.processor.gpr[1] = 4u64;
+    board.processor.gpr[7] = 4u64;
+    let partial: |pc|::Advance = |pc|::active_slice(@mutable board, @mutable ram, 2u64);
+    expect(partial.steps == 2u64 && board.processor.retired == 0u64 && board.processor.gpr[1] == 2u64);
+    expect(ram.data_bytes[5] == 42u8 && ram.data_bytes[6] == 0u8);
+    let end: |pc|::Advance = |pc|::active_slice(@mutable board, @mutable ram, 128u64);
+    expect(end.steps == 4u64 && end.event in |pc|::Event::Stop && end.event.reason in |cpu|::Exit::Halted);
+    expect(board.processor.retired == 3u64 && board.phase == 6u8 && ram.data_bytes[7] == 42u8);
+    board.devices.pic.primary.pending = 1u8;
+    board.devices.pic.primary.mask = 0xFEu8;
+    expect(|pc|::wake_on_irq(@mutable board));
+    let irq: |pc|::Advance = |pc|::active_slice(@mutable board, @mutable ram, 128u64);
+    expect(irq.steps == 1u64 && irq.event in |pc|::Event::Stop && irq.event.reason in |cpu|::Exit::Interrupt);
+    expect(!board.processor.halted && board.phase == 7u8);
+}
+
+machine active_repeat_input()
+    satisfies PcTests::run
+{
+    // REP INSB must dispatch its read and complete the latched store before
+    // the next iteration. The host can change the input between attempts.
+    mutable code: [u8; 6] = [0x90, 0xF3, 0x6C, 0xF4, 0xFF, 0xFF];
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable code[..] };
+    mutable board: |pc|::Pc = |pc|::start(0u64);
+    board.processor.gpr[1] = 2u64;
+    board.processor.gpr[2] = 0x92u64;
+    board.processor.gpr[7] = 4u64;
+    _ = |ports|::write(@mutable board.devices, 0x92u16, 2u8);
+    let first: |pc|::Advance = |pc|::active_slice(@mutable board, @mutable ram, 32u64);
+    expect(first.steps == 2u64 && first.event in |pc|::Event::Continue && !board.processor.ins.pending);
+    expect(board.processor.rip == 1u64 && ram.data_bytes[4] == 2u8 && ram.data_bytes[5] == 0xFFu8);
+    _ = |ports|::write(@mutable board.devices, 0x92u16, 0u8);
+    let second: |pc|::Advance = |pc|::active_slice(@mutable board, @mutable ram, 32u64);
+    expect(second.steps == 1u64 && second.event in |pc|::Event::Continue && !board.processor.ins.pending);
+    expect(board.processor.rip == 3u64 && board.phase == 3u8 && board.processor.retired == 2u64 && ram.data_bytes[5] == 0u8);
+}
+
+machine active_io_and_fault()
+    satisfies PcTests::run
+{
+    mutable code: [u8; 6] = [0xB0, 65, 0xEE, 0x90, 0x8B, 0x01];
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable code[..] };
+    mutable board: |pc|::Pc = |pc|::start(0u64);
+    board.processor.gpr[1] = 64u64;
+    board.processor.gpr[2] = 0x3F8u64;
+    let write: |pc|::Advance = |pc|::active_slice(@mutable board, @mutable ram, 50u64);
+    expect(write.steps == 2u64 && write.event in |pc|::Event::Transmit && write.event.byte == 65u8);
+    let fault: |pc|::Advance = |pc|::active_slice(@mutable board, @mutable ram, 50u64);
+    expect(fault.steps == 2u64 && fault.event in |pc|::Event::Stop && fault.event.reason in |cpu|::Exit::BusFault);
+    expect(board.phase == 4u8 && board.processor.rip == 4u64 && board.processor.retired == 3u64);
+}
+
 machine yield_and_resume_loop()
     satisfies PcTests::run
 {
@@ -121,6 +221,20 @@ machine unknown_io_and_incomplete_fetch_stop()
 
 data Guest {
     ram: [u8; 57344];
+}
+
+machine active_counts_delivered_page_fault()
+    satisfies PcTests::run
+{
+    mutable storage: Guest = Guest { .. };
+    mutable board: |pc|::Pc = |smoke|::prepare(@mutable storage.ram[..]);
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable storage.ram[..] };
+    let call: |pc|::Advance = |pc|::active_slice(@mutable board, @mutable ram, 48u64);
+    expect(call.event in |pc|::Event::Transmit && call.event.byte == 83u8 && call.steps == board.processor.retired);
+    let fault: |pc|::Advance = |pc|::active_slice(@mutable board, @mutable ram, 32u64);
+    expect(fault.event in |pc|::Event::Transmit && fault.event.byte == 80u8);
+    expect(board.processor.cr2 == |cathedral|::FAULT_ADDRESS && board.processor.gpr[4] == |smoke|::FAULT_STACK);
+    expect(call.steps +% fault.steps == board.processor.retired +% 1u64 && (board.phase as u64) == call.steps +% fault.steps);
 }
 
 machine cathedral_guest_gate_round_trip()

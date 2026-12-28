@@ -25,6 +25,7 @@ use {system}/arguments/arguments.omg as args;
 use attachment.omg;
 use frame.omg;
 use {osemu_timeline}/schedule.omg;
+use {osemu_serial}/shell.omg;
 use {osemu_reset_scanout}/options.omg as choice;
 
 public machine main()
@@ -34,7 +35,8 @@ public machine main()
 {
     mutable flag: [u8; 4096];
     let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable flag[..]);
-    let code: i32 = match arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && |slice|::bytes_starts_with(@flag[0..arg.length], "--frame=") {
+    let code: i32 = match arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && (|slice|::bytes_starts_with(@flag[0..arg.length], "--frame=")
+            || |slice|::bytes_starts_with(@flag[0..arg.length], "--shell=")) {
         true -> blocks? select_media(2u64, @flag[0..arg.length]),
         false -> blocks? select_media(1u64, "")
     };
@@ -112,20 +114,25 @@ machine boot(
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
     let layout: |choice|::Layout = |choice|::split(options);
-    let capture: bool8 = layout.flag_size != 0u64;
+    let serial: bool8 = layout.flag_size >= 8u64 && layout.flag_size <= options.length && |slice|::bytes_starts_with(@options[..layout.flag_size], "--shell=");
+    let command: @[u8] = match serial && layout.flag_size > 8u64 && layout.flag_size <= options.length {
+        true -> @options[8u64..layout.flag_size],
+        false -> ""
+    };
+    let capture: bool8 = !serial && layout.flag_size != 0u64;
     mutable plan: |schedule|::Plan = |schedule|::Plan { limit: 10000000000u64, .. };
-    let valid: bool8 = !capture || (layout.flag_size > 8u64 && layout.flag_size <= options.length && |schedule|::parse(
+    let valid: bool8 = (!serial || command.length != 0u64) && (!capture || (layout.flag_size > 8u64 && layout.flag_size <= options.length && |schedule|::parse(
         @options[8u64..layout.flag_size],
         @mutable plan
-    ));
+    )));
     mutable empty: [u8; 1];
     let code_status: i32 = match {
         valid && layout.valid && layout.offset <= options.length && layout.media == |choice|::DISK ->
-            with_disk(code, vars, ram, vram, media, @options[layout.offset..options.length], @mutable plan, capture),
+            with_disk(code, vars, ram, vram, media, @options[layout.offset..options.length], @mutable plan, capture, command),
         valid && layout.valid && layout.offset <= options.length && (layout.media == 0u8 || layout.media == |choice|::CD) ->
-            start_system(code, vars, ram, vram, media, @options[layout.offset..options.length], @mutable empty[0..0], @mutable plan, capture),
+            start_system(code, vars, ram, vram, media, @options[layout.offset..options.length], @mutable empty[0..0], @mutable plan, capture, command),
         _ -> {
-            |stderr|::ErrorConsole::write_line("expected --frame=STEPS with an optional ordered PS/2 event list before media options");
+            |stderr|::ErrorConsole::write_line("expected --shell=COMMAND or --frame=STEPS with optional PS/2 events before media options");
             2i32
         }
     };
@@ -142,7 +149,8 @@ machine with_disk(
     media: @mutable [u8],
     source: @[u8],
     plan: @mutable |schedule|::Plan,
-    capture: bool8
+    capture: bool8,
+    command: @[u8]
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
@@ -156,7 +164,7 @@ machine with_disk(
             let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable backing);
             let copied: bool8 = |slice|::copy_bytes_range(source, data, 0u64, 0u64, source.length);
             let result: i32 = match copied && source.length <= data.length {
-                true -> start_system(code, vars, ram, vram, media, "", @mutable data[..source.length], plan, capture),
+                true -> start_system(code, vars, ram, vram, media, "", @mutable data[..source.length], plan, capture, command),
                 false -> 2i32
             };
             |pages|::release_plain::<u8>(move backing);
@@ -175,7 +183,8 @@ machine start_system(
     disc: @[u8],
     secondary: @mutable [u8],
     plan: @mutable |schedule|::Plan,
-    capture: bool8
+    capture: bool8,
+    command: @[u8]
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError
 {
@@ -228,7 +237,8 @@ machine start_system(
             |diag|::number(map.vars_base);
             |stderr|::ErrorConsole::write_line("");
             let limit: u64 = plan.limit;
-            let status: i32 = execute(@mutable state, @mutable board, @mutable memory, plan, capture, limit);
+            mutable session: |shell|::Session = |shell|::Session { command: command, .. };
+            let status: i32 = execute(@mutable state, @mutable board, @mutable memory, plan, capture, @mutable session, limit);
             match capture && !|frame|::emit(@memory.video, @memory.vram[..]) {
                 true -> {
                     |stderr|::ErrorConsole::write_line("cannot capture VGA frame: no active VBE viewport or incomplete output");
@@ -245,12 +255,13 @@ machine start_system(
     result
 }
 
-machine execute<'m>(
+machine execute<'m, 's>(
     state: @mutable |reset|::State,
     board: @mutable |pc|::Pc,
     memory: @mutable |cold|::System<'m>,
     plan: @mutable |schedule|::Plan,
     capture: bool8,
+    session: @mutable |shell|::Session<'s>,
     left: u64
 ) -> i32
     terminates by left
@@ -267,20 +278,27 @@ machine execute<'m>(
         _ -> bootstrap(state, board, memory)
     };
     match event {
-        |pc|::Event::Transmit { byte } ->
+        |pc|::Event::Transmit { byte } -> {
+            |shell|::observe(session, byte);
             match capture {
                 true -> |stderr|::ErrorConsole::write_byte(byte as i32),
                 false -> |console|::Console::write_byte(byte as i32)
-            },
+            }
+        },
         |pc|::Event::Debug { debug_byte } -> |stderr|::ErrorConsole::write_byte(debug_byte as i32),
         _ -> {}
+    };
+    match session.active {
+        true -> |shell|::feed(session, @mutable board.devices),
+        false -> {}
     };
     let wake: bool8 = state.long_mode && event in |pc|::Event::Stop && event.reason in |cpu|::Exit::Halted && |cold|::wake(board, memory);
     transition {
         missed -> refused(plan.limit -% left),
         event in |pc|::Event::Reset -> |diag|::reset(),
         event in |pc|::Event::Stop && !wake -> stopped(state, board, event.reason, @memory.memory.ram.data_bytes[..]),
-        left > 0u64 -> execute(state, board, memory, plan, capture, left - 1u64),
+        session.done -> 0i32,
+        left > 0u64 -> execute(state, board, memory, plan, capture, session, left - 1u64),
         _ -> 1i32
     }
 

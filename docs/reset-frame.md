@@ -159,3 +159,28 @@ bypasses Alpine's normal init and installation workflow. Omitting
 `--frame` keeps the serial stream on stdout. In QEMU, replace the
 menu ISO above with the serial ISO and use `-serial stdio -monitor none`
 to interact with this shell.
+
+For a repeatable serial round trip, give the reset runner one command.
+
+```
+build/reset/osemu_reset '--shell=/bin/busybox uname -r; echo COLD-$((6*7))' \
+  --cdrom build/serial.iso "$VARS" < "$CODE" > build/cold.out 2> build/cold.log
+```
+
+This run booted through OVMF, the ATAPI disc and GRUB. Linux reported
+`Run /bin/sh as init process` at 11.795996 guest seconds. The serial
+transcript ended with
+
+```text
+~ # /bin/busybox uname -r; echo COLD-$((6*7))
+6.12.51-0-virt
+COLD-42
+~ #
+```
+
+The runner waits for a root prompt on COM1, sends the command through
+the UART and stops with status 0 at the next matching prompt. The guest
+controls the output. Check the expected response separately since this
+does not report the command's exit status. Use a single line and avoid
+prompt-like output. This option leaves the boot media and kernel command
+line alone. It is mutually exclusive with frame capture.

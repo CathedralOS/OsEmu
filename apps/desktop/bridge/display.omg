@@ -1,0 +1,74 @@
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {osemu_vga}/vga.omg;
+use {osemu_vga}/dispi.omg;
+
+// A software surface uses tightly packed opaque ARGB even when the guest
+// pans through a larger virtual screen or stores garbage in the high byte.
+public machine draw(
+    video: @|vga|::Controller,
+    ram: @[u8],
+    pixels: @mutable [u32]
+) -> bool8
+    reaches none
+{
+    let view: |dispi|::Mode = |vga|::mode(video);
+    transition {
+        !view.enabled || ram.length < video.capacity || pixels.length != view.width *% view.height -> false,
+        view.bits == 32u64 -> linear(ram, pixels, view, 0u64, view.start, pixels.length),
+        _ -> convert(video, ram, pixels, view.width, 0u64, 0u64, pixels.length)
+    }
+
+    machine linear(
+        ram: @[u8],
+        pixels: @mutable [u32],
+        view: |dispi|::Mode,
+        x: u64,
+        at: u64,
+        left: u64
+    ) -> bool8
+        terminates by left
+        reaches none
+    {
+        let i: u64 = pixels.length -% left;
+        let ok: bool8 = match i < pixels.length && at < 0x100000000u64 && at + 4u64 <= ram.length {
+            true -> {
+                pixels[i] = 0xff000000u32 | |bytes|::load_u32_le(ram, at);
+                true
+            },
+            false -> false
+        };
+        transition {
+            !ok || left <= 1u64 -> ok,
+            x +% 1u64 == view.width -> linear(ram, pixels, view, 0u64, at -% (x *% 4u64) +% view.stride, left - 1u64),
+            _ -> linear(ram, pixels, view, x +% 1u64, at +% 4u64, left - 1u64)
+        }
+    }
+
+    machine convert(
+        video: @|vga|::Controller,
+        ram: @[u8],
+        pixels: @mutable [u32],
+        width: u64,
+        x: u64,
+        y: u64,
+        left: u64
+    ) -> bool8
+        terminates by left
+        reaches none
+    {
+        let i: u64 = pixels.length -% left;
+        let ok: bool8 = match i < pixels.length {
+            true -> {
+                let color: |vga|::Read = |vga|::pixel(video, ram, x, y);
+                pixels[i] = 0xff000000u32 | color.value;
+                color.handled
+            },
+            false -> false
+        };
+        transition {
+            !ok || left <= 1u64 -> ok,
+            x +% 1u64 == width -> convert(video, ram, pixels, width, 0u64, y +% 1u64, left - 1u64),
+            _ -> convert(video, ram, pixels, width, x +% 1u64, y, left - 1u64)
+        }
+    }
+}

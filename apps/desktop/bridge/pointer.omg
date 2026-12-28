@@ -1,0 +1,100 @@
+use {osemu_devices}/ports.omg;
+
+public data Pointer {
+    anchored: bool8;
+    x: i32;
+    y: i32;
+    buttons: u8;
+    dirty: bool8;
+}
+
+machine limit(
+    value: i32
+) -> i32
+    reaches none
+{
+    transition {
+        value > 255i32 -> 255i32,
+        value < -255i32 -> -255i32,
+        _ -> value
+    }
+}
+
+public machine flush(
+    p: @mutable Pointer,
+    devices: @mutable |ports|::Devices
+)
+    reaches none
+{
+    match p.dirty && |ports|::mouse(devices, 0i32, 0i32, p.buttons) {
+        true -> {
+            p.dirty = false;
+        },
+        false -> {}
+    };
+}
+
+public machine cancel(
+    p: @mutable Pointer,
+    devices: @mutable |ports|::Devices
+)
+    reaches none
+{
+    p.anchored = false;
+    p.dirty = p.dirty || p.buttons != 0u8;
+    p.buttons = 0u8;
+    flush(p, devices);
+}
+
+public machine motion(
+    p: @mutable Pointer,
+    devices: @mutable |ports|::Devices,
+    x: i32,
+    y: i32,
+    buttons: u8
+) -> bool8
+    reaches none
+{
+    let dx: i32 = match p.anchored {
+        true -> limit(x -| p.x),
+        false -> 0i32
+    };
+    let dy: i32 = match p.anchored {
+        true -> limit(p.y -| y),
+        false -> 0i32
+    };
+    p.anchored = true;
+    p.x = x;
+    p.y = y;
+    let mask: u8 = match devices.input.pointer.id == 4u8 {
+        true -> 31u8,
+        false -> 7u8
+    };
+    let next: u8 = buttons & mask;
+    p.dirty = p.dirty || next != p.buttons;
+    p.buttons = next;
+    let ok: bool8 = match !p.dirty && dx == 0i32 && dy == 0i32 {
+        true -> true,
+        false -> {
+            let sent: bool8 = |ports|::mouse(devices, dx, dy, next);
+            p.dirty = p.dirty && !sent;
+            sent
+        }
+    };
+    ok
+}
+
+public machine scroll(
+    p: @Pointer,
+    devices: @mutable |ports|::Devices,
+    up: i32
+) -> bool8
+    reaches none
+{
+    let dz: i32 = match {
+        up > 7i32 -> -7i32,
+        up < -7i32 -> 7i32,
+        _ -> 0i32 -% up
+    };
+    up != 0i32 && |ports|::wheel(devices, dz, p.buttons)
+}

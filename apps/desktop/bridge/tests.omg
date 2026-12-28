@@ -1,0 +1,113 @@
+use display.omg;
+use keyboard.omg;
+use pointer.omg;
+use {osemu_vga}/vga.omg;
+use {osemu_devices}/ports.omg;
+
+public trait BridgeTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine pop(
+    dev: @mutable |ports|::Devices
+) -> u8
+    reaches none
+{
+    |ports|::read(dev, 0x60u16).value
+}
+
+machine key_bytes()
+    satisfies BridgeTests::run
+{
+    mutable dev: |ports|::Devices = |ports|::reset();
+    mutable k: |keyboard|::Keys;
+    check(!|keyboard|::key(@mutable k, @mutable dev, 4u64, true));
+    dev.input.configuration = 1u8;
+    check(!|keyboard|::key(@mutable k, @mutable dev, 4u64, false));
+    check(!|keyboard|::key(@mutable k, @mutable dev, 232u64, true));
+    check(!|keyboard|::key(@mutable k, @mutable dev, 72u64, true));
+    check(|keyboard|::key(@mutable k, @mutable dev, 4u64, true));
+    check(pop(@mutable dev) == 0x1cu8);
+    check(|keyboard|::key(@mutable k, @mutable dev, 79u64, true));
+    check(pop(@mutable dev) == 0xe0u8 && pop(@mutable dev) == 0x74u8);
+    |keyboard|::release(@mutable k, @mutable dev, true);
+    check(pop(@mutable dev) == 0xe0u8 && pop(@mutable dev) == 0xf0u8 && pop(@mutable dev) == 0x74u8);
+    check(pop(@mutable dev) == 0xf0u8 && pop(@mutable dev) == 0x1cu8 && dev.input.queue.count == 0u64);
+    dev.input.configuration = 65u8;
+    check(|keyboard|::key(@mutable k, @mutable dev, 228u64, true));
+    check(pop(@mutable dev) == 0xe0u8 && pop(@mutable dev) == 0x1du8);
+    dev.input.queue.count = 63u64;
+    check(!|keyboard|::key(@mutable k, @mutable dev, 228u64, false));
+    check(k.pending && dev.input.queue.count == 63u64);
+    dev.input.queue.count = 0u64;
+    |keyboard|::release(@mutable k, @mutable dev, false);
+    check(!k.pending && pop(@mutable dev) == 0xe0u8 && pop(@mutable dev) == 0x9du8);
+}
+
+machine mouse_bytes()
+    satisfies BridgeTests::run
+{
+    mutable dev: |ports|::Devices = |ports|::reset();
+    mutable p: |pointer|::Pointer;
+    dev.input.configuration = 2u8;
+    dev.input.pointer.reporting = true;
+    check(|pointer|::motion(@mutable p, @mutable dev, 115i32, 100i32, 0u8));
+    check(dev.input.queue.count == 0u64);
+    check(|pointer|::motion(@mutable p, @mutable dev, 118i32, 104i32, 9u8));
+    check(pop(@mutable dev) == 0x29u8 && pop(@mutable dev) == 3u8 && pop(@mutable dev) == 252u8);
+    check(!|pointer|::scroll(@p, @mutable dev, 1i32));
+    dev.input.pointer.id = 4u8;
+    check(|pointer|::scroll(@p, @mutable dev, 1i32));
+    check(pop(@mutable dev) == 9u8 && pop(@mutable dev) == 0u8 && pop(@mutable dev) == 0u8 && pop(@mutable dev) == 15u8);
+    dev.input.queue.count = 64u64;
+    |pointer|::cancel(@mutable p, @mutable dev);
+    check(!p.anchored && p.dirty);
+    dev.input.queue.count = 0u64;
+    |pointer|::flush(@mutable p, @mutable dev);
+    check(!p.dirty && pop(@mutable dev) == 8u8 && dev.input.pointer.buttons == 0u8);
+}
+
+machine viewport()
+    satisfies BridgeTests::run
+{
+    mutable video: |vga|::Controller = |vga|::reset(|vga|::DEFAULT_BYTES);
+    video.capacity = 64u64;
+    video.display.width = 2u16;
+    video.display.height = 2u16;
+    video.display.bits = 32u16;
+    video.display.x = 1u16;
+    video.display.y = 1u16;
+    video.display.virtual_width = 4u16;
+    mutable ram: [u8; 64];
+    mutable dst: [u32; 4];
+    ram[20] = 3u8;
+    ram[23] = 7u8;
+    ram[42] = 8u8;
+    check(!|display|::draw(@video, @ram[..], @mutable dst[..]));
+    video.display.flags = 1u16;
+    check(!|display|::draw(@video, @ram[..63], @mutable dst[..]));
+    check(!|display|::draw(@video, @ram[..], @mutable dst[..3]));
+    check(|display|::draw(@video, @ram[..], @mutable dst[..]));
+    check(dst[0] == 0xff000003u32 && dst[1] == 0xff000000u32 && dst[2] == dst[1] && dst[3] == 0xff080000u32);
+    video.display.bits = 16u16;
+    ram[11] = 248u8;
+    check(|display|::draw(@video, @ram[..], @mutable dst[..]) && dst[0] == 0xffff0000u32);
+}

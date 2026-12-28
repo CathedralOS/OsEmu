@@ -1,0 +1,168 @@
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/authority/filesystem_authority.omg as access;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {osemu_images}/input.omg;
+use {omega}/language/core/collections/slice.omg;
+use {osemu_core}/memory.omg as mem;
+use {osemu_pc}/physical.omg;
+use {osemu_devices}/ports.omg;
+use {osemu_pc}/pc.omg;
+use {osemu_flash}/flash.omg;
+use {osemu_diagnostics}/stop.omg as diag;
+use {silicon_x86}/cpu.omg;
+use {silicon_x86_reset}/reset.omg;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg;
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |exit|::ProcessExit
+{
+    let code: i32 = blocks? |input|::run::<Cold>();
+    |exit|::ProcessExit::exit_process(code);
+}
+
+Cold satisfies |input|::Guest {
+    machine start(
+        primary: @[u8],
+        secondary: @mutable [u8],
+        ram: @mutable [u8]
+    ) -> i32
+        reaches |process|::StandardOutput + |process|::StandardError
+    {
+        // A raw ROM without a separate variable store receives one erased
+        // sector. A supplied VARS template is a private in-memory copy.
+        mutable erased: [u8; 4096];
+        |slice|::fill_bytes(@mutable erased[..], 0xFFu8);
+        transition secondary.length == 0u64 {
+            true -> boot(primary, @mutable erased[..], ram),
+            false -> boot(primary, secondary, ram)
+        }
+    }
+}
+
+machine boot(
+    code: @[u8],
+    vars: @mutable [u8],
+    ram: @mutable [u8]
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError
+{
+    let map: |flash|::Layout = |flash|::layout(code.length, vars.length);
+    mutable memory: |physical|::Map = |physical|::Map {
+        mask_a20: false,
+        ram: |mem|::Ram { base: 0u64, data_bytes: ram },
+        rom: |flash|::Flash { code: code, vars: vars, legacy: true, .. }
+    };
+    mutable state: |reset|::State = |reset|::create();
+    mutable board: |pc|::Pc = |pc|::power_on();
+    let result: i32 = match map.valid {
+        true -> {
+            |stderr|::ErrorConsole::write("reset code=");
+            |diag|::number(map.code_base);
+            |stderr|::ErrorConsole::write(" vars=");
+            |diag|::number(map.vars_base);
+            |stderr|::ErrorConsole::write_line("");
+            execute(@mutable state, @mutable board, @mutable memory, 100000000u64)
+        },
+        false -> {
+            |stderr|::ErrorConsole::write_line("expected 4 KiB aligned CODE and VARS images totaling at most 8 MiB");
+            2i32
+        }
+    };
+    result
+}
+
+machine execute<'m>(
+    state: @mutable |reset|::State,
+    board: @mutable |pc|::Pc,
+    memory: @mutable |physical|::Map<'m>,
+    left: u64
+) -> i32
+    terminates by left
+    reaches |process|::StandardOutput + |process|::StandardError
+{
+    memory.mask_a20 = !|ports|::a20(@board.devices);
+    let event: |pc|::Event = match {
+        left == 0u64 -> |pc|::Event::Stop { reason: |cpu|::Exit::Budget },
+        state.long_mode -> |pc|::step_on::<|physical|::Map<'m>,
+        |physical|::PcBus::<'m>>(board, memory), _ -> bootstrap(state, board, memory)
+    };
+    match event {
+        |pc|::Event::Transmit { byte } -> |console|::Console::write_byte(byte as i32),
+        _ -> {}
+    };
+    let wake: bool8 = state.long_mode && event in |pc|::Event::Stop && event.reason in |cpu|::Exit::Halted && |pc|::wake_on_irq(board);
+    transition {
+        event in |pc|::Event::Reset -> |diag|::reset(),
+        event in |pc|::Event::Stop && !wake -> stopped(state, board, event.reason),
+        left > 0u64 -> execute(state, board, memory, left - 1u64),
+        _ -> 1i32
+    }
+}
+
+machine bootstrap<'m>(
+    state: @mutable |reset|::State,
+    board: @mutable |pc|::Pc,
+    memory: @mutable |physical|::Map<'m>
+) -> |pc|::Event
+    reaches |process|::StandardError
+{
+    let reason: |cpu|::Exit = |reset|::run::<|physical|::Map<'m>, |physical|::PcBus::<'m>>(state, memory, 1u64);
+    let event: |pc|::Event = match {
+        state.long_mode -> {
+            board.processor = state.cpu;
+            board.processor.deliver_gates = true;
+            |stderr|::ErrorConsole::write("long mode rip=");
+            |diag|::number(board.processor.rip);
+            |stderr|::ErrorConsole::write_line("");
+            |pc|::Event::Continue
+        },
+        reason in |cpu|::Exit::Budget -> |pc|::Event::Continue,
+        _ -> {
+            board.processor = state.cpu;
+            let outcome: |pc|::Event = |pc|::dispatch(board, reason);
+            state.cpu = board.processor;
+            outcome
+        }
+    };
+    event
+}
+
+machine stopped(
+    state: @|reset|::State,
+    board: @|pc|::Pc,
+    reason: |cpu|::Exit
+) -> i32
+    reaches |process|::StandardError
+{
+    let rip: u64 = match state.long_mode {
+        true -> board.processor.rip,
+        false -> |reset|::linear(state)
+    };
+    let retired: u64 = match state.long_mode {
+        true -> board.processor.retired,
+        false -> state.cpu.retired
+    };
+    let debug: bool8 = match reason {
+        |cpu|::Exit::Out { port, width, value } -> port == 244u16 && (width == 1u8 || width == 4u8) && value == 16u32,
+        _ -> false
+    };
+    transition debug {
+        true -> passed(retired),
+        false -> |diag|::report(reason, rip, retired)
+    }
+
+    machine passed(
+        retired: u64
+    ) -> i32
+        reaches |process|::StandardError
+    {
+        |stderr|::ErrorConsole::write("debug exit 0x10 retired=");
+        |diag|::number(retired);
+        |stderr|::ErrorConsole::write_line("");
+        0i32
+    }
+}

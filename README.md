@@ -10,7 +10,7 @@ boots remain in development.
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `1aab087` or newer for the x86-64 interpreter and 64-bit bus.
+directories. Use Silicon `8af5e55` or newer for the x86-64 interpreter and 64-bit bus.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```
@@ -101,8 +101,8 @@ Use byte-preserving redirection for the ROM. Both runs should write exactly
 `SP` without a newline. OsEmu returns 0. QEMU returns 33 because the guest
 writes 0x10 to isa-debug-exit. Guest validation failure writes 0x11 (status 35).
 The [ROM generator](tools/smoke-rom/main.omg) adds a reset-to-long-mode
-bootstrap for QEMU only. OsEmu starts at the kernel's first IRETQ.
-This checks a small guest kernel, not Cathedral's UEFI boot.
+bootstrap. The headless command starts at the kernel's first IRETQ.
+The reset runner executes the entire ROM, including that bootstrap.
 
 The PC integration suite also runs a guest that remaps the PICs, programs
 the PIT with Cathedral's divisor, halts, and services eight interrupts.
@@ -113,6 +113,33 @@ IRQ15, identify the disk and write, flush and read a sector.
 ```
 omega build --compare-tests devices/ata/build.omg
 ```
+
+## Start from the reset vector
+
+```
+omega build --compare-tests firmware/flash/build.omg
+omega build --build-dir build/reset apps/reset/build.omg
+omega run --target windows_x86_64 tools/smoke-rom/build.omg > build/smoke.rom
+build/reset/osemu_reset < build/smoke.rom
+build/reset/osemu_reset OVMF_VARS.fd < OVMF_CODE.fd
+```
+
+The [reset runner](apps/reset/main.omg) starts at physical `0xfffffff0`.
+The 64 KiB smoke ROM enters long mode at `0xfe100`, sends `SP` and writes
+the success byte to the debug-exit port after 71 instructions. QEMU runs
+the same ROM and emits the same bytes.
+
+Supply matching raw firmware images aligned to 4 KiB, up to 8 MiB total.
+Without a VARS template the runner supplies one erased sector. The loaded
+copy is volatile and never changes the original file. The [physical bus](machines/pc/physical.omg)
+maps flash above RAM and aliases the last 128 KiB of code into the ISA
+window. It combines the i8042 and port 92h A20 gates. Masked transactions
+spanning an A20 discontinuity currently fault. Firmware can query memory
+and processor count via [fw_cfg](devices/fw_cfg/).
+
+The Homebrew QEMU 11.0.2 EDK2 x64 CODE and i386 VARS pair reached long
+mode at `0xfffff773` with Silicon `8af5e55`. OVMF initialization and disk
+boot remain in progress. This path has no synthetic EFI services.
 
 ## Run an x64 EFI application
 

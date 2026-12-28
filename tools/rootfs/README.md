@@ -80,6 +80,32 @@ release inside the guest. Exit QEMU with Ctrl-A then X.
 16320
 ```
 
+## Alpine i386 user programs
+
+Keep the x86_64 kernel and initramfs above. For the disk use the
+[Alpine 3.22.2 x86 minirootfs](https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/x86/alpine-minirootfs-3.22.2-x86.tar.gz)
+with its [published checksum](https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/x86/alpine-minirootfs-3.22.2-x86.tar.gz.sha256).
+Run these commands from `build/rootfs/` with fresh output paths.
+The first boot saves the mounted disk and the shell at its next prompt.
+Each subsequent command starts from that same checkpoint.
+
+```
+shasum -a 256 -c alpine-minirootfs-3.22.2-x86.tar.gz.sha256
+gzip -dc alpine-minirootfs-3.22.2-x86.tar.gz > alpine-i386.tar
+tool/osemu_rootfs < alpine-i386.tar > alpine-i386.squashfs
+../linux-app/osemu_linux '--save-root-shell=cat /etc/apk/arch' ../linux/initramfs-virt alpine-i386.squashfs < ../linux/vmlinuz-virt > alpine-i386.osvb
+../linux-app/osemu_linux '--load-virtio-shell=/lib/ld-musl-i386.so.1 --list /bin/busybox' < alpine-i386.osvb
+../linux-app/osemu_linux '--load-virtio-shell=/sbin/apk --print-arch' < alpine-i386.osvb
+../linux-app/osemu_linux '--load-virtio-shell=/bin/busybox printf "%.12f\n" 3.141592653589793' < alpine-i386.osvb
+```
+
+The 7,106,560-byte disk reproduced with SHA-256
+`9acdf7f6020d92e5fa8c30bd6ceb1e2ff6fba1421ba3015a926e7d323846b8b4`.
+Both architecture checks printed `x86`. The loader resolved
+`libc.musl-x86.so.1` to `/lib/ld-musl-i386.so.1`. BusyBox printed
+`3.141592653590`, exercising GS-based thread-local storage and x87
+arithmetic in compatibility mode. The kernel remains in 64-bit mode.
+
 ## Ubuntu Base 24.04.4
 
 Use Canonical's [amd64 base archive](https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.4-base-amd64.tar.gz)

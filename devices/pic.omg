@@ -12,6 +12,7 @@ public data Controller [copy] {
     read_service: bool8;
     auto_eoi: bool8;
     auto_rotate: bool8;
+    special_mask: bool8;
 }
 
 public data Pair [copy] {
@@ -35,7 +36,8 @@ machine idle(
         init: 0u8,
         read_service: false,
         auto_eoi: false,
-        auto_rotate: false
+        auto_rotate: false,
+        special_mask: false
     }
 }
 
@@ -67,13 +69,26 @@ machine rank(
     }
 }
 
+// Special mask mode leaves masked ISR bits set and readable, but removes
+// them from priority arbitration and non-specific EOI selection.
+machine blocking(
+    chip: @Controller
+) -> u8
+    reaches none
+{
+    transition chip.special_mask {
+        true -> chip.service & (chip.mask ^ 0xffu8),
+        false -> chip.service
+    }
+}
+
 machine active(
     chip: @Controller
 ) -> u8
     reaches none
 {
     let pending: u8 = rank(chip.pending & (chip.mask ^ 0xFFu8), chip.first);
-    let service: u8 = rank(chip.service, chip.first);
+    let service: u8 = rank(blocking(chip), chip.first);
     transition chip.init == 0u8 && pending < service {
         true -> (pending +% chip.first) & 7u8,
         false -> 8u8
@@ -212,14 +227,22 @@ machine command(
                     chip.read_service = false;
                     chip.auto_eoi = false;
                     chip.auto_rotate = false;
+                    chip.special_mask = false;
                 },
                 false -> {}
             };
             valid
         },
-        // OCW3: register selection only. Poll and special masking are unsupported.
+        // OCW3: ESMM gates SMM independently of register selection.
+        // Refuse poll commands before changing either latch.
         (value & 8u8) != 0u8 -> {
-            let valid: bool8 = (value & 0x44u8) == 0u8;
+            let valid: bool8 = (value & 4u8) == 0u8;
+            match valid && (value & 0x40u8) != 0u8 {
+                true -> {
+                    chip.special_mask = (value & 0x20u8) != 0u8;
+                },
+                false -> {}
+            };
             match valid && (value & 2u8) != 0u8 {
                 true -> {
                     chip.read_service = (value & 1u8) != 0u8;
@@ -230,7 +253,7 @@ machine command(
         },
         // OCW2: non-specific/specific EOI, with optional priority rotation.
         (value & 0x20u8) != 0u8 -> {
-            let top: u8 = rank(chip.service, chip.first);
+            let top: u8 = rank(blocking(@$chip), chip.first);
             let line: u8 = match {
                 (value & 0x40u8) != 0u8 -> which,
                 top < 8u8 -> (top +% chip.first) & 7u8,

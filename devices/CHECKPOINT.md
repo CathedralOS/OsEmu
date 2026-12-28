@@ -37,7 +37,7 @@ u16 at 4, size 688 as u16 at 6 and FNV-1a-64 over bytes 16 through 687 at
 | 56 | 2 | Primary and secondary ELCR |
 | 58 | 2 | ISA PnP address selection and read port bits 9 through 2 |
 | 60 | 4 | POST byte, fast A20 gate, reset latch and PIT edge |
-| 64 | 16 | Primary and secondary 8259A, eight bytes each including priority, pins and initialization phase |
+| 64 | 16 | Primary and secondary 8259A, eight bytes each including priority, pins and initialization phase. Bit 3 of bytes 71 and 79 saves each controller's OCW3 special mask mode |
 | 80 | 96 | Three 32-byte 8254 counters with transfer and read-back latches, divisors and phase. Port B occupies byte 87 |
 | 176 | 112 | Two 48-byte 8237A controllers with byte pointers and four channels each, then all 16 page latches |
 | 288 | 176 | 8042 state, keyboard, mouse, pending commands, resend packet and all 64 tagged queue slots |

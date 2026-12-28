@@ -215,6 +215,28 @@ machine test_uart_irq_and_overrun()
     check(!|ports|::interrupt(@pc));
 }
 
+machine test_pic_special_mask()
+    satisfies DeviceTests::run
+{
+    mutable pair: |pic|::Pair = |pic|::reset();
+    check(|pic|::write(@mutable pair, 0x21u16, 0xadu8));
+    check(|pic|::set_irq(@mutable pair, 1u8, true));
+    check(|pic|::acknowledge(@mutable pair) == 9u8);
+    check(|pic|::set_irq(@mutable pair, 4u8, true));
+    check(|pic|::write(@mutable pair, 0x21u16, 0xafu8) && !|pic|::interrupt(@pair));
+    // The in-service IRQ1 stops blocking IRQ4 only in special mask mode.
+    check(|pic|::write(@mutable pair, 0x20u16, 0x68u8) && |pic|::interrupt(@pair));
+    check(|pic|::write(@mutable pair, 0x20u16, 0x0bu8) && |pic|::read(@pair, 0x20u16) == 2u8);
+    check(!|pic|::write(@mutable pair, 0x20u16, 0x4eu8) && pair.primary.read_service && pair.primary.special_mask);
+    check(|pic|::write(@mutable pair, 0x20u16, 0x48u8) && !|pic|::interrupt(@pair));
+    check(|pic|::write(@mutable pair, 0x20u16, 0x6bu8) && |pic|::acknowledge(@mutable pair) == 12u8);
+    check(|pic|::read(@pair, 0x20u16) == 0x12u8);
+    check(|pic|::write(@mutable pair, 0x20u16, 0x20u8) && pair.primary.service == 2u8);
+    check(|pic|::write(@mutable pair, 0x20u16, 0x20u8) && pair.primary.service == 2u8);
+    check(|pic|::write(@mutable pair, 0x20u16, 0x61u8) && pair.primary.service == 0u8);
+    check(|pic|::write(@mutable pair, 0x20u16, 0x11u8) && !pair.primary.special_mask && !pair.primary.read_service);
+}
+
 machine test_pic_mask_and_nested_priority()
     satisfies DeviceTests::run
 {

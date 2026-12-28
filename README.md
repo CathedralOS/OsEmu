@@ -83,6 +83,10 @@ The [PC I/O port router](devices/ports.omg) connects the COM1 UART to IRQ4
 on a cascaded 8259A pair. It exposes serial input, output and interrupt
 acknowledgement without touching host resources. Unknown ports return an
 explicit unhandled result.
+The [8259A pair](devices/pic.omg) supports special mask mode as used by
+OpenBSD 7.8. A masked in-service line remains visible in the ISR while
+other unmasked requests can proceed. A specific end-of-interrupt command
+can clear that line. See [Intel's 8259A data sheet, pages 15 and 16](https://www.scs.stanford.edu/10wi-cs140/pintos/specs/8259A.pdf#page=15).
 
 The native Linux and EFI runners enable the translation and instruction
 caches. The latter revalidates guest code against physical memory on

@@ -299,6 +299,7 @@ ISO=../casper/ubuntu-24.04.5-live-server-arm64.iso
 app/osemu_arm64 --server=2048 $'--save-uefi-dialog=The highlighted entry will be executed automatically\nc\ngrub> \nlinux /casper/hwe-vmlinuz earlycon=pl011,0x09000000 console=ttyAMA0 nokaslr rootfstype=ramfs boot=casper ro\ngrub> \ninitrd /casper/hwe-initrd\ngrub> \nboot\nsystemd[1]: Detected architecture arm64.' "$VARS" "$ISO" <"$ROM" >sub.osav 2>sub.stop
 app/osemu_arm64 --server=2048 --resave-uefi-at=94380000000 "$ROM" "$ISO" <sub.osav >network.osav 2>network.stop
 app/osemu_arm64 --server=2048 '--resave-uefi-stop=Ubuntu 24.04.5 LTS ubuntu-server ttyAMA0' "$ROM" "$ISO" <network.osav >login.osav 2>login.stop
+app/osemu_arm64 --server=2048 '--resave-uefi-stop=waiting for cloud-init...' "$ROM" "$ISO" <login.osav >init.osav 2>init.stop
 ```
 
 Linux `7.0.0-31-generic` reported EFI v2.7 by EDK II and 2,097,152 KiB
@@ -327,6 +328,27 @@ printed `Ubuntu 24.04.5 LTS ubuntu-server ttyAMA0` at step
 `unsupported=` means the checkpoint preserves the faulting instruction
 and the serial wait has yet to match.
 
+The installer next exercised `FABD D23,D0,D26` at EL0. The staged run
+resumed at `0xbf74e7e29af0` after adding the instruction. The client
+printed `connecting...` and `waiting for cloud-init...`. This last
+checkpoint contained 1,555,837,768 bytes at step `0x28913cf726`.
+The [floating-point comparison](../../tools/arm-fp/) checks FABD against
+QEMU independently. The commands above show the sequence for a current
+build. The recorded boot used additional save and resume points at the
+earlier unsupported instructions.
+
+### Subiquity language chooser
+
+Continue from `init.osav` in the same directory. The first wait matches
+the terminal cursor at the rich mode button. An empty input line sends
+Enter. The second wait matches the cursor at English on the completed
+language screen. This leaves the installer at that screen. The only disk
+attached to this guest is the read-only installer ISO.
+
+```
+app/osemu_arm64 --server=2048 $'--load-uefi-dialog=\x1b[22;29H\x1b[?25h\n\n\x1b[10;19H\x1b[?25h' "$ROM" "$ISO" <init.osav >language.serial 2>language.stop
+```
+
 For an independent screen comparison, QEMU 11.0.2 used direct Linux
 entry with the same HWE kernel, initrd and read-only ISO. Prepare
 `hwe-Image`, `hwe-initrd` and `hwe.dtb` as in the
@@ -337,6 +359,38 @@ and exit with Ctrl-A then X at the language selector.
 ```
 qemu-system-aarch64 -icount shift=0,sleep=off -machine virt,accel=tcg,gic-version=2 -cpu cortex-a53 -smp 1 -m 2048M -nodefaults -display none -serial mon:stdio -rtc base=2026-01-01T00:00:00,clock=vm -kernel hwe-Image -initrd hwe-initrd -dtb hwe.dtb -drive if=none,file=ubuntu-24.04.5-live-server-arm64.iso,readonly=on,format=raw,id=disk -device virtio-blk-device,drive=disk,bus=virtio-mmio-bus.0 -append 'earlycon=pl011,0x09000000 console=ttyAMA0 nokaslr rootfstype=ramfs boot=casper ro' >qsub2048.serial
 ```
+
+Return to `build/arm64/edk/` and run the [terminal tool](../../tools/terminal/).
+The prompts move the cursor and make it visible after drawing each
+page. Stopping at these sequences skips differences in spinner duration
+and any later messages from the emulator or QEMU monitor.
+
+```
+omega build --build-dir grid ../../../tools/terminal/build.omg
+choose=$'--until=\x1b[22;29H\x1b[?25h'
+language=$'--until=\x1b[10;19H\x1b[?25h'
+grid/terminal_grid "$choose" <language.serial >choose.grid
+grid/terminal_grid "$choose" <../casper/qsub2048.serial >qchoose.grid
+grid/terminal_grid "$language" <language.serial >language.grid
+grid/terminal_grid "$language" <../casper/qsub2048.serial >qlanguage.grid
+grid/terminal_grid --ppm "$language" <language.serial >language.ppm
+grid/terminal_grid --ppm "$language" <../casper/qsub2048.serial >qlanguage.ppm
+cmp choose.grid qchoose.grid
+cmp language.grid qlanguage.grid
+cmp language.ppm qlanguage.ppm
+shasum -a 256 choose.grid language.grid language.ppm
+```
+
+OsEmu stopped at `0xffff800081086bb8` after 203,166,830,003 retired
+instructions across the staged boot. Both 80 by 24 text pages and the
+960 by 480 image rendered by the same Omega terminal matched QEMU's
+serial transcript byte for byte.
+
+| File | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `choose.grid` | 714 | `bf272a8710a9bad58c0d9e3c66cd29d46d7c03eddbc0972391503867f798d8f9` |
+| `language.grid` | 1,752 | `fa3c441b3db75c4e34f85fe6f0f3151e435c4df7065a5e6d741a5c002a23e226` |
+| `language.ppm` | 1,382,415 | `0bb100966f963f9b718cdab2255f27d3b64ac4f6f5addce72298c9a470eff5af` |
 
 ## Alpine live boot through getty
 

@@ -31,6 +31,8 @@ Run from the OsEmu root, in Bash or Zsh for the literal escape sequences.
 omega build --build-dir build/arm64/edk/app apps/arm64/build.omg
 omega build --build-dir build/arm64/edk/grid tools/terminal/build.omg
 omega build --build-dir build/arm64/edk/check tools/osav/build.omg
+omega build --build-dir build/arm64/edk/disk tools/osad-raw/build.omg
+omega build --build-dir build/arm64/edk/vars tools/uefi-vars/build.omg
 cd build/arm64/edk
 umask 077
 ROM=/opt/homebrew/share/qemu/edk2-aarch64-code.fd
@@ -205,3 +207,31 @@ Both checkpoints verified with zero target pages allocated. Resuming
 those exact instructions with the updated CPU reached **executing
 curtin install initial step**. Current builds can pass those points
 within a single run.
+
+A third checkpoint stopped on `NEG V3.2D,V3.2D` at step 295,238,180,008.
+The installer had started partitioning and allocated 3 MiB of target
+storage. After that instruction was implemented, the saved guest
+continued through filesystem setup into **running 'curtin extract'**.
+The [OSAV inspector](../tools/osav/) can show the instruction window at
+such a stop. The [VARS inspector](../tools/uefi-vars/) reads the saved
+firmware boot options without resuming the guest.
+
+```
+gzip -dc uinstall13.osav.gz | check/osav --pc
+gzip -dc uinstall13.osav.gz | check/osav --vars | vars/uefi_vars
+```
+
+At step 395,238,180,008, while curtin was copying the install image,
+the paired target had 16,464 allocated pages. The following commands
+verified the checkpoint and the guest's new storage layout independently.
+
+```
+gzip -dc uinstall14.osav.gz | check/osav --verify-target=uinstall14.osad
+disk/osad_raw --check-ubuntu-lvm uinstall14.osad
+```
+
+The [disk inspector](../tools/osad-raw/) found both GPT copies, a FAT32
+ESP, an ext4 boot filesystem and a single linear `ubuntu-vg/ubuntu-lv`
+mapping to an ext4 root. The separate `--check-uefi-arm64` test still
+reported a missing or invalid fallback loader at this intermediate point.
+Keep the ISO attached and continue waiting for **Reboot Now**.

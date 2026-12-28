@@ -133,6 +133,7 @@ build/osad/osad_raw --check-uefi build/system.osad
 build/osad/osad_raw --check-alpine build/system.osad
 build/osad/osad_raw --check-uefi-arm64 build/arm64/edk/installed8.osad
 build/osad/osad_raw --check-alpine-arm64 build/arm64/edk/installed8.osad
+build/osad/osad_raw --check-ubuntu-lvm build/arm64/edk/install.osad
 ```
 
 `--check-gpt` checks the protective MBR entry and the primary and
@@ -169,6 +170,36 @@ Both x86-64 checks passed on the Alpine OSAD. A converted
 [Cathedral ESP](../esp/) passed the UEFI check and failed the Alpine
 check. A valid OSAD without GPT failed both profiles. Supplying an
 output path to a check returned 2 without creating it.
+
+### Ubuntu Server guided LVM layout
+
+`--check-ubuntu-lvm` checks the disk after partitioning and formatting.
+It accepts the same guided layout on x86-64 and ARM64. It does not need
+an installed EFI loader. Run the matching UEFI check separately after
+the installer has written the fallback application.
+
+* The GPT must describe a FAT32 ESP, an ext4 filesystem filling partition
+  2 and an LVM physical volume in partition 3. This check allows a mounted
+  boot filesystem with journal recovery pending.
+* The LVM2 label must occupy the second sector of the physical volume
+  and describe a single data area and one preceding metadata area. The
+  device size and area bounds must agree with the partition.
+* The inspector checks the label, metadata header and active text CRCs.
+  It matches the physical volume identifier, data offset and extent
+  geometry against the single physical volume described by `ubuntu-vg`.
+  The logical volume `ubuntu-lv` must consist of one linear segment
+  inside that volume. The inspector follows its physical extent offset
+  to the ext4 superblock and verifies that the filesystem fills the LV.
+* This profile expects one contiguous active metadata text record up
+  to 64 KiB and one assignment per line. Continued arrays are allowed.
+  Statements are limited to 1024 bytes after removing comments and
+  whitespace outside quoted values. The inspector does not mount the
+  logical volume, verify package files or establish bootability.
+
+The on-disk checks follow the LVM2 [label header](https://github.com/lvmteam/lvm2/blob/main/lib/label/label.h),
+[physical volume and metadata layouts](https://github.com/lvmteam/lvm2/blob/main/lib/format_text/layout.h),
+[single-stripe mapping](https://github.com/lvmteam/lvm2/blob/main/lib/striped/striped.c)
+and [CRC seed](https://github.com/lvmteam/lvm2/blob/main/lib/misc/crc.h).
 
 ## Tests
 

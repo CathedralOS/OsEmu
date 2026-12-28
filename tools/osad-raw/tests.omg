@@ -2,6 +2,8 @@ use format.omg as raw;
 use qcow.omg;
 use qcow_read.omg as reader;
 use gpt.omg;
+use lvm.omg;
+use logical.omg;
 use fat.omg;
 use {osemu_uefi}/tables.omg as checksum;
 use {osemu_ata}/sparse.omg;
@@ -49,6 +51,9 @@ machine modes()
     let gpt: |raw|::Options = |raw|::parse("--check-gpt");
     check(gpt.valid && gpt.probe && gpt.gpt_only && gpt.from_osad && !gpt.arm64 && !gpt.alpine);
     check(!|raw|::parse("--check-uefi").gpt_only && !|raw|::parse("--check-gpt-arm64").valid);
+    let ubuntu: |raw|::Options = |raw|::parse("--check-ubuntu-lvm");
+    check(ubuntu.probe && ubuntu.from_osad && ubuntu.ubuntu && !ubuntu.alpine && !ubuntu.gpt_only);
+    check(!|raw|::parse("--check-ubuntu").valid && !|raw|::parse("--check-ubuntu-lvm=1").valid);
     check(|raw|::parse("--check-alpine").probe && |raw|::parse("--check-alpine").alpine);
     check(!|raw|::parse("--check").valid && !|raw|::parse("--check-alpine=1").valid);
     let a: |raw|::Options = |raw|::parse("--check-uefi-arm64");
@@ -190,12 +195,18 @@ machine table_entries()
     table[144] = 2u8;
     |b|::store_u64_le(@mutable table[..], 160u64, 270925824u64);
     |b|::store_u64_le(@mutable table[..], 168u64, 271450111u64);
+    |b|::store_u64_le(@mutable table[..], 256u64, 0x44C2_F507_E6D6_D379u64);
+    |b|::store_u64_le(@mutable table[..], 264u64, 0x28F9_3D2A_8F23_3CA2u64);
+    table[272] = 3u8;
+    |b|::store_u64_le(@mutable table[..], 288u64, 271450112u64);
+    |b|::store_u64_le(@mutable table[..], 296u64, 271466495u64);
     |b|::store_u64_le(@mutable header[..], 40u64, 2048u64);
     |b|::store_u64_le(@mutable header[..], 48u64, 536870878u64);
     let crc: u32 = |checksum|::crc32(@table[..]);
     |b|::store_u32_le(@mutable header[..], 88u64, crc);
     let layout: |gpt|::Layout = |gpt|::entries(@header[..], @header[..], @table[..], @table[..]);
     check(layout.valid && layout.esp == 270532608u64 && layout.root == 270925824u64);
+    check(layout.volume == 271450112u64 && layout.volume_length == 16384u64);
     check(!|gpt|::entries(@header[..], @header[..], @table[..], @table[..16383]).valid);
     |b|::store_u64_le(@mutable table[..], 160u64, 270925823u64);
     let overlap: u32 = |checksum|::crc32(@table[..]);
@@ -208,7 +219,62 @@ machine table_entries()
     _ = |slice|::copy_bytes_range("OSEMU", @mutable header[..], 0u64, 120u64, 5u64);
     check(|gpt|::alpine(@header[..], layout));
     header[96] = 0xC6u8;
+    check(|gpt|::ext4_blocks(@header[..], layout.root_length)); // mounted /boot
     check(!|gpt|::alpine(@header[..], layout));
+}
+
+machine physical_volume()
+    satisfies RawTests::run
+{
+    mutable sector: [u8; 512];
+    _ = |slice|::copy_bytes_range("LABELONE", @mutable sector[..], 0u64, 0u64, 8u64);
+    |b|::store_u64_le(@mutable sector[..], 8u64, 1u64);
+    |b|::store_u32_le(@mutable sector[..], 20u64, 32u32);
+    _ = |slice|::copy_bytes_range("LVM2 001", @mutable sector[..], 0u64, 24u64, 8u64);
+    _ = |slice|::copy_bytes_range("0123456789abcdefghijklmnopqrstuv", @mutable sector[..], 0u64, 32u64, 32u64);
+    |b|::store_u64_le(@mutable sector[..], 64u64, 0x800000u64);
+    |b|::store_u64_le(@mutable sector[..], 72u64, 0x100000u64);
+    |b|::store_u64_le(@mutable sector[..], 104u64, 4096u64);
+    |b|::store_u64_le(@mutable sector[..], 112u64, 0xFF000u64);
+    let crc: u32 = |checksum|::crc32_update(0xF597_A6CFu32, @sector[20..]);
+    |b|::store_u32_le(@mutable sector[..], 16u64, crc);
+    let volume: |lvm|::Volume = |lvm|::label(@sector[..], 16384u64);
+    check(volume.valid && volume.header == 8u64 && volume.capacity == 0xFF000u64);
+    check(!|lvm|::label(@sector[..], 16383u64).valid);
+    sector[32] = 65u8;
+    check(!|lvm|::label(@sector[..], 16384u64).valid);
+    sector[32] = 48u8;
+    let data: @[u8] = "ubuntu-vg {\nextent_size = 1024\nphysical_volumes {\npv0 {\nid = \"012345-6789-abcd-efgh-ijkl-mnop-qrstuv\"\npe_start = 2048\npe_count = 14\ndev_size=16384\n}\n}\nlogical_volumes {\nubuntu-lv {\nsegment_count=1\nsegment1 {\nstart_extent=0\nextent_count=14\ntype=\"striped\"\nstripe_count=1\nstripes=[ \"pv0\", 0 ]\n}\n}\n}\n}\n";
+    mutable metadata: [u8; 512];
+    _ = |slice|::copy_bytes_range(" LVM2 x[5A%r0N*>", @mutable metadata[..], 0u64, 4u64, 16u64);
+    |b|::store_u32_le(@mutable metadata[..], 20u64, 1u32);
+    |b|::store_u64_le(@mutable metadata[..], 24u64, 4096u64);
+    |b|::store_u64_le(@mutable metadata[..], 32u64, 0xFF000u64);
+    |b|::store_u64_le(@mutable metadata[..], 40u64, 1024u64);
+    |b|::store_u64_le(@mutable metadata[..], 48u64, data.length);
+    |b|::store_u32_le(@mutable metadata[..], 56u64, |checksum|::crc32_update(0xF597_A6CFu32, data));
+    let sum: u32 = |checksum|::crc32_update(0xF597_A6CFu32, @metadata[4..]);
+    |b|::store_u32_le(@mutable metadata[..], 0u64, sum);
+    let text: |lvm|::Text = |lvm|::metadata(@metadata[..], volume);
+    check(text.valid && text.lba == 10u64 && text.length == data.length);
+    check(|lvm|::ubuntu(@sector[..], text, data).valid);
+    sector[32] = 65u8;
+    check(!|lvm|::ubuntu(@sector[..], text, data).valid);
+    sector[32] = 48u8;
+    mutable changed: |lvm|::Text = text;
+    changed.crc = text.crc ^ 1u32;
+    check(!|lvm|::ubuntu(@sector[..], changed, data).valid);
+    metadata[4] = 0u8;
+    check(!|lvm|::metadata(@metadata[..], volume).valid);
+    metadata[4] = 32u8;
+    |b|::store_u64_le(@mutable metadata[..], 40u64, 0xFF000u64);
+    let beyond: u32 = |checksum|::crc32_update(0xF597_A6CFu32, @metadata[4..]);
+    |b|::store_u32_le(@mutable metadata[..], 0u64, beyond);
+    check(!|lvm|::metadata(@metadata[..], volume).valid);
+    |b|::store_u64_le(@mutable sector[..], 72u64, 4096u64);
+    let overlap: u32 = |checksum|::crc32_update(0xF597_A6CFu32, @sector[20..]);
+    |b|::store_u32_le(@mutable sector[..], 16u64, overlap);
+    check(!|lvm|::label(@sector[..], 16384u64).valid);
 }
 
 machine ext4_geometry()
@@ -221,7 +287,8 @@ machine ext4_geometry()
         esp: 2048u64,
         length: 262144u64,
         root: 264192u64,
-        root_length: 1048576u64
+        root_length: 1048576u64,
+        ..
     };
     |b|::store_u32_le(@mutable header[..], 4u64, 131072u32);
     |b|::store_u32_le(@mutable header[..], 56u64, 0x0001_EF53u32);
@@ -368,4 +435,35 @@ machine full_page_and_hole()
     record[65543] = 0u8;
     check(!|raw|::take(@mutable record[..], 1048576u64, 65536u64, @mutable state, false));
     check(state.count == 1u64);
+}
+
+machine linear_extents()
+    satisfies RawTests::run
+{
+    let id: @[u8] = "012345-6789-abcd-efgh-ijkl-mnop-qrstuv";
+    let data: @[u8] = "ubuntu-vg {\n extent_size = 8\n physical_volumes {\n pv0 {\n id = \"012345-6789-abcd-efgh-ijkl-mnop-qrstuv\"\n pe_start=2048\n pe_count=1792\n dev_size=16384\n }\n }\n logical_volumes {\n ubuntu-lv {\n segment_count=1\n segment1 {\nstart_extent=0\nextent_count=142\ntype=\"striped\"\nstripe_count=1 # linear\nstripes=[\n\"pv0\", 2\n]\n }\n }\n }\n}\n";
+    let answer: |logical|::Mapping = |logical|::decode(data, id, 16384u64, 2048u64);
+    check(answer.valid && answer.lba == 2064u64 && answer.length == 1136u64);
+    check(!|logical|::decode(data, id, 16385u64, 2048u64).valid);
+    check(!|logical|::decode(data, id, 16384u64, 2049u64).valid);
+    check(!|logical|::decode(data, "012345-6789-abcd-efgh-ijkl-mnop-qrstuX", 16384u64, 2048u64).valid);
+    check(!|logical|::decode(@data[..200], id, 16384u64, 2048u64).valid);
+    // Replace the first physical extent. 1650 + 142 fills the PV,
+    // 1651 + 142 crosses its end. The extent must fit before addition.
+    let suffix: @[u8] = "2\n]\n }\n }\n }\n}\n";
+    let replacement: @[u8] = "1650\n]\n }\n }\n }\n}\n";
+    mutable edited: [u8; 512];
+    let at: u64 = data.length -% suffix.length;
+    let end: u64 = at +% replacement.length;
+    _ = |slice|::copy_bytes_range(data, @mutable edited[..], 0u64, 0u64, at);
+    _ = |slice|::copy_bytes_range(replacement, @mutable edited[..], 0u64, at, replacement.length);
+    check(|logical|::decode(@edited[..end], id, 16384u64, 2048u64).valid);
+    edited[at +% 3u64] = 49u8;
+    check(!|logical|::decode(@edited[..end], id, 16384u64, 2048u64).valid);
+    let overflow: @[u8] = "4294967296\n]\n }\n }\n }\n}\n";
+    _ = |slice|::copy_bytes_range(overflow, @mutable edited[..], 0u64, at, overflow.length);
+    check(!|logical|::decode(@edited[..at +% overflow.length], id, 16384u64, 2048u64).valid);
+    let duplicate: @[u8] = "2\n]\nstripe_count=1\n }\n }\n }\n}\n";
+    _ = |slice|::copy_bytes_range(duplicate, @mutable edited[..], 0u64, at, duplicate.length);
+    check(!|logical|::decode(@edited[..at +% duplicate.length], id, 16384u64, 2048u64).valid);
 }

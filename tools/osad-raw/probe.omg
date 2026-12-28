@@ -6,6 +6,8 @@ use {omega}/language/core/collections/byte_observation.omg as b;
 use {omega}/language/core/collections/slice.omg;
 use {osemu_ata_stream}/stream.omg;
 use gpt.omg;
+use lvm.omg;
+use logical.omg;
 use fat.omg;
 use files.omg;
 use format.omg as raw;
@@ -22,6 +24,11 @@ public data Status [copy] {
     case Fat;
     case Loader;
     case Root;
+    case Boot;
+    case Label;
+    case Metadata;
+    case Group;
+    case Logical;
 }
 
 machine lookup(
@@ -219,6 +226,49 @@ machine loader(
     ok
 }
 
+machine ubuntu(
+    d: Disk,
+    layout: |gpt|::Layout
+) -> Status
+    blocks?
+    reaches |access|::FilesystemContentRead
+{
+    mutable sector: [u8; 512];
+    mutable label: [u8; 512];
+    mutable data: [u8; 65536];
+    let boot: bool8 = layout.root_length >= 3u64 && blocks? read(d, layout.root +% 2u64, @mutable sector[..]) && |gpt|::ext4_blocks(
+        @sector[..],
+        layout.root_length
+    );
+    let volume: |lvm|::Volume = match boot && layout.volume_length > 1u64 && blocks? read(d, layout.volume +% 1u64, @mutable label[..]) {
+        true -> |lvm|::label(@label[..], layout.volume_length),
+        false -> |lvm|::Volume { .. }
+    };
+    let text: |lvm|::Text = match volume.valid && blocks? read(d, layout.volume +% volume.header, @mutable sector[..]) {
+        true -> |lvm|::metadata(@sector[..], volume),
+        false -> |lvm|::Text { .. }
+    };
+    let rounded: u64 = (text.length +% 511u64) & 0xFFFFFFFFFFFFFE00u64;
+    let root: |logical|::Mapping = match text.valid && text.length <= rounded && rounded <= data.length && blocks? read(
+            d,
+            layout.volume +% text.lba,
+            @mutable data[..rounded]
+        ) {
+        true -> |lvm|::ubuntu(@label[..], text, @data[..text.length]),
+        false -> |logical|::Mapping { .. }
+    };
+    let result: Status = match {
+        !boot -> Status::Boot,
+        !volume.valid -> Status::Label,
+        !text.valid -> Status::Metadata,
+        !root.valid -> Status::Group,
+        root.length >= 3u64 && blocks? read(d, layout.volume +% root.lba +% 2u64, @mutable sector[..]) && |gpt|::ext4_blocks(@sector[..], root.length) ->
+            Status::Ok,
+        _ -> Status::Logical
+    };
+    result
+}
+
 public machine check(
     d: Disk,
     options: |raw|::Options
@@ -234,6 +284,7 @@ public machine check(
         !layout.valid -> Status::Gpt,
         options.gpt_only -> Status::Ok,
         !boot || v.unit == 0u64 -> Status::Fat,
+        options.ubuntu -> blocks? ubuntu(d, layout),
         !blocks? loader(d, v, options.arm64) -> Status::Loader,
         options.alpine && (layout.root_length < 3u64 || !blocks? read(d, layout.root +% 2u64, @mutable bytes[..])) -> Status::Root,
         options.alpine && options.arm64 && !|gpt|::ext4(@bytes[..], layout) -> Status::Root,

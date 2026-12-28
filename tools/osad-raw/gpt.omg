@@ -10,6 +10,8 @@ public data Layout [copy] {
     length: u64;
     root: u64;
     root_length: u64;
+    volume: u64;
+    volume_length: u64;
 }
 
 public machine protective(
@@ -88,6 +90,7 @@ machine walk(
             let high: u64 = |b|::load_u64_le(table, 8u64);
             let esp: bool8 = low == 0x11D2_F81F_C12A_7328u64 && high == 0x3BC9_3EC9_A000_4BBAu64;
             let linux: bool8 = low == 0x4772_8483_0FC6_3DAFu64 && high == 0xE47D_47D8_693D_798Eu64;
+            let lvm: bool8 = low == 0x44C2_F507_E6D6_D379u64 && high == 0x28F9_3D2A_8F23_3CA2u64;
             let first: u64 = |b|::load_u64_le(table, 32u64);
             let last: u64 = |b|::load_u64_le(table, 40u64);
             let valid: bool8 = (low | high) == 0u64 || (first >= begin && last >= first && last <= end && !(esp && layout.esp != 0u64) && (|b|::load_u64_le(
@@ -111,6 +114,16 @@ machine walk(
             next.root_length = match root {
                 true -> last -% first +% 1u64,
                 false -> layout.root_length
+            };
+            // Guided Ubuntu installs put /boot in GPT slot 2
+            // and the physical volume in GPT slot 3. Curtin can leave
+            // the generic Linux data GUID on a partition used by LVM.
+            match (linux || lvm) && table.length == 16128u64 {
+                true -> {
+                    next.volume = first;
+                    next.volume_length = last -% first +% 1u64;
+                },
+                false -> {}
             };
             next.valid = valid;
             next
@@ -164,11 +177,20 @@ public machine ext4(
     requires root.length == 512u64
     reaches none
 {
+    disk.valid && disk.root != 0u64 && ext4_blocks(root, disk.root_length) && |b|::load_u32_le(root, 56u64) == 0x0001_EF53u32 && (root[96] & 4u8) == 0u8
+        && |slice|::bytes_equal(@root[120..125], "OSEMU") && root[125] == 0u8
+}
+
+// Mounted filesystems can have journal recovery pending.
+public machine ext4_blocks(
+    root: @[u8],
+    sectors: u64
+) -> bool8
+    requires root.length == 512u64
+    reaches none
+{
     let shift: u64 = |b|::load_u32_le(root, 24u64) as u64;
     let blocks: u64 = |b|::load_u32_le(root, 4u64) as u64;
-    disk.valid && disk.root != 0u64 && disk.root_length >= 3u64 && shift <= 2u64 && (blocks <<% (shift + 1u64)) == disk.root_length && |b|::load_u32_le(
-        root,
-        336u64
-    ) == 0u32 && |b|::load_u32_le(root, 56u64) == 0x0001_EF53u32 && (root[96] & 0x44u8) == 0x40u8 && |slice|::bytes_equal(@root[120..125], "OSEMU")
-        && root[125] == 0u8
+    sectors >= 3u64 && shift <= 2u64 && (blocks <<% (shift + 1u64)) == sectors && |b|::load_u32_le(root, 336u64) == 0u32 && (|b|::load_u32_le(root, 56u64) & 0xFFFFu32) == 0xEF53u32
+        && (root[96] & 0x40u8) != 0u8
 }

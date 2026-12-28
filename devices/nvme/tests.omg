@@ -1,5 +1,6 @@
 use prp.omg;
 use io.omg;
+use {osemu_msi}/msi.omg;
 use checkpoint.omg;
 use nvme.omg as n;
 use state.omg as s;
@@ -85,6 +86,89 @@ machine prp_chain()
     // With only two entries the final qword is a page, not a link.
     check(|prp|::prepare::<mapping>(@mutable p, @ram[..], @rings, 0x1000u64, 0x2ff0u64, 12288u64));
     check(p.start[1] == 0x5000u64 && p.start[2] == 0x3000u64);
+}
+
+machine msix_table_and_pending()
+    satisfies NvmeTests::run
+{
+    mutable ram: [u8; 65536];
+    mutable media: [u8; 8192];
+    mutable disk: |ata|::Drive = |ata|::attach(@mutable media[..]);
+    mutable d: |s|::Device = |n|::reset_msix();
+    check(|n|::config_read(@d, 52u8, 1u8) == 0x50u32 && |n|::config_read(@d, 0x50u8, 4u8) == 0x20011u32);
+    check(|n|::config_read(@d, 0x54u8, 4u8) == 8192u32 && |n|::config_read(@d, 0x58u8, 4u8) == 12288u32);
+    wr(@mutable d, @mutable disk, @mutable ram[..], 8192u32, 0xfee00000u32);
+    check(|n|::read(@d, 8192u32) == 0u32 && |n|::read(@d, 8204u32) == 1u32);
+    start(@mutable d, @mutable disk, @mutable ram[..]);
+    wr(@mutable d, @mutable disk, @mutable ram[..], 8192u32, 0xfee00003u32);
+    wr(@mutable d, @mutable disk, @mutable ram[..], 8200u32, 0x43u32);
+    check(|n|::read(@d, 8192u32) == 0xfee00000u32 && |n|::read(@d, 8200u32) == 0x43u32);
+    check(|n|::config_write(@mutable d, 0x53u8, 1u8, 255u32) && |n|::config_read(@d, 0x50u8, 4u8) == 0xc0020011u32);
+    wr(@mutable d, @mutable disk, @mutable ram[..], 12u32, 1u32);
+    check(|n|::read(@d, 12u32) == 0u32);
+    entry(@mutable ram[..], 0x1000u64, 0x10006u32, 0u32, 0x5000u64, 1u32, 0u32, 0u32);
+    wr(@mutable d, @mutable disk, @mutable ram[..], 4096u32, 1u32);
+    check(d.errors == 0u64 && !|n|::interrupt(@d) && |n|::read(@d, 12288u32) == 1u32);
+    wr(@mutable d, @mutable disk, @mutable ram[..], 4100u32, 1u32);
+    wr(@mutable d, @mutable disk, @mutable ram[..], 12288u32, 0u32);
+    check(|n|::read(@d, 12288u32) == 1u32 && !sent(@mutable d));
+    check(|n|::config_write(@mutable d, 0x52u8, 2u8, 0x8000u32) && !sent(@mutable d));
+    check(|n|::config_write(@mutable d, 4u8, 2u8, 2u32));
+    wr(@mutable d, @mutable disk, @mutable ram[..], 8204u32, 0xfffffffeu32);
+    check(|n|::read(@d, 8204u32) == 0u32 && !sent(@mutable d));
+    check(|n|::config_write(@mutable d, 4u8, 2u8, 0x406u32));
+    let edge: |msi|::Capability = |n|::take_msix(@mutable d, 0u32);
+    check(edge.present && |msi|::vector(@edge, 0u8, 0u32, 0u32) == 0x43u8 && !sent(@mutable d) && |n|::read(@d, 12288u32) == 0u32);
+
+    machine sent(
+        d: @mutable |s|::Device
+    ) -> bool8
+        reaches none
+    {
+        let edge: |msi|::Capability = |n|::take_msix(d, 0u32);
+        edge.present
+    }
+}
+
+machine msix_queues_and_checkpoint()
+    satisfies NvmeTests::run
+{
+    mutable ram: [u8; 65536];
+    mutable media: [u8; 8192];
+    mutable disk: |ata|::Drive = |ata|::attach(@mutable media[..]);
+    mutable d: |s|::Device = |n|::reset_msix();
+    mutable saved: [u8; 360];
+    check(|checkpoint|::save::<mapping>(@mutable saved[..], @d, 65536u64, 32768u64));
+    mutable target: |s|::Device = |n|::reset(false);
+    check(!|checkpoint|::restore::<mapping>(@mutable target, @saved[..304], 65536u64, 32768u64));
+    start(@mutable d, @mutable disk, @mutable ram[..]);
+    check(|n|::config_write(@mutable d, 0x52u8, 2u8, 0x8000u32));
+    wr(@mutable d, @mutable disk, @mutable ram[..], 8224u32, 0xfee01000u32);
+    wr(@mutable d, @mutable disk, @mutable ram[..], 8232u32, 0x44u32);
+    entry(@mutable ram[..], 0x1000u64, 0x10005u32, 0u32, 0x3000u64, 0x10001u32, 0x30003u32, 0u32);
+    entry(@mutable ram[..], 0x1040u64, 0x20005u32, 0u32, 0x3000u64, 0x10001u32, 0x20003u32, 0u32);
+    entry(@mutable ram[..], 0x1080u64, 0x30001u32, 0u32, 0x4000u64, 0x30001u32, 0x10001u32, 0u32);
+    wr(@mutable d, @mutable disk, @mutable ram[..], 4096u32, 3u32);
+    check(d.errors == 1u64 && d.error_code == 0x4108u32 && d.first.vector == 2u32 && d.msix.pending == 1u32);
+    entry(@mutable ram[..], 0x4000u64, 0x40000u32, 1u32, 0u64, 0u32, 0u32, 0u32);
+    wr(@mutable d, @mutable disk, @mutable ram[..], 4104u32, 1u32);
+    check(d.msix.pending == 5u32 && d.flushes == 1u64 && !|n|::interrupt(@d));
+    check(!|checkpoint|::save::<mapping>(@mutable saved[..304], @d, 65536u64, 32768u64));
+    check(|checkpoint|::save::<mapping>(@mutable saved[..], @d, 65536u64, 32768u64));
+    saved[308] = 8u8;
+    check(!|checkpoint|::restore::<mapping>(@mutable target, @saved[..], 65536u64, 32768u64));
+    saved[308] = 5u8;
+    saved[258] = 3u8;
+    check(!|checkpoint|::restore::<mapping>(@mutable target, @saved[..], 65536u64, 32768u64));
+    saved[258] = 2u8;
+    saved[357] = 1u8;
+    check(!|checkpoint|::restore::<mapping>(@mutable target, @saved[..], 65536u64, 32768u64) && !target.msix.present);
+    saved[357] = 0u8;
+    check(|checkpoint|::restore::<mapping>(@mutable target, @saved[..], 65536u64, 32768u64));
+    check(target.msix.enabled && target.first.vector == 2u32 && target.msix.pending == 5u32);
+    wr(@mutable target, @mutable disk, @mutable ram[..], 8236u32, 0u32);
+    let edge: |msi|::Capability = |n|::take_msix(@mutable target, 2u32);
+    check(edge.present && |msi|::vector(@edge, 1u8, 0u32, 0u32) == 0x44u8 && |msi|::vector(@edge, 0u8, 0u32, 0u32) == 0u8 && target.msix.pending == 1u32);
 }
 
 machine range_limits_and_sparse_union()

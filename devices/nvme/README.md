@@ -26,6 +26,21 @@ omega build --compare-tests devices/nvme/build.omg
   zero. For multiple LAPICs, use `pending` with the shared [MSI
   capability](../msi/) and route each edge once. Enabling MSI suppresses
   INTx. A pending completion survives vector masking.
+- Use `nvme::reset_msix()` for three independent MSI-X vectors. This
+  variant offers INTx until the guest enables MSI-X. PCI capability
+  0x50 locates the 48-byte table at BAR0+0x2000 and the read-only
+  pending-bit array at BAR0+0x3000. All three vectors start masked.
+  The admin queue uses vector 0. Each I/O completion queue selects
+  one vector from 0 to 2 at creation. Several completions from one
+  doorbell can share an edge. Function and vector masks retain
+  pending bits even when a guest polls the queue. This follows the
+  [NVMe interrupt model](https://nvmexpress.org/wp-content/uploads/NVM-Express-1_4c-2021.06.28-Ratified.pdf)
+  and [QEMU mask handling](https://github.com/qemu/qemu/blob/master/hw/pci/msix.c).
+- Call `take_msix` once per vector after PCI configuration, table or
+  doorbell writes. Route the returned message through the same LAPIC
+  destination checks as MSI when its `present` field is true. Invalid
+  encodings never write to guest RAM. Disabling bus mastering defers
+  delivery. INTMS and INTMC writes have no effect while MSI-X is enabled.
 
 ## Scope
 
@@ -54,7 +69,7 @@ before copying any bytes. Data must avoid the live queues. Writes also
 preflight the complete sparse allocation. Capacity failures leave the
 medium unchanged. The disk is write-through, so FUA has the same effect
 as ordinary Write and Flush completes in issue order. There is no
-volatile cache, SGL, MSI-X, namespace management or format.
+volatile cache, SGL, namespace management or format.
 
 Dataset Management accepts up to 64 ranges of 1 to 32,768 sectors each.
 The controller reads the complete descriptor list through the PRPs and
@@ -78,8 +93,11 @@ list, rejected ranges and reclaiming a whole page from 64 ranges.
 
 ## Snapshot
 
-`checkpoint::save` and `checkpoint::restore` operate on a 304-byte
-transport record. Supply the same translator as for doorbells, the
+`checkpoint::measure` returns the exact transport length required by
+`checkpoint::save` and `checkpoint::restore`. INTx and MSI use the
+original 304-byte record. MSI-X uses a 360-byte record that includes
+the table, masks, pending bits and queue vector assignments.
+Supply the same translator as for doorbells, the
 packed RAM length, and the packed offset where the high bank starts
 (RAM length for a single bank). Keep RAM and disk data separately.
 The record retains the PCI and interrupt configuration, error log,

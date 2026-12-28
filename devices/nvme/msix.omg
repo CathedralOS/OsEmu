@@ -1,0 +1,161 @@
+// Three MSI-X vectors, one for the admin queue and up to two I/O
+// queues. Both MMIO regions live in BAR0. No guest memory is touched.
+use {osemu_msi}/msi.omg;
+
+public const TABLE: u32 = 8192u32;
+public const PBA: u32 = 12288u32;
+public const COUNT: u32 = 3u32;
+
+public data Entry [copy] {
+    address: u32;
+    upper: u32;
+    message: u32;
+    masked: bool8;
+}
+
+public data Vectors [copy] {
+    present: bool8;
+    enabled: bool8;
+    masked: bool8;
+    pending: u32;
+    entries: [Entry; 3];
+}
+
+public machine reset(
+) -> Vectors
+    reaches none
+{
+    mutable v: Vectors = Vectors { present: true, .. };
+    v.entries[0].masked = true;
+    v.entries[1].masked = true;
+    v.entries[2].masked = true;
+    v
+}
+
+public machine control(
+    v: @Vectors
+) -> u32
+    reaches none
+{
+    let enabled: u32 = match v.enabled {
+        true -> 0x8000_0000u32,
+        false -> 0u32
+    };
+    let mask: u32 = match v.masked {
+        true -> 0x4000_0000u32,
+        false -> 0u32
+    };
+    enabled | mask | ((COUNT - 1u32) <<% 16u32) | 0x11u32
+}
+
+public machine configure(
+    v: @mutable Vectors,
+    value: u32
+)
+    reaches none
+{
+    v.enabled = v.present && (value & 0x8000_0000u32) != 0u32;
+    v.masked = v.present && (value & 0x4000_0000u32) != 0u32;
+}
+
+public machine read(
+    v: @Vectors,
+    offset: u32
+) -> u32
+    reaches none
+{
+    let index: u32 = (offset -% TABLE) >> 4u32;
+    let value: u32 = match {
+        !v.present -> 0u32,
+        offset == PBA -> v.pending,
+        index < 3u32 -> {
+            let e: Entry = v.entries[index];
+            match offset & 15u32 {
+                0u32 -> e.address,
+                4u32 -> e.upper,
+                8u32 -> e.message,
+                12u32 ->
+                    match e.masked {
+                        true -> 1u32,
+                        false -> 0u32
+                    },
+                _ -> 0u32
+            }
+        },
+        _ -> 0u32
+    };
+    value
+}
+
+public machine write(
+    v: @mutable Vectors,
+    offset: u32,
+    value: u32
+)
+    reaches none
+{
+    let index: u32 = (offset -% TABLE) >> 4u32;
+    match v.present && index < 3u32 {
+        true -> {
+            match offset & 15u32 {
+                0u32 -> {
+                    v.entries[index].address = value & 0xffff_fffcu32;
+                },
+                4u32 -> {
+                    v.entries[index].upper = value;
+                },
+                8u32 -> {
+                    v.entries[index].message = value;
+                },
+                12u32 -> {
+                    v.entries[index].masked = (value & 1u32) != 0u32;
+                },
+                _ -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+// A batch of completions posted under one doorbell can share an edge.
+// A masked completion stays pending even if the guest polls the CQ.
+public machine signal(
+    v: @mutable Vectors,
+    index: u32
+)
+    reaches none
+{
+    match v.present && v.enabled && index < COUNT {
+        true -> {
+            v.pending = v.pending | (1u32 <<% index);
+        },
+        false -> {}
+    };
+}
+
+public machine take(
+    v: @mutable Vectors,
+    index: u32,
+    master: bool8
+) -> |msi|::Capability
+    reaches none
+{
+    let bit: u32 = 1u32 <<% index;
+    let active: bool8 = v.present && v.enabled && !v.masked && master && (v.pending & bit) != 0u32;
+    let message: |msi|::Capability = match active && index < 3u32 && !v.entries[index].masked {
+        true -> {
+            let e: Entry = v.entries[index];
+            v.pending = v.pending ^ bit;
+            |msi|::Capability {
+                present: true,
+                enabled: true,
+                address: e.address,
+                upper: e.upper,
+                message: e.message,
+                ..
+            }
+        },
+        false -> |msi|::Capability { .. }
+    };
+    message
+}

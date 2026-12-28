@@ -1,6 +1,7 @@
 use state.omg as s;
 use queue.omg;
 use prp.omg;
+use msix.omg;
 use {osemu_ata}/ata.omg;
 use {osemu_msi}/msi.omg;
 
@@ -21,6 +22,15 @@ public machine reset(
         granted: |s|::QUEUES,
         ..
     }
+}
+
+public machine reset_msix(
+) -> |s|::Device
+    reaches none
+{
+    mutable d: |s|::Device = reset(false);
+    d.msix = |msix|::reset();
+    d
 }
 
 public machine pending(
@@ -44,7 +54,18 @@ public machine interrupt(
 ) -> bool8
     reaches none
 {
-    !d.msi.enabled && (d.command & 0x400u32) == 0u32 && pending(d)
+    !d.msi.enabled && !d.msix.enabled && (d.command & 0x400u32) == 0u32 && pending(d)
+}
+
+// Sample each vector once after a table, doorbell or config write.
+// Route the returned edge to the selected LAPIC(s) when present.
+public machine take_msix(
+    d: @mutable |s|::Device,
+    index: u32
+) -> |msi|::Capability
+    reaches none
+{
+    |msix|::take(@mutable d.msix, index, (d.command & 4u32) != 0u32)
 }
 
 public machine poll_msi(
@@ -123,16 +144,16 @@ machine header(
         true -> 0x0008_0000u32,
         false -> 0u32
     };
-    let pointer: u32 = match d.msi.present {
+    let pointer: u32 = match d.msi.present || d.msix.present {
         true -> 0x50u32,
         false -> 0u32
     };
-    let cap: u32 = match d.msi.present {
+    let cap: u32 = match d.msi.present || d.msix.present {
         true -> 0x0010_0000u32,
         false -> 0u32
     };
     let bar: u32 = lower(d.bar) | 4u32;
-    transition field {
+    let result: u32 = match field {
         0u8 -> 0x0010_1b36u32,
         4u8 -> d.command | status | cap,
         8u8 -> 0x0108_0201u32,
@@ -141,12 +162,25 @@ machine header(
         44u8 -> 0x0010_1b36u32,
         52u8 -> pointer,
         60u8 -> 0x100u32 | (d.line as u32),
-        0x50u8 -> |msi|::read(@d.msi, 0u8),
-        0x54u8 -> |msi|::read(@d.msi, 4u8),
-        0x58u8 -> |msi|::read(@d.msi, 8u8),
+        0x50u8 ->
+            match d.msix.present {
+                true -> |msix|::control(@d.msix),
+                false -> |msi|::read(@d.msi, 0u8)
+            },
+        0x54u8 ->
+            match d.msix.present {
+                true -> |msix|::TABLE,
+                false -> |msi|::read(@d.msi, 4u8)
+            },
+        0x58u8 ->
+            match d.msix.present {
+                true -> |msix|::PBA,
+                false -> |msi|::read(@d.msi, 8u8)
+            },
         0x5cu8 -> |msi|::read(@d.msi, 12u8),
         _ -> 0u32
-    }
+    };
+    result
 }
 
 public machine config_read(
@@ -193,7 +227,11 @@ public machine config_write(
         60u8 -> {
             d.line = (next & 255u32) as u8;
         },
-        0x50u8 -> |msi|::write(@mutable d.msi, 0u8, next),
+        0x50u8 ->
+            match d.msix.present {
+                true -> |msix|::configure(@mutable d.msix, next),
+                false -> |msi|::write(@mutable d.msi, 0u8, next)
+            },
         0x54u8 -> |msi|::write(@mutable d.msi, 4u8, next),
         0x58u8 -> |msi|::write(@mutable d.msi, 8u8, next),
         0x5cu8 -> |msi|::write(@mutable d.msi, 12u8, next),
@@ -230,7 +268,7 @@ public machine read(
         44u32 -> (d.asq >> 32u64) as u32,
         48u32 -> lower(d.acq),
         52u32 -> (d.acq >> 32u64) as u32,
-        _ -> 0u32
+        _ -> |msix|::read(@d.msix, offset)
     }
 }
 
@@ -298,6 +336,8 @@ public machine write<'a, const Map: |prp|::Translate>(
 {
     match {
         !d.present || (d.command & 2u32) == 0u32 -> {},
+        offset >= |msix|::TABLE -> |msix|::write(@mutable d.msix, offset, value),
+        d.msix.enabled && (offset == 12u32 || offset == 16u32) -> {},
         offset == 12u32 -> {
             d.mask = d.mask | (value & 1u32);
         },

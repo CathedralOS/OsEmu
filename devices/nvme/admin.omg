@@ -1,6 +1,7 @@
 use state.omg as s;
 use prp.omg;
 use identify.omg;
+use msix.omg;
 
 // Support one completion queue per submission queue. The paired IDs
 // are used by both EDK II queue paths and by Linux.
@@ -15,6 +16,7 @@ machine setup<const Map: |prp|::Translate>(
     let n: u32 = (c.dw10 >> 16u32) + 1u32;
     mutable q: |s|::Queue = |s|::queues(@$d, id);
     let sq: bool8 = c.op <= 1u32;
+    let vector: u32 = c.dw11 >> 16u32;
     let create: bool8 = (c.op & 1u32) != 0u32;
     let exists: bool8 = match sq {
         true -> q.depth != 0u32,
@@ -43,7 +45,7 @@ machine setup<const Map: |prp|::Translate>(
         },
         n < 2u32 || n >|s|::DEPTH -> 0x4102u32,
         sq && ((c.dw11 >> 16u32) != id || q.entries == 0u32) -> 0x4100u32,
-        !sq && (c.dw11 >> 16u32) != 0u32 -> 0x4108u32,
+        !sq && vector != 0u32 && (!d.msix.enabled || vector >= |msix|::COUNT) -> 0x4108u32,
         (c.dw11 & 1u32) == 0u32 || c.prp1 == 0u64 || (c.prp1 & 4095u64) != 0u64 -> |s|::INVALID_FIELD,
         at == |prp|::INVALID || !|prp|::free(@r, |prp|::Area { start: at, bytes: bytes }) -> |s|::TRANSFER,
         sq -> {
@@ -56,6 +58,7 @@ machine setup<const Map: |prp|::Translate>(
             q.entries = n;
             q.phase = true;
             q.notify = (c.dw11 & 2u32) != 0u32;
+            q.vector = vector;
             0u32
         }
     };

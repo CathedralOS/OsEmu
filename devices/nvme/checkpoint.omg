@@ -5,8 +5,21 @@ use {omega}/language/core/collections/slice.omg;
 use {osemu_msi}/msi.omg;
 use state.omg as s;
 use prp.omg;
+use msix.omg;
 
 public const SIZE: u64 = 304u64;
+public const EXTENDED: u64 = 360u64;
+
+public machine measure(
+    d: @|s|::Device
+) -> u64
+    reaches none
+{
+    transition d.msix.present {
+        true -> EXTENDED,
+        false -> SIZE
+    }
+}
 
 machine bit(
     value: bool8
@@ -35,6 +48,7 @@ machine store_queue(
     |b|::store_u64_le(out, 32u64, 0u64);
     out[32] = bit(q.phase);
     out[33] = bit(q.notify);
+    out[34] = (q.vector & 255u32) as u8;
 }
 
 machine read_queue(
@@ -55,7 +69,35 @@ machine read_queue(
         ack: cq & 65535u32,
         posted: cq >> 16u32,
         phase: src[32] != 0u8,
-        notify: src[33] != 0u8
+        notify: src[33] != 0u8,
+        vector: src[34] as u32
+    }
+}
+
+machine store_entry(
+    out: @mutable [u8],
+    e: |msix|::Entry
+)
+    requires out.length == 16u64
+    reaches none
+{
+    |b|::store_u32_le(out, 0u64, e.address);
+    |b|::store_u32_le(out, 4u64, e.upper);
+    |b|::store_u32_le(out, 8u64, e.message);
+    |b|::store_u32_le(out, 12u64, bit(e.masked) as u32);
+}
+
+machine load_entry(
+    src: @[u8]
+) -> |msix|::Entry
+    requires src.length == 16u64
+    reaches none
+{
+    |msix|::Entry {
+        address: |b|::load_u32_le(src, 0u64),
+        upper: |b|::load_u32_le(src, 4u64),
+        message: |b|::load_u32_le(src, 8u64),
+        masked: src[12] != 0u8
     }
 }
 
@@ -63,14 +105,14 @@ machine encode(
     out: @mutable [u8],
     d: @|s|::Device
 )
-    requires out.length == SIZE
+    requires out.length >= SIZE
     reaches none
 {
     |b|::store_u32_le(out, 0u64, 0x314d564eu32);
     |b|::store_u32_le(out, 4u64, d.command);
     |b|::store_u64_le(out, 8u64, d.bar);
     out[16] = d.line;
-    out[17] = bit(d.msi.present) | (bit(d.msi.enabled) <<% 1u8) | (bit(d.msi.asserted) <<% 2u8);
+    out[17] = bit(d.msi.present) | (bit(d.msi.enabled) <<% 1u8) | (bit(d.msi.asserted) <<% 2u8) | (bit(d.msix.present) <<% 3u8);
     out[18] = bit(d.async_pending);
     out[19] = 0u8;
     |b|::store_u32_le(out, 20u64, d.msi.address);
@@ -107,19 +149,42 @@ machine encode(
     store_queue(@mutable out[184..224], d.admin);
     store_queue(@mutable out[224..264], d.first);
     store_queue(@mutable out[264..304], d.second);
+    match out.length == EXTENDED {
+        true -> {
+            |b|::store_u32_le(out, 304u64, |msix|::control(@d.msix));
+            |b|::store_u32_le(out, 308u64, d.msix.pending);
+            store_entry(@mutable out[312..328], d.msix.entries[0]);
+            store_entry(@mutable out[328..344], d.msix.entries[1]);
+            store_entry(@mutable out[344..360], d.msix.entries[2]);
+        },
+        false -> {}
+    };
 }
 
 machine decode(
     src: @[u8]
 ) -> |s|::Device
-    requires src.length == SIZE
+    requires src.length >= SIZE
     reaches none
 {
+    mutable vectors: |msix|::Vectors = |msix|::Vectors { .. };
+    match src.length == EXTENDED {
+        true -> {
+            vectors.present = true;
+            |msix|::configure(@mutable vectors, |b|::load_u32_le(src, 304u64));
+            vectors.pending = |b|::load_u32_le(src, 308u64);
+            vectors.entries[0] = load_entry(@src[312..328]);
+            vectors.entries[1] = load_entry(@src[328..344]);
+            vectors.entries[2] = load_entry(@src[344..360]);
+        },
+        false -> {}
+    };
     |s|::Device {
         present: true,
         command: |b|::load_u32_le(src, 4u64),
         bar: |b|::load_u64_le(src, 8u64),
         line: src[16],
+        msix: vectors,
         msi: |msi|::Capability {
             present: (src[17] & 1u8) != 0u8,
             enabled: (src[17] & 2u8) != 0u8,
@@ -189,7 +254,7 @@ machine reserve(
         }
     };
     let complete: bool8 = match q.entries == 0u32 {
-        true -> q.cq == 0u64 && q.ack == 0u32 && q.posted == 0u32 && !q.phase && !q.notify,
+        true -> q.cq == 0u64 && q.ack == 0u32 && q.posted == 0u32 && !q.phase && !q.notify && q.vector == 0u32,
         false -> q.entries >= 2u32 && q.entries <= |s|::DEPTH && q.ack < q.entries && q.posted < q.entries && fits(@$r, cq, size, seam)
     };
     match id {
@@ -239,9 +304,17 @@ public machine valid<const Map: |prp|::Translate>(
     let mode: bool8 = (d.cc & 1u32) != 0u32;
     let fatal: bool8 = (d.csts & 2u32) != 0u32;
     let cap: bool8 = match d.msi.present {
-        true -> (d.msi.address & 3u32) == 0u32 && d.msi.message <= 65535u32 && (!d.msi.asserted || d.msi.enabled),
+        true -> !d.msix.present && (d.msi.address & 3u32) == 0u32 && d.msi.message <= 65535u32 && (!d.msi.asserted || d.msi.enabled),
         false ->
-            !d.msi.enabled && !d.msi.asserted && d.msi.address == 0u32 && d.msi.upper == 0u32 && d.msi.message == 0u32 && d.messages == 0u64 && d.refused == 0u64
+            !d.msi.enabled && !d.msi.asserted && d.msi.address == 0u32 && d.msi.upper == 0u32 && d.msi.message == 0u32 && (d.msix.present || (d.messages == 0u64
+                && d.refused == 0u64))
+    };
+    let vectors: bool8 = match d.msix.present {
+        true ->
+            d.msix.pending < 8u32 && d.first.vector < |msix|::COUNT && d.second.vector < |msix|::COUNT && ((d.msix.entries[0].address | d.msix.entries[1].address | d.msix.entries[2].address) & 3u32) == 0u32,
+        false ->
+            !d.msix.enabled && !d.msix.masked && d.msix.pending == 0u32 && d.first.vector == 0u32 && d.second.vector == 0u32 && empty(d.msix.entries[0])
+                && empty(d.msix.entries[1]) && empty(d.msix.entries[2])
     };
     let config: bool8 = d.present && cap && (d.command & 0x406u32) == d.command && (d.bar & 16383u64) == 0u64 && d.mask <= 1u32 && (d.cc & 0x00ff_fff1u32) == d.cc
         && (d.csts & 11u32) == d.csts && (d.aqa & 0x0fff_0fffu32) == d.aqa && ((d.asq | d.acq) & 4095u64) == 0u64 && d.granted >= 1u32 && d.granted <= |s|::QUEUES
@@ -257,7 +330,15 @@ public machine valid<const Map: |prp|::Translate>(
                 || ((d.cc & 0x00ff_3ff1u32) == 0x0046_0001u32 && (d.csts & 1u32) != 0u32)) && |prp|::location::<Map>(size, d.asq, r.admin_sq.bytes) == d.admin.sq
                 && |prp|::location::<Map>(size, d.acq, r.admin_cq.bytes) == d.admin.cq
     };
-    config && queues && stats && active
+    config && queues && stats && active && d.admin.vector == 0u32 && vectors
+
+    machine empty(
+        e: |msix|::Entry
+    ) -> bool8
+        reaches none
+    {
+        e.address == 0u32 && e.upper == 0u32 && e.message == 0u32 && !e.masked
+    }
 }
 
 public machine save<const Map: |prp|::Translate>(
@@ -268,7 +349,7 @@ public machine save<const Map: |prp|::Translate>(
 ) -> bool8
     reaches none
 {
-    let ok: bool8 = match out.length == SIZE && valid::<Map>(d, size, seam) {
+    let ok: bool8 = match out.length >= SIZE && out.length == measure(d) && valid::<Map>(d, size, seam) {
         true -> {
             encode(out, d);
             true
@@ -286,12 +367,12 @@ public machine restore<const Map: |prp|::Translate>(
 ) -> bool8
     reaches none
 {
-    mutable canonical: [u8; 304];
-    let ok: bool8 = match src.length == SIZE {
+    mutable canonical: [u8; 360];
+    let ok: bool8 = match src.length == SIZE || src.length == EXTENDED {
         true -> {
             let next: |s|::Device = decode(src);
-            encode(@mutable canonical[..], @next);
-            match valid::<Map>(@next, size, seam) && |slice|::bytes_equal(src, @canonical[..]) {
+            encode(@mutable canonical[..src.length], @next);
+            match valid::<Map>(@next, size, seam) && |slice|::bytes_equal(src, @canonical[..src.length]) {
                 true -> {
                     $d = next;
                     true

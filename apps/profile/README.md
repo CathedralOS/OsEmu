@@ -2,7 +2,38 @@
 
 `osemu_profile` collects bounded guest PC and 4 KiB page histograms for
 a command-line emulator. The sampler is independent of the CPU, memory
-and guest clock. The ARM64 firmware launcher exposes it via `--profile`.
+and guest clock. The ARM64 firmware launcher and the x86 reset runner
+expose it via `--profile`.
+
+## Profile a PC boot
+
+Place `--profile` after the audio and input options and before
+`--progress`, `--steps` or the stop condition. To profile a slice of
+[i686 Linux](../../docs/ia32.md) after the FXSAVE message, start with
+the checkpoint and disc from that recipe.
+
+```
+build/reset/osemu_reset --ram=512 --load --profile --progress=1000000 \
+  --save-at=10000000 --map-iso build/i386.iso \
+  <build/linux32.osfc >build/profiled.osfc 2>build/profile.log
+build/reset/osemu_reset --ram=512 --load --save-at=10000000 \
+  --map-iso build/i386.iso <build/linux32.osfc >build/control.osfc
+cmp build/control.osfc build/profiled.osfc
+```
+
+On x86, `pc` is the next linear IP on the last processor dispatched.
+Both processors contribute to the same histogram. `context` is CR3.
+`word` packs the next eight backing bytes in little-endian order. It
+can cover multiple instructions or only part of one. A read-only
+[inspection window](../../machines/inspect/window.omg) bypasses the
+TLB and reads the current page tables without setting accessed or
+dirty bits. It returns zero for a short or unavailable word.
+
+In a resumed Alpine i686 boot, 143 of 158 samples over ten million
+steps were on page `0xc3457000` with CR3 `0x01916000`. This was
+after boot driver initialization. Profiling plus progress reports
+produced byte-identical OSFCs to uninstrumented runs there and over
+three million steps each of single- and dual-core x64 Alpine.
 
 ## Integrating a CPU
 

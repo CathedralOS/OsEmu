@@ -314,6 +314,9 @@ Choose `--hda` for [Intel HD Audio](devices/hda/) or `--ac97` for
 The [Linux ALSA probe](tools/hda-probe/) and
 [Cathedral audio lab](docs/bundle.md#cold-boot-the-audio-lab) exercise
 playback and resume without opening host speakers.
+Add [`--profile`](apps/profile/#profile-a-pc-boot) before `--progress`
+or `--steps` to sample guest PCs and code pages by address space.
+The report goes to standard error, leaving checkpoint output on stdout.
 The [I/O APIC](devices/ioapic/) sees the external ISA lines alongside
 the legacy PIC, with IRQ0 on GSI2. The local APIC shares its priority
 with CR8 and accepts level and edge events. HLT compares the local

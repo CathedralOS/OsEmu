@@ -25,6 +25,8 @@ use {osemu_pc}/pc.omg;
 use {osemu_flash}/flash.omg;
 use {osemu_fw_cfg}/order.omg;
 use {osemu_diagnostics}/stop.omg as diag;
+use {osemu_profile}/histogram.omg;
+use {osemu_inspect}/window.omg;
 use {silicon_x86}/cpu.omg;
 use {silicon_x86}/code_cache.omg;
 use {silicon_x86_reset}/reset.omg;
@@ -200,9 +202,16 @@ public machine main()
     let audio_kind: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(sound, @mutable audio_arg[..]);
     let audio: bool8 = audio_kind in |args|::ArgumentRead::Ok && audio_kind.length == 5u64 && |slice|::bytes_equal(@audio_arg[..5], "--hda");
     let ac97: bool8 = audio_kind in |args|::ArgumentRead::Ok && audio_kind.length == 6u64 && |slice|::bytes_equal(@audio_arg[..], "--ac97");
-    let observation: u64 = match audio || ac97 {
+    let sampling: u64 = match audio || ac97 {
         true -> sound +% 1u64,
         false -> sound
+    };
+    mutable sampler: [u8; 9];
+    let sample_option: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(sampling, @mutable sampler[..]);
+    let profiling: bool8 = sample_option in |args|::ArgumentRead::Ok && sample_option.length == 9u64 && |slice|::bytes_equal(@sampler[..], "--profile");
+    let observation: u64 = match profiling {
+        true -> sampling +% 1u64,
+        false -> sampling
     };
     mutable cadence: [u8; 4096];
     let option: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(observation, @mutable cadence[..]);
@@ -277,6 +286,12 @@ public machine main()
             flag[9] = flag[9] | 8u8;
         },
         _ -> {}
+    };
+    match profiling {
+        true -> {
+            flag[9] = flag[9] | 16u8;
+        },
+        false -> {}
     };
     flag[10] = match {
         pause.resume -> 2u8,
@@ -886,6 +901,7 @@ machine boot_media(
     action.reboot = run.reboot;
     action.on_budget = payload.length >= 14u64 && payload[10] != 0u8;
     action.spcr = payload.length >= 10u64 && (payload[9] & 1u8) != 0u8;
+    action.profiling = payload.length >= 10u64 && (payload[9] & 16u8) != 0u8;
     action.dual = payload.length >= 9u64 && (payload[8] & 128u8) != 0u8;
     action.tablet = (payload.length >= 9u64 && (payload[8] & 64u8) != 0u8) || |snapshot|::header(image).tablet;
     action.audio = (payload.length >= 10u64 && (payload[9] & 4u8) != 0u8) || |snapshot|::header(image).audio;
@@ -1254,7 +1270,9 @@ machine start_system<'s>(
                 base: base,
                 period: action.progress,
                 next: action.progress,
-                elapsed: limit
+                elapsed: limit,
+                profiling: action.profiling,
+                ..
             };
             // Validate and restore using the original budget first. A larger
             // arena changes only the number of slots available to future writes.
@@ -1566,6 +1584,8 @@ machine report_wait<'s>(
 }
 
 data Stop {
+    profiling: bool8;
+    samples: |histogram|::Profile;
     dual: bool8;
     base: u64;
     period: u64;
@@ -1680,6 +1700,10 @@ machine run_cached<'m, 's>(
             status
         }
     };
+    match stop.profiling {
+        true -> |histogram|::report(@stop.samples),
+        false -> {}
+    };
     match stop.dual {
         true -> {
             |stderr|::ErrorConsole::write("dual steps=");
@@ -1691,6 +1715,27 @@ machine run_cached<'m, 's>(
         false -> {}
     };
     result
+}
+
+// Sample the next linear IP on the CPU that just executed. CR3 separates
+// address spaces. Only read through the same private view used for stops.
+machine observe<'a>(
+    samples: @mutable |histogram|::Profile,
+    state: @|reset|::State,
+    board: @|pc|::Pc,
+    map: @|physical|::Map<'a>
+)
+    reaches none
+{
+    let view: |window|::Window = |firmware|::instruction_window(state, board, map);
+    let word: u64 = match view.count >= 8u64 {
+        true -> |bytes|::load_u64_le(@view.bytes[..], 0u64),
+        false -> 0u64
+    };
+    match state.long_mode {
+        true -> |histogram|::sample(samples, board.processor.rip, board.processor.cr3, word),
+        false -> |histogram|::sample(samples, |reset|::linear(state), state.cpu.cr3, word)
+    };
 }
 
 machine execute<'m, 's>(
@@ -1762,7 +1807,11 @@ machine execute<'m, 's>(
         left > boundary -> left - boundary,
         _ -> left
     };
-    let limit: u64 = |choice|::clip(available, elapsed, stop.next);
+    let clipped: u64 = |choice|::clip(available, elapsed, stop.next);
+    let limit: u64 = match stop.profiling {
+        true -> |histogram|::span(@stop.samples, clipped),
+        false -> clipped
+    };
     let progress: |pc|::Advance = match {
         left == 0u64 || missed || failed -> |pc|::Advance {
                 event: |pc|::Event::Stop { reason: |cpu|::Exit::Budget },
@@ -1773,6 +1822,14 @@ machine execute<'m, 's>(
     };
     let event: |pc|::Event = progress.event;
     let steps: u64 = progress.steps;
+    match stop.profiling && |histogram|::advance(@mutable stop.samples, steps) {
+        true ->
+            match stop.dual && pair.dispatched == 1u8 {
+                true -> observe(@mutable stop.samples, @pair.boot, @pair.ap, @memory.memory),
+                false -> observe(@mutable stop.samples, @$state, @$board, @memory.memory)
+            },
+        false -> {}
+    };
     match event {
         |pc|::Event::Transmit { byte } -> {
             |shell|::observe(session, byte);

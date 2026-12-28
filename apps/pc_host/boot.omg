@@ -208,6 +208,28 @@ ReadOnly<'p, 'a> satisfies |bus|::HardwareBus64<Peek<'p, 'a>> {
     }
 }
 
+// Inspect current backing bytes without committing page-table updates.
+// This never dispatches device reads or changes the caller's caches.
+public machine instruction_window<'p, 'a>(
+    state: @|reset|::State,
+    board: @|pc|::Pc,
+    map: @'p |physical|::Map<'a>
+) -> |window|::Window
+    reaches none
+{
+    mutable view: Peek = Peek { map: map };
+    let cs: |window|::Segment = |window|::Segment {
+        active: !state.long_mode,
+        base: state.cs_base,
+        limit: state.cs_limit
+    };
+    transition state.long_mode {
+        true -> |window|::probe::<Peek<'p,
+        'a>, ReadOnly<'p, 'a>>(@board.processor, @mutable view, cs), false -> |window|::probe::<Peek<'p,
+        'a>, ReadOnly<'p, 'a>>(@state.cpu, @mutable view, cs)
+    }
+}
+
 public machine stopped<'p, 'a>(
     state: @|reset|::State,
     board: @|pc|::Pc,
@@ -229,20 +251,7 @@ public machine stopped<'p, 'a>(
         _ -> false
     };
     match reason in |cpu|::Exit::Unsupported || reason in |cpu|::Exit::BusFault || reason in |cpu|::Exit::GeneralProtection || reason in |cpu|::Exit::GateFault {
-        true -> {
-            mutable view: Peek = Peek { map: map };
-            let cs: |window|::Segment = |window|::Segment {
-                active: !state.long_mode,
-                base: state.cs_base,
-                limit: state.cs_limit
-            };
-            let w: |window|::Window = match state.long_mode {
-                true -> |window|::probe::<Peek<'p,
-                'a>, ReadOnly<'p, 'a>>(@board.processor, @mutable view, cs), false -> |window|::probe::<Peek<'p,
-                'a>, ReadOnly<'p, 'a>>(@state.cpu, @mutable view, cs)
-            };
-            |diag|::instruction(w);
-        },
+        true -> |diag|::instruction(instruction_window(state, board, map)),
         false -> {}
     };
     transition {

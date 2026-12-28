@@ -19,6 +19,36 @@ public const SIZE: u64 = STOP + 16u64;
 public const MASK_FORMS: u64 = 59u64;
 const MASK_CASES: u64 = MASK_FORMS * 256u64;
 public const MASK_SIZE: u64 = START + MASK_CASES * ROW + 16u64;
+public const CONVERT_FORMS: u64 = 63u64;
+const CONVERT_CASES: u64 = CONVERT_FORMS * 256u64;
+public const CONVERT_SIZE: u64 = START + CONVERT_CASES * ROW + 16u64;
+
+public machine convert_word(
+    form: u64,
+    i: u64
+) -> u32
+    requires form < CONVERT_FORMS
+    reaches none
+{
+    // SCVTF and UCVTF followed by signed and unsigned FCVTZ, FCVTM,
+    // FCVTP, FCVTN and FCVTA. The last forms cover every FMOV immediate.
+    let ops: [u32; 12] = [
+        0x0E21D800u32, 0x2E21D800u32, 0x0EA1B800u32, 0x2EA1B800u32, 0x0E21B800u32, 0x2E21B800u32, 0x0EA1A800u32, 0x2EA1A800u32, 0x0E21A800u32, 0x2E21A800u32,
+        0x0E21C800u32, 0x2E21C800u32
+    ];
+    let encoded: u64 = 0x0F00F400u64 | ((i & 31u64) <<% 5u64) | ((i & 224u64) <<% 11u64);
+    let literal: u32 = (encoded & 0xFFFFFFFFu64) as u32;
+    transition {
+        form < 12u64 -> ops[form],
+        form < 24u64 -> ops[form - 12u64] | 0x40000000u32,
+        form < 36u64 -> ops[form - 24u64] | 0x40400000u32,
+        form < 48u64 -> ops[form - 36u64] | 0x50000000u32,
+        form < 60u64 -> ops[form - 48u64] | 0x50400000u32,
+        form == 60u64 -> literal,
+        form == 61u64 -> literal | 0x40000000u32,
+        _ -> literal | 0x60000000u32
+    }
+}
 
 public machine mask_word(
     form: u64
@@ -110,27 +140,28 @@ machine rows(
     out: @mutable [u8],
     i: u64
 )
-    requires out.length == SIZE || out.length == MASK_SIZE
-    requires i < CASES
-    terminates by CASES - i
+    requires out.length == SIZE || out.length == MASK_SIZE || out.length == CONVERT_SIZE
+    requires i < CONVERT_CASES
+    terminates by CONVERT_CASES - i
     reaches none
 {
     let at: u64 = START +% i *% ROW;
     let form: u64 = i >> 8u64;
-    let masks: bool8 = out.length == MASK_SIZE;
-    let wide: bool8 = match masks {
-        true -> (form >= 26u64 && form < 39u64) || form >= 49u64,
-        false -> (form >= 22u64 && form < 33u64) || form >= 47u64
+    let wide: bool8 = match {
+        out.length == MASK_SIZE -> (form >= 26u64 && form < 39u64) || form >= 49u64,
+        out.length == CONVERT_SIZE -> (form >= 24u64 && form < 36u64) || form >= 48u64,
+        _ -> (form >= 22u64 && form < 33u64) || form >= 47u64
     };
     let x: u64 = input(i, wide, 3u64);
     let y: u64 = input(i >> 4u64, wide, 6u64);
     // Vary FZ and DN with the two indices. Keep nearest-even rounding.
     let fpcr: u64 = ((i ^ (i >> 4u64)) & 3u64) <<% 13u64;
-    match at <= STOP - ROW && at + ROW <= out.length && form < FORMS {
+    match at <= CONVERT_SIZE - ROW - 16u64 && at + ROW <= out.length && form < CONVERT_FORMS {
         true -> {
-            let word: u32 = match masks && form < MASK_FORMS {
-                true -> mask_word(form),
-                false -> instruction(form)
+            let word: u32 = match {
+                out.length == MASK_SIZE && form < MASK_FORMS -> mask_word(form),
+                out.length == SIZE && form < FORMS -> instruction(form),
+                _ -> convert_word(form, i)
             };
             let row: @mutable [u8] = @mutable out[at..at + ROW];
             |bytes|::store_u64_le(row, 0u64, 0xD51B4402D2A00002u64 | fpcr); // MOVZ X2 and MSR FPCR
@@ -145,7 +176,7 @@ machine rows(
         },
         false -> {}
     };
-    transition i + 1u64 < CASES && (!masks || i + 1u64 < MASK_CASES) {
+    transition i + 1u64 < CONVERT_CASES && at +% ROW +% 16u64 < out.length {
         true -> rows(out, i + 1u64),
         false -> {}
     }
@@ -154,7 +185,7 @@ machine rows(
 public machine generate(
     out: @mutable [u8]
 )
-    requires out.length == SIZE || out.length == MASK_SIZE
+    requires out.length == SIZE || out.length == MASK_SIZE || out.length == CONVERT_SIZE
     reaches none
 {
     |image|::frame(out, true);
@@ -166,17 +197,19 @@ public machine main()
     terminates?
     reaches |process|::ProcessArguments + |process|::StandardOutput + |process|::StandardError + |exit|::ProcessExit
 {
-    mutable flag: [u8; 7];
+    mutable flag: [u8; 9];
     mutable extra: [u8; 1];
     let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable flag[..]);
     let end: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2u64, @mutable extra[..]);
     let size: u64 = match {
         arg in |args|::ArgumentRead::End -> SIZE,
-        arg in |args|::ArgumentRead::Ok && arg.length == 7u64 && |slice|::bytes_equal(@flag[..], "--masks") && end in |args|::ArgumentRead::End -> MASK_SIZE,
+        arg in |args|::ArgumentRead::Ok && arg.length == 7u64 && |slice|::bytes_equal(@flag[..7], "--masks") && end in |args|::ArgumentRead::End -> MASK_SIZE,
+        arg in |args|::ArgumentRead::Ok && arg.length == 9u64 && |slice|::bytes_equal(@flag[..], "--convert") && end in |args|::ArgumentRead::End ->
+            CONVERT_SIZE,
         _ -> 0u64
     };
-    mutable image: [u8; 999728];
-    let code: i32 = match size == SIZE || size == MASK_SIZE {
+    mutable image: [u8; 1032496];
+    let code: i32 = match size == SIZE || size == MASK_SIZE || size == CONVERT_SIZE {
         true -> {
             generate(@mutable image[..size]);
             let result: |fs|::IoResult = |console|::Console::write_stdout_bytes(@image[..size]);
@@ -186,7 +219,7 @@ public machine main()
             }
         },
         false -> {
-            |stderr|::ErrorConsole::write_line("usage: arm_fp [--masks] >guest.Image");
+            |stderr|::ErrorConsole::write_line("usage: arm_fp [--masks|--convert] >guest.Image");
             2i32
         }
     };

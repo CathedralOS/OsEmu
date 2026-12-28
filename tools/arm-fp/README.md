@@ -47,6 +47,26 @@ This 966,960-byte image also matched the output of
 QEMU 11.0.2 and OsEmu produced identical 302,080-byte streams with
 SHA-256 `8f80b74f1657a2a846aa382eabc875a1f81025da1252485cb1ec26c4ec412faa`.
 
+## Conversions and vector immediates
+
+For 16,128 cases of signed and unsigned conversions, rounding and
+immediate expansion, run this comparison in the same directory.
+
+```
+./arm_fp --convert >convert.Image
+emu/osemu_arm64 --raw <convert.Image >convert.bin
+qemu-system-aarch64 -machine virt,accel=tcg,gic-version=2 -cpu cortex-a53 -smp 1 -m 128M -nodefaults -display none -serial file:qemu-convert.bin -kernel convert.Image
+cmp convert.bin qemu-convert.bin
+wc -c convert.bin qemu-convert.bin
+shasum -a 256 convert.bin qemu-convert.bin
+```
+
+The native generator and `omega run tools/arm-fp/build.omg -- --convert`
+at the repository root produced identical 1,032,496-byte images.
+QEMU 11.0.2 and OsEmu emitted identical 322,560-byte streams with
+SHA-256 `9ddfdf7ca4e913e2f2c57c7752f629856f213d7b08bebf647cd26f5b25509bd4`.
+OsEmu retired `0xccc08` instructions and stopped at `0x402fc128`.
+
 ## Locating a difference
 
 For byte N reported by `cmp`, the zero-based case is
@@ -65,11 +85,17 @@ FCMEQ, FCMGE, FCMGT, FACGE and FACGT on two registers. The next five
 compare against zero using FCMEQ, FCMGE, FCMGT, FCMLE and FCMLT.
 The vector groups end with FABS, FNEG and FSQRT.
 
+With `--convert`, forms 0–11, 12–23, 24–35, 36–47 and 48–59 cover 2S,
+4S, 2D, S and D. Each group runs SCVTF, UCVTF, FCVTZS, FCVTZU,
+FCVTMS, FCVTMU, FCVTPS, FCVTPU, FCVTNS, FCVTNU, FCVTAS and FCVTAU.
+Forms 60–62 sweep all 256 FMOV immediates in 2S, 4S and 2D.
+
 The low lane sweeps all pairs of 16 chosen bit patterns, including
 signed zeros, subnormals, infinities and both kinds of NaN. The
 upper lanes vary with the case number. The destination overlaps
 the first source. The two operand indices select one of four
-FPCR.FZ and FPCR.DN combinations per pair. Rounding stays nearest-even.
+FPCR.FZ and FPCR.DN combinations per pair. The FPCR rounding mode
+stays nearest-even. Conversion instructions with an explicit mode use it.
 This checks a finite set of inputs and combinations.
 
 [The guest emitter](../arm-guest/image.omg) is shared with the

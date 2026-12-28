@@ -1,0 +1,80 @@
+use {omega}/language/core/collections/slice.omg;
+use {osemu_cold_checkpoint}/image.omg;
+use {osemu_storage_state}/payload.omg;
+
+public data Part [copy] {
+    case Invalid;
+    case Info;
+    case Code;
+    case Vars;
+    case Primary;
+    case Secondary;
+}
+
+public machine part(
+    text: @[u8]
+) -> Part
+    reaches none
+{
+    let p: Part = match {
+        |slice|::bytes_equal(text, "--info") -> Part::Info,
+        |slice|::bytes_equal(text, "--code") -> Part::Code,
+        |slice|::bytes_equal(text, "--vars") -> Part::Vars,
+        |slice|::bytes_equal(text, "--primary") -> Part::Primary,
+        |slice|::bytes_equal(text, "--secondary") -> Part::Secondary,
+        _ -> Part::Invalid
+    };
+    p
+}
+
+public data Span [copy] {
+    offset: u64;
+    count: u64;
+}
+
+// For a sparse disk, length is the serialized OSAD stream. The arena
+// size and logical sector count can both be much larger.
+public machine locate(
+    p: Part,
+    h: |image|::Header,
+    d: |payload|::Layout
+) -> Span
+    reaches none
+{
+    transition {
+        !h.valid || !d.valid -> Span { .. },
+        p in Part::Code -> Span { offset: |image|::FIXED, count: h.code },
+        p in Part::Vars -> Span { offset: |image|::FIXED +% h.code, count: h.vars },
+        p in Part::Primary -> Span { offset: h.disk_start, count: d.first.length },
+        p in Part::Secondary -> Span {
+                offset: h.disk_start +% d.first.length,
+                count: d.second.length
+            },
+        _ -> Span { .. }
+    }
+}
+
+public machine decimal(
+    value: u64,
+    buffer: @mutable [u8; 20]
+) -> u64
+    reaches none
+{
+    digits(value, buffer, 20u64)
+
+    machine digits(
+        value: u64,
+        buffer: @mutable [u8; 20],
+        left: u64
+    ) -> u64
+        requires left > 0u64 && left <= 20u64
+        terminates by left
+        reaches none
+    {
+        buffer[left - 1u64] = 48u8 + (value % 10u64) as u8;
+        transition {
+            left <= 1u64 || value < 10u64 -> left - 1u64,
+            _ -> digits(value / 10u64, buffer, left - 1u64)
+        }
+    }
+}

@@ -15,6 +15,8 @@ and private copies of all attached hard disks.
 Keep it private. The ISO is external. Supply the same image at restore.
 FNV-1a checksums detect accidental damage or mismatched media and provide
 no authentication. Load only trusted files.
+Use the [osfc tool](../../tools/osfc/) to inspect the saved CPU profile,
+read the disk geometry or recover individual firmware and disk files.
 
 ## Reproduce
 

@@ -17,9 +17,6 @@ use {silicon_x86}/cpu.omg;
 use {silicon_x86}/code_cache.omg;
 use live.omg;
 use {system}/arguments/arguments.omg as args;
-use {system}/filesystem/filesystem.omg as files;
-use {system}/filesystem/filesystem_host.omg as paths;
-use {omega}/language/core/collections/byte_observation.omg as bytes;
 use {omega}/language/core/collections/slice.omg;
 use {osemu_storage_state}/payload.omg as drives;
 use {osemu_images}/input.omg;
@@ -91,28 +88,6 @@ machine option_or_path(
     }
 }
 
-machine length(
-    path: @[u8]
-) -> u64
-    blocks?
-    reaches |fs|::FilesystemMetadataQuery
-{
-    let valid: bool8 = |bytes|::no_nul(path);
-    let size: u64 = match valid && path.length != 0u64 {
-        false -> 0u64,
-        true ->
-            match blocks? |files|::Filesystem::metadata_path(path as + |paths|::Path) {
-                |files|::MetadataResult::Ok { meta } ->
-                    match |files|::metadata_is_file(@meta) && meta.length > 0 {
-                        true -> meta.length as u64,
-                        false -> 0u64
-                    },
-                _ -> 0u64
-            }
-    };
-    size
-}
-
 machine source(
     path: @[u8],
     index: u64,
@@ -130,7 +105,7 @@ machine source(
         true -> arg.length,
         false -> 0u64
     };
-    let n: u64 = blocks? length(path);
+    let n: u64 = blocks? |input|::image_length(path);
     let status: i32 = match {
         !(end in |args|::ArgumentRead::End) || (path_size == 0u64 && !(arg in |args|::ArgumentRead::End)) -> usage(),
         run.boot && path_size == 0u64 -> usage(),
@@ -188,7 +163,7 @@ machine measure(
         false -> |args|::ArgumentRead::End
     };
     transition arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && file.offset < arg.length {
-        true -> blocks? length(@path[file.offset..arg.length]),
+        true -> blocks? |input|::image_length(@path[file.offset..arg.length]),
         false -> 0u64
     }
 }

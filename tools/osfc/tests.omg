@@ -1,0 +1,58 @@
+use catalog.omg;
+use {omega}/language/core/collections/slice.omg;
+use {osemu_cold_checkpoint}/image.omg;
+use {osemu_storage_state}/payload.omg;
+public trait CliTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine offsets()
+    satisfies CliTests::run
+{
+    let h: |image|::Header = |image|::Header {
+        valid: true,
+        code: 65536u64,
+        vars: 4096u64,
+        disk_start: 0x100000000u64,
+        ..
+    };
+    mutable d: |payload|::Layout;
+    d.valid = true;
+    d.first.sparse = true;
+    d.first.length = 2048u64;
+    d.first.bytes = 0x10000000u64;
+    d.second.length = 4096u64;
+    check(|catalog|::locate(|catalog|::part("--code"), h, d).count == 65536u64);
+    check(|catalog|::locate(|catalog|::part("--vars"), h, d).offset == |image|::FIXED + 65536u64);
+    check(|catalog|::locate(|catalog|::part("--primary"), h, d).count == 2048u64);
+    check(|catalog|::locate(|catalog|::part("--secondary"), h, d).offset == 0x100000800u64);
+    check(|catalog|::part("--secondary=") in |catalog|::Part::Invalid && |catalog|::part("--info") in |catalog|::Part::Info);
+    d.valid = false;
+    check(|catalog|::locate(|catalog|::part("--primary"), h, d).count == 0u64);
+}
+
+machine numbers()
+    satisfies CliTests::run
+{
+    mutable b: [u8; 20];
+    check(|catalog|::decimal(0u64, @mutable b) == 19u64 && b[19] == 48u8);
+    check(|catalog|::decimal(0xffffffffffffffffu64, @mutable b) == 0u64 && |slice|::bytes_equal(@b[..], "18446744073709551615"));
+}

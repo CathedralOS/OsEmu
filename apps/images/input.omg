@@ -4,6 +4,7 @@
 use {omega}/language/core/authority/process_authority.omg as process;
 use {omega}/language/core/authority/filesystem_authority.omg as access;
 use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
 use {system}/arguments/arguments.omg as args;
 use {system}/virtual_memory/pages.omg;
 use {system}/virtual_memory/virtual_memory.omg as vm;
@@ -281,12 +282,27 @@ public machine read_image(
     blocks?
     reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
 {
+    mutable empty: [u8; 1];
+    blocks? read_buffered(path, dst, @mutable empty[..0])
+}
+
+// Psi host reads can write to a local byte array. Use that path for
+// interpreted tools whose destination is backed by virtual memory.
+// Native boot applications leave scratch empty for direct transfers.
+public machine read_buffered(
+    path: @[u8],
+    dst: @mutable [u8],
+    scratch: @mutable [u8]
+) -> bool8
+    blocks?
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
     let valid: bool8 = |bytes|::no_nul(path);
     let ok: bool8 = match valid && dst.length > 0u64 {
         true ->
             match blocks? |fs|::Filesystem::open(path as + |paths|::Path) {
                 |fs|::OpenResult::Ok { file } -> {
-                    let complete: bool8 = blocks? fill(file, dst, 0u64);
+                    let complete: bool8 = blocks? fill(file, dst, scratch, 0u64);
                     _ = blocks? |fs|::Filesystem::close(file);
                     complete
                 },
@@ -299,6 +315,7 @@ public machine read_image(
     machine fill(
         file: |fs|::File,
         dst: @mutable [u8],
+        scratch: @mutable [u8],
         pos: u64
     ) -> bool8
         blocks?
@@ -307,21 +324,31 @@ public machine read_image(
         reaches |access|::FilesystemContentRead
     {
         let left: u64 = dst.length - pos;
-        let size: u64 = match left > 0x800000u64 {
-            true -> 0x800000u64,
-            false -> left
+        let size: u64 = match {
+            scratch.length != 0u64 && left > scratch.length -> scratch.length,
+            left > 0x800000u64 -> 0x800000u64,
+            _ -> left
         };
-        let n: u64 = match size != 0u64 && size <= left {
-            true ->
+        let n: u64 = match {
+            size != 0u64 && size <= scratch.length ->
+                match blocks? |fs|::Filesystem::read(file, @mutable scratch[..size], size) {
+                    |fs|::IoResult::Ok { count } ->
+                        match count <= size && |slice|::copy_bytes_range(@scratch[..], dst, 0u64, pos, count) {
+                            true -> count,
+                            false -> 0u64
+                        },
+                    _ -> 0u64
+                },
+            size != 0u64 && size <= left ->
                 match blocks? |fs|::Filesystem::read(file, @mutable dst[pos..pos + size], size) {
                     |fs|::IoResult::Ok { count } -> count,
                     _ -> 0u64
                 },
-            false -> 0u64
+            _ -> 0u64
         };
         transition {
             left == 0u64 -> blocks? eof(file),
-            n > 0u64 && n <= size && n <= dst.length - pos -> blocks? fill(file, dst, pos + n),
+            n > 0u64 && n <= size && n <= dst.length - pos -> blocks? fill(file, dst, scratch, pos + n),
             _ -> false
         }
     }
@@ -613,4 +640,26 @@ machine allocate<const Engine: Guest>(
         }
     };
     outcome
+}
+
+public machine image_length(
+    path: @[u8]
+) -> u64
+    blocks?
+    reaches |access|::FilesystemMetadataQuery
+{
+    let valid: bool8 = |bytes|::no_nul(path);
+    let size: u64 = match valid && path.length != 0u64 {
+        false -> 0u64,
+        true ->
+            match blocks? |fs|::Filesystem::metadata_path(path as + |paths|::Path) {
+                |fs|::MetadataResult::Ok { meta } ->
+                    match |fs|::metadata_is_file(@meta) && meta.length > 0 {
+                        true -> meta.length as u64,
+                        false -> 0u64
+                    },
+                _ -> 0u64
+            }
+    };
+    size
 }

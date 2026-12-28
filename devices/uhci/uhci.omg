@@ -2,6 +2,7 @@
 // traps. The caller drives this function with elapsed PIT clocks.
 use schedule.omg;
 use tablet.omg;
+use keyboard.omg;
 
 public const CONFIG_ADDRESS: u32 = 0x8000_0A00u32;
 public const BASE: u16 = 0xC0A0u16;
@@ -27,6 +28,33 @@ public machine cold(
         true -> Device { bar: (BASE as u32) | 1u32, line: IRQ, host: host, .. },
         false -> Device { .. }
     }
+}
+
+public machine pair(
+    tablet: bool8,
+    keyboard: bool8
+) -> Device
+    reaches none
+{
+    mutable d: Device = cold(tablet || keyboard);
+    match keyboard {
+        true -> {
+            d.host.keyboard = true;
+            d.host.second = 0x83u16;
+        },
+        false -> {}
+    };
+    d
+}
+
+public machine hid(
+    d: @mutable Device,
+    usage: u8,
+    down: bool8
+) -> bool8
+    reaches none
+{
+    d.bar != 0u32 && d.host.keyboard && |keyboard|::enqueue(@mutable d.host.keys, usage, down)
 }
 
 public machine point(
@@ -187,8 +215,18 @@ machine command(
     match (v & 6u16) != 0u16 {
         true -> {
             let t: |tablet|::Tablet = |tablet|::reset(@d.host.tablet);
+            let enabled: bool8 = d.host.keyboard;
+            let keys: |keyboard|::Keyboard = |keyboard|::restart(@d.host.keys);
             d.host = |schedule|::initial();
             d.host.tablet = t;
+            match enabled {
+                true -> {
+                    d.host.keyboard = true;
+                    d.host.keys = keys;
+                    d.host.second = 0x83u16;
+                },
+                false -> {}
+            };
             d.host.command = v & 4u16;
         },
         false -> {
@@ -245,6 +283,19 @@ public machine write(
                 },
                 false -> {
                     d.host.first = 0x81u16 | kept | (v & 0x1044u16);
+                }
+            };
+        },
+        offset == 18u16 && width == 2u8 && d.host.keyboard -> {
+            let kept: u16 = d.host.second & 10u16 & (v ^ 65535u16);
+            match (v & 512u16) != 0u16 {
+                true -> {
+                    d.host.pipe = |tablet|::Tablet { .. };
+                    d.host.keys = |keyboard|::restart(@d.host.keys);
+                    d.host.second = 0x281u16 | kept;
+                },
+                false -> {
+                    d.host.second = 0x81u16 | kept | (v & 0x1044u16);
                 }
             };
         },

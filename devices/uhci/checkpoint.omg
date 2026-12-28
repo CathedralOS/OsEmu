@@ -2,17 +2,19 @@
 // guest RAM together. There is no host event queue or memory reference.
 use uhci.omg;
 use tablet.omg;
+use keyboard.omg;
 use {omega}/language/core/collections/byte_observation.omg as b;
 use {omega}/language/core/collections/slice.omg;
 
 public const SIZE: u64 = 80u64;
+public const PAIR_SIZE: u64 = SIZE + 128u64;
 
 machine store(
     out: @mutable [u8],
     i: u64,
     v: u16
 )
-    requires out.length == SIZE && i <= 78u64
+    requires out.length >= SIZE && i <= 78u64
     reaches none
 {
     out[i] = (v & 255u16) as u8;
@@ -23,7 +25,7 @@ machine load(
     src: @[u8],
     i: u64
 ) -> u16
-    requires src.length == SIZE && i <= 78u64
+    requires src.length >= SIZE && i <= 78u64
     reaches none
 {
     (src[i] as u16) | ((src[i + 1u64] as u16) <<% 8u16)
@@ -34,10 +36,29 @@ public machine measure(
 ) -> u64
     reaches none
 {
-    transition d.bar == 0u32 {
-        true -> 0u64,
-        false -> SIZE
+    transition {
+        d.bar == 0u32 -> 0u64,
+        d.host.keyboard -> PAIR_SIZE,
+        _ -> SIZE
     }
+}
+
+machine endpoint(
+    t: |tablet|::Tablet
+) -> bool8
+    reaches none
+{
+    let requested: u64 = (t.setup[6] as u64) | ((t.setup[7] as u64) <<% 8u64);
+    t.address <= 127u8 && (!t.configured || t.address != 0u8) && (!t.halted || t.configured) && t.elapsed <= ((t.idle as u16) <<% 2u16) && t.cursor <= requested
+        && (t.cursor == requested || (t.cursor <= 56u64 && (t.cursor & 7u64) == 0u64))
+}
+
+machine attached(
+    port: u16
+) -> bool8
+    reaches none
+{
+    (port & 0xEDB1u16) == 0x81u16 && ((port & 0x200u16) == 0u16 || (port & 0x1044u16) == 0u16)
 }
 
 public machine valid(
@@ -52,13 +73,14 @@ public machine valid(
     let port: u16 = d.host.first;
     let regs: bool8 = ((cmd & 0xF9u16) == cmd || cmd == 4u16) && status < 64u16 && running == ((status & 32u16) == 0u16) && (d.host.causes & 12u16) == d.host.causes
         && ((status & 1u16) != 0u16) == (d.host.causes != 0u16) && d.host.enable < 16u16 && d.host.number < 2048u16 && (d.host.base & 4095u32) == 0u32
-        && d.host.sof < 128u8 && d.host.phase < 12063u64 * 1193182u64 && (port & 0xEDB1u16) == 0x81u16 && (port & 0x1204u16) != 0x204u16 && (d.host.second & 0xEDBFu16) == 0x80u16;
+        && d.host.sof < 128u8 && d.host.phase < 12063u64 * 1193182u64 && attached(port);
     let t: |tablet|::Tablet = d.host.tablet;
-    let requested: u64 = (t.setup[6] as u64) | ((t.setup[7] as u64) <<% 8u64);
-    let hid: bool8 = t.address <= 127u8 && (!t.configured || t.address != 0u8) && (!t.halted || t.configured) && t.buttons <= 7u8 && t.x <= 32767u16
-        && t.y <= 32767u16 && t.wheel >= -127i32 && t.wheel <= 127i32 && t.elapsed <= ((t.idle as u16) <<% 2u16) && t.cursor <= requested && (t.cursor == requested
-        || (t.cursor <= 56u64 && (t.cursor & 7u64) == 0u64));
-    d.bar == 0u32 || (pci && regs && hid)
+    let hid: bool8 = endpoint(t) && t.buttons <= 7u8 && t.x <= 32767u16 && t.y <= 32767u16 && t.wheel >= -127i32 && t.wheel <= 127i32;
+    let other: bool8 = match d.host.keyboard {
+        true -> attached(d.host.second) && endpoint(d.host.pipe) && |keyboard|::valid(@d.host.keys),
+        false -> (d.host.second & 0xEDBFu16) == 0x80u16
+    };
+    (d.bar == 0u32 && !d.host.keyboard) || (pci && regs && hid && other)
 }
 
 machine flag(
@@ -80,7 +102,7 @@ public machine save(
     reaches none
 {
     let ok: bool8 = measure(d) == out.length && valid(d);
-    match ok && out.length == SIZE {
+    match ok && out.length >= SIZE {
         true -> {
             |b|::store_u32_le(out, 0u64, d.command);
             |b|::store_u32_le(out, 4u64, d.bar);
@@ -114,6 +136,28 @@ public machine save(
         },
         false -> {}
     };
+    match ok && out.length == PAIR_SIZE {
+        true -> {
+            let p: |tablet|::Tablet = d.host.pipe;
+            out[80] = p.address;
+            out[81] = flag(p.configured, 1u8) | flag(p.halted, 2u8) | flag(p.pending, 4u8) | flag(p.active, 8u8) | flag(d.host.keys.boot, 16u8);
+            out[82] = p.idle;
+            out[83] = d.host.keys.leds;
+            out[84] = d.host.keys.staged;
+            out[85] = (d.host.keys.first & 63u64) as u8;
+            out[86] = (p.elapsed & 255u16) as u8;
+            out[87] = (p.elapsed >> 8u16) as u8;
+            _ = |slice|::copy_bytes_range(@p.setup[..], out, 0u64, 88u64, 8u64);
+            |b|::store_u64_le(out, 96u64, p.cursor);
+            |b|::store_u64_le(out, 104u64, d.host.keys.sent.low);
+            |b|::store_u64_le(out, 112u64, d.host.keys.sent.high);
+            |b|::store_u64_le(out, 120u64, d.host.keys.held.low);
+            |b|::store_u64_le(out, 128u64, d.host.keys.held.high);
+            |b|::store_u64_le(out, 136u64, d.host.keys.count);
+            _ = |slice|::copy_bytes_range(@d.host.keys.edges[..], out, 0u64, 144u64, 64u64);
+        },
+        false -> {}
+    };
     ok
 }
 
@@ -125,7 +169,7 @@ public machine restore(
 {
     mutable a: |uhci|::Device = |uhci|::cold(false);
     let size: bool8 = src.length == measure(d);
-    match size && src.length == SIZE {
+    match size && src.length >= SIZE {
         true -> {
             a.command = |b|::load_u32_le(src, 0u64);
             a.bar = |b|::load_u32_le(src, 4u64);
@@ -161,8 +205,33 @@ public machine restore(
         },
         false -> {}
     };
-    let ok: bool8 = size && (src.length == 0u64 || (src.length == SIZE && a.bar != 0u32 && src[58] < 16u8 && src[59] == 0u8 && |b|::load_u32_le(src, 60u64) == 0u32
-        && load(src, 26u64) == 0u16 && valid(@a)));
+    match size && src.length == PAIR_SIZE && src[81] < 32u8 {
+        true -> {
+            a.host.keyboard = true;
+            a.host.pipe.address = src[80];
+            a.host.pipe.configured = (src[81] & 1u8) != 0u8;
+            a.host.pipe.halted = (src[81] & 2u8) != 0u8;
+            a.host.pipe.pending = (src[81] & 4u8) != 0u8;
+            a.host.pipe.active = (src[81] & 8u8) != 0u8;
+            a.host.keys.boot = (src[81] & 16u8) != 0u8;
+            a.host.pipe.idle = src[82];
+            a.host.keys.leds = src[83];
+            a.host.keys.staged = src[84];
+            a.host.keys.first = src[85] as u64;
+            a.host.pipe.elapsed = (src[86] as u16) | ((src[87] as u16) <<% 8u16);
+            _ = |slice|::copy_bytes_range(src, @mutable a.host.pipe.setup[..], 88u64, 0u64, 8u64);
+            a.host.pipe.cursor = |b|::load_u64_le(src, 96u64);
+            a.host.keys.sent.low = |b|::load_u64_le(src, 104u64);
+            a.host.keys.sent.high = |b|::load_u64_le(src, 112u64);
+            a.host.keys.held.low = |b|::load_u64_le(src, 120u64);
+            a.host.keys.held.high = |b|::load_u64_le(src, 128u64);
+            a.host.keys.count = |b|::load_u64_le(src, 136u64);
+            _ = |slice|::copy_bytes_range(src, @mutable a.host.keys.edges[..], 144u64, 0u64, 64u64);
+        },
+        false -> {}
+    };
+    let ok: bool8 = size && measure(@a) == src.length && (src.length == 0u64 || (src.length >= SIZE && a.bar != 0u32 && src[58] < 16u8 && src[59] == 0u8
+        && |b|::load_u32_le(src, 60u64) == 0u32 && load(src, 26u64) == 0u16 && valid(@a)));
     match ok {
         true -> {
             $d = a;

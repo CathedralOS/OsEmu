@@ -1,7 +1,9 @@
-# PIIX4 UHCI and USB tablet
+# PIIX4 UHCI, USB tablet and keyboard
 
 The opt-in controller supplies one full-speed USB HID pointer on port 1.
-Port 2 stays empty. `uhci.cold(true)` creates the function. The default,
+Port 2 stays empty unless a USB keyboard is explicitly attached.
+`uhci.cold(true)` creates the tablet profile. Call
+`uhci.pair(true, true)` to attach both devices. The default,
 `uhci.cold(false)`, consumes no checkpoint bytes. No host USB, pointer
 capture or real time is involved.
 
@@ -28,9 +30,14 @@ port words 0083h and 0080h, and SOFMOD 40h in a stopped monitor probe.
   signed relative wheel. Polls coalesce positions to the latest sample
   and saturate accumulated wheel movement. Allow a poll between press
   and release when scripting a click.
-* `checkpoint` stores 80 bytes for an attached controller, including
+* `hid` takes a keyboard usage and a down/up flag. Usages 4 through
+  101 and modifier usages E0h through E7h are accepted. Duplicate edges
+  are idempotent. Up to 64 transitions can wait for polling before the
+  call refuses another change. No PS/2 input is generated.
+* `checkpoint` stores 80 bytes for the tablet-only controller, including
   interrupted control requests, idle interval, pending input, interrupt
-  causes and clock phase. The caller seals RAM and the record together.
+  causes and clock phase. The keyboard adds 128 bytes. The caller seals
+  RAM and the record together.
 
 ## Scope
 
@@ -42,8 +49,8 @@ with HCPE. Earlier completed TDs remain committed. The model does not
 simulate bus bit stuffing, toggle retransmission, cable timing, SMI,
 remote wakeup, hotplug, hubs, or isochronous devices. It supports
 endpoint zero and interrupt IN 81h. Unsupported control requests stall.
-There is no USB keyboard or boot mouse protocol. The FFFF:0001 USB
-identity is private to the emulator.
+The tablet has no boot mouse protocol. The FFFF:0001 tablet and
+FFFF:0002 keyboard identities are private to the emulator.
 
 The register layout, schedule and completion behavior follow sections
 2–4 of Intel's [UHCI design guide, revision 1.1](https://netwinder.oregonstate.edu/pub/misc/docs/29765002-usb-uhci%20design%20guide.pdf).
@@ -51,6 +58,15 @@ The tablet uses standard requests from chapter 9 of the
 [USB specification](https://www.usb.org/document-library/usb-20-specification)
 and report descriptors, GET_REPORT and idle requests from chapters 6–7
 of [USB HID 1.11](https://www.usb.org/sites/default/files/documents/hid1_11.pdf).
+
+The keyboard implements boot and report protocols with the same
+eight-byte input format. The first byte holds modifiers, followed by
+a reserved byte and six usage codes. Pressing a seventh non-modifier
+fills those six bytes with ErrorRollOver until six or fewer keys remain.
+The default idle interval is 500 ms. SET_IDLE can select change-only
+reporting. SET_REPORT stages one LED byte and publishes its low five
+bits at the status handshake. These behaviors follow chapters 7 and
+appendices B and F of the [HID class specification](https://www.usb.org/sites/default/files/documents/hid1_11.pdf).
 
 Run `omega build --compare-tests devices/uhci/build.omg` for native and
 Psi coverage of enumeration, polling, clock phase, checkpoint recovery,

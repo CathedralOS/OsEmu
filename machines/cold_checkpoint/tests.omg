@@ -403,6 +403,49 @@ machine test_tablet_checkpoint()
     expect(|image|::restore_fresh(@mutable board, @mutable s, @bytes[..]) in |image|::Status::Machine);
 }
 
+machine keyboard_checkpoint()
+    satisfies ColdTests::run
+{
+    mutable ram: [u8; 32768];
+    mutable video: [u8; 262144];
+    mutable vars: [u8; 4096];
+    mutable code: [u8; 4096];
+    mutable media: [u8; 2048];
+    mutable secondary: [u8; 1];
+    mutable bytes: [u8; 16888];
+    mutable board: |pc|::Pc = |pc|::power_on();
+    let profile: |assembly|::Profile = |assembly|::Profile { network: true, virtio: true, tablet: true, keyboard: true, .. };
+    mutable s: |cold|::System = |assembly|::bind(
+        profile,
+        @code[..],
+        @mutable vars[..],
+        @mutable ram[..],
+        @mutable video[..],
+        @mutable media[..],
+        "",
+        @mutable secondary[..0]
+    );
+    s.usb.host.pipe.address = 2u8;
+    s.usb.host.pipe.configured = true;
+    s.usb.host.keys.leds = 2u8;
+    expect(|cold|::hid(@mutable s, 4u8, true) && |cold|::hid(@mutable s, 4u8, false));
+    expect(|image|::measure(@s) == bytes.length);
+    expect(|image|::save_serial(@board, @s, 7u64, 0u64, @mutable bytes[..]) in |image|::Status::Ok);
+    let h: |image|::Header = |image|::header(@bytes[..]);
+    expect(h.keyboard && h.tablet && h.ram_start == 14840u64 && bytes[91] == 12u8);
+    bytes[91] = 8u8;
+    expect(!|image|::header(@bytes[..]).valid);
+    bytes[91] = 12u8;
+    expect(|image|::inspect(@bytes[..]) in |image|::Status::Ok);
+    s.usb = |uhci|::cold(true);
+    expect(|image|::restore_fresh(@mutable board, @mutable s, @bytes[..]) in |image|::Status::Machine);
+    s.usb = |uhci|::pair(true, true);
+    expect(|image|::restore_fresh(@mutable board, @mutable s, @bytes[..]) in |image|::Status::Ok);
+    expect(s.usb.host.pipe.configured && s.usb.host.keys.count == 2u64 && s.usb.host.keys.leds == 2u8);
+    expect(|reboot|::restart(@mutable board, @mutable s, 512u64));
+    expect(s.usb.host.keyboard && !s.usb.host.pipe.configured && s.usb.host.keys.count == 0u64);
+}
+
 machine test_network_checkpoint()
     satisfies ColdTests::run
 {

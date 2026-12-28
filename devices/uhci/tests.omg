@@ -1,4 +1,5 @@
 use tablet.omg as t;
+use keyboard.omg as k;
 use uhci.omg as u;
 use checkpoint.omg as snap;
 use {omega}/language/core/collections/byte_observation.omg as b;
@@ -268,6 +269,142 @@ machine resume_transfer()
     check(d.host.tablet.wheel == -8i32 && d.host.tablet.x == 32767u16 && d.host.tablet.pending);
     check(|u|::deadline(@d) == 861u64 && d.host.tablet.active);
     check(|t|::transaction(@mutable d.host.tablet, 0u8, 0u8, |t|::IN, @mutable data, 8u64) == 8u64 && data[0] == 0xA1u8);
+}
+
+machine key(
+    d: @mutable |u|::Device,
+    ep: u8,
+    pid: u8,
+    p: @mutable [u8; 8],
+    len: u64
+) -> u64
+    reaches none
+{
+    let a: u8 = d.host.pipe.address;
+    |t|::key_transaction(@mutable d.host.pipe, @mutable d.host.keys, a, ep, pid, p, len)
+}
+
+machine setup_keys(
+    d: @mutable |u|::Device,
+    bytes: [u8; 8]
+)
+    crashes? Trap
+{
+    mutable p: [u8; 8] = bytes;
+    check(key(d, 0u8, |t|::SETUP, @mutable p, 8u64) == 8u64);
+}
+
+machine read_key(
+    d: @mutable |u|::Device
+) -> u64
+    crashes? Trap
+{
+    mutable p: [u8; 8];
+    check(key(d, 1u8, |t|::IN, @mutable p, 8u64) == 8u64);
+    |b|::load_u64_le(@p[..], 0u64)
+}
+
+machine keyboard_class_and_leds()
+    satisfies UhciTests::run
+{
+    mutable d: |u|::Device = |u|::pair(true, true);
+    mutable p: [u8; 8];
+    setup_keys(@mutable d, [0, 5, 2, 0, 0, 0, 0, 0]);
+    check(key(@mutable d, 0u8, |t|::IN, @mutable p, 0u64) == 0u64);
+    check(d.host.pipe.address == 2u8 && d.host.tablet.address == 0u8);
+    setup_keys(@mutable d, [128, 6, 0, 2, 0, 0, 34, 0]);
+    check(key(@mutable d, 0u8, |t|::IN, @mutable p, 8u64) == 8u64 && p[2] == 34u8);
+    check(key(@mutable d, 0u8, |t|::IN, @mutable p, 8u64) == 8u64 && p[6] == 3u8 && p[7] == 1u8);
+    check(key(@mutable d, 0u8, |t|::IN, @mutable p, 8u64) == 8u64 && p[0] == 1u8);
+    setup_keys(@mutable d, [0, 9, 1, 0, 0, 0, 0, 0]);
+    check(key(@mutable d, 0u8, |t|::IN, @mutable p, 0u64) == 0u64 && d.host.pipe.idle == 125u8);
+    setup_keys(@mutable d, [33, 11, 0, 0, 0, 0, 0, 0]);
+    check(!d.host.keys.boot && key(@mutable d, 0u8, |t|::IN, @mutable p, 0u64) == 0u64 && d.host.keys.boot);
+    setup_keys(@mutable d, [161, 3, 0, 0, 0, 0, 1, 0]);
+    check(key(@mutable d, 0u8, |t|::IN, @mutable p, 1u64) == 1u64 && p[0] == 0u8);
+    setup_keys(@mutable d, [33, 9, 0, 2, 0, 0, 1, 0]);
+    p[0] = 0xF2u8;
+    check(key(@mutable d, 0u8, |t|::OUT, @mutable p, 1u64) == 1u64 && d.host.keys.leds == 0u8);
+    check(key(@mutable d, 0u8, |t|::IN, @mutable p, 0u64) == 0u64 && d.host.keys.leds == 18u8);
+    setup_keys(@mutable d, [161, 1, 0, 2, 0, 0, 1, 0]);
+    check(key(@mutable d, 0u8, |t|::IN, @mutable p, 1u64) == 1u64 && p[0] == 18u8);
+    setup_keys(@mutable d, [33, 11, 2, 0, 0, 0, 0, 0]);
+    check(key(@mutable d, 0u8, |t|::IN, @mutable p, 0u64) == |t|::STALL && d.host.keys.boot);
+}
+
+machine queued_keyboard()
+    satisfies UhciTests::run
+{
+    mutable d: |u|::Device = |u|::pair(true, true);
+    mutable absent: |u|::Device = |u|::cold(true);
+    check(!|u|::hid(@mutable absent, 4u8, true) && !|u|::hid(@mutable d, 1u8, true) && !|u|::hid(@mutable d, 232u8, true));
+    d.host.pipe.address = 2u8;
+    d.host.pipe.configured = true;
+    check(|u|::hid(@mutable d, 225u8, true) && |u|::hid(@mutable d, 4u8, true) && |u|::hid(@mutable d, 4u8, true));
+    check(|u|::hid(@mutable d, 4u8, false) && |u|::hid(@mutable d, 225u8, false) && d.host.keys.count == 4u64);
+    check(read_key(@mutable d) == 2u64 && read_key(@mutable d) == 0x40002u64);
+    mutable a: |u|::Device = |u|::pair(true, true);
+    mutable bytes: [u8; 208];
+    check(|snap|::save(@d, @mutable bytes[..]) && !|snap|::restore(@mutable absent, @bytes[..]));
+    bytes[146] = 3u8;
+    check(!|snap|::restore(@mutable a, @bytes[..]));
+    bytes[146] = 4u8;
+    check(|snap|::restore(@mutable a, @bytes[..]) && a.host.keys.count == 2u64);
+    check(read_key(@mutable a) == 2u64 && read_key(@mutable a) == 0u64);
+    mutable p: [u8; 8];
+    check(key(@mutable a, 1u8, |t|::IN, @mutable p, 8u64) == |t|::NAK);
+    check(|u|::hid(@mutable a, 4u8, true) && |u|::hid(@mutable a, 5u8, true) && |u|::hid(@mutable a, 6u8, true));
+    check(|u|::hid(@mutable a, 7u8, true) && |u|::hid(@mutable a, 8u8, true) && |u|::hid(@mutable a, 9u8, true));
+    check(|k|::report(a.host.keys.held) == 0x0908070605040000u64);
+    check(|u|::hid(@mutable a, 10u8, true) && |k|::report(a.host.keys.held) == 0x0101010101010000u64);
+    check(|u|::hid(@mutable a, 4u8, false) && |k|::report(a.host.keys.held) == 0x0A09080706050000u64);
+}
+
+machine keyboard_port_dma()
+    satisfies UhciTests::run
+{
+    mutable d: |u|::Device = |u|::pair(true, true);
+    mutable ram: [u8; 8192];
+    start(@mutable d);
+    check(|u|::read(@d, |u|::BASE + 18u16, 2u8) == 0x83u32);
+    put(@mutable d, 18u16, 0x202u32);
+    put(@mutable d, 18u16, 4u32);
+    d.host.pipe.address = 2u8;
+    d.host.pipe.configured = true;
+    check(|u|::hid(@mutable d, 40u8, true));
+    |b|::store_u32_le(@mutable ram[..], 0u64, 0x1100u32);
+    td(@mutable ram[..], 0x1100u64, 1u32, 0x198007FFu32, 0x00E08269u32, 0x1200u32);
+    frame(@mutable d, @mutable ram[..]);
+    check(|b|::load_u64_le(@ram[..], 0x1200u64) == 0x280000u64 && d.host.keys.count == 0u64);
+    put(@mutable d, 0u16, 2u32);
+    check(d.host.keyboard && d.host.pipe.address == 0u8 && d.host.second == 0x83u16 && !d.host.keys.boot);
+}
+
+machine keyboard_refusal()
+    satisfies UhciTests::run
+{
+    mutable d: |u|::Device = |u|::pair(true, true);
+    fill(@mutable d, 64u64);
+    check(!|u|::hid(@mutable d, 4u8, true) && |k|::report(d.host.keys.held) == 0u64 && d.host.keys.count == 64u64);
+    check(|k|::poll(@mutable d.host.keys) == 0x40000u64 && |u|::hid(@mutable d, 4u8, true));
+    check(|k|::valid(@d.host.keys));
+
+    machine fill(
+        d: @mutable |u|::Device,
+        n: u64
+    )
+        terminates by n
+        crashes? Trap
+    {
+        match n > 0u64 {
+            true -> check(|u|::hid(d, 4u8, (n & 1u64) == 0u64)),
+            false -> {}
+        };
+        transition n > 0u64 {
+            true -> fill(d, n - 1u64),
+            false -> {}
+        }
+    }
 }
 
 machine enumeration()

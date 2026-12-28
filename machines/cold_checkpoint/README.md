@@ -26,7 +26,14 @@ This preserves controller registers, USB frame phase, partially read
 descriptors, the guest's configured device address and any pending
 report. The frame list, transfer descriptors and queue heads live
 in the RAM image. The loader checks the controller shape and state
-before restoring RAM. Older single-pointer profiles add zero bytes.
+before restoring RAM. A profile without UHCI adds zero bytes.
+
+Bit 3 requires bit 2. It extends the USB device record by 128 bytes
+for the optional boot keyboard on the second port. This includes the
+second control transfer, protocol, LEDs, held and last-reported keys,
+and up to 64 pending key transitions. The decoder replays those
+transitions against the last report to check the held-key set before
+accepting a record. A tablet-only board rejects a two-device image.
 
 The checkpoint contains RAM, video memory, firmware CODE, writable VARS
 and, by default, private copies of all attached hard disks.

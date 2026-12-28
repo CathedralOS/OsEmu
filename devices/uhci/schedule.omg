@@ -2,6 +2,7 @@
 // physical low RAM bank provided by the caller. No guest pointers survive
 // the end of this synchronous walk.
 use tablet.omg;
+use keyboard.omg;
 use {omega}/language/core/collections/byte_observation.omg as b;
 use {omega}/language/core/collections/slice.omg;
 
@@ -17,6 +18,11 @@ public data Host [copy] {
     first: u16;
     second: u16;
     tablet: |tablet|::Tablet;
+    keyboard: bool8;
+    // Endpoint zero has independent setup, address and HID idle state
+    // on each port. Only the first device uses the pointer fields.
+    pipe: |tablet|::Tablet;
+    keys: |keyboard|::Keyboard;
     // Diagnostic only. A legal reclaim loop can hit the per-frame cap.
     limited: u64;
 }
@@ -131,10 +137,13 @@ machine transfer(
         length > 1280u64 -> fatal(h, 16u16),
         length > 0u64 && (buffer +% length > ram.length || buffer +% length > 0x100000000u64) -> fatal(h, 8u16),
         _ -> {
+            let first: bool8 = (h.first & 0x1204u16) == 4u16 && h.tablet.address == address;
+            let second: bool8 = h.keyboard && (h.second & 0x1204u16) == 4u16 && h.pipe.address == address;
             let n: u64 = match {
-                (h.first & 0x1204u16) != 4u16 || (flags & 0x0600_0000u32) != 0u32 -> |tablet|::TIMEOUT,
+                first == second || (flags & 0x0600_0000u32) != 0u32 -> |tablet|::TIMEOUT,
                 pid != |tablet|::IN && length > 8u64 -> |tablet|::STALL,
                 pid != |tablet|::IN && length > 0u64 && !|slice|::copy_bytes_range(@ram[..], @mutable packet[..], buffer, 0u64, length) -> |tablet|::STALL,
+                second -> |tablet|::key_transaction(@mutable h.pipe, @mutable h.keys, address, ep, pid, @mutable packet, length),
                 _ -> |tablet|::transaction(@mutable h.tablet, address, ep, pid, @mutable packet, length)
             };
             let short: bool8 = queued && n < |tablet|::STALL && pid == |tablet|::IN && n < length && (flags & SHORT) != 0u32;
@@ -225,6 +234,10 @@ public machine frame(
     match at <= 0xFFFF_FFFCu64 && at + 4u64 <= ram.length {
         true -> {
             |tablet|::frame(@mutable h.tablet);
+            match h.keyboard {
+                true -> |tablet|::frame(@mutable h.pipe),
+                false -> {}
+            };
             let link: u32 = fetch(@$ram, at);
             walk(h, ram, Cursor { link: link,.. }, 256u64);
             h.number = (h.number +% 1u16) & 2047u16;

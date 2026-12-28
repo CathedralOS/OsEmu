@@ -1,0 +1,163 @@
+// Full-speed boot keyboard. Queue transitions so a press/release pair
+// between interrupt polls cannot disappear. Two bit sets describe the
+// last report and the physical keys after all queued input respectively.
+public const CAPACITY: u64 = 64u64;
+public data Keys [copy] {
+    low: u64;
+    high: u64;
+}
+
+public data Keyboard [copy] {
+    sent: Keys;
+    held: Keys;
+    edges: [u8; 64];
+    first: u64;
+    count: u64;
+    boot: bool8;
+    leds: u8;
+    staged: u8;
+}
+
+public machine restart(
+    k: @Keyboard
+) -> Keyboard
+    reaches none
+{
+    Keyboard { held: k.held, sent: k.held, .. }
+}
+
+machine code(
+    usage: u8
+) -> u8
+    reaches none
+{
+    transition {
+        usage >= 4u8 && usage <= 101u8 -> usage,
+        usage >= 224u8 && usage <= 231u8 -> usage -% 112u8,
+        _ -> 0u8
+    }
+}
+
+machine down(
+    keys: Keys,
+    id: u8
+) -> bool8
+    reaches none
+{
+    let mask: u64 = 1u64 <<% ((id as u64) & 63u64);
+    transition id < 64u8 {
+        true -> (keys.low & mask) != 0u64,
+        false -> (keys.high & mask) != 0u64
+    }
+}
+
+machine toggle(
+    keys: Keys,
+    id: u8
+) -> Keys
+    reaches none
+{
+    let mask: u64 = 1u64 <<% ((id as u64) & 63u64);
+    transition id < 64u8 {
+        true -> Keys { low: keys.low ^ mask, high: keys.high },
+        false -> Keys { low: keys.low, high: keys.high ^ mask }
+    }
+}
+
+public machine enqueue(
+    k: @mutable Keyboard,
+    usage: u8,
+    pressed: bool8
+) -> bool8
+    reaches none
+{
+    let id: u8 = code(usage);
+    let duplicate: bool8 = down(k.held, id) == pressed;
+    let valid: bool8 = id != 0u8 && (duplicate || k.count < CAPACITY);
+    match valid && !duplicate {
+        true -> {
+            let slot: u64 = (k.first +% k.count) & 63u64;
+            k.held = toggle(k.held, id);
+            k.edges[slot] = id;
+            k.count = k.count +% 1u64;
+        },
+        false -> {}
+    };
+    valid
+}
+
+// Return the modifiers and up to six non-modifier usages, in increasing
+// usage order. ErrorRollOver fills all six bytes until enough keys lift.
+public machine report(
+    keys: Keys
+) -> u64
+    reaches none
+{
+    let modifiers: u64 = (keys.high >> 48u64) & 255u64;
+    scan(keys, 4u8, 16u64, modifiers)
+
+    machine scan(
+        keys: Keys,
+        id: u8,
+        shift: u64,
+        word: u64
+    ) -> u64
+        requires id >= 4u8 && id <= 102u8
+        terminates by 102u8 - id
+        reaches none
+    {
+        let active: bool8 = down(keys, id);
+        transition {
+            id == 102u8 -> word,
+            !active -> scan(keys, id + 1u8, shift, word),
+            shift >= 64u64 -> (word & 255u64) | 0x0101010101010000u64,
+            _ -> scan(keys, id + 1u8, shift +% 8u64, word | ((id as u64) <<% shift))
+        }
+    }
+}
+
+public machine poll(
+    k: @mutable Keyboard
+) -> u64
+    reaches none
+{
+    match k.first < CAPACITY && k.count > 0u64 {
+        true -> {
+            k.sent = toggle(k.sent, k.edges[k.first]);
+            k.edges[k.first] = 0u8;
+            k.first = (k.first +% 1u64) & 63u64;
+            k.count = k.count -% 1u64;
+        },
+        false -> {}
+    };
+    report(k.sent)
+}
+
+public machine valid(
+    k: @Keyboard
+) -> bool8
+    reaches none
+{
+    k.leds <= 31u8 && k.staged <= 31u8 && k.first < CAPACITY && k.count <= CAPACITY && (k.sent.low & 15u64) == 0u64 && (k.sent.high & 0xFF00_FFC0_0000_0000u64) == 0u64
+        && check(k, k.sent, 0u64)
+
+    machine check(
+        k: @Keyboard,
+        keys: Keys,
+        at: u64
+    ) -> bool8
+        requires at <= CAPACITY
+        terminates by CAPACITY - at
+        reaches none
+    {
+        let slot: u64 = (k.first +% at) & 63u64;
+        let id: u8 = k.edges[slot];
+        let next: Keys = toggle(keys, id);
+        transition {
+            at == CAPACITY -> keys.low == k.held.low && keys.high == k.held.high,
+            at >= k.count && id == 0u8 -> check(k, keys, at + 1u64),
+            at < k.count && ((id >= 4u8 && id <= 101u8) || (id >= 112u8 && id <= 119u8)) -> check(k, next, at + 1u64),
+            _ -> false
+        }
+    }
+}

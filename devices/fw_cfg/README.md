@@ -130,8 +130,11 @@ Each path names the actual device on the board. The file follows
 [QEMU's boot list encoding](https://github.com/qemu/qemu/blob/master/system/bootdevice.c)
 and [OVMF's OpenFirmware path translation](https://github.com/tianocore/edk2/blob/master/OvmfPkg/Library/QemuBootOrderLib/QemuBootOrderLib.c).
 PIIX uses primary and secondary masters on 00:01.1. AHCI uses ports
-0 and 1 on 00:03.0. When only the primary moves to AHCI or VirtIO,
-the optical path still addresses the PIIX secondary master. OVMF
+0 and 1 on 00:03.0. When only the primary moves to AHCI, VirtIO
+or [NVMe](../nvme/), the optical path still addresses the PIIX
+secondary master. The NVMe path uses [QEMU's namespace suffix](https://github.com/qemu/qemu/blob/master/hw/nvme/ctrl.c)
+and [PCI address encoding](https://github.com/qemu/qemu/blob/master/hw/pci/pci.c).
+OVMF
 translates the paths to EFI boot options and may update private VARS.
 Firmware that ignores this file chooses its own order.
 
@@ -140,7 +143,7 @@ Use `--reboot` to follow a guest reset in the same run. The
 current preference and any in-progress file read. Omit `--boot` on
 `--load`. Restoring a checkpoint does not itself consume the one-time
 preference. OSFC byte 90 stores the policy in the low two bits and
-the device pair in bits 2 and 3. A zero byte preserves the original
+the device pair in bits 2 through 4. A zero byte preserves the original
 six-file directory. The reader rejects inconsistent paths and media.
 
 To exercise two operating systems, prepare the

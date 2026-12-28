@@ -15,6 +15,8 @@ use {osemu_devices}/pit.omg;
 use {osemu_vga}/vga.omg;
 use {osemu_ide}/ide.omg;
 use {osemu_ahci}/ahci.omg;
+use {osemu_nvme}/nvme.omg;
+use {osemu_nvme}/state.omg as express;
 use {osemu_ahci}/pair.omg;
 use {osemu_devices}/pic.omg;
 use pc.omg;
@@ -32,6 +34,7 @@ public data System<'mem> {
     virtio: |blk|::Controller;
     disk: |ide|::Controller<'mem>;
     sata: |ahci|::Controller;
+    express: |express|::Device;
     optical: |ahci|::Controller;
     disc: @'mem [u8];
     sata_dirty: bool8;
@@ -129,16 +132,15 @@ machine fetch_end(
 
 const TOP: u64 = 0x100000000u64;
 
-// All apertures in this board profile end at or below 4 GiB. High
-// memory is packed directly after the low bank. Leave the exact width
-// and end-of-backing checks to the ordinary RAM accessor.
+// High memory is packed after the low bank. Leave higher addresses
+// available to 64-bit PCI BARs assigned by OVMF.
 machine high<'m>(
     system: @System<'m>,
     address: u64
 ) -> bool8
     reaches none
 {
-    address >= TOP && !system.memory.mask_a20 && system.memory.ram.base == 0u64 && system.memory.ram.data_bytes.length > |physical|::LOW_END
+    address >= TOP && !system.memory.mask_a20 && system.memory.ram.base == 0u64 && address -% (TOP - |physical|::LOW_END) < system.memory.ram.data_bytes.length
 }
 
 machine high_access(
@@ -165,6 +167,21 @@ public machine dma_bytes(
         true -> low,
         false -> 0u64
     }
+}
+
+machine express_bar<'m>(
+    system: @System<'m>,
+    access: |bus|::BusAccess64
+) -> bool8
+    reaches none
+{
+    let bar: u64 = system.express.bar;
+    let installed: u64 = system.memory.ram.data_bytes.length;
+    let hole: bool8 = bar >= 0x100000u64 && bar >= |physical|::low_size(installed) && bar <= TOP - |flash|::MAX_SIZE - 16384u64;
+    let upper: bool8 = bar >= TOP && bar >= |physical|::ram_end(installed);
+    let width: bool8 = access.width == |bus|::BusWidth::Word32 || (access.width == |bus|::BusWidth::Doubleword64 && (access.address & 7u64) == 0u64
+        && access.address -% bar < 4096u64);
+    (hole || upper) && width && system.memory.ram.base == 0u64 && |nvme|::claims(@system.express, access.address)
 }
 
 machine abar<'m>(
@@ -261,6 +278,15 @@ public machine read<'m>(
                 false -> |bus|::fault_read64(|fault|::HardwareFaultKind::UnmappedRead, 0u64, 0u32)
             }
         },
+        system.express.present && access.kind == |bus|::BusAccessKind::DataRead && express_bar(system, access) -> {
+            let offset: u32 = (address & 16383u64) as u32;
+            let value: u64 = |nvme|::read(@system.express, offset) as u64;
+            let hi: u64 = match size == 8u8 {
+                true -> (|nvme|::read(@system.express, offset +% 4u32) as u64) <<% 32u64,
+                false -> 0u64
+            };
+            |bus|::ok_read64(value | hi, 0u32)
+        },
         access.kind == |bus|::BusAccessKind::DataRead && abar(system, access) -> {
             let value: u32 = |pair|::read(@system.sata, @system.optical, (address & 4095u64) as u32);
             |bus|::ok_read64(value as u64, 0u32)
@@ -334,6 +360,30 @@ public machine write<'m>(
                 true -> |bus|::ok_write(0u32),
                 false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
             }
+        },
+        system.express.present && access.kind == |bus|::BusAccessKind::DataWrite && express_bar(system, access) -> {
+            settle(system);
+            let offset: u32 = (address & 16383u64) as u32;
+            |nvme|::write::<|physical|::packed>(
+                @mutable system.express,
+                @mutable system.disk.drive,
+                system.memory.ram.data_bytes,
+                offset,
+                (value & 0xffffffffu64) as u32
+            );
+            match size == 8u8 {
+                true ->
+                    |nvme|::write::<|physical|::packed>(
+                        @mutable system.express,
+                        @mutable system.disk.drive,
+                        system.memory.ram.data_bytes,
+                        offset +% 4u32,
+                        (value >> 32u64) as u32
+                    ),
+                false -> {}
+            };
+            system.sata_dirty = true;
+            |bus|::ok_write(0u32)
         },
         access.kind == |bus|::BusAccessKind::DataWrite && abar(system, access) -> {
             settle(system);
@@ -636,7 +686,12 @@ machine legacy<'m>(
                         handled: true,
                         value: |ahci|::config_read(@system.sata, |piix|::offset(address, port), width)
                     },
-                (system.sata.present || system.virtio.bar != 0u32) && primary_port(port) && |ide|::claims(@system.disk, port, width) ->
+                system.express.present && |piix|::selected(address, |nvme|::CONFIG_ADDRESS, port, width) ->
+                    |vga|::Read {
+                        handled: true,
+                        value: |nvme|::config_read(@system.express, |piix|::offset(address, port), width)
+                    },
+                (system.sata.present || system.virtio.bar != 0u32 || system.express.present) && primary_port(port) && |ide|::claims(@system.disk, port, width) ->
                     |vga|::Read { handled: true, value: 0u32 },
                 |piix|::selected(address, 0x80001000u32, port, width) ->
                     |vga|::Read {
@@ -662,7 +717,12 @@ machine legacy<'m>(
                     system.sata_dirty = true;
                     |ahci|::config_write(@mutable system.sata, |piix|::offset(address, port), width, value)
                 },
-                (system.sata.present || system.virtio.bar != 0u32) && primary_port(port) && |ide|::claims(@system.disk, port, width) -> true,
+                system.express.present && |piix|::selected(address, |nvme|::CONFIG_ADDRESS, port, width) -> {
+                    system.sata_dirty = true;
+                    |nvme|::config_write(@mutable system.express, |piix|::offset(address, port), width, value)
+                },
+                (system.sata.present || system.virtio.bar != 0u32 || system.express.present) && primary_port(port) && |ide|::claims(@system.disk, port, width) ->
+                    true,
                 |piix|::selected(address, 0x80001000u32, port, width) -> |vga|::config_write(@mutable system.video, |piix|::offset(address, port), width, value),
                 _ -> |vga|::write(@mutable system.video, system.vram, port, width, value)
             };
@@ -687,9 +747,34 @@ machine legacy<'m>(
     match system.sata_dirty {
         true -> {
             system.sata_dirty = false;
-            let active: bool8 = |ahci|::interrupt(@system.sata);
-            _ = |pic|::set_irq(@mutable board.devices.pic, |ahci|::IRQ, active);
-            interrupt_storage(@mutable system.sata, @mutable system.local, @mutable system.cores);
+            match system.express.present {
+                true -> {
+                    _ = |pic|::set_irq(@mutable board.devices.pic, |nvme|::IRQ, |nvme|::interrupt(@system.express));
+                    let pending: bool8 = |nvme|::pending(@system.express);
+                    interrupt_storage(
+                        @mutable system.express.msi,
+                        system.express.command,
+                        pending,
+                        @mutable system.express.messages,
+                        @mutable system.express.refused,
+                        @mutable system.local,
+                        @mutable system.cores
+                    );
+                },
+                false -> {
+                    _ = |pic|::set_irq(@mutable board.devices.pic, |ahci|::IRQ, |ahci|::interrupt(@system.sata));
+                    let pending: bool8 = system.sata.pending != 0u32 && (system.sata.ghc & 2u32) != 0u32;
+                    interrupt_storage(
+                        @mutable system.sata.msi,
+                        system.sata.command,
+                        pending,
+                        @mutable system.sata.messages,
+                        @mutable system.sata.refused,
+                        @mutable system.local,
+                        @mutable system.cores
+                    );
+                }
+            };
         },
         false -> {}
     };
@@ -699,33 +784,36 @@ machine legacy<'m>(
 // Consume a single edge, regardless of the number of recipients. The
 // capability validates the message before the LAPICs arbitrate priority.
 machine interrupt_storage(
-    c: @mutable |ahci|::Controller,
+    c: @mutable |msi|::Capability,
+    command: u32,
+    asserted: bool8,
+    messages: @mutable u64,
+    refused: @mutable u64,
     local: @mutable |lapic|::Local,
     cores: @mutable |cluster|::Pair
 )
     reaches none
 {
-    let asserted: bool8 = c.pending != 0u32 && (c.ghc & 2u32) != 0u32;
-    let edge: bool8 = |msi|::edge(@mutable c.msi, (c.command & 4u32) != 0u32, asserted);
+    let edge: bool8 = |msi|::edge(c, (command & 4u32) != 0u32, asserted);
     match edge {
         true -> {
-            let a: u8 = |msi|::vector(@c.msi, cores.active, local.ldr, local.dfr);
+            let a: u8 = |msi|::vector(@$c, cores.active, local.ldr, local.dfr);
             let b: u8 = match cores.dual {
-                true -> |msi|::vector(@c.msi, cores.active ^ 1u8, cores.peer.ldr, cores.peer.dfr),
+                true -> |msi|::vector(@$c, cores.active ^ 1u8, cores.peer.ldr, cores.peer.dfr),
                 false -> 0u8
             };
             let mask: u8 = match {
-                a != 0u8 && b != 0u8 -> |cluster|::targets(@$cores, @$local, 255u8, c.msi.message & 0x100u32),
+                a != 0u8 && b != 0u8 -> |cluster|::targets(@$cores, @$local, 255u8, c.message & 0x100u32),
                 a != 0u8 -> 1u8,
                 b != 0u8 -> 2u8,
                 _ -> 0u8
             };
             match |cluster|::offer(cores, local, mask, a | b, false) {
                 true -> {
-                    c.messages = c.messages +% 1u64;
+                    $messages = $messages +% 1u64;
                 },
                 false -> {
-                    c.refused = c.refused +% 1u64;
+                    $refused = $refused +% 1u64;
                 }
             };
         },

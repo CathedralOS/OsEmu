@@ -24,6 +24,8 @@ use {osemu_uhci}/checkpoint.omg as usb;
 use {osemu_hpet}/checkpoint.omg as hp;
 use {osemu_virtio_blk}/virtio_blk.omg as blk;
 use virtio.omg;
+use transport.omg;
+use {osemu_nvme}/state.omg as nvme;
 use partner.omg;
 use {osemu_ioapic}/ioapic.omg;
 use {silicon_core}/binary_codec.omg as codec;
@@ -65,6 +67,8 @@ public data Header [copy] {
     code: u64;
     vars: u64;
     virtio: bool8;
+    nvme: bool8;
+    nvme_msi: bool8;
     boot: u8;
     network: bool8;
     network_start: u64;
@@ -102,6 +106,7 @@ public machine header(
         let timers: u64 = lengths & 65535u64;
         let block: u64 = lengths >> 16u64;
         let transport: u64 = FIXED +% code +% vars +% timers;
+        let capability: u64 = transport +% 17u64;
         let serial: u64 = |b|::load_u64_le(src, 120u64);
         let network: u64 = serial >> 40u64;
         let network_start: u64 = transport +% block;
@@ -119,8 +124,8 @@ public machine header(
         let disks: u64 = |b|::load_u64_le(src, 112u64);
         let ok: bool8 = |b|::load_u64_le(src, 8u64) == MAGIC && |flash|::layout(code, vars).valid && |pages|::large_bank(ram) && |pages|::supported(vram)
             && |order|::valid(src[90]) && (src[91] & 0x71u8) == 0u8 && (!keyboard || tablet) && split >= start && split <= src.length && src.length <= MAX_IMAGE
-            && disks <= src.length -% split && (timers == 0u64 || timers == |hp|::SIZE) && (block == 0u64 || block == |virtio|::SIZE) && (network == 0u64
-            || network == |ethernet|::SIZE);
+            && disks <= src.length -% split && (timers == 0u64 || timers == |hp|::SIZE) && (block == 0u64 || block == |virtio|::SIZE || block == |transport|::NVME)
+            && (network == 0u64 || network == |ethernet|::SIZE);
         Header {
             valid: ok,
             dual: dual,
@@ -136,7 +141,9 @@ public machine header(
             step: |b|::load_u64_le(src, 16u64),
             code: code,
             vars: vars,
-            virtio: block != 0u64,
+            virtio: block == |virtio|::SIZE,
+            nvme: block == |transport|::NVME,
+            nvme_msi: block == |transport|::NVME && capability < src.length && (src[capability] & 1u8) != 0u8,
             transport_start: transport,
             ram: ram,
             vram: vram,
@@ -158,12 +165,13 @@ public machine topology(
         false -> |payload|::Layout { .. }
     };
     let raw: bool8 = layout.first.bytes >= 2048u64 && layout.first.bytes <= 0x8000000u64;
-    let valid: bool8 = !h.virtio || (!layout.sata && !layout.sata_cd && !layout.dma && (layout.first.sparse || raw));
-    let ordered: bool8 = h.boot == 0u8 || (layout.first.length != 0u64 && layout.disc_bytes != 0u64 && h.boot == |order|::encode(
+    let valid: bool8 = !(h.virtio || h.nvme) || (!layout.sata && !layout.sata_cd && !layout.dma && (layout.first.sparse || raw));
+    let ordered: bool8 = h.boot == 0u8 || (layout.first.length != 0u64 && layout.disc_bytes != 0u64 && h.boot == |order|::storage(
         h.boot & 3u8,
         layout.sata,
         layout.sata_cd,
-        h.virtio
+        h.virtio,
+        h.nvme
     ));
     let expected: u64 = |payload|::size(layout, h.detached);
     transition layout.valid && valid && ordered && expected == src.length -% h.disk_start {
@@ -216,7 +224,15 @@ public machine inspect(
         ));
         let ok: bool8 = sealed && input && bsp.valid && bsp.dual_core == h.dual && bsp.apic_id == 0u8 && (!h.dual || (h.partner_start <= h.ram_start
             && h.ram_start <= src.length && |partner|::inspect(@src[h.partner_start..h.ram_start], h.step, bsp)));
-        let media: bool8 = ok && d.valid && h.disk_start <= src.length && |payload|::validate_mode(@src[STORAGE..FIXED], h.detached, @src[h.disk_start..]);
+        let adapter: bool8 = !h.nvme || (h.transport_start <= h.network_start && h.network_start <= src.length && |transport|::inspect(
+            h.ram,
+            @src[h.transport_start..h.network_start]
+        ));
+        let media: bool8 = ok && d.valid && adapter && h.disk_start <= src.length && |payload|::validate_mode(
+            @src[STORAGE..FIXED],
+            h.detached,
+            @src[h.disk_start..]
+        );
         let disc: bool8 = d.disc_bytes == |b|::load_u64_le(src, 56u64);
         let ram: bool8 = media && h.ram_start <= h.vram_start && h.vram_start <= h.disk_start && h.disk_start <= src.length && |pages|::validate_bank(
             h.ram,
@@ -274,8 +290,8 @@ public machine measure_mode<'m>(
     let ram: u64 = |pages|::measure_bank(@system.memory.ram.data_bytes[..]);
     let vram: u64 = |pages|::measure(@system.vram[..]);
     let disks: u64 = |payload|::measure_mode(@system.disk, detached);
-    let total: u64 = FIXED +% system.memory.rom.code.length +% system.memory.rom.vars.length +% |hp|::measure(@system.timer) +% |virtio|::measure(@system.virtio) +% |ethernet|::measure(@system.network) +% |usb|::measure(@system.usb) +% |partner|::length(system.cores.dual) +% ram +% vram +% disks;
-    let ok: bool8 = supported(system) && |virtio|::supported(system) && |ethernet|::valid(@system.network, system.memory.ram.data_bytes.length)
+    let total: u64 = FIXED +% system.memory.rom.code.length +% system.memory.rom.vars.length +% |hp|::measure(@system.timer) +% |transport|::measure(system) +% |ethernet|::measure(@system.network) +% |usb|::measure(@system.usb) +% |partner|::length(system.cores.dual) +% ram +% vram +% disks;
+    let ok: bool8 = supported(system) && |transport|::supported(system) && |ethernet|::valid(@system.network, system.memory.ram.data_bytes.length)
         && |usb|::valid(@system.usb) && ram != |pages|::INVALID && vram != |pages|::INVALID && disks <= MAX_IMAGE && total <= MAX_IMAGE;
     transition ok {
         true -> total,
@@ -362,7 +378,7 @@ public machine save_mode<'m>(
 {
     let timers: u64 = FIXED +% system.memory.rom.code.length +% system.memory.rom.vars.length;
     let transport: u64 = timers +% |hp|::measure(@system.timer);
-    let nic: u64 = transport +% |virtio|::measure(@system.virtio);
+    let nic: u64 = transport +% |transport|::measure(system);
     let input: u64 = nic +% |ethernet|::measure(@system.network);
     let second: u64 = input +% |usb|::measure(@system.usb);
     let dual: bool8 = system.cores.dual;
@@ -381,15 +397,16 @@ public machine save_mode<'m>(
         system.memory.rom.cleared
     );
     let boot: u8 = board.config.boot;
-    let ordered: bool8 = boot == 0u8 || (system.disk.drive.media.length != 0u64 && system.disc.length != 0u64 && boot == |order|::encode(
+    let ordered: bool8 = boot == 0u8 || (system.disk.drive.media.length != 0u64 && system.disc.length != 0u64 && boot == |order|::storage(
         boot & 3u8,
         system.sata.present,
         system.optical.present,
-        system.virtio.bar != 0u32
+        system.virtio.bar != 0u32,
+        system.express.present
     ));
     let count: bool8 = board.config.dual == dual && board.processor.dual_core == dual && board.processor.apic_id == 0u8 && (!dual || (|cpu|::timestamp(@board.processor) == step
         && ap.x86_64_v2 == board.processor.x86_64_v2 && ap.rdtscp == board.processor.rdtscp));
-    let ready: bool8 = count && ordered && supported(system) && |virtio|::supported(system) && flash_ok && |fw_cfg|::valid_cursor(@board.config)
+    let ready: bool8 = count && ordered && supported(system) && |transport|::supported(system) && flash_ok && |fw_cfg|::valid_cursor(@board.config)
         && board.phase < 64u8 && system.pit_shift <= 4u8 && (system.pit_group as u64) < (1u64 <<% (system.pit_shift as u64));
     let result: Status = match {
         !ready -> Status::Machine,
@@ -408,7 +425,7 @@ public machine save_mode<'m>(
                 0u64,
                 FIXED +% system.memory.rom.code.length,
                 system.memory.rom.vars.length
-            ) && |hp|::save(@system.timer, @mutable out[timers..transport]) && |virtio|::save(@system.virtio, @mutable out[transport..nic]) && |ethernet|::save(
+            ) && |hp|::save(@system.timer, @mutable out[timers..transport]) && |transport|::save(system, @mutable out[transport..nic]) && |ethernet|::save(
                 @system.network,
                 system.memory.ram.data_bytes.length,
                 @mutable out[nic..input]
@@ -460,7 +477,7 @@ machine seal<'m>(
     out[97] = system.memory.rom.errors;
     out[98] = bit(system.memory.rom.cleared);
     out[99] = bit(system.sata_dirty);
-    let lengths: u64 = |hp|::measure(@system.timer) | (|virtio|::measure(@system.virtio) <<% 16u64);
+    let lengths: u64 = |hp|::measure(@system.timer) | (|transport|::measure(system) <<% 16u64);
     |b|::store_u32_le(out, 100u64, (lengths & 0xffffffffu64) as u32);
     |b|::store_u64_le(out, 104u64, system.memory.rom.target);
     |b|::store_u64_le(out, 112u64, |payload|::measure_mode(@system.disk, detached));
@@ -544,6 +561,7 @@ machine restore_candidate<'m>(
     let timers: u64 = end +% h.vars;
     mutable timer: |hpet|::Hpet = |hpet|::Hpet { .. };
     mutable adapter: |blk|::Controller = system.virtio;
+    mutable express: |nvme|::Device = system.express;
     mutable network: |net|::Link = |net|::cold(system.network.device.bar != 0u32);
     mutable controller: |uhci|::Device = |uhci|::pair(system.usb.bar != 0u32, system.usb.host.keyboard);
     let result: Status = match {
@@ -552,7 +570,7 @@ machine restore_candidate<'m>(
         !supported(@$system) || h.ram != system.memory.ram.data_bytes.length || h.vram != system.vram.length || h.vars != system.memory.rom.vars.length || h.code != system.memory.rom.code.length ->
             Status::Machine,
         |b|::load_u64_le(src, 0u64) != |codec|::fnv1a_hash_bytes(@src[8..]) -> Status::Checksum,
-        h.boot != 0u8 && !topology(src).valid -> Status::Storage,
+        h.nvme != system.express.present || h.nvme_msi != system.express.msi.present || ((h.boot != 0u8 || h.nvme) && !topology(src).valid) -> Status::Storage,
         |b|::load_u64_le(src, 56u64) != system.disc.length || |b|::load_u64_le(src, 64u64) != |codec|::fnv1a_hash_bytes(system.disc) -> Status::Disc,
         FIXED <= end && end <= src.length && end <= timers && timers <= h.transport_start && h.transport_start <= src.length && h.transport_start <= h.network_start && h.network_start <= src.length && h.network_start <= h.tablet_start && h.tablet_start <= src.length && h.tablet_start <= h.partner_start && h.partner_start <= h.ram_start && h.ram_start <= src.length && h.ram_start <= h.vram_start && h.vram_start <= h.disk_start && h.disk_start <= src.length -> {
             let ready: bool8 = |slice|::bytes_equal(@src[FIXED..end], system.memory.rom.code) && |pages|::validate_bank(h.ram, @src[h.ram_start..h.vram_start])
@@ -560,12 +578,12 @@ machine restore_candidate<'m>(
             let status: Status = match {
                 !ready -> Status::Pages,
                 !|hp|::restore(@mutable timer, @src[timers..h.transport_start]) -> Status::Interrupts,
-                !|virtio|::restore(@mutable adapter, h.ram, @src[h.transport_start..h.network_start]) -> Status::Storage,
+                !|transport|::restore(@mutable adapter, @mutable express, h.ram, @src[h.transport_start..h.network_start]) -> Status::Storage,
                 !|ethernet|::restore(@mutable network, h.ram, @src[h.network_start..h.tablet_start]) -> Status::Machine,
                 !|usb|::restore(@mutable controller, @src[h.tablet_start..h.partner_start]) -> Status::Machine,
                 !|payload|::restore_mode(@mutable system.disk, @src[STORAGE..FIXED], h.detached, @src[h.disk_start..]) -> Status::Storage,
                 // A fresh OSAD arena gains its logical geometry during payload restore.
-                !|virtio|::supported(@$system) || (h.virtio && !|virtio|::valid_task(@system.disk.drive, @src[STORAGE + 256u64..STORAGE + 832u64])) ->
+                !|virtio|::supported(@$system) || ((h.virtio || h.nvme) && !|virtio|::valid_task(@system.disk.drive, @src[STORAGE + 256u64..STORAGE + 832u64])) ->
                     Status::Storage,
                 _ -> registers(board, system, @src[..FIXED])
             };
@@ -573,6 +591,7 @@ machine restore_candidate<'m>(
                 true -> {
                     system.timer = timer;
                     system.virtio = adapter;
+                    system.express = express;
                     system.network = move network;
                     system.usb = controller;
                     board.config.network = h.network;

@@ -7,6 +7,8 @@ use {osemu_core}/memory.omg as mem;
 use {osemu_flash}/flash.omg;
 use {osemu_ide}/ide.omg;
 use {osemu_ahci}/ahci.omg;
+use {osemu_nvme}/nvme.omg;
+use {osemu_nvme}/state.omg as express;
 use {osemu_ahci}/pair.omg;
 use {osemu_lapic}/lapic.omg;
 use {osemu_lapic}/cluster.omg;
@@ -24,6 +26,7 @@ public data Profile [copy] {
     msi: bool8;
     dma: bool8;
     virtio: bool8;
+    nvme: bool8;
     pit_shift: u8;
 }
 
@@ -43,7 +46,8 @@ public machine bind<'m>(
         true -> |ahci|::reset64(profile.sata),
         false -> |ahci|::reset(profile.sata)
     };
-    match profile.msi {
+    let nvme: bool8 = profile.nvme && !profile.sata && !profile.optical && !profile.virtio && !profile.dma;
+    match profile.msi && !nvme {
         true -> |ahci|::offer_msi(@mutable sata),
         false -> {}
     };
@@ -62,6 +66,10 @@ public machine bind<'m>(
         network: |net|::cold(profile.network),
         usb: |uhci|::pair(profile.tablet, profile.keyboard),
         sata: sata,
+        express: match nvme {
+            true -> |nvme|::reset(profile.msi),
+            false -> |express|::Device { .. }
+        },
         optical: |pair|::optical(profile.optical),
         disc: disc,
         sata_dirty: false,

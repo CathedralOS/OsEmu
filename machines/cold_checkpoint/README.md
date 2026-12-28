@@ -4,7 +4,8 @@ The Omega reset runner saves a running machine after the reset CPU has
 handed execution to the long-mode core. OSFC v1 supports 64 through
 16384 MiB of RAM, the reset runner's 16 MiB VGA card, PIIX and AHCI
 including MSI, raw disks and sparse primary storage. Legacy VirtIO
-block supports a raw or sparse primary and both RAM banks. The
+block and [NVMe](../../devices/nvme/) support a raw or sparse
+primary and both RAM banks. The
 [isolated Ethernet lab](../../docs/net.md#cold-boot-with-a-disk-and-network)
 adds an independent VirtIO network adapter. Use the same
 OsEmu and Silicon builds when comparing runs.
@@ -130,7 +131,10 @@ unchanged CPU returned status 1 on retry. A separate run with
 It restores the PIT ratio and clock phase. A programmed HPET adds 64
 bytes between VARS and the RAM pages. The 16-bit length at header offset
 100 is zero for reset state and for older images. The 16-bit length
-at offset 102 is 24 for a VirtIO block adapter and zero otherwise.
+at offset 102 is 24 for a VirtIO block adapter, 304 for NVMe
+and zero for PIIX or AHCI. The NVMe record preserves BAR placement,
+MSI state, admin requests and queue cursors. Queue entries and PRP
+lists travel with RAM. The disk stays in the first OSST media slot.
 The caller can choose a fresh
 `--shell`, `--dialog` or `--frame` plan. Host input schedules, partial
 dialog matches and output destinations are outside the record. Time
@@ -410,7 +414,7 @@ in this order.
 | 2048 | [OSST storage controllers](../../devices/storage_state/) |
 | Variable | Firmware CODE, then VARS |
 | 0 or 64 | [HPET](../../devices/hpet/checkpoint.omg) |
-| 0 or 24 | [VirtIO PCI transport](../../devices/virtio_blk/state.omg), shared with OSVB bytes 32–55 |
+| 0, 24 or 304 | [VirtIO PCI transport](../../devices/virtio_blk/state.omg) or [NVMe transport](../../devices/nvme/checkpoint.omg) |
 | 0 or 56 | [Isolated Ethernet](../pc/net_state.omg), PCI state, both queues and frame counters |
 | Variable | Sparse RAM and VRAM page streams |
 | Variable | Raw or OSAD primary followed by any raw secondary disk |

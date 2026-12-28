@@ -18,6 +18,8 @@ use {osemu_devices}/pic.omg;
 use {osemu_vga}/vga.omg;
 use {osemu_ide}/ide.omg;
 use {osemu_ahci}/ahci.omg;
+use {osemu_nvme}/nvme.omg;
+use {osemu_nvme}/state.omg as express;
 use {osemu_ahci}/pair.omg;
 
 public trait BusTests {
@@ -206,6 +208,7 @@ machine fixture<'f>(
 {
     |cold|::System {
         disk: |ide|::attach(@mutable storage.disk[..]),
+        express: |express|::Device { .. },
         sata: |ahci|::reset(false),
         optical: |ahci|::reset(false),
         disc: "",
@@ -1126,6 +1129,30 @@ machine test_cold_sata_optical_only()
     _ = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::Budget);
     |cold|::synchronize(@board, @mutable system);
     expect((system.io.asserted & 0x8800u32) == 0u32 && !|ahci|::interrupt(@system.sata));
+}
+
+machine test_cold_nvme_bar_and_reset()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    system.express = |nvme|::reset(true);
+    let base: u64 = 0x8_0000_0000u64;
+    system.express.bar = base;
+    system.express.command = 6u32;
+    mutable cap: |bus|::BusAccess64 = transaction(base, |bus|::BusWidth::Doubleword64);
+    cap.kind = |bus|::BusAccessKind::DataRead;
+    expect(|cold|::read(@mutable system, cap).value == 0x20_0f01_00ffu64);
+    let request: |bus|::BusWriteResult = |cold|::write(@mutable system, transaction(base + 40u64, |bus|::BusWidth::Doubleword64), 0x1_0000_3000u64);
+    expect(request.fault_kind == |fault|::HardwareFaultKind::None && system.express.asq == 0x1_0000_3000u64);
+    write_mmio(@mutable system, base + 48u64, 0x1000u64);
+    write_mmio(@mutable system, base + 36u64, 0x10001u64);
+    write_mmio(@mutable system, base + 20u64, 0x460001u64);
+    expect(system.express.csts == 2u32);
+    expect(|reboot|::restart(@mutable board, @mutable system, 256u64));
+    expect(system.express.present && system.express.msi.present && system.express.cc == 0u32 && system.express.command == 0u32);
+    expect(!|nvme|::claims(@system.express, |nvme|::BASE));
 }
 
 machine test_cold_sata_high_addresses()

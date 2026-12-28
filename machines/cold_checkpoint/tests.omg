@@ -13,6 +13,7 @@ use {osemu_ata}/sparse.omg;
 use {osemu_flash}/flash.omg;
 use {osemu_ide}/ide.omg;
 use {osemu_ahci}/ahci.omg;
+use {osemu_nvme}/state.omg as nvme;
 use {osemu_lapic}/lapic.omg;
 use {osemu_lapic}/cluster.omg;
 use {osemu_hpet}/hpet.omg;
@@ -202,6 +203,85 @@ machine sparse_virtio_restart()
     expect(system.disk.drive.layout.sectors == 256u64 && system.disk.drive.layout.allocated == 1u64 && system.disk.fixed_ports);
     sector[511] = 0u8;
     expect(|sparse|::read(@system.disk.drive.media[..], system.disk.drive.layout, 255u64, @mutable sector[..]) && sector[511] == 42u8);
+}
+
+machine test_nvme_resume()
+    satisfies ColdTests::run
+{
+    mutable ram: [u8; 12288];
+    mutable video: [u8; 262144];
+    mutable vars: [u8; 4096];
+    mutable code: [u8; 4096];
+    mutable media: [u8; 2048];
+    mutable empty: [u8; 1];
+    mutable bytes: [u8; 16904];
+    media[2047] = 42u8;
+    mutable board: |pc|::Pc = |pc|::power_on();
+    let profile: |assembly|::Profile = |assembly|::Profile { nvme: true, msi: true, .. };
+    mutable system: |cold|::System = |assembly|::bind(
+        profile,
+        @code[..],
+        @mutable vars[..],
+        @mutable ram[..],
+        @mutable video[..],
+        @mutable media[..],
+        "",
+        @mutable empty[..0]
+    );
+    expect(system.express.present && system.express.msi.present && !system.sata.msi.present && !system.sata.present);
+    system.express.command = 6u32;
+    system.express.cc = 0x460001u32;
+    system.express.csts = 1u32;
+    system.express.aqa = 0x10001u32;
+    system.express.asq = 4096u64;
+    system.express.acq = 8192u64;
+    system.express.admin = |nvme|::Queue {
+        sq: 4096u64,
+        cq: 8192u64,
+        depth: 2u32,
+        entries: 2u32,
+        head: 1u32,
+        tail: 1u32,
+        phase: true,
+        notify: true,
+        ..
+    };
+    system.express.async_pending = true;
+    system.express.async_cid = 42u32;
+    system.express.issued = 1u64;
+    expect(|image|::measure(@system) == bytes.length);
+    expect(|image|::save(@board, @system, 100u64, @mutable bytes[..]) in |image|::Status::Ok);
+    let h: |image|::Header = |image|::header(@bytes[..]);
+    expect(h.nvme && h.nvme_msi && !h.virtio && h.transport_start == 14552u64 && h.disk_start == 14856u64);
+    expect(|image|::inspect(@bytes[..]) in |image|::Status::Ok);
+    expect(|reboot|::restart(@mutable board, @mutable system, 256u64));
+    expect(!system.express.async_pending && system.express.msi.present);
+    system.express.present = false;
+    expect(|image|::restore_fresh(@mutable board, @mutable system, @bytes[..]) in |image|::Status::Storage);
+    system.express.present = true;
+    system.express.msi.present = false;
+    expect(|image|::restore_fresh(@mutable board, @mutable system, @bytes[..]) in |image|::Status::Storage);
+    system.express.msi.present = true;
+    match system.disk.drive.media.length == 2048u64 {
+        true -> {
+            system.disk.drive.media[2047] = 0u8;
+        },
+        false -> expect(false)
+    };
+    bytes[14552 + 184 + 1] = 32u8;
+    let wrong: u64 = |codec|::fnv1a_hash_bytes(@bytes[8..]);
+    |b|::store_u64_le(@mutable bytes[..], 0u64, wrong);
+    expect(|image|::inspect(@bytes[..]) in |image|::Status::Storage);
+    expect(|image|::restore_fresh(@mutable board, @mutable system, @bytes[..]) in |image|::Status::Storage);
+    expect(!system.express.async_pending && system.disk.drive.media.length == 2048u64 && system.disk.drive.media[2047] == 0u8);
+    bytes[14552 + 184 + 1] = 16u8;
+    let right: u64 = |codec|::fnv1a_hash_bytes(@bytes[8..]);
+    |b|::store_u64_le(@mutable bytes[..], 0u64, right);
+    expect(|image|::restore_fresh(@mutable board, @mutable system, @bytes[..]) in |image|::Status::Ok);
+    expect(system.express.async_pending && system.express.async_cid == 42u32 && system.express.admin.head == 1u32);
+    expect(system.disk.drive.media.length == 2048u64 && system.disk.drive.media[2047] == 42u8);
+    system.virtio = |cold|::block_adapter(true);
+    expect(|image|::measure(@system) == 0u64);
 }
 
 machine test_virtio_resume()
@@ -577,6 +657,7 @@ machine test_resume()
     board.processor.rip = 0x1234u64;
     mutable system: |cold|::System = |cold|::System {
         disk: |ide|::attach(@mutable media[..0]),
+        express: |nvme|::Device { .. },
         sata: |ahci|::reset(false),
         optical: |ahci|::reset(false),
         disc: "",

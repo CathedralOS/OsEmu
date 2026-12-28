@@ -1,0 +1,68 @@
+// OSFC's block length selects no transport, the 24-byte VirtIO
+// record or the 304-byte NVMe record. The disk remains in OSST.
+use {osemu_nvme}/checkpoint.omg as express;
+use {osemu_nvme}/state.omg as nvme;
+use {osemu_virtio_blk}/virtio_blk.omg as blk;
+use {osemu_pc}/physical.omg;
+use {osemu_pc}/platform.omg as cold;
+use virtio.omg;
+
+public const NVME: u64 = |express|::SIZE;
+
+public machine measure<'m>(
+    system: @|cold|::System<'m>
+) -> u64
+    reaches none
+{
+    transition system.express.present {
+        true -> NVME,
+        false -> |virtio|::measure(@system.virtio)
+    }
+}
+
+public machine supported<'m>(
+    system: @|cold|::System<'m>
+) -> bool8
+    reaches none
+{
+    let size: u64 = system.memory.ram.data_bytes.length;
+    |virtio|::supported(system) && (!system.express.present || |express|::valid::<|physical|::packed>(@system.express, size, |physical|::LOW_END))
+}
+
+public machine save<'m>(
+    system: @|cold|::System<'m>,
+    out: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let size: u64 = system.memory.ram.data_bytes.length;
+    transition system.express.present {
+        true -> |express|::save::<|physical|::packed>(out, @system.express, size, |physical|::LOW_END),
+        false -> |virtio|::save(@system.virtio, out)
+    }
+}
+
+public machine restore(
+    adapter: @mutable |blk|::Controller,
+    target: @mutable |nvme|::Device,
+    ram: u64,
+    src: @[u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match target.present {
+        true -> adapter.bar == 0u32 && |express|::restore::<|physical|::packed>(target, src, ram, |physical|::LOW_END),
+        false -> |virtio|::restore(adapter, ram, src)
+    };
+    ok
+}
+
+public machine inspect(
+    ram: u64,
+    src: @[u8]
+) -> bool8
+    reaches none
+{
+    mutable target: |nvme|::Device = |nvme|::Device { .. };
+    |express|::restore::<|physical|::packed>(@mutable target, src, ram, |physical|::LOW_END)
+}

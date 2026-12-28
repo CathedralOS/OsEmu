@@ -1,4 +1,4 @@
-// The low two bits name a policy. The two bits above select the
+// The low two bits name a policy. The three bits above select the
 // physical disk and optical path pair. Zero omits the fw_cfg file.
 public const CD: u8 = 1u8;
 public const DISK: u8 = 2u8;
@@ -27,7 +27,24 @@ public machine valid(
 ) -> bool8
     reaches none
 {
-    value == 0u8 || (value < 16u8 && (value & 3u8) != 0u8)
+    value == 0u8 || (value < 20u8 && (value & 3u8) != 0u8)
+}
+
+public machine storage(
+    policy: u8,
+    sata: bool8,
+    optical: bool8,
+    virtio: bool8,
+    nvme: bool8
+) -> u8
+    reaches none
+{
+    transition {
+        !nvme -> encode(policy, sata, optical, virtio),
+        policy == 0u8 -> 0u8,
+        policy > ONCE || sata || optical || virtio -> 255u8,
+        _ -> policy | 16u8
+    }
 }
 
 public machine restart(
@@ -48,10 +65,11 @@ machine path(
     reaches none
 {
     let disk: bool8 = first == ((value & 3u8) == DISK);
-    let route: u8 = value & 12u8;
+    let route: u8 = value & 28u8;
     transition {
         !disk && route == 8u8 -> "/pci@i0cf8/pci8086,2922@3/drive@1/disk@0",
         !disk -> "/pci@i0cf8/ide@1,1/drive@1/disk@0",
+        route == 16u8 -> "/pci@i0cf8/pci1b36,0010@3/namespace@1,0",
         route == 12u8 -> "/pci@i0cf8/scsi@3/disk@0,0",
         route != 0u8 -> "/pci@i0cf8/pci8086,2922@3/drive@0/disk@0",
         _ -> "/pci@i0cf8/ide@1,1/drive@0/disk@0"

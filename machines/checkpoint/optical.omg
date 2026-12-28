@@ -1,0 +1,123 @@
+// Direct PC + a read-only PIIX CD. Retain command progress and a media
+// fingerprint instead of embedding a second copy of a multi-GiB ISO.
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {osemu_core}/memory.omg as mem;
+use {osemu_pc}/pc.omg;
+use {osemu_ide}/ide.omg;
+use {osemu_ide}/optical_state.omg as channel;
+use {silicon_core}/binary_codec.omg as codec;
+use checkpoint.omg as snap;
+
+const MAGIC: u64 = 0x0040_0001_4443_534Fu64;
+const HEADER: u64 = 64u64;
+public const PREFIX: u64 = HEADER + |channel|::SIZE;
+
+public data Status [copy] {
+    case Ok;
+    case Size;
+    case Header;
+    case Checksum;
+    case Media;
+    case Controller;
+    case Machine;
+}
+
+public data Result [copy] {
+    status: Status;
+    step: u64;
+    recent: u64;
+}
+
+public machine measure<'r>(
+    ram: @|mem|::Ram<'r>
+) -> u64
+    reaches none
+{
+    let inner: u64 = |snap|::measure(ram);
+    transition inner >= |snap|::FIXED && inner <= 0xFFFF_FFFF_FFFF_FFFFu64 - PREFIX {
+        true -> PREFIX + inner,
+        false -> 0u64
+    }
+}
+
+public machine save<'r, 'd>(
+    board: @|pc|::Pc,
+    ram: @|mem|::Ram<'r>,
+    disk: @|ide|::Controller<'d>,
+    step: u64,
+    recent: u64,
+    out: @mutable [u8]
+) -> Status
+    reaches none
+{
+    let size: u64 = disk.cd.media.length;
+    let result: Status = match {
+        size < 2048u64 || size > 0x200000000u64 || size % 2048u64 != 0u64 -> Status::Media,
+        recent > 0xFFFFFFFFFFu64 -> Status::Header,
+        out.length < PREFIX + |snap|::FIXED || out.length != measure(ram) -> Status::Size,
+        _ -> {
+            let state: bool8 = |channel|::save(disk, @mutable out[HEADER..PREFIX]);
+            let machine_ok: bool8 = state && |snap|::save(board, ram, step, @mutable out[PREFIX..]) in |snap|::Status::Ok;
+            match {
+                !state -> Status::Controller,
+                !machine_ok -> Status::Machine,
+                _ -> {
+                    |b|::store_u64_le(out, 8u64, MAGIC);
+                    |b|::store_u64_le(out, 16u64, |channel|::SIZE);
+                    |b|::store_u64_le(out, 24u64, out.length - PREFIX);
+                    |b|::store_u64_le(out, 32u64, size);
+                    |b|::store_u64_le(out, 40u64, |codec|::fnv1a_hash_bytes(disk.cd.media));
+                    |b|::store_u64_le(out, 48u64, recent);
+                    |b|::store_u64_le(out, 56u64, 0u64);
+                    let hash: u64 = |codec|::fnv1a_hash_bytes(@out[8..]);
+                    |b|::store_u64_le(out, 0u64, hash);
+                    Status::Ok
+                }
+            }
+        }
+    };
+    result
+}
+
+public machine restore<'r, 'd>(
+    board: @mutable |pc|::Pc,
+    ram: @mutable |mem|::Ram<'r>,
+    disk: @mutable |ide|::Controller<'d>,
+    src: @[u8]
+) -> Result
+    reaches none
+{
+    let size: u64 = disk.cd.media.length;
+    let status: Status = match {
+        src.length < PREFIX + |snap|::FIXED -> Status::Size,
+        |b|::load_u64_le(src, 8u64) != MAGIC || |b|::load_u64_le(src, 16u64) != |channel|::SIZE || |b|::load_u64_le(src, 24u64) != src.length - PREFIX ->
+            Status::Header,
+        |b|::load_u64_le(src, 48u64) > 0xFFFFFFFFFFu64 || |b|::load_u64_le(src, 56u64) != 0u64 -> Status::Header,
+        size < 2048u64 || size > 0x200000000u64 || size % 2048u64 != 0u64 || size != |b|::load_u64_le(src, 32u64) -> Status::Media,
+        |b|::load_u64_le(src, 0u64) != |codec|::fnv1a_hash_bytes(@src[8..]) -> Status::Checksum,
+        |b|::load_u64_le(src, 40u64) != |codec|::fnv1a_hash_bytes(disk.cd.media) -> Status::Media,
+        _ -> Status::Ok
+    };
+    // The RAM checkpoint validates before changing the board. Keep an
+    // exact copy of the small controller record for rollback on failure.
+    mutable previous: [u8; 176];
+    let restored: Result = match {
+        !(status in Status::Ok) -> Result { status: status, .. },
+        src.length >= PREFIX && |channel|::save(@$disk, @mutable previous[..]) && |channel|::restore(disk, @src[HEADER..PREFIX]) -> {
+            let result: |snap|::Result = |snap|::restore(board, ram, @src[PREFIX..]);
+            match result.status in |snap|::Status::Ok {
+                true -> Result {
+                        status: Status::Ok,
+                        step: result.step,
+                        recent: |b|::load_u64_le(src, 48u64)
+                    },
+                false -> {
+                    _ = |channel|::restore(disk, @previous[..]);
+                    Result { status: Status::Machine, .. }
+                }
+            }
+        },
+        _ -> Result { status: Status::Controller, .. }
+    };
+    restored
+}

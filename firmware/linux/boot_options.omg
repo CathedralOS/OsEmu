@@ -2,6 +2,7 @@
 // command. Storage is explicit and incompatible with RAM-only snapshots.
 use {omega}/language/core/collections/slice.omg;
 public const BUDGET: u64 = 10000000000u64;
+public const LIVE_BUDGET: u64 = 100000000000u64;
 
 public data Storage [copy] {
     case None;
@@ -27,7 +28,8 @@ public data Plan [copy] {
 machine steps(
     flag: @[u8],
     at: u64,
-    value: u64
+    value: u64,
+    maximum: u64
 ) -> u64
     requires at <= flag.length
     terminates by flag.length - at
@@ -38,10 +40,10 @@ machine steps(
         false -> 10u8
     };
     transition {
-        value > BUDGET -> 0u64,
+        value > maximum -> 0u64,
         at == flag.length -> value,
         digit > 9u8 -> 0u64,
-        _ -> steps(flag, at + 1u64, value *% 10u64 +% (digit as u64))
+        _ -> steps(flag, at + 1u64, value *% 10u64 +% (digit as u64), maximum)
     }
 }
 
@@ -61,7 +63,57 @@ public machine parse(
 {
     let value: Plan = match {
         |slice|::bytes_equal(flag, "--resume") -> Plan { load: true, offset: flag.length, .. },
-        flag.length >= 10u64 && prefix(flag, "--save-at=") -> Plan { save: true, step: steps(flag, 10u64, 0u64), offset: 10u64, .. },
+        flag.length >= 10u64 && prefix(flag, "--save-at=") -> Plan {
+                save: true,
+                step: steps(flag, 10u64, 0u64, BUDGET),
+                offset: 10u64,
+                ..
+            },
+        flag.length >= 17u64 && prefix(flag, "--save-casper-at=") ->
+            Plan {
+                casper: true,
+                media: Storage::Cdrom,
+                save: true,
+                step: steps(flag, 17u64, 0u64, LIVE_BUDGET),
+                offset: 17u64,
+                ..
+            },
+        |slice|::bytes_equal(flag, "--save-casper") -> Plan {
+                casper: true,
+                shell: true,
+                media: Storage::Cdrom,
+                save: true,
+                offset: flag.length,
+                ..
+            },
+        flag.length >= 19u64 && prefix(flag, "--resave-casper-at=") ->
+            Plan {
+                casper: true,
+                media: Storage::Cdrom,
+                save: true,
+                load: true,
+                step: steps(flag, 19u64, 0u64, LIVE_BUDGET),
+                offset: 19u64,
+                ..
+            },
+        |slice|::bytes_equal(flag, "--resave-casper") ->
+            Plan {
+                casper: true,
+                shell: true,
+                media: Storage::Cdrom,
+                save: true,
+                load: true,
+                offset: flag.length,
+                ..
+            },
+        prefix(flag, "--load-casper-shell=") -> Plan {
+                casper: true,
+                shell: true,
+                media: Storage::Cdrom,
+                load: true,
+                offset: 20u64,
+                ..
+            },
         |slice|::bytes_equal(flag, "--save-shell") -> Plan { shell: true, save: true, offset: flag.length, .. },
         prefix(flag, "--load-shell=") -> Plan { shell: true, load: true, offset: 13u64, .. },
         prefix(flag, "--local-shell=") -> Plan {
@@ -151,6 +203,12 @@ public machine valid(
     let network_ok: bool8 = !plan.network || (plan.media in Storage::None && plan.shell && command && !plan.save && !plan.load);
     let ram_save: bool8 = plan.save && plan.media in Storage::None && (plan.shell || plan.step != 0u64);
     let direct: bool8 = length == 0u64 && !plan.shell && !plan.save;
-    storage_ok && network_ok && !plan.load && (!plan.shell || initrd != 0u64) && (ram_save || direct || (command && (!plan.save || (plan.shell
-        && plan.media in Storage::Virtio))))
+    transition plan.casper {
+        true ->
+            storage_ok && plan.media in Storage::Cdrom && !plan.load && initrd != 0u64 && ((plan.save && (plan.shell || plan.step != 0u64)) || (plan.shell
+                && command)),
+        false ->
+            storage_ok && network_ok && !plan.load && (!plan.shell || initrd != 0u64) && (ram_save || direct || (command && (!plan.save || (plan.shell
+                && plan.media in Storage::Virtio))))
+    }
 }

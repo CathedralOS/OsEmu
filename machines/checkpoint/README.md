@@ -40,6 +40,38 @@ Each RAM record contains an eight-byte bank-relative offset followed by
 4096 bytes. Offsets must be aligned, strictly increasing and in bounds.
 Only nonzero pages are stored. Restore clears all omitted pages.
 
+## Optical checkpoints
+
+[OSCD v1](optical.omg) wraps one OSCP with the
+[PIIX optical controller](../../devices/ide/optical_state.omg). Its
+primary ATA channel has no disk. The read-only ISO stays external.
+This supports [direct Casper entry](../../docs/ubuntu-iso.md#resume-a-live-boot).
+Cold OVMF, SATA and writable primary disks have additional machine state
+outside this format.
+
+| Byte offset | Little-endian field |
+| --- | --- |
+| 0 | FNV-1a over the remainder of this file |
+| 8 | Four bytes `OSCD`, 16-bit version 1 and 16-bit header length 64 |
+| 16 | Optical controller record length, 176 bytes |
+| 24 | Inner OSCP length |
+| 32 | ISO size in bytes |
+| 40 | FNV-1a of all ISO bytes |
+| 48 | Last five COM1 output bytes, most recent in the low byte |
+| 56 | Reserved zero |
+| 64 | Optical controller state |
+| 240 | OSCP, including the absolute step number |
+
+Restore checks the media identity and controller before committing the
+PC state. An invalid inner OSCP restores the previous task file. Checksums
+detect accidental changes. Only load trusted snapshots. As with guest
+RAM, treat these files as private.
+
+The CLI test saved a direct Alpine kernel with a CD after one attempt.
+Resuming to attempt 20,000 produced a byte-identical OSCD to executing
+20,000 attempts without interruption. Swapping the disc for a same-size
+copy with different GRUB contents produced status 2 and zero output.
+
 ## Direct Linux time
 
 The RAM, PIIX, VirtIO and SATA execution paths count one timestamp tick

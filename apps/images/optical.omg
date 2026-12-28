@@ -23,7 +23,8 @@ machine fail(
 public machine run<const Engine: |input|::Guest>(
     first: u64,
     with_initrd: bool8,
-    options: @[u8]
+    options: @[u8],
+    checkpoint_limit: u64
 ) -> i32
     blocks?
     terminates?
@@ -45,9 +46,9 @@ public machine run<const Engine: |input|::Guest>(
     transition {
         !(end in |args|::ArgumentRead::End) -> fail("unexpected argument after optical image"),
         !with_initrd && arg in |args|::ArgumentRead::Ok && arg.length > 0u64 && arg.length <= 4096u64 ->
-            blocks? image::<Engine>(@name[..arg.length], "", options),
+            blocks? image::<Engine>(@name[..arg.length], "", options, checkpoint_limit),
         with_initrd && arg in |args|::ArgumentRead::Ok && arg.length > 0u64 && arg.length <= 4096u64 && aux in |args|::ArgumentRead::Ok && aux.length > 0u64 && aux.length <= 4096u64 ->
-            blocks? image::<Engine>(@name[..arg.length], @initrd[..aux.length], options),
+            blocks? image::<Engine>(@name[..arg.length], @initrd[..aux.length], options, 0u64),
         with_initrd -> fail("expected initrd and ISO image paths"),
         _ -> fail("expected one ISO image path")
     }
@@ -56,7 +57,8 @@ public machine run<const Engine: |input|::Guest>(
 machine image<const Engine: |input|::Guest>(
     path: @[u8],
     initrd: @[u8],
-    options: @[u8]
+    options: @[u8],
+    checkpoint_limit: u64
 ) -> i32
     blocks?
     terminates?
@@ -89,6 +91,8 @@ machine image<const Engine: |input|::Guest>(
                     };
                     let result: i32 = match {
                         complete && size <= disk.length && initrd.length != 0u64 -> blocks? |input|::prepared::<Engine>(initrd, @mutable disk[..size], options),
+                        complete && size <= disk.length && checkpoint_limit != 0u64 ->
+                            blocks? |input|::optical_checkpoint::<Engine>(@mutable disk[..size], options, checkpoint_limit),
                         complete && size <= disk.length -> blocks? |input|::with_secondary::<Engine>(@mutable disk[..size]),
                         _ -> fail("cannot read entire ISO image")
                     };

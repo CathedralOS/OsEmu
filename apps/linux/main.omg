@@ -23,6 +23,7 @@ use {osemu_pc}/net.omg;
 use {osemu_virtio_blk}/virtio_blk.omg as blk;
 use {osemu_linux}/boot_options.omg as flags;
 use {osemu_checkpoint}/checkpoint.omg as snap;
+use {osemu_checkpoint}/optical.omg as saved_cd;
 use {osemu_virtio_checkpoint}/checkpoint.omg as storage;
 use {osemu_core}/pages.omg as sparse;
 use {osemu_inspect}/window.omg;
@@ -45,6 +46,10 @@ public machine main()
         false -> |flags|::Plan { .. }
     };
     let code: i32 = match {
+        plan.casper && plan.load && plan.save && !plan.shell && plan.step == 0u64 -> reject_cd(),
+        plan.casper && plan.load && arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && (plan.save || plan.offset < arg.length) ->
+            blocks? |disc|::run::<Resume>(2u64, false, @flag[..arg.length], MAX_IMAGE + |saved_cd|::PREFIX),
+        plan.casper && plan.load -> reject_cd(),
         plan.load && arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 ->
             match (!plan.shell || plan.offset < arg.length) && second in |args|::ArgumentRead::End {
                 true -> {
@@ -57,7 +62,7 @@ public machine main()
                 false -> reject_load()
             },
         plan.media in |flags|::Storage::Cdrom && arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 ->
-            blocks? |disc|::run::<Linux>(2u64, true, @flag[..arg.length]),
+            blocks? |disc|::run::<Linux>(2u64, true, @flag[..arg.length], 0u64),
         plan.offset != 0u64 && arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 ->
             blocks? |input|::configured::<Linux>(!(plan.media in |flags|::Storage::None), 2u64, @flag[0..arg.length]),
         _ -> blocks? |input|::run::<Linux>()
@@ -101,6 +106,7 @@ Linux satisfies |input|::Guest {
         };
         let image: |linux|::Image = |linux|::load_with_ram(primary, cmdline, secondary, ram, |linux|::MAX_RAM_SIZE);
         transition {
+            !valid && plan.casper && plan.save && !plan.shell -> bad_live_step(),
             !valid && plan.save && !plan.shell -> bad_step(),
             !valid -> bad_command(),
             image.status != |linux|::Status::Ready -> reject(image.status),
@@ -109,6 +115,14 @@ Linux satisfies |input|::Guest {
             _ -> primary_disk(image, ram, command, plan, media)
         }
     }
+}
+
+machine bad_live_step(
+) -> i32
+    reaches |process|::StandardError
+{
+    |stderr|::ErrorConsole::write_line("expected --save-casper-at=1..100000000000 with an initrd and ISO");
+    2i32
 }
 
 machine bad_step(
@@ -217,11 +231,81 @@ Resume satisfies |input|::Guest {
             true -> @options[plan.offset..options.length],
             false -> ""
         };
-        transition plan.media in |flags|::Storage::Virtio {
-            true -> resume_drive(primary, ram, command, plan),
-            false -> resume(primary, ram, command, plan, secondary, true)
+        transition {
+            plan.casper -> resume_cd(primary, ram, command, plan, @media[..]),
+            plan.media in |flags|::Storage::Virtio -> resume_drive(primary, ram, command, plan),
+            _ -> resume(primary, ram, command, plan, secondary, true)
         }
     }
+}
+
+machine reject_cd(
+) -> i32
+    reaches |process|::StandardError
+{
+    |stderr|::ErrorConsole::write_line("expected --load-casper-shell=COMMAND, --resave-casper or --resave-casper-at=STEP with the original ISO and an optical checkpoint on stdin");
+    2i32
+}
+
+machine resume_cd(
+    input: @[u8],
+    ram: @mutable [u8],
+    command: @[u8],
+    plan: |flags|::Plan,
+    iso: @[u8]
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+{
+    mutable board: |pc|::Pc = create(0u64, ram.length);
+    mutable memory: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: ram };
+    mutable empty: [u8; 1];
+    mutable disk: |ide|::Controller = |ide|::attach_cd(@mutable empty[..0], iso);
+    let saved: |saved_cd|::Result = |saved_cd|::restore(@mutable board, @mutable memory, @mutable disk, input);
+    let prompt: bool8 = |shell|::at_prompt(saved.recent);
+    mutable console: |shell|::Session = |shell|::Session {
+        command: command,
+        active: prompt && !plan.save,
+        recent: saved.recent,
+        ..
+    };
+    mutable absent: [u8; 1];
+    mutable block: |blk|::Drive = |blk|::attach(@mutable absent[..0], true);
+    mutable link: |net|::Link = |net|::Link { .. };
+    mutable hba: |ahci|::Controller = |ahci|::reset(false);
+    let result: i32 = match {
+        saved.status in |saved_cd|::Status::Media -> {
+            |stderr|::ErrorConsole::write_line("ISO does not match the optical checkpoint");
+            2i32
+        },
+        !(saved.status in |saved_cd|::Status::Ok) || saved.step > |flags|::LIVE_BUDGET -> reject_cd(),
+        plan.save && !plan.shell && plan.step <= saved.step -> {
+            |stderr|::ErrorConsole::write_line("optical checkpoint target must be later than the saved step");
+            2i32
+        },
+        plan.save && plan.shell && prompt -> |capture|::emit(@board, @memory, @block, @disk, saved.recent, saved.step),
+        _ -> {
+            |stderr|::ErrorConsole::write("resuming optical checkpoint at step ");
+            |diag|::number(saved.step);
+            |stderr|::ErrorConsole::write_line("");
+            match console.active {
+                true -> |shell|::feed(@mutable console, @mutable board.devices),
+                false -> {}
+            };
+            execute(
+                @mutable board,
+                @mutable memory,
+                @mutable console,
+                |flags|::LIVE_BUDGET,
+                |flags|::LIVE_BUDGET - saved.step,
+                plan,
+                @mutable disk,
+                @mutable block,
+                @mutable link,
+                @mutable hba
+            )
+        }
+    };
+    result
 }
 
 machine resume_drive(
@@ -358,7 +442,7 @@ machine enter<'d, 'v>(
     // Live media discovery and unpacking the installer overlays can
     // exceed the normal direct kernel and checkpoint budget.
     let budget: u64 = match plan.casper {
-        true -> 100000000000u64,
+        true -> |flags|::LIVE_BUDGET,
         false -> BUDGET
     };
     let status: i32 = execute(@mutable board, @mutable memory, @mutable console, budget, budget, plan, disk, drive, @mutable link, @mutable hba);
@@ -446,6 +530,7 @@ machine execute<'a, 's, 'd, 'v>(
     // A RAM-only shell snapshot stops before input. Disk snapshots run
     // the setup command first, then capture at the next prompt.
     let before_input: bool8 = plan.save && plan.media in |flags|::Storage::None;
+    let optical_prompt: bool8 = plan.save && plan.casper && plan.shell && event in |pc|::Event::Transmit && |shell|::at_prompt(console.recent);
     match console.active && !before_input {
         true -> |shell|::feed(console, @mutable board.devices),
         false -> {}
@@ -454,8 +539,8 @@ machine execute<'a, 's, 'd, 'v>(
     transition {
         event in |pc|::Event::Reset -> |diag|::reset(),
         event in |pc|::Event::Stop && !wake -> stopped(event.reason, @board.processor, @$ram),
-        plan.save && steps > 0u64 && steps <= left && (console.done || (before_input && console.active) || plan.step == budget - (left - steps)) ->
-            |capture|::emit(board, ram, drive, budget - (left - steps)),
+        plan.save && steps > 0u64 && steps <= left && (optical_prompt || console.done || (before_input && console.active) || plan.step == budget - (left - steps)) ->
+            |capture|::emit(board, ram, drive, disk, console.recent, budget - (left - steps)),
         console.done -> 0i32,
         steps > 0u64 && steps <= left -> execute(board, ram, console, budget, left - steps, plan, disk, drive, link, hba),
         _ -> 1i32

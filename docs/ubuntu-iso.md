@@ -56,3 +56,26 @@ the same kernel and initrd, a read-only IDE CD at index 2 and
 `console=ttyS0 nokaslr noapic nosmp boot=casper ro init=/bin/sh`.
 Check for an overlay mounted on `/`, Ubuntu's release label and the
 calculated marker. An initramfs fallback prompt alone is insufficient.
+
+## Resume a live boot
+
+The [OSCD record](../machines/checkpoint/README.md#optical-checkpoints)
+holds the direct Linux machine and PIIX CD state. Give it the **same**
+ISO on every restore. A GRUB edit changes the fingerprint even when the
+image size stays the same. No kernel or initrd is needed after capture.
+Use separate paths for input and output. Check for status 0 before
+using a saved file.
+
+```
+build/linux-app/osemu_linux --save-casper-at=7100000000 amd64/initrd ubuntu-24.04.4-live-server-amd64.iso < amd64/linux > stage.oscd
+build/linux-app/osemu_linux --resave-casper ubuntu-24.04.4-live-server-amd64.iso < stage.oscd > prompt.oscd
+build/linux-app/osemu_linux '--load-casper-shell=uname -r; grep " / " /proc/mounts; echo LIVE-$((7*6))' ubuntu-24.04.4-live-server-amd64.iso < prompt.oscd
+```
+
+Use `--save-casper` to go straight from the kernel to the first prompt.
+`--resave-casper-at=N` advances a snapshot to a later absolute attempt
+number. The entire boot has a 100 billion attempt limit across restores.
+`--load-casper-shell=COMMAND` also accepts intermediate snapshots, waits
+for the prompt when necessary and sends the command through COM1.
+When saving, serial and diagnostics go to stderr and stdout carries
+only the binary checkpoint. On a command run stdout carries serial data.

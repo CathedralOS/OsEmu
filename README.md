@@ -454,8 +454,8 @@ at 00:03.0 with IRQ11. Put the initrd first and a raw disk or optical
 image second. The initrd and raw disks each have a 128 MiB limit.
 Optical images can be up to 8 GiB. Disk writes stay
 private to this run. Use a whole number of 2048-byte blocks for a CD.
-Only the VirtIO modes have storage checkpoints. Restoring one requires
-no additional image files.
+VirtIO checkpoints include the disk. [Casper checkpoints](docs/ubuntu-iso.md#resume-a-live-boot)
+keep the CD controller state and require the matching ISO on restore.
 
 | Option | Guest entry |
 | --- | --- |

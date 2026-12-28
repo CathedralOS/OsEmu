@@ -1,5 +1,8 @@
 use {osemu_core}/pages.omg;
 use checkpoint.omg as snap;
+use optical.omg;
+use {osemu_ide}/ide.omg;
+use {osemu_pc}/piix.omg;
 use {osemu_pc}/pc.omg;
 use {osemu_core}/memory.omg as mem;
 use {osemu_devices}/ports.omg;
@@ -156,6 +159,48 @@ machine reseal(
 {
     let check: u64 = |codec|::fnv1a_hash_bytes(@buffer[8u64..buffer.length]);
     |bytes|::store_u64_le(buffer, 0u64, check);
+}
+
+machine optical_round_trip()
+    satisfies CheckpointTests::run
+{
+    mutable data: Capture = Capture { .. };
+    data.ram[123] = 99u8;
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable data.ram[..] };
+    mutable board: |pc|::Pc = |pc|::start(13u64);
+    mutable iso: [u8; 2048];
+    |slice|::fill_bytes(@mutable iso[..], 0x42u8);
+    mutable absent: [u8; 1];
+    mutable disk: |ide|::Controller = |ide|::attach_cd(@mutable absent[..0], @iso[..]);
+    |piix|::ready(@mutable disk);
+    let timing: u32 = disk.timing;
+    mutable record: [u8; 7144];
+    expect(|optical|::measure(@ram) == record.length);
+    expect(|optical|::save(@board, @ram, @disk, 77u64, 0x0A2320u64, @mutable record[..]) in |optical|::Status::Ok);
+    mutable altered: [u8; 2048];
+    |slice|::fill_bytes(@mutable altered[..], 0x42u8);
+    altered[2047] = 0x43u8;
+    mutable blank: [u8; 1];
+    mutable other: |ide|::Controller = |ide|::attach_cd(@mutable blank[..0], @altered[..]);
+    board.processor.rip = 88u64;
+    ram.data_bytes[123] = 111u8;
+    disk.timing = 0u32;
+    expect(|optical|::restore(@mutable board, @mutable ram, @mutable other, @record[..]).status in |optical|::Status::Media);
+    expect(|optical|::restore(@mutable board, @mutable ram, @mutable disk, @record[..32]).status in |optical|::Status::Size);
+    record[64] = record[64] ^ 1u8;
+    expect(|optical|::restore(@mutable board, @mutable ram, @mutable disk, @record[..]).status in |optical|::Status::Checksum);
+    reseal(@mutable record[..]);
+    expect(|optical|::restore(@mutable board, @mutable ram, @mutable disk, @record[..]).status in |optical|::Status::Controller);
+    record[64] = record[64] ^ 1u8;
+    record[7143] = record[7143] ^ 1u8;
+    reseal(@mutable record[..]);
+    expect(|optical|::restore(@mutable board, @mutable ram, @mutable disk, @record[..]).status in |optical|::Status::Machine);
+    expect(board.processor.rip == 88u64 && ram.data_bytes[123] == 111u8 && disk.timing == 0u32 && other.timing == 0u32);
+    record[7143] = record[7143] ^ 1u8;
+    reseal(@mutable record[..]);
+    let restored: |optical|::Result = |optical|::restore(@mutable board, @mutable ram, @mutable disk, @record[..]);
+    expect(restored.status in |optical|::Status::Ok && restored.step == 77u64 && restored.recent == 0x0A2320u64);
+    expect(board.processor.rip == 13u64 && ram.data_bytes[123] == 99u8 && disk.timing == timing && timing != 0u32);
 }
 
 machine restore_atomic()

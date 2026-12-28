@@ -46,6 +46,43 @@ After creation, a host I/O failure or source change can leave partial
 output. Discard the new file on any nonzero exit. The converter does
 not open device nodes or replace existing images.
 
+## Check an installation
+
+Check a trusted OSAD in place without creating a raw image. Keep the
+source unchanged while the command runs. Both modes stream and validate
+the entire OSAD, then search the sorted page records for the required
+sectors. The memory footprint is independent of disk size. Each command
+takes one source path, emits a diagnostic to stderr and returns zero on
+success or 2 on failure.
+
+```
+build/osad/osad_raw --check-uefi build/system.osad
+build/osad/osad_raw --check-alpine build/system.osad
+```
+
+`--check-uefi` checks the protective MBR entry and the primary and
+backup GPT headers and matching partition arrays, including CRCs,
+partition bounds, overlaps and duplicate partition identifiers. It
+expects the 92-byte GPT v1 headers and two arrays of 128 entries of
+128 bytes each, at LBA 2 and 32 sectors before the backup header.
+It follows the short names for `EFI/BOOT/BOOTX64.EFI` in a single
+FAT32 ESP with 512-byte sectors and two mirrored FATs. It compares
+accessed FAT sectors, checks the loader's cluster chain against its
+file length and reads the PE32+ x86-64 EFI application fields from
+the first sector. Searches stop at 128 sectors per directory. The
+loader size limit is 64 MiB.
+
+`--check-alpine` additionally checks the [256 GiB installation](../../docs/alpine-disk.md)
+partition ranges and selected ext4 superblock fields on partition 2,
+including block count, block size, clean unmount state, extents and
+the `OSEMU` label. These are structural checks. They do not verify
+signatures, file contents, filesystem integrity or boot success.
+
+Both checks passed on the Alpine OSAD. A converted
+[Cathedral ESP](../esp/) passed the UEFI check and failed the Alpine
+check. A valid OSAD without GPT failed both profiles. Supplying an
+output path to a check returned 2 without creating it.
+
 ## Tests
 
 ```

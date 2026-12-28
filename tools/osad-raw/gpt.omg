@@ -1,0 +1,160 @@
+// The x86 firmware disk profile uses two 128-by-128 partition arrays
+// with fixed locations. Accept gaps, unsorted entries and empty slots.
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+use {osemu_uefi}/tables.omg as checksum;
+
+public data Layout [copy] {
+    valid: bool8;
+    esp: u64;
+    length: u64;
+    root: u64;
+    root_length: u64;
+}
+
+public machine protective(
+    src: @[u8],
+    last: u64
+) -> bool8
+    requires src.length == 512u64
+    reaches none
+{
+    src[450] == 0xEEu8 && |b|::load_u32_le(src, 454u64) == 1u32 && (|b|::load_u32_le(src, 458u64) as u64) == last && src[510] == 85u8 && src[511] == 170u8
+}
+
+public machine header(
+    src: @[u8],
+    last: u64,
+    backup: bool8
+) -> bool8
+    requires src.length == 512u64
+    reaches none
+{
+    let here: u64 = match backup {
+        true -> last,
+        false -> 1u64
+    };
+    let other: u64 = match backup {
+        true -> 1u64,
+        false -> last
+    };
+    let table: u64 = match backup {
+        true -> last -% 32u64,
+        false -> 2u64
+    };
+    let begin: u64 = |b|::load_u64_le(src, 40u64);
+    let end: u64 = |b|::load_u64_le(src, 48u64);
+    mutable data: [u8; 92];
+    _ = |slice|::copy_bytes_range(src, @mutable data[..], 0u64, 0u64, 92u64);
+    |b|::store_u32_le(@mutable data[..], 16u64, 0u32);
+    last >= 67u64 && |slice|::bytes_equal(@src[..8], "EFI PART") && |b|::load_u32_le(src, 8u64) == 0x10000u32 && |b|::load_u32_le(src, 12u64) == 92u32
+        && |b|::load_u32_le(src, 20u64) == 0u32 && |b|::load_u64_le(src, 24u64) == here && |b|::load_u64_le(src, 32u64) == other && begin >= 34u64
+        && end >= begin && end < last - 32u64 && (|b|::load_u64_le(src, 56u64) | |b|::load_u64_le(src, 64u64)) != 0u64 && |b|::load_u64_le(src, 72u64) == table
+        && |b|::load_u32_le(src, 80u64) == 128u32 && |b|::load_u32_le(src, 84u64) == 128u32 && |b|::load_u32_le(src, 16u64) == |checksum|::crc32(@data[..])
+}
+
+machine separate(
+    table: @[u8],
+    entry: @[u8]
+) -> bool8
+    requires entry.length == 128u64
+    terminates by table.length
+    reaches none
+{
+    let active: bool8 = table.length >= 128u64 && (|b|::load_u64_le(table, 0u64) | |b|::load_u64_le(table, 8u64)) != 0u64;
+    let collision: bool8 = table.length >= 128u64 && active && (|slice|::bytes_equal(@table[16..32], @entry[16..32]) || (|b|::load_u64_le(table, 32u64) <= |b|::load_u64_le(
+        entry,
+        40u64
+    ) && |b|::load_u64_le(entry, 32u64) <= |b|::load_u64_le(table, 40u64)));
+    transition {
+        table.length < 128u64 -> table.length == 0u64,
+        collision -> false,
+        _ -> separate(@table[128..], entry)
+    }
+}
+
+machine walk(
+    table: @[u8],
+    begin: u64,
+    end: u64,
+    layout: Layout
+) -> Layout
+    terminates by table.length
+    reaches none
+{
+    let result: Layout = match table.length >= 128u64 {
+        true -> {
+            let low: u64 = |b|::load_u64_le(table, 0u64);
+            let high: u64 = |b|::load_u64_le(table, 8u64);
+            let esp: bool8 = low == 0x11D2_F81F_C12A_7328u64 && high == 0x3BC9_3EC9_A000_4BBAu64;
+            let linux: bool8 = low == 0x4772_8483_0FC6_3DAFu64 && high == 0xE47D_47D8_693D_798Eu64;
+            let first: u64 = |b|::load_u64_le(table, 32u64);
+            let last: u64 = |b|::load_u64_le(table, 40u64);
+            let valid: bool8 = (low | high) == 0u64 || (first >= begin && last >= first && last <= end && !(esp && layout.esp != 0u64) && (|b|::load_u64_le(
+                table,
+                16u64
+            ) | |b|::load_u64_le(table, 24u64)) != 0u64 && separate(@table[128..], @table[..128]));
+            mutable next: Layout = layout;
+            next.esp = match esp {
+                true -> first,
+                false -> layout.esp
+            };
+            next.length = match esp {
+                true -> last -% first +% 1u64,
+                false -> layout.length
+            };
+            let root: bool8 = linux && table.length == 16256u64;
+            next.root = match root {
+                true -> first,
+                false -> layout.root
+            };
+            next.root_length = match root {
+                true -> last -% first +% 1u64,
+                false -> layout.root_length
+            };
+            next.valid = valid;
+            next
+        },
+        false -> layout
+    };
+    transition {
+        !result.valid -> Layout { .. },
+        table.length >= 128u64 -> walk(@table[128..], begin, end, result),
+        _ -> layout
+    }
+}
+
+public machine entries(
+    primary: @[u8],
+    backup: @[u8],
+    table: @[u8],
+    mirror: @[u8]
+) -> Layout
+    requires primary.length == 512u64 && backup.length == 512u64
+    reaches none
+{
+    let same: bool8 = |slice|::bytes_equal(@primary[40..72], @backup[40..72]) && |slice|::bytes_equal(@primary[80..92], @backup[80..92]) && table.length == 16384u64
+        && |slice|::bytes_equal(table, mirror) && |checksum|::crc32(table) == |b|::load_u32_le(primary, 88u64);
+    let begin: u64 = |b|::load_u64_le(primary, 40u64);
+    let end: u64 = |b|::load_u64_le(primary, 48u64);
+    transition same {
+        true -> walk(table, begin, end, Layout { valid: true,.. }),
+        false -> Layout { .. }
+    }
+}
+
+// The recorded installation uses a 256 MiB ext4 volume, 1 KiB blocks,
+// extents and a known volume label. Check these fields after unmount.
+public machine alpine(
+    root: @[u8],
+    disk: Layout
+) -> bool8
+    requires root.length == 512u64
+    reaches none
+{
+    disk.valid && disk.esp == 270532608u64 && disk.length == 393216u64 && disk.root == 270925824u64 && disk.root_length == 524288u64 && |b|::load_u32_le(
+        root,
+        4u64
+    ) == 262144u32 && |b|::load_u32_le(root, 24u64) == 0u32 && |b|::load_u32_le(root, 56u64) == 0x0001_EF53u32 && (root[96] & 0x44u8) == 0x40u8
+        && |slice|::bytes_equal(@root[120..125], "OSEMU") && root[125] == 0u8
+}

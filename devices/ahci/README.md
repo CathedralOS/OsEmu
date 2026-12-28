@@ -46,6 +46,11 @@ select [`--ahci-cd`](#optical-port). Omitting both flags keeps PIIX.
 To expose one [PCI MSI vector](#message-signaled-interrupts), use
 `--ahci-msi` or `--ahci-cd-msi` in place of its corresponding flag.
 
+The [Alpine disk installation](../../docs/alpine-disk.md) follows an
+offline setup from CD to a bootable GPT disk. It places both the ESP
+and ext4 root above 128 GiB and boots the resulting disk in OsEmu and
+QEMU without attaching the original CD.
+
 To check a [Cathedral kernel](../../docs/cathedral.md), set `$CODE`
 and `$VARS` to the OVMF firmware pair and `$EFI` to the guest EFI
 executable. Use the plain kernel without a user bundle.

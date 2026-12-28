@@ -1,0 +1,106 @@
+// Probe the FAT32 ESP used for removable-media fallback boot.
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+use gpt.omg;
+
+public data Volume [copy] {
+    fat: u64;
+    span: u64;
+    first: u64;
+    root: u64;
+    count: u64;
+    unit: u64;
+}
+
+public data Entry [copy] {
+    cluster: u64;
+    size: u64;
+    end: bool8;
+}
+
+public machine decode(
+    src: @[u8],
+    disk: |gpt|::Layout
+) -> Volume
+    requires src.length == 512u64
+    reaches none
+{
+    let unit: u64 = src[13] as u64;
+    let reserved: u64 = (src[14] as u64) | ((src[15] as u64) <<% 8u64);
+    let span: u64 = |b|::load_u32_le(src, 36u64) as u64;
+    let start: u64 = reserved +% (span *% 2u64);
+    let size: u64 = |b|::load_u32_le(src, 32u64) as u64;
+    let count: u64 = match size > start && unit != 0u64 {
+        true -> (size - start) / unit,
+        false -> 0u64
+    };
+    let root: u64 = |b|::load_u32_le(src, 44u64) as u64;
+    let valid: bool8 = disk.valid && disk.esp > 0u64 && src[11] == 0u8 && src[12] == 2u8 && unit >= 1u64 && unit <= 128u64 && (unit & (unit - 1u64)) == 0u64
+        && src[16] == 2u8 && src[17] == 0u8 && src[18] == 0u8 && src[19] == 0u8 && src[20] == 0u8 && src[22] == 0u8 && src[23] == 0u8 && (src[40] & 128u8) == 0u8
+        && src[42] == 0u8 && src[43] == 0u8 && src[510] == 85u8 && src[511] == 170u8 && size <= disk.length && reserved > 0u64 && span > 0u64
+        && count >= 65525u64 && count < 0x0FFF_FFEFu64 && span *% 128u64 >= count +% 2u64 && root >= 2u64 && root < count +% 2u64;
+    transition valid {
+        true -> Volume {
+                fat: disk.esp +% reserved,
+                span: span,
+                first: disk.esp +% start,
+                root: root,
+                count: count,
+                unit: unit
+            },
+        false -> Volume { .. }
+    }
+}
+
+public machine sector(
+    v: Volume,
+    cluster: u64
+) -> u64
+    reaches none
+{
+    transition cluster >= 2u64 && cluster - 2u64 < v.count {
+        true -> v.first +% (cluster - 2u64) *% v.unit,
+        false -> 0u64
+    }
+}
+
+public machine find(
+    table: @[u8],
+    name: @[u8],
+    directory: bool8
+) -> Entry
+    terminates by table.length
+    reaches none
+{
+    let name_match: bool8 = table.length >= 32u64 && (table[11] & 8u8) == 0u8 && |slice|::bytes_equal(@table[..11], name);
+    let found: Entry = match name_match && table.length >= 32u64 && ((table[11] & 16u8) != 0u8) == directory {
+        true -> {
+            let cluster: u64 = (table[26] as u64) | ((table[27] as u64) <<% 8u64) | ((table[20] as u64) <<% 16u64) | ((table[21] as u64) <<% 24u64);
+            Entry {
+                cluster: cluster,
+                size: |b|::load_u32_le(table, 28u64) as u64,
+                end: true
+            }
+        },
+        false -> Entry { end: true, .. }
+    };
+    transition {
+        table.length < 32u64 -> Entry { .. },
+        table[0] == 0u8 || name_match -> found,
+        _ -> find(@table[32..], name, directory)
+    }
+}
+
+// Inspect the same PE32+ fields as the ESP image builder. Section
+// loading, relocation and signatures are left to the firmware.
+public machine application(
+    src: @[u8],
+    size: u64
+) -> bool8
+    requires src.length == 512u64
+    reaches none
+{
+    let at: u64 = |b|::load_u32_le(src, 60u64) as u64;
+    at >= 64u64 && at <= 418u64 && at + 94u64 <= size && src[0] == 0x4Du8 && src[1] == 0x5Au8 && |b|::load_u32_le(src, at) == 0x4550u32 && src[at + 4u64] == 0x64u8
+        && src[at + 5u64] == 0x86u8 && src[at + 24u64] == 0x0Bu8 && src[at + 25u64] == 2u8 && src[at + 92u64] == 10u8 && src[at + 93u64] == 0u8
+}

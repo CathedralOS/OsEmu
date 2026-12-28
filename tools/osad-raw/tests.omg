@@ -1,4 +1,7 @@
 use format.omg as raw;
+use gpt.omg;
+use fat.omg;
+use {osemu_uefi}/tables.omg as checksum;
 use {osemu_ata}/sparse.omg;
 use {osemu_ata_stream}/stream.omg;
 use {osemu_ata_stream}/paged.omg;
@@ -35,6 +38,134 @@ machine modes()
     check(!|raw|::parse("--from-raw=0").valid && !|raw|::parse("--from-raw=65537").valid);
     check(!|raw|::parse("--from-raw=09").valid && !|raw|::parse("--from-raw=1x").valid);
     check(!|raw|::parse("--from-raw=").valid && !|raw|::parse("--to-raw=2").valid);
+    check(|raw|::parse("--check-uefi").probe && !|raw|::parse("--check-uefi").alpine);
+    check(|raw|::parse("--check-alpine").probe && |raw|::parse("--check-alpine").alpine);
+    check(!|raw|::parse("--check").valid && !|raw|::parse("--check-alpine=1").valid);
+}
+
+machine table_header()
+    satisfies RawTests::run
+{
+    mutable sector: [u8; 512];
+    |slice|::fill_bytes(@mutable sector[..], 0u8);
+    sector[450] = 0xEEu8;
+    sector[510] = 85u8;
+    sector[511] = 170u8;
+    |b|::store_u32_le(@mutable sector[..], 454u64, 1u32);
+    |b|::store_u32_le(@mutable sector[..], 458u64, 536870911u32);
+    check(|gpt|::protective(@sector[..], 536870911u64));
+    check(!|gpt|::protective(@sector[..], 536870910u64));
+    _ = |slice|::copy_bytes_range("EFI PART", @mutable sector[..], 0u64, 0u64, 8u64);
+    sector[10] = 1u8;
+    sector[12] = 92u8;
+    sector[24] = 1u8;
+    sector[40] = 34u8;
+    sector[56] = 2u8;
+    sector[72] = 2u8;
+    sector[80] = 128u8;
+    sector[84] = 128u8;
+    |b|::store_u64_le(@mutable sector[..], 32u64, 536870911u64);
+    |b|::store_u64_le(@mutable sector[..], 48u64, 536870878u64);
+    let crc: u32 = |checksum|::crc32(@sector[..92]);
+    |b|::store_u32_le(@mutable sector[..], 16u64, crc);
+    check(|gpt|::header(@sector[..], 536870911u64, false));
+    check(!|gpt|::header(@sector[..], 536870911u64, true));
+    sector[56] = 3u8;
+    check(!|gpt|::header(@sector[..], 536870911u64, false));
+}
+
+machine table_entries()
+    satisfies RawTests::run
+{
+    mutable table: [u8; 16384];
+    mutable header: [u8; 512];
+    |slice|::fill_bytes(@mutable table[..], 0u8);
+    |slice|::fill_bytes(@mutable header[..], 0u8);
+    |b|::store_u64_le(@mutable table[..], 0u64, 0x11D2_F81F_C12A_7328u64);
+    |b|::store_u64_le(@mutable table[..], 8u64, 0x3BC9_3EC9_A000_4BBAu64);
+    table[16] = 1u8;
+    |b|::store_u64_le(@mutable table[..], 32u64, 270532608u64);
+    |b|::store_u64_le(@mutable table[..], 40u64, 270925823u64);
+    |b|::store_u64_le(@mutable table[..], 128u64, 0x4772_8483_0FC6_3DAFu64);
+    |b|::store_u64_le(@mutable table[..], 136u64, 0xE47D_47D8_693D_798Eu64);
+    table[144] = 2u8;
+    |b|::store_u64_le(@mutable table[..], 160u64, 270925824u64);
+    |b|::store_u64_le(@mutable table[..], 168u64, 271450111u64);
+    |b|::store_u64_le(@mutable header[..], 40u64, 2048u64);
+    |b|::store_u64_le(@mutable header[..], 48u64, 536870878u64);
+    let crc: u32 = |checksum|::crc32(@table[..]);
+    |b|::store_u32_le(@mutable header[..], 88u64, crc);
+    let layout: |gpt|::Layout = |gpt|::entries(@header[..], @header[..], @table[..], @table[..]);
+    check(layout.valid && layout.esp == 270532608u64 && layout.root == 270925824u64);
+    check(!|gpt|::entries(@header[..], @header[..], @table[..], @table[..16383]).valid);
+    |b|::store_u64_le(@mutable table[..], 160u64, 270925823u64);
+    let overlap: u32 = |checksum|::crc32(@table[..]);
+    |b|::store_u32_le(@mutable header[..], 88u64, overlap);
+    check(!|gpt|::entries(@header[..], @header[..], @table[..], @table[..]).valid);
+    |slice|::fill_bytes(@mutable header[..], 0u8);
+    |b|::store_u32_le(@mutable header[..], 4u64, 262144u32);
+    |b|::store_u32_le(@mutable header[..], 56u64, 0x0001_EF53u32);
+    header[96] = 0xC2u8;
+    _ = |slice|::copy_bytes_range("OSEMU", @mutable header[..], 0u64, 120u64, 5u64);
+    check(|gpt|::alpine(@header[..], layout));
+    header[96] = 0xC6u8;
+    check(!|gpt|::alpine(@header[..], layout));
+}
+
+machine fat_geometry()
+    satisfies RawTests::run
+{
+    mutable boot: [u8; 512];
+    |slice|::fill_bytes(@mutable boot[..], 0u8);
+    let layout: |gpt|::Layout = |gpt|::Layout { valid: true, esp: 270532608u64, length: 393216u64, .. };
+    boot[12] = 2u8;
+    boot[13] = 1u8;
+    boot[14] = 6u8;
+    boot[16] = 2u8;
+    boot[44] = 2u8;
+    boot[510] = 85u8;
+    boot[511] = 170u8;
+    |b|::store_u32_le(@mutable boot[..], 32u64, 393216u32);
+    |b|::store_u32_le(@mutable boot[..], 36u64, 3025u32);
+    let v: |fat|::Volume = |fat|::decode(@boot[..], layout);
+    check(v.unit == 1u64 && |fat|::sector(v, 2u64) == 270538664u64);
+    check(|fat|::sector(v, 1u64) == 0u64 && |fat|::sector(v, 2u64 +% v.count) == 0u64);
+    boot[13] = 3u8;
+    check(|fat|::decode(@boot[..], layout).unit == 0u64);
+    boot[13] = 1u8;
+    |b|::store_u32_le(@mutable boot[..], 36u64, 100u32);
+    check(|fat|::decode(@boot[..], layout).unit == 0u64);
+}
+
+machine short_name_and_image()
+    satisfies RawTests::run
+{
+    mutable bytes: [u8; 512];
+    |slice|::fill_bytes(@mutable bytes[..], 0u8);
+    bytes[0] = 0xE5u8;
+    _ = |slice|::copy_bytes_range("BOOTX64 EFI", @mutable bytes[..], 0u64, 32u64, 11u64);
+    bytes[52] = 1u8;
+    bytes[58] = 3u8;
+    |b|::store_u32_le(@mutable bytes[..], 60u64, 724992u32);
+    let entry: |fat|::Entry = |fat|::find(@bytes[..], "BOOTX64 EFI", false);
+    check(entry.cluster == 65539u64 && entry.size == 724992u64);
+    check(|fat|::find(@bytes[..], "BOOTX64 EFI", true).cluster == 0u64);
+    bytes[0] = 0u8;
+    check(|fat|::find(@bytes[..], "BOOTX64 EFI", false).cluster == 0u64);
+    |slice|::fill_bytes(@mutable bytes[..], 0u8);
+    bytes[0] = 0x4Du8;
+    bytes[1] = 0x5Au8;
+    bytes[60] = 128u8;
+    |b|::store_u32_le(@mutable bytes[..], 128u64, 0x4550u32);
+    bytes[132] = 0x64u8;
+    bytes[133] = 0x86u8;
+    bytes[152] = 0x0Bu8;
+    bytes[153] = 2u8;
+    bytes[220] = 10u8;
+    check(|fat|::application(@bytes[..], entry.size));
+    check(!|fat|::application(@bytes[..], 221u64));
+    bytes[133] = 0u8;
+    check(!|fat|::application(@bytes[..], entry.size));
 }
 
 machine geometry()

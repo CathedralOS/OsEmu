@@ -1,0 +1,235 @@
+// Read only a stream that passed convert::inspect. Sorted OSAD records
+// let us search an arbitrary LBA with fixed memory and no raw disk.
+use {system}/filesystem/filesystem.omg as fs;
+use {omega}/language/core/authority/filesystem_authority.omg as access;
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+use {osemu_ata_stream}/stream.omg;
+use gpt.omg;
+use fat.omg;
+use files.omg;
+
+public data Disk [copy] {
+    file: |fs|::File;
+    sectors: u64;
+    records: u64;
+}
+
+public data Status [copy] {
+    case Ok;
+    case Gpt;
+    case Fat;
+    case Loader;
+    case Root;
+}
+
+machine lookup(
+    d: Disk,
+    page: u64,
+    start: u64,
+    count: u64,
+    limit: u64
+) -> u64
+    blocks?
+    terminates by limit
+    reaches |access|::FilesystemContentRead
+{
+    let mid: u64 = start +% (count >> 1u64);
+    let at: u64 = |stream|::HEADER +% mid *% |stream|::RECORD;
+    mutable bytes: [u8; 8];
+    let ok: bool8 = count != 0u64 && limit != 0u64 && mid < d.records && blocks? |files|::read(d.file, @mutable bytes[..], at);
+    let candidate: u64 = |b|::load_u64_le(@bytes[..], 0u64);
+    transition {
+        count == 0u64 -> 0u64,
+        !ok || limit == 0u64 -> 1u64,
+        page == candidate -> at +% 8u64,
+        page < candidate -> blocks? lookup(d, page, start, count >> 1u64, limit - 1u64),
+        _ -> blocks? lookup(d, page, mid +% 1u64, count -% (count >> 1u64) -% 1u64, limit - 1u64)
+    }
+}
+
+machine read(
+    d: Disk,
+    lba: u64,
+    dst: @mutable [u8]
+) -> bool8
+    blocks?
+    terminates by dst.length
+    reaches |access|::FilesystemContentRead
+{
+    let at: u64 = (lba & 127u64) *% 512u64;
+    let n: u64 = match dst.length <= 65536u64 -% at {
+        true -> dst.length,
+        false -> 65536u64 -% at
+    };
+    let offset: u64 = match lba < d.sectors && n != 0u64 && (n & 511u64) == 0u64 && (n >> 9u64) <= d.sectors - lba {
+        true -> blocks? lookup(d, lba >> 7u64, 0u64, d.records, 21u64),
+        false -> 1u64
+    };
+    let ok: bool8 = match {
+        n == 0u64 || n > dst.length || offset == 1u64 -> false,
+        offset == 0u64 -> {
+            |slice|::fill_bytes(@mutable dst[..n], 0u8);
+            true
+        },
+        _ -> blocks? |files|::read(d.file, @mutable dst[..n], offset +% at)
+    };
+    transition {
+        !ok || n == 0u64 || n > dst.length -> false,
+        n == dst.length -> true,
+        _ -> blocks? read(d, lba +% (n >> 9u64), @mutable dst[n..])
+    }
+}
+
+machine partitions(
+    d: Disk
+) -> |gpt|::Layout
+    blocks?
+    reaches |access|::FilesystemContentRead
+{
+    mutable first: [u8; 512];
+    mutable last: [u8; 512];
+    mutable table: [u8; 16384];
+    mutable copy_table: [u8; 16384];
+    let end: u64 = d.sectors -% 1u64;
+    let ok: bool8 = d.sectors >= 68u64 && blocks? read(d, 0u64, @mutable first[..]) && |gpt|::protective(@first[..], end) && blocks? read(
+        d,
+        1u64,
+        @mutable first[..]
+    ) && |gpt|::header(@first[..], end, false) && blocks? read(d, end, @mutable last[..]) && |gpt|::header(@last[..], end, true) && blocks? read(
+        d,
+        2u64,
+        @mutable table[..]
+    ) && blocks? read(d, end -% 32u64, @mutable copy_table[..]);
+    transition ok {
+        true -> |gpt|::entries(@first[..], @last[..], @table[..], @copy_table[..]),
+        false -> |gpt|::Layout { .. }
+    }
+}
+
+data Cache {
+    at: u64;
+    bytes: [u8; 512];
+}
+
+machine next(
+    d: Disk,
+    v: |fat|::Volume,
+    c: @mutable Cache,
+    cluster: u64
+) -> u64
+    blocks?
+    reaches |access|::FilesystemContentRead
+{
+    let at: u64 = v.fat +% (cluster >> 7u64);
+    let offset: u64 = (cluster & 127u64) *% 4u64;
+    mutable other: [u8; 512];
+    let ok: bool8 = |fat|::sector(v, cluster) > 0u64 && (at == c.at || (blocks? read(d, at, @mutable c.bytes[..]) && blocks? read(
+        d,
+        at +% v.span,
+        @mutable other[..]
+    ) && |slice|::bytes_equal(@c.bytes[..], @other[..])));
+    c.at = match ok {
+        true -> at,
+        false -> 0u64
+    };
+    let value: u64 = match ok && offset <= 508u64 {
+        true -> (|b|::load_u32_le(@c.bytes[..], offset) as u64) & 0x0FFF_FFFFu64,
+        false -> 0u64
+    };
+    value
+}
+
+machine directory(
+    d: Disk,
+    v: |fat|::Volume,
+    c: @mutable Cache,
+    cluster: u64,
+    index: u64,
+    name: @[u8],
+    folder: bool8,
+    left: u64
+) -> |fat|::Entry
+    blocks?
+    terminates by left
+    reaches |access|::FilesystemContentRead
+{
+    let first: u64 = |fat|::sector(v, cluster);
+    mutable bytes: [u8; 512];
+    let ok: bool8 = left > 0u64 && first > 0u64 && index < v.unit && blocks? read(d, first +% index, @mutable bytes[..]);
+    let entry: |fat|::Entry = |fat|::find(@bytes[..], name, folder);
+    let last: bool8 = index +% 1u64 == v.unit;
+    let link: u64 = match ok && (last || entry.end) {
+        true -> blocks? next(d, v, c, cluster),
+        false -> cluster
+    };
+    let allocated: bool8 = link >= 0x0FFF_FFF8u64 || |fat|::sector(v, link) > 0u64;
+    transition {
+        !ok || !allocated || left == 0u64 -> |fat|::Entry { .. },
+        entry.end -> entry,
+        last -> blocks? directory(d, v, c, link, 0u64, name, folder, left - 1u64),
+        _ -> blocks? directory(d, v, c, cluster, index +% 1u64, name, folder, left - 1u64)
+    }
+}
+
+machine chain(
+    d: Disk,
+    v: |fat|::Volume,
+    c: @mutable Cache,
+    cluster: u64,
+    left: u64
+) -> bool8
+    blocks?
+    terminates by left
+    reaches |access|::FilesystemContentRead
+{
+    let link: u64 = blocks? next(d, v, c, cluster);
+    transition {
+        left == 0u64 || link < 2u64 -> false,
+        left == 1u64 -> link >= 0x0FFF_FFF8u64,
+        _ -> blocks? chain(d, v, c, link, left - 1u64)
+    }
+}
+
+machine loader(
+    d: Disk,
+    v: |fat|::Volume
+) -> bool8
+    blocks?
+    reaches |access|::FilesystemContentRead
+{
+    mutable c: Cache = Cache { .. };
+    let efi: |fat|::Entry = blocks? directory(d, v, @mutable c, v.root, 0u64, "EFI        ", true, 128u64);
+    let boot: |fat|::Entry = blocks? directory(d, v, @mutable c, efi.cluster, 0u64, "BOOT       ", true, 128u64);
+    let app: |fat|::Entry = blocks? directory(d, v, @mutable c, boot.cluster, 0u64, "BOOTX64 EFI", false, 128u64);
+    let at: u64 = |fat|::sector(v, app.cluster);
+    let unit: u64 = v.unit <<% 9u64;
+    mutable bytes: [u8; 512];
+    let ok: bool8 = at != 0u64 && unit > 0u64 && app.size > 0u64 && app.size <= 67108864u64 && blocks? read(d, at, @mutable bytes[..]) && |fat|::application(
+        @bytes[..],
+        app.size
+    ) && blocks? chain(d, v, @mutable c, app.cluster, ((app.size - 1u64) / unit) +% 1u64);
+    ok
+}
+
+public machine check(
+    d: Disk,
+    alpine: bool8
+) -> Status
+    blocks?
+    reaches |access|::FilesystemContentRead
+{
+    let layout: |gpt|::Layout = blocks? partitions(d);
+    mutable bytes: [u8; 512];
+    let boot: bool8 = layout.valid && layout.esp != 0u64 && blocks? read(d, layout.esp, @mutable bytes[..]);
+    let v: |fat|::Volume = |fat|::decode(@bytes[..], layout);
+    let outcome: Status = match {
+        !layout.valid -> Status::Gpt,
+        !boot || v.unit == 0u64 -> Status::Fat,
+        !blocks? loader(d, v) -> Status::Loader,
+        alpine && (d.sectors != 536870912u64 || layout.root_length < 3u64 || !blocks? read(d, layout.root +% 2u64, @mutable bytes[..]) || !|gpt|::alpine(@bytes[..], layout)) ->
+            Status::Root,
+        _ -> Status::Ok
+    };
+    outcome
+}

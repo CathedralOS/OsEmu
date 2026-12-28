@@ -1,0 +1,167 @@
+use pci.omg;
+
+public trait PciTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine expect(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine put(
+    bus: @mutable |pci|::Bus,
+    port: u16,
+    width: u8,
+    value: u32
+)
+    crashes? Trap
+{
+    expect(|pci|::claims(bus, port, width));
+    |pci|::write_width(bus, port, width, value)
+}
+
+machine select_register(
+    bus: @mutable |pci|::Bus,
+    address: u32
+)
+    crashes? Trap
+{
+    put(bus, 0xCF8u16, 4u8, address);
+}
+
+machine test_configuration_scan_and_disabled_cycles()
+    satisfies PciTests::run
+{
+    mutable empty: |pci|::Bus = |pci|::Bus { .. };
+    select_register(@mutable empty, 0x80000000u32);
+    expect(|pci|::read(@empty, 0xCFCu16, 4u8) == 0xFFFFFFFFu32);
+    expect(!|pci|::claims(@empty, 0xAF00u16, 4u8));
+    mutable bus: |pci|::Bus = |pci|::i440fx();
+    expect(|pci|::read(@bus, 0xCFCu16, 4u8) == 0xFFFFFFFFu32);
+    select_register(@mutable bus, 0xFF000003u32);
+    expect(|pci|::read(@bus, 0xCF8u16, 4u8) == 0x80000000u32);
+    expect(|pci|::read(@bus, 0xCFCu16, 2u8) == 0x8086u32);
+    expect(|pci|::read(@bus, 0xCFEu16, 2u8) == 0x1237u32);
+    put(@mutable bus, 0xCFCu16, 4u8, 0u32);
+    expect(|pci|::read(@bus, 0xCFCu16, 4u8) == 0x12378086u32);
+    select_register(@mutable bus, 0x80000800u32);
+    expect(|pci|::read(@bus, 0xCFCu16, 4u8) == 0x71108086u32);
+    select_register(@mutable bus, 0x8000080Cu32);
+    expect(|pci|::read(@bus, 0xCFEu16, 1u8) == 0x80u32);
+    select_register(@mutable bus, 0x80000900u32);
+    expect(|pci|::read(@bus, 0xCFCu16, 2u8) == 0xFFFFu32);
+    select_register(@mutable bus, 0x80000B00u32);
+    expect(|pci|::read(@bus, 0xCFCu16, 4u8) == 0x71138086u32);
+    select_register(@mutable bus, 0x80010000u32);
+    expect(|pci|::read(@bus, 0xCFCu16, 4u8) == 0xFFFFFFFFu32);
+    expect(!|pci|::claims(@bus, 0xCFDu16, 2u8));
+    expect(!|pci|::claims(@bus, 0xCFEu16, 4u8));
+}
+
+machine test_pam_shadow_independent_lanes()
+    satisfies PciTests::run
+{
+    mutable bus: |pci|::Bus = |pci|::i440fx();
+    select_register(@mutable bus, 0x80000058u32);
+    expect(!|pci|::shadow_read(@bus, 0xFFFFFu64) && !|pci|::shadow_write(@bus, 0xFFFFFu64));
+    put(@mutable bus, 0xCFDu16, 1u8, 0xEFu32);
+    expect(!|pci|::shadow_read(@bus, 0xF0000u64) && |pci|::shadow_write(@bus, 0xFFFFFu64));
+    put(@mutable bus, 0xCFEu16, 2u8, 0x3021u32);
+    expect(|pci|::read(@bus, 0xCFCu16, 4u8) == 0x30212000u32);
+    expect(|pci|::shadow_read(@bus, 0xC0000u64) && !|pci|::shadow_write(@bus, 0xC3FFFu64));
+    expect(!|pci|::shadow_read(@bus, 0xC4000u64) && |pci|::shadow_write(@bus, 0xC7FFFu64));
+    expect(!|pci|::shadow_read(@bus, 0xC8000u64) && !|pci|::shadow_write(@bus, 0xCBFFFu64));
+    expect(|pci|::shadow_read(@bus, 0xCC000u64) && |pci|::shadow_write(@bus, 0xCFFFFu64));
+    select_register(@mutable bus, 0x8000005Cu32);
+    put(@mutable bus, 0xCFCu16, 4u8, 0x23101201u32);
+    expect(|pci|::shadow_read(@bus, 0xD0000u64) && !|pci|::shadow_write(@bus, 0xD0000u64));
+    expect(!|pci|::shadow_read(@bus, 0xE0000u64) && !|pci|::shadow_write(@bus, 0xE0000u64));
+    expect(|pci|::shadow_read(@bus, 0xE4000u64) && !|pci|::shadow_write(@bus, 0xE4000u64));
+    expect(|pci|::shadow_read(@bus, 0xE8000u64) && |pci|::shadow_write(@bus, 0xEBFFFu64));
+    expect(!|pci|::shadow_read(@bus, 0xEC000u64) && |pci|::shadow_write(@bus, 0xEFFFFu64));
+    expect(!|pci|::shadow_write(@bus, 0x100000u64) && !|pci|::shadow_read(@bus, 0xBFFFFu64));
+}
+
+machine enable_timer(
+    bus: @mutable |pci|::Bus
+)
+    crashes? Trap
+{
+    // OVMF AcpiTimerLib programs PMBA then sets PMIOSE. The timer is
+    // independent of the PCI command register's SMBus enable bit.
+    select_register(bus, 0x80000B40u32);
+    put(bus, 0xCFCu16, 4u8, 0xB03Fu32);
+    expect(|pci|::read(bus, 0xCFCu16, 4u8) == 0xB001u32);
+    expect(!|pci|::claims(bus, 0xB008u16, 4u8));
+    select_register(bus, 0x80000B80u32);
+    put(bus, 0xCFCu16, 1u8, 1u32);
+    expect(|pci|::claims(bus, 0xB008u16, 4u8));
+}
+
+machine test_pm_timer_decode_and_relocation()
+    satisfies PciTests::run
+{
+    mutable bus: |pci|::Bus = |pci|::i440fx();
+    enable_timer(@mutable bus);
+    |pci|::tick_pit(@mutable bus, 1u64);
+    expect(|pci|::read(@bus, 0xB008u16, 4u8) == 2u32);
+    |pci|::tick_pit(@mutable bus, 1193181u64);
+    expect(|pci|::read(@bus, 0xB008u16, 4u8) == 3579545u32);
+    put(@mutable bus, 0xB008u16, 4u8, 0u32);
+    expect(|pci|::read(@bus, 0xB008u16, 4u8) == 3579545u32);
+    select_register(@mutable bus, 0x80000B40u32);
+    put(@mutable bus, 0xCFDu16, 1u8, 6u32);
+    expect(!|pci|::claims(@bus, 0xB008u16, 4u8));
+    expect(|pci|::claims(@bus, 0x608u16, 4u8));
+    expect(|pci|::read(@bus, 0x608u16, 4u8) == 3579545u32);
+    expect(!|pci|::claims(@bus, 0x609u16, 2u8));
+    select_register(@mutable bus, 0x80000B80u32);
+    put(@mutable bus, 0xCFCu16, 1u8, 0u32);
+    expect(!|pci|::claims(@bus, 0x608u16, 4u8));
+}
+
+machine test_timer_wrap_sci_and_write_one_to_clear()
+    satisfies PciTests::run
+{
+    mutable bus: |pci|::Bus = |pci|::i440fx();
+    enable_timer(@mutable bus);
+    put(@mutable bus, 0xB002u16, 2u8, 1u32);
+    put(@mutable bus, 0xB004u16, 2u8, 1u32);
+    |pci|::tick_pit(@mutable bus, 1193182u64 * 3u64);
+    expect(|pci|::sci(@bus));
+    expect(|pci|::read(@bus, 0xB000u16, 4u8) == 0x00010001u32);
+    put(@mutable bus, 0xB002u16, 2u8, 0u32);
+    expect(!|pci|::sci(@bus) && |pci|::read(@bus, 0xB000u16, 2u8) == 1u32);
+    put(@mutable bus, 0xB002u16, 2u8, 1u32);
+    put(@mutable bus, 0xB000u16, 2u8, 1u32);
+    expect(!|pci|::sci(@bus) && |pci|::read(@bus, 0xB000u16, 4u8) == 0x10000u32);
+    |pci|::tick_pit(@mutable bus, 1193182u64 * 2u64);
+    expect(|pci|::sci(@bus) && |pci|::read(@bus, 0xB008u16, 4u8) == 1120509u32);
+}
+
+machine test_legacy_cpu_presence_probe()
+    satisfies PciTests::run
+{
+    mutable bus: |pci|::Bus = |pci|::i440fx();
+    put(@mutable bus, 0xAF00u16, 4u8, 0u32);
+    put(@mutable bus, 0xAF00u16, 4u8, 0u32);
+    put(@mutable bus, 0xAF05u16, 1u8, 0u32);
+    expect(|pci|::read(@bus, 0xAF00u16, 4u8) == 1u32);
+    expect(|pci|::read(@bus, 0xAF01u16, 1u8) == 0u32);
+    expect(|pci|::read(@bus, 0xAF1Cu16, 4u8) == 0u32);
+    expect(!|pci|::claims(@bus, 0xAF20u16, 1u8));
+}

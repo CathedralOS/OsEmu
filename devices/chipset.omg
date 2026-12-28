@@ -1,0 +1,208 @@
+// Optional 82441FX host bridge and PIIX4 ISA/power-management functions.
+// Each field below represents writable register bits. Unimplemented BARs
+// stay zero even when the firmware sizes them with an all-ones write.
+public data State [copy] {
+    present: bool8;
+    host_command: u32;
+    pam_low: u32;
+    pam_high: u32;
+    irq_routes: u32;
+    pm_command: u32;
+    pm_base: u32;
+    pm_enabled: bool8;
+    pm_control: u32;
+    pm_events: u32;
+    timer: u32;
+    remainder: u64;
+}
+
+public machine create(
+) -> State
+    reaches none
+{
+    State {
+        present: true,
+        host_command: 6u32,
+        irq_routes: 0x80808080u32,
+        ..
+    }
+}
+
+// Decode the complete configuration address, including bit 31, bus,
+// device and function. Header type 80h exposes sibling function 3.
+public machine configuration(
+    chip: @State,
+    address: u32
+) -> u32
+    reaches none
+{
+    let enabled: u32 = match chip.pm_enabled {
+        true -> 1u32,
+        false -> 0u32
+    };
+    let function: u32 = address & 0xFFFF_FF00u32;
+    transition {
+        !chip.present -> 0xFFFF_FFFFu32,
+        address == 0x8000_0000u32 -> 0x1237_8086u32,
+        address == 0x8000_0004u32 -> chip.host_command,
+        address == 0x8000_0008u32 -> 0x0600_0002u32,
+        address == 0x8000_0058u32 -> chip.pam_low,
+        address == 0x8000_005Cu32 -> chip.pam_high,
+        address == 0x8000_0800u32 -> 0x7110_8086u32,
+        address == 0x8000_0804u32 -> 7u32,
+        address == 0x8000_0808u32 -> 0x0601_0001u32,
+        address == 0x8000_080Cu32 -> 0x0080_0000u32,
+        address == 0x8000_0860u32 -> chip.irq_routes,
+        address == 0x8000_0B00u32 -> 0x7113_8086u32,
+        address == 0x8000_0B04u32 -> chip.pm_command,
+        address == 0x8000_0B08u32 -> 0x0680_0003u32,
+        address == 0x8000_0B3Cu32 -> 0x0109u32,
+        address == 0x8000_0B40u32 -> chip.pm_base | 1u32,
+        address == 0x8000_0B80u32 -> enabled,
+        function == 0x8000_0000u32 || function == 0x8000_0800u32 || function == 0x8000_0B00u32 -> 0u32,
+        _ -> 0xFFFF_FFFFu32
+    }
+}
+
+public machine configure(
+    chip: @mutable State,
+    address: u32,
+    value: u32
+)
+    reaches none
+{
+    match address {
+        0x8000_0004u32 -> {
+            chip.host_command = (value & 0x40u32) | 6u32;
+        },
+        0x8000_0058u32 -> {
+            chip.pam_low = value & 0x3333_3000u32;
+        },
+        0x8000_005Cu32 -> {
+            chip.pam_high = value & 0x3333_3333u32;
+        },
+        0x8000_0860u32 -> {
+            chip.irq_routes = value & 0x8F8F_8F8Fu32;
+        },
+        0x8000_0B04u32 -> {
+            chip.pm_command = value & 1u32;
+        },
+        0x8000_0B40u32 -> {
+            chip.pm_base = value & 0xFFC0u32;
+        },
+        0x8000_0B80u32 -> {
+            chip.pm_enabled = (value & 1u32) != 0u32;
+        },
+        _ -> {}
+    };
+}
+
+// PAM0 controls F0000h..FFFFFh. PAM1..PAM6 each control two 16 KiB
+// regions, starting at C0000h. RE and WE select RAM independently.
+public machine attributes(
+    chip: @State,
+    address: u64
+) -> u32
+    reaches none
+{
+    let region: u32 = ((address >> 14u64) & 15u64) as u32;
+    // PAM1 occupies bits 16..23 of the 58h dword. PAM3 begins the
+    // following dword, so the same nibble offset wraps at region 4.
+    let shift: u32 = ((region +% 4u32) <<% 2u32) & 31u32;
+    transition {
+        !chip.present || address < 0xC0000u64 || address >= 0x100000u64 -> 0u32,
+        address >= 0xF0000u64 -> (chip.pam_low >> 12u32) & 3u32,
+        region < 4u32 -> (chip.pam_low >> shift) & 3u32,
+        _ -> (chip.pam_high >> shift) & 3u32
+    }
+}
+
+public machine pm_port(
+    chip: @State,
+    port: u16
+) -> bool8
+    reaches none
+{
+    chip.present && chip.pm_enabled && chip.pm_base != 0u32 && (port as u32) -% chip.pm_base < 12u32
+}
+
+public machine pm_read(
+    chip: @State,
+    port: u16
+) -> u32
+    reaches none
+{
+    transition port & 0x3Cu16 {
+        0u16 -> chip.pm_events,
+        4u16 -> chip.pm_control,
+        8u16 -> chip.timer,
+        _ -> 0u32
+    }
+}
+
+public machine pm_write(
+    chip: @mutable State,
+    port: u16,
+    bits: u32,
+    mask: u32
+)
+    reaches none
+{
+    let keep: u32 = mask ^ 0xFFFF_FFFFu32;
+    transition port & 0x3Cu16 {
+        0u16 -> events(chip, bits, keep),
+        4u16 -> control(chip, bits, keep),
+        _ -> {}
+    }
+
+    machine events(
+        chip: @mutable State,
+        bits: u32,
+        keep: u32
+    )
+        reaches none
+    {
+        // PM1_STS is write-one-to-clear. PM1_EN is in the upper half.
+        let flags: u32 = (chip.pm_events & 1u32) & (bits ^ 0xFFFF_FFFFu32);
+        let enabled: u32 = ((chip.pm_events & keep) | bits) & 0x0001_0000u32;
+        chip.pm_events = flags | enabled;
+    }
+
+    machine control(
+        chip: @mutable State,
+        bits: u32,
+        keep: u32
+    )
+        reaches none
+    {
+        chip.pm_control = ((chip.pm_control & keep) | bits) & 0x1C01u32;
+    }
+}
+
+// 24-bit ACPI timer. Split whole seconds before the rational conversion,
+// carrying the fractional remainder across calls. The low 24 bits are
+// exact even if the total tick count exceeds a 64-bit word.
+public machine tick_pit(
+    chip: @mutable State,
+    clocks: u64
+)
+    reaches none
+{
+    let whole: u64 = clocks / 1193182u64;
+    let partial: u64 = (clocks % 1193182u64) *% 3579545u64 +% chip.remainder;
+    let ticks: u64 = whole *% 3579545u64 +% partial / 1193182u64;
+    let first_toggle: u64 = 0x800000u64 -% ((chip.timer as u64) & 0x7FFFFFu64);
+    match chip.present {
+        true -> {
+            match whole >= 3u64 || ticks >= first_toggle {
+                true -> {
+                    chip.pm_events = chip.pm_events | 1u32;
+                },
+                false -> {}
+            };
+            chip.remainder = partial % 1193182u64;
+            chip.timer = (((chip.timer as u64) +% ticks) & 0xFF_FFFFu64) as u32;
+        },
+        false -> {}
+    };
+}

@@ -1,7 +1,52 @@
 // PCI configuration mechanism 1. No PCI functions are attached at reset.
 // The ISA devices on this board are independent of configuration cycles.
+use chipset.omg;
+
 public data Bus [copy] {
     address: u32;
+    chipset: |chipset|::State;
+}
+
+public machine i440fx(
+) -> Bus
+    reaches none
+{
+    Bus { address: 0u32, chipset: |chipset|::create() }
+}
+
+public machine shadow_read(
+    bus: @Bus,
+    address: u64
+) -> bool8
+    reaches none
+{
+    (|chipset|::attributes(@bus.chipset, address) & 1u32) != 0u32
+}
+
+public machine shadow_write(
+    bus: @Bus,
+    address: u64
+) -> bool8
+    reaches none
+{
+    (|chipset|::attributes(@bus.chipset, address) & 2u32) != 0u32
+}
+
+public machine tick_pit(
+    bus: @mutable Bus,
+    pit_clocks: u64
+)
+    reaches none
+{
+    |chipset|::tick_pit(@mutable bus.chipset, pit_clocks)
+}
+
+public machine sci(
+    bus: @Bus
+) -> bool8
+    reaches none
+{
+    (bus.chipset.pm_control & 1u32) != 0u32 && (bus.chipset.pm_events & 0x10001u32) == 0x10001u32
 }
 
 public machine handles(
@@ -14,6 +59,66 @@ public machine handles(
         && port == 0xCFCu16)))
 }
 
+machine bitmap(
+    bus: @Bus,
+    port: u16
+) -> bool8
+    reaches none
+{
+    bus.chipset.present && port >= 0xAF00u16 && port <= 0xAF1Fu16
+}
+
+public machine claims(
+    bus: @Bus,
+    port: u16,
+    width: u8
+) -> bool8
+    reaches none
+{
+    let aligned: bool8 = width == 1u8 || (width == 2u8 && (port & 1u16) == 0u16) || (width == 4u8 && (port & 3u16) == 0u16);
+    handles(port, width) || (aligned && (bitmap(bus, port) || |chipset|::pm_port(@bus.chipset, port)))
+}
+
+machine byte_mask(
+    width: u8
+) -> u32
+    reaches none
+{
+    transition width {
+        1u8 -> 0xFFu32,
+        2u8 -> 0xFFFFu32,
+        _ -> 0xFFFF_FFFFu32
+    }
+}
+
+public machine write_width(
+    bus: @mutable Bus,
+    port: u16,
+    width: u8,
+    value: u32
+)
+    reaches none
+{
+    let shift: u32 = ((port as u32) & 3u32) <<% 3u32;
+    let mask: u32 = byte_mask(width) <<% shift;
+    let bits: u32 = (value <<% shift) & mask;
+    match {
+        !claims(bus, port, width) -> {},
+        port == 0xCF8u16 -> {
+            bus.address = value & 0x80FFFFFCu32;
+        },
+        handles(port, width) && bus.chipset.present -> {
+            let old: u32 = |chipset|::configuration(@bus.chipset, bus.address);
+            let merged: u32 = (old & (mask ^ 0xFFFF_FFFFu32)) | bits;
+            |chipset|::configure(@mutable bus.chipset, bus.address, merged);
+        },
+        !bitmap(bus, port) && |chipset|::pm_port(@bus.chipset, port) -> |chipset|::pm_write(@mutable bus.chipset, port, bits, mask),
+        _ -> {}
+    };
+}
+
+// Original CF8h dword writer. Board dispatch with width information should
+// use write_width for all accesses, including configuration-data lanes.
 public machine write(
     bus: @mutable Bus,
     port: u16,
@@ -21,10 +126,7 @@ public machine write(
 )
     reaches none
 {
-    bus.address = match port == 0xCF8u16 {
-        true -> value & 0x80FFFFFCu32,
-        false -> bus.address
-    };
+    write_width(bus, port, 4u8, value)
 }
 
 public machine read(
@@ -34,10 +136,15 @@ public machine read(
 ) -> u32
     reaches none
 {
-    transition {
+    let word: u32 = match {
+        !claims(bus, port, width) -> 0xFFFF_FFFFu32,
         port == 0xCF8u16 -> bus.address,
-        width == 1u8 -> 0xFFu32,
-        width == 2u8 -> 0xFFFFu32,
-        _ -> 0xFFFFFFFFu32
-    }
+        handles(port, width) -> |chipset|::configuration(@bus.chipset, bus.address),
+        // Legacy read-only CPU-present bitmap, only the bootstrap CPU.
+        bitmap(bus, port) && port < 0xAF04u16 -> 1u32,
+        bitmap(bus, port) -> 0u32,
+        _ -> |chipset|::pm_read(@bus.chipset, port)
+    };
+    let shift: u32 = ((port as u32) & 3u32) <<% 3u32;
+    (word >>(shift & 31u32)) & byte_mask(width)
 }

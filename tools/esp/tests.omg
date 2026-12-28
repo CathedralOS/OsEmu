@@ -1,0 +1,181 @@
+use layout.omg;
+use disk.omg;
+use fat.omg;
+use gpt.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+use {osemu_uefi}/tables.omg as checksum;
+
+public trait EspTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine test_small()
+    satisfies EspTests::run
+{
+    let plan: |layout|::Plan = |layout|::plan(1000u64, 0u64);
+    check(plan.valid);
+    check(|fat|::entry(plan, 5u64) == 6u32);
+}
+
+machine test_bounds_and_large_files()
+    satisfies EspTests::run
+{
+    check(|layout|::DISK_BYTES == 67108864u64);
+    check(|layout|::CLUSTERS == 124990u64);
+    check(|layout|::CLUSTERS + 2u64 <= |layout|::FAT_SECTORS * 128u64);
+    check(!|layout|::plan(0u64, 512u64).valid);
+    check(!|layout|::plan(0xFFFF_FFFF_FFFF_FFFFu64, 0u64).valid);
+    check(!|layout|::plan(1u64, 0xFFFF_FFFF_FFFF_FFFFu64).valid);
+    let maximum: u64 = (|layout|::CLUSTERS - 3u64) * 512u64;
+    let full: |layout|::Plan = |layout|::plan(maximum, 0u64);
+    check(full.valid && full.next == |layout|::CLUSTERS + 2u64);
+    check(!|layout|::plan(maximum + 1u64, 0u64).valid);
+    check(!|layout|::plan(maximum - 512u64, 1u64).valid);
+    check(|layout|::plan(maximum - 1024u64, 512u64).valid);
+    check(|layout|::offset(full.next) == 63u64 * 1024u64 * 1024u64);
+    // The bundle begins above cluster 65535. Both directory words matter.
+    let wide: |layout|::Plan = |layout|::plan(33554432u64, 1u64);
+    mutable entries: [u8; 2048];
+    |fat|::directories(@mutable entries[..], wide);
+    check(entries[1620] == 1u8 && entries[1621] == 0u8 && entries[1626] == 6u8 && entries[1627] == 0u8);
+}
+
+machine test_file_chains()
+    satisfies EspTests::run
+{
+    let plan: |layout|::Plan = |layout|::plan(513u64, 1025u64);
+    check(plan.valid && plan.loader == 6u64 && plan.bundle == 8u64 && plan.next == 11u64);
+    mutable table: [u8; 64];
+    |slice|::fill_bytes(@mutable table[..], 0u8);
+    |fat|::table(@mutable table[..], plan);
+    check(|bytes|::load_u32_le(@table[..], 0u64) == 0x0FFF_FFF8u32);
+    check(|bytes|::load_u32_le(@table[..], 4u64) == 0x0FFF_FFFFu32);
+    check(|bytes|::load_u32_le(@table[..], 20u64) == 0x0FFF_FFFFu32);
+    check(|bytes|::load_u32_le(@table[..], 24u64) == 7u32);
+    check(|bytes|::load_u32_le(@table[..], 28u64) == 0x0FFF_FFFFu32);
+    check(|bytes|::load_u32_le(@table[..], 32u64) == 9u32);
+    check(|bytes|::load_u32_le(@table[..], 36u64) == 10u32);
+    check(|bytes|::load_u32_le(@table[..], 40u64) == 0x0FFF_FFFFu32);
+    check(|bytes|::load_u32_le(@table[..], 44u64) == 0u32);
+}
+
+machine test_directories()
+    satisfies EspTests::run
+{
+    let plan: |layout|::Plan = |layout|::plan(513u64, 1025u64);
+    mutable data_bytes: [u8; 2048];
+    |fat|::directories(@mutable data_bytes[..], plan);
+    check(|slice|::bytes_equal(@data_bytes[32..43], "EFI        ") && data_bytes[43] == 16u8 && data_bytes[58] == 3u8);
+    check(|slice|::bytes_equal(@data_bytes[576..587], "BOOT       ") && data_bytes[602] == 4u8);
+    check(|slice|::bytes_equal(@data_bytes[1088..1099], "BOOTX64 EFI") && data_bytes[1114] == 6u8);
+    check(|bytes|::load_u32_le(@data_bytes[..], 1116u64) == 513u32);
+    let lfn: [u8; 32] = [
+        65u8, 67u8, 0u8, 65u8, 0u8, 84u8, 0u8, 72u8, 0u8, 69u8, 0u8, 15u8, 0u8, 193u8, 68u8, 0u8, 82u8, 0u8, 65u8, 0u8, 76u8, 0u8, 0u8, 0u8, 255u8, 255u8, 0u8,
+        0u8, 255u8, 255u8, 255u8, 255u8
+    ];
+    check(|slice|::bytes_equal(@data_bytes[608..640], @lfn[..]));
+    check(|slice|::bytes_equal(@data_bytes[640..651], "CATHED~1   ") && data_bytes[666] == 5u8);
+    check(|slice|::bytes_equal(@data_bytes[1600..1611], "BUNDLE  BIN") && data_bytes[1626] == 8u8);
+    check(|bytes|::load_u32_le(@data_bytes[..], 1628u64) == 1025u32);
+    let empty: |layout|::Plan = |layout|::plan(513u64, 0u64);
+    |fat|::directories(@mutable data_bytes[..], empty);
+    check(data_bytes[608] == 0u8 && data_bytes[640] == 0u8 && data_bytes[1600] == 0u8 && data_bytes[1114] == 5u8);
+}
+
+machine test_boot_and_free_space()
+    satisfies EspTests::run
+{
+    mutable sector: [u8; 512];
+    |fat|::boot(@mutable sector[..], 0x1234_5678u32);
+    check(sector[11] == 0u8 && sector[12] == 2u8 && sector[13] == 1u8);
+    check(sector[14] == 32u8 && sector[16] == 2u8 && sector[21] == 0xF8u8);
+    check(|bytes|::load_u32_le(@sector[..], 28u64) == 2048u32);
+    check(|bytes|::load_u32_le(@sector[..], 32u64) == 126976u32);
+    check(|bytes|::load_u32_le(@sector[..], 36u64) == 977u32);
+    check(|bytes|::load_u32_le(@sector[..], 44u64) == 2u32);
+    check(|bytes|::load_u32_le(@sector[..], 48u64) == 0x0006_0001u32);
+    check(|slice|::bytes_equal(@sector[82..90], "FAT32   "));
+    check(sector[510] == 0x55u8 && sector[511] == 0xAAu8);
+    |fat|::info(@mutable sector[..], |layout|::plan(513u64, 1025u64));
+    check(|bytes|::load_u32_le(@sector[..], 0u64) == 0x4161_5252u32);
+    check(|bytes|::load_u32_le(@sector[..], 484u64) == 0x6141_7272u32);
+    check(|bytes|::load_u32_le(@sector[..], 488u64) == 124981u32);
+    check(|bytes|::load_u32_le(@sector[..], 492u64) == 11u32);
+    check(|bytes|::load_u32_le(@sector[..], 508u64) == 0xAA55_0000u32);
+    |fat|::info(@mutable sector[..], |layout|::plan(124987u64 * 512u64, 0u64));
+    check(|bytes|::load_u32_le(@sector[..], 488u64) == 0u32 && |bytes|::load_u32_le(@sector[..], 492u64) == 0xFFFF_FFFFu32);
+}
+
+machine test_partition_crc_and_backup()
+    satisfies EspTests::run
+{
+    mutable sector: [u8; 512];
+    |gpt|::protective(@mutable sector[..]);
+    check(sector[450] == 0xEEu8 && sector[510] == 0x55u8 && sector[511] == 0xAAu8);
+    check(|bytes|::load_u32_le(@sector[..], 454u64) == 1u32 && |bytes|::load_u32_le(@sector[..], 458u64) == 131071u32);
+    mutable entries: [u8; 16384];
+    let crc: u32 = |gpt|::entries(@mutable entries[..], 0x3885_E794u32, 0x0700_5981u32);
+    check(crc == 0x6C06_37C3u32);
+    check(|bytes|::load_u64_le(@entries[..], 32u64) == 2048u64);
+    check(|bytes|::load_u64_le(@entries[..], 40u64) == 129023u64);
+    |gpt|::header(@mutable sector[..], false, 0x3885_E794u32, 0x0700_5981u32, crc);
+    check(|slice|::bytes_equal(@sector[0..8], "EFI PART"));
+    check(|bytes|::load_u32_le(@sector[..], 16u64) == 0xFB37_33AEu32);
+    check(|bytes|::load_u64_le(@sector[..], 24u64) == 1u64 && |bytes|::load_u64_le(@sector[..], 32u64) == 131071u64);
+    check(|bytes|::load_u64_le(@sector[..], 72u64) == 2u64);
+    |gpt|::header(@mutable sector[..], true, 0x3885_E794u32, 0x0700_5981u32, crc);
+    check(|bytes|::load_u64_le(@sector[..], 24u64) == 131071u64 && |bytes|::load_u64_le(@sector[..], 32u64) == 1u64);
+    check(|bytes|::load_u64_le(@sector[..], 72u64) == 131039u64);
+    check(|bytes|::load_u32_le(@sector[..], 88u64) == crc);
+    let saved: u32 = |bytes|::load_u32_le(@sector[..], 16u64);
+    |bytes|::store_u32_le(@mutable sector[..], 16u64, 0u32);
+    check(|checksum|::crc32(@sector[0..92]) == saved);
+}
+
+machine test_refuse_wrong_images()
+    satisfies EspTests::run
+{
+    mutable image: [u8; 256];
+    mutable output: [u8; 64];
+    |slice|::fill_bytes(@mutable image[..], 0u8);
+    |slice|::fill_bytes(@mutable output[..], 0xCDu8);
+    image[0] = 0x4Du8;
+    image[1] = 0x5Au8;
+    image[60] = 64u8;
+    |bytes|::store_u32_le(@mutable image[..], 64u64, 0x4550u32);
+    image[68] = 0x64u8;
+    image[69] = 0x86u8;
+    image[88] = 11u8;
+    image[89] = 2u8;
+    image[156] = 10u8;
+    check(|disk|::application(@image[..]));
+    check(!|disk|::format(@image[..], "", @mutable output[..]));
+    check(output[0] == 0xCDu8 && output[63] == 0xCDu8);
+    check(!|disk|::application(@image[0..157]));
+    image[156] = 3u8;
+    check(!|disk|::application(@image[..]));
+    image[156] = 10u8;
+    image[69] = 0u8;
+    check(!|disk|::application(@image[..]));
+    |bytes|::store_u32_le(@mutable image[..], 60u64, 0xFFFF_FFFFu32);
+    check(!|disk|::application(@image[..]) && !|disk|::application("MZ"));
+}

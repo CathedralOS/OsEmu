@@ -9,6 +9,7 @@ use platform.omg as cold;
 use pc.omg;
 use {osemu_lapic}/lapic.omg;
 use {osemu_vga}/vga.omg;
+use {osemu_ide}/ide.omg;
 
 public trait BusTests {
     machine run()
@@ -148,6 +149,7 @@ machine test_a20_wrap()
 }
 
 data ColdStorage {
+    disk: [u8; 2048];
     rom: [u8; 4096];
     vars: [u8; 4096];
     ram: [u8; 8192];
@@ -160,6 +162,7 @@ machine fixture<'f>(
     reaches none
 {
     |cold|::System {
+        disk: |ide|::attach(@mutable storage.disk[..]),
         local: |lapic|::reset(),
         video: |vga|::reset(0x40000u64),
         vram: @mutable storage.video[..],
@@ -242,4 +245,59 @@ machine test_pci_framebuffer()
     send(@mutable board, @mutable system, 0x1CEu16, 2u8, 0u32);
     let response: |pc|::Event = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::In { port: 0x1CFu16, width: 2u8 });
     expect(response in |pc|::Event::Continue && (board.processor.gpr[0u64] & 0xFFF0u64) == 0xB0C0u64);
+}
+
+machine test_cold_fw_cfg_repeated_input()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    storage.ram[0] = 0xF3u8;
+    storage.ram[1] = 0x6Cu8;
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    board.processor.gpr[0] = 0x1234u64;
+    board.processor.gpr[1] = 4u64;
+    board.processor.gpr[2] = 0x511u64;
+    board.processor.gpr[7] = 512u64;
+    expect(|cold|::step(@mutable board, @mutable system) in |pc|::Event::Continue);
+    expect(board.processor.rip == 0u64 && board.processor.gpr[7] == 513u64 && !board.processor.ins.pending);
+    expect(|cold|::step(@mutable board, @mutable system) in |pc|::Event::Continue);
+    expect(|cold|::step(@mutable board, @mutable system) in |pc|::Event::Continue);
+    expect(|cold|::step(@mutable board, @mutable system) in |pc|::Event::Continue);
+    expect(board.processor.rip == 2u64 && board.processor.gpr[1] == 0u64 && board.processor.gpr[0] == 0x1234u64);
+    expect(|cold|::read(@mutable system, transaction(512u64, |bus|::BusWidth::Word32)).value == 0x554D4551u64);
+}
+
+machine test_cold_primary_pio_to_guest_ram()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    storage.disk[0] = 0xFAu8;
+    storage.disk[1] = 0x31u8;
+    storage.disk[2] = 0xC0u8;
+    storage.disk[3] = 0xF4u8;
+    storage.ram[0] = 0x6Du8;
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    send(@mutable board, @mutable system, 0xCF8u16, 4u8, 0x80000900u32);
+    let probe: |pc|::Event = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::In { port: 0xCFCu16, width: 4u8 });
+    expect(probe in |pc|::Event::Continue && board.processor.gpr[0] == 0x71118086u64);
+    send(@mutable board, @mutable system, 0xCF8u16, 4u8, 0x80000904u32);
+    send(@mutable board, @mutable system, 0xCFCu16, 2u8, 1u32);
+    send(@mutable board, @mutable system, 0xCF8u16, 4u8, 0x80000940u32);
+    send(@mutable board, @mutable system, 0xCFCu16, 2u8, 0x8000u32);
+    send(@mutable board, @mutable system, 0x1F6u16, 1u8, 0xE0u32);
+    send(@mutable board, @mutable system, 0x1F2u16, 1u8, 1u32);
+    send(@mutable board, @mutable system, 0x1F3u16, 1u8, 0u32);
+    send(@mutable board, @mutable system, 0x1F4u16, 1u8, 0u32);
+    send(@mutable board, @mutable system, 0x1F5u16, 1u8, 0u32);
+    send(@mutable board, @mutable system, 0x1F7u16, 1u8, 0x20u32);
+    expect(|ide|::interrupt(@system.disk));
+    let status: |pc|::Event = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::In { port: 0x1F7u16, width: 1u8 });
+    expect(status in |pc|::Event::Continue && !|ide|::interrupt(@system.disk));
+    board.processor.gpr[2] = 0x1F0u64;
+    board.processor.gpr[7] = 1024u64;
+    expect(|cold|::step(@mutable board, @mutable system) in |pc|::Event::Continue);
+    expect(board.processor.gpr[7] == 1028u64 && board.processor.rip == 1u64);
+    expect(|cold|::read(@mutable system, transaction(1024u64, |bus|::BusWidth::Word32)).value == 0xF4C031FAu64);
 }

@@ -1,0 +1,58 @@
+// 64 MiB raw disk. A 62 MiB FAT32 ESP aligned to 1 MiB leaves room for
+// GPT and its backup. One 512-byte sector per cluster, two mirrored FATs.
+public const SECTOR: u64 = 512u64;
+public const SECTORS: u64 = 131072u64;
+public const DISK_BYTES: u64 = SECTORS * SECTOR;
+public const FIRST: u64 = 2048u64;
+public const LENGTH: u64 = 126976u64;
+public const RESERVED: u64 = 32u64;
+public const FAT_SECTORS: u64 = 977u64;
+public const CLUSTERS: u64 = LENGTH - RESERVED - 2u64 * FAT_SECTORS;
+public const VOLUME: u64 = FIRST * SECTOR;
+public const FAT1: u64 = VOLUME + RESERVED * SECTOR;
+public const FAT2: u64 = FAT1 + FAT_SECTORS * SECTOR;
+public const DATA: u64 = FAT2 + FAT_SECTORS * SECTOR;
+
+public data Plan [copy] {
+    valid: bool8;
+    loader_size: u64;
+    bundle_size: u64;
+    loader: u64;
+    bundle: u64;
+    next: u64;
+}
+
+public machine plan(
+    loader_size: u64,
+    bundle_size: u64
+) -> Plan
+    reaches none
+{
+    // Cluster 2 is root, 3 is EFI, 4 is BOOT. Only allocate CATHEDRAL
+    // (cluster 5) when the optional bundle is present.
+    let first: u64 = match bundle_size == 0u64 {
+        true -> 5u64,
+        false -> 6u64
+    };
+    let second: u64 = first +% ((loader_size +% 511u64) >> 9u64);
+    let next: u64 = second +% ((bundle_size +% 511u64) >> 9u64);
+    transition {
+        loader_size == 0u64 || loader_size > DISK_BYTES || bundle_size > DISK_BYTES || next > CLUSTERS + 2u64 -> Plan { .. },
+        _ -> Plan {
+                valid: true,
+                loader_size: loader_size,
+                bundle_size: bundle_size,
+                loader: first,
+                bundle: second,
+                next: next
+            }
+    }
+}
+
+public machine offset(
+    cluster: u64
+) -> u64
+    reaches none
+{
+    DATA +% ((cluster -% 2u64) <<% 9u64)
+}

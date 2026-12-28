@@ -12,7 +12,9 @@ select the correct lanes of the addressed configuration dword.
 | 00:01.3 | 8086:7113 | Power management base, decode enable and timer |
 
 Unused functions and disabled configuration cycles read as all ones.
-Unused fields of present functions read as zero. BARs are unimplemented.
+Unused fields of present functions read as zero. The cold machine adds
+[PIIX4 IDE](ide/) at 00:01.1 and [standard VGA](vga/) at 00:02.0, with
+framebuffer and register BARs on the display adapter.
 The legacy CPU-presence bitmap at AF00h reports only the bootstrap CPU.
 
 ## Shadow memory
@@ -41,7 +43,7 @@ at PMBA + 0 is write-one-to-clear. PM1 enable at +2 and SCI_EN at +4 gate
 `pci.sci`. The board owns interrupt delivery. `pci.until_sci_pit` reports
 the next rising edge in PIT input clocks, or zero when already asserted
 or disabled. Sleep transitions, SMBus,
-SMM, PCI interrupt routing, IDE and USB functions are outside this profile.
+SMM, PCI interrupt routing and USB functions are outside this profile.
 
 Run `omega build --compare-tests devices/build.omg` from OsEmu. The
 [Intel 440FX data sheet](https://www.bitsavers.org/components/intel/_dataSheets/290549-001_440FX_PCIset_82441FX_82442FX_Prelim_199605.pdf#page=31)

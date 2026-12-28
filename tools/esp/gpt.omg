@@ -1,0 +1,89 @@
+// UEFI 2.10 sections 5.2 and 5.3. Both partition arrays cover 128
+// entries of 128 bytes. Keep the two header LBAs and CRCs independent.
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+use {osemu_uefi}/tables.omg as checksum;
+use layout.omg;
+
+public const LAST: u64 = |layout|::SECTORS - 1u64;
+public const BACKUP: u64 = LAST - 32u64;
+
+public machine protective(
+    sector: @mutable [u8]
+)
+    requires sector.length == 512u64
+    reaches none
+{
+    // Start CHS 0/0/2, non-bootable type EEh, saturated ending CHS.
+    |slice|::fill_bytes(sector, 0u8);
+    sector[448] = 2u8;
+    |bytes|::store_u32_le(sector, 450u64, 0xFFFF_FFEEu32);
+    |bytes|::store_u32_le(sector, 454u64, 1u32);
+    |bytes|::store_u32_le(sector, 458u64, LAST as u32);
+    sector[510] = 0x55u8;
+    sector[511] = 0xAAu8;
+}
+
+public machine entries(
+    table: @mutable [u8],
+    loader_id: u32,
+    bundle_id: u32
+) -> u32
+    requires table.length == 16384u64
+    reaches none
+{
+    |slice|::fill_bytes(table, 0u8);
+    // EFI System Partition type C12A7328-F81F-11D2-BA4B-00A0C93EC93B.
+    |bytes|::store_u64_le(table, 0u64, 0x11D2_F81F_C12A_7328u64);
+    |bytes|::store_u64_le(table, 8u64, 0x3BC9_3EC9_A000_4BBAu64);
+    |bytes|::store_u32_le(table, 16u64, loader_id);
+    |bytes|::store_u64_le(table, 20u64, 0x8A7D_409B_4028_FA82u64);
+    |bytes|::store_u32_le(table, 28u64, bundle_id);
+    |bytes|::store_u64_le(table, 32u64, |layout|::FIRST);
+    |bytes|::store_u64_le(table, 40u64, |layout|::FIRST + |layout|::LENGTH - 1u64);
+    table[56] = 69u8;
+    table[58] = 83u8;
+    table[60] = 80u8;
+    |checksum|::crc32(@$table)
+}
+
+public machine header(
+    sector: @mutable [u8],
+    secondary: bool8,
+    loader_id: u32,
+    bundle_id: u32,
+    crc: u32
+)
+    requires sector.length == 512u64
+    reaches none
+{
+    let self_lba: u64 = match secondary {
+        true -> LAST,
+        false -> 1u64
+    };
+    let other_lba: u64 = match secondary {
+        true -> 1u64,
+        false -> LAST
+    };
+    let table: u64 = match secondary {
+        true -> BACKUP,
+        false -> 2u64
+    };
+    |slice|::fill_bytes(sector, 0u8);
+    _ = |slice|::copy_bytes_range("EFI PART", sector, 0u64, 0u64, 8u64);
+    |bytes|::store_u32_le(sector, 8u64, 0x1_0000u32);
+    |bytes|::store_u32_le(sector, 12u64, 92u32);
+    |bytes|::store_u64_le(sector, 24u64, self_lba);
+    |bytes|::store_u64_le(sector, 32u64, other_lba);
+    |bytes|::store_u64_le(sector, 40u64, 34u64);
+    |bytes|::store_u64_le(sector, 48u64, BACKUP - 1u64);
+    |bytes|::store_u32_le(sector, 56u64, loader_id);
+    |bytes|::store_u64_le(sector, 60u64, 0x96A7_8294_4235_04F0u64);
+    |bytes|::store_u32_le(sector, 68u64, bundle_id);
+    |bytes|::store_u64_le(sector, 72u64, table);
+    |bytes|::store_u32_le(sector, 80u64, 128u32);
+    |bytes|::store_u32_le(sector, 84u64, 128u32);
+    |bytes|::store_u32_le(sector, 88u64, crc);
+    let header_crc: u32 = |checksum|::crc32(@sector[0u64..92u64]);
+    |bytes|::store_u32_le(sector, 16u64, header_crc);
+}

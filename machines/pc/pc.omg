@@ -166,7 +166,36 @@ public machine step_on<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         false -> |cpu|::run::<Board,
         DeviceBus>(@mutable pc.processor, board, 1u64)
     };
-    dispatch(pc, reason)
+    let event: Event = dispatch(pc, reason);
+    finish_input::<Board, DeviceBus>(pc, board, event)
+}
+
+// A handled INS stores the latched device response before the next IRQ
+// arbitration. An unhandled port remains available to an outer adapter.
+public machine finish_input<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    pc: @mutable Pc,
+    board: @mutable Board,
+    event: Event
+) -> Event
+    reaches none
+{
+    transition pc.processor.ins.pending && event in Event::Continue {
+        false -> event,
+        true -> finish(pc, board)
+    }
+
+    machine finish(
+        pc: @mutable Pc,
+        board: @mutable Board
+    ) -> Event
+        reaches none
+    {
+        let result: |cpu|::Exit = |cpu|::finish_in::<Board, DeviceBus>(@mutable pc.processor, board);
+        transition result {
+            |cpu|::Exit::Budget -> Event::Continue,
+            _ -> Event::Stop { reason: result }
+        }
+    }
 }
 
 // Both the reset execution path and the long-mode core use this port bus.

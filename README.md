@@ -10,7 +10,7 @@ boots remain in development.
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `62c833c` or newer for the x86-64 interpreter and 64-bit bus.
+directories. Use Silicon `72db699` or newer for the x86-64 interpreter and 64-bit bus.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```
@@ -33,7 +33,7 @@ omega build --compare-tests devices/build.omg
 ```
 
 The [8254](devices/pit.omg) runs on explicit 1,193,182 Hz input clocks.
-Its binary modes 0, 2 and 3 support counter latching and read-back. IRQ0
+Its binary modes 0, 2, 3 and 4 support counter latching and read-back. IRQ0
 feeds the primary PIC. Callers choose when to advance time with `ports.tick`.
 The [RTC](devices/rtc/) also advances on these ticks. It retains fractional
 crystal clocks and routes its interrupt through IRQ8. A halted CPU can wait
@@ -122,6 +122,9 @@ omega build --build-dir build/reset apps/reset/build.omg
 omega run --target windows_x86_64 tools/smoke-rom/build.omg > build/smoke.rom
 build/reset/osemu_reset < build/smoke.rom
 build/reset/osemu_reset OVMF_VARS.fd < OVMF_CODE.fd
+omega build --build-dir build/esp tools/esp/build.omg
+build/esp/osemu_esp < BOOTX64.EFI > build/boot.raw
+build/reset/osemu_reset OVMF_VARS.fd build/boot.raw < OVMF_CODE.fd
 ```
 
 The [reset runner](apps/reset/main.omg) starts at physical `0xfffffff0`.
@@ -141,6 +144,12 @@ and processor count via [fw_cfg](devices/fw_cfg/).
 
 The [cold PC bus](machines/pc/platform.omg) routes xAPIC MMIO and a
 [PCI VGA adapter](devices/vga/) with 16 MiB of video memory at 00:02.0.
+An optional [PIIX4 IDE disk](devices/ide/) at 00:01.1 takes a private
+copy of a raw image of 4 to 262144 sectors. Changes disappear on exit.
+The [ESP generator](tools/esp/) creates a 64 MiB GPT disk from an EFI
+binary and an optional Cathedral bundle. The generated disk with the
+archived kernel alone passed all 27 checks in QEMU with OVMF on the
+primary IDE channel. This is an independent check of the disk image.
 The Homebrew QEMU 11.0.2 EDK2 x64 CODE and i386 VARS pair reached long
 mode at `0xfffff773`, decompressed its firmware volume and loaded
 `PlatformPei.efi`. The first unsupported instruction there was INSB at
@@ -223,9 +232,11 @@ entered at `0x1000200`, decompressed Linux `6.12.51-0-virt`, enabled its
 `ttyS0` console and calibrated the TSC at 76.361 MHz via the PIT. Linux
 reports the custom CPU vendor as unknown and uses generic initialization.
 With 1 GiB it passed the switch to the TSC clocksource and reported
-`Freeing initrd memory: 8928K` at 10.64 seconds of guest time.
+`Freeing initrd memory: 8928K` at 10.64 seconds of guest time. Silicon
+`5d35a49` then reached a userspace instruction at `CS=0x33`, `SS=0x2b`.
 The [Ubuntu 24.04.4 netboot archive](https://releases.ubuntu.com/noble/ubuntu-24.04.4-netboot-amd64.tar.gz)
 provides the amd64 pair in the last command. With 256 MiB and the
 original two-billion-step limit, its `6.17.0-14-generic` kernel reached
-PCI discovery, AppArmor and IPv4 initialization. Reaching userspace
-remains open for both images.
+PCI discovery, AppArmor and IPv4 initialization. With 1 GiB the same
+kernel reached 8250 serial driver initialization at 12.02 seconds.
+Neither image has reached an interactive shell yet.

@@ -9,6 +9,8 @@ use {osemu_pc}/physical.omg;
 use {osemu_pc}/platform.omg as cold;
 use {osemu_lapic}/lapic.omg;
 use {osemu_vga}/vga.omg;
+use {osemu_ide}/ide.omg;
+use {osemu_devices}/ports.omg;
 use {system}/virtual_memory/pages.omg;
 use {osemu_pc}/pc.omg;
 use {osemu_flash}/flash.omg;
@@ -23,7 +25,7 @@ public machine main()
     terminates?
     reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |exit|::ProcessExit
 {
-    let code: i32 = blocks? |input|::run::<Cold>();
+    let code: i32 = blocks? |input|::images::<Cold>(true);
     |exit|::ProcessExit::exit_process(code);
 }
 
@@ -38,7 +40,8 @@ Cold satisfies |input|::Guest {
     machine start(
         primary: @[u8],
         secondary: @mutable [u8],
-        ram: @mutable [u8]
+        ram: @mutable [u8],
+        media: @mutable [u8]
     ) -> i32
         reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
     {
@@ -54,8 +57,8 @@ Cold satisfies |input|::Guest {
             |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
                 mutable buffer: |pages|::PageBuffer<u8> = move storage;
                 let status: i32 = match secondary.length == 0u64 {
-                    true -> boot(primary, @mutable erased[..], ram, |pages|::as_mut_slice::<u8>(@mutable buffer)),
-                    false -> boot(primary, secondary, ram, |pages|::as_mut_slice::<u8>(@mutable buffer))
+                    true -> boot(primary, @mutable erased[..], ram, |pages|::as_mut_slice::<u8>(@mutable buffer), media),
+                    false -> boot(primary, secondary, ram, |pages|::as_mut_slice::<u8>(@mutable buffer), media)
                 };
                 |pages|::release_plain::<u8>(move buffer);
                 status
@@ -69,12 +72,15 @@ machine boot(
     code: @[u8],
     vars: @mutable [u8],
     ram: @mutable [u8],
-    vram: @mutable [u8]
+    vram: @mutable [u8],
+    media: @mutable [u8]
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError
 {
     let map: |flash|::Layout = |flash|::layout(code.length, vars.length);
+    let attached: bool8 = media.length != 0u64;
     mutable memory: |cold|::System = |cold|::System {
+        disk: |ide|::attach(media),
         video: |vga|::reset(vram.length),
         vram: vram,
         local: |lapic|::reset(),
@@ -88,6 +94,12 @@ machine boot(
     };
     mutable state: |reset|::State = |reset|::create();
     mutable board: |pc|::Pc = |pc|::power_on();
+    match attached {
+        true -> {
+            |ports|::primary_lba(@mutable board.devices);
+        },
+        false -> {}
+    };
     let result: i32 = match map.valid {
         true -> {
             |stderr|::ErrorConsole::write("reset code=");

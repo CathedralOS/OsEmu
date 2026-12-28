@@ -1,0 +1,71 @@
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+use {osemu_uefi}/tables.omg as checksum;
+use layout.omg;
+use fat.omg;
+use gpt.omg;
+
+// Validate just the PE32+ machine and application type. Firmware will
+// handle sections, signatures, relocation and loading.
+public machine application(
+    image: @[u8]
+) -> bool8
+    reaches none
+{
+    let at: u64 = match image.length >= 64u64 {
+        true -> |bytes|::load_u32_le(image, 60u64) as u64,
+        false -> 0u64
+    };
+    let ok: bool8 = match at >= 64u64 && image.length >= 94u64 && at <= image.length - 94u64 {
+        true ->
+            image[0] == 0x4Du8 && image[1] == 0x5Au8 && |bytes|::load_u32_le(image, at) == 0x4550u32 && image[at + 4u64] == 0x64u8 && image[at + 5u64] == 0x86u8
+                && image[at + 24u64] == 0x0Bu8 && image[at + 25u64] == 2u8 && image[at + 92u64] == 10u8 && image[at + 93u64] == 0u8,
+        false -> false
+    };
+    ok
+}
+
+public machine format(
+    image: @[u8],
+    bundle: @[u8],
+    dst: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let plan: |layout|::Plan = |layout|::plan(image.length, bundle.length);
+    let valid: bool8 = plan.valid && application(image);
+    transition valid && dst.length == |layout|::DISK_BYTES {
+        true -> commit(image, bundle, dst, plan),
+        false -> false
+    }
+
+    machine commit(
+        image: @[u8],
+        bundle: @[u8],
+        dst: @mutable [u8],
+        plan: |layout|::Plan
+    ) -> bool8
+        requires dst.length == |layout|::DISK_BYTES
+        reaches none
+    {
+        let first: u32 = |checksum|::crc32(image);
+        let second: u32 = |checksum|::crc32(bundle);
+        let serial: u32 = first ^ second;
+        |slice|::fill_bytes(dst, 0u8);
+        |gpt|::protective(@mutable dst[0..512]);
+        let crc: u32 = |gpt|::entries(@mutable dst[1024..17408], first, second);
+        let alt: u32 = |gpt|::entries(@mutable dst[|gpt|::BACKUP * 512u64..|gpt|::LAST * 512u64], first, second);
+        |gpt|::header(@mutable dst[512..1024], false, first, second, crc);
+        |gpt|::header(@mutable dst[|gpt|::LAST * 512u64..|layout|::DISK_BYTES], true, first, second, alt);
+        |fat|::boot(@mutable dst[|layout|::VOLUME..|layout|::VOLUME + 512u64], serial);
+        |fat|::boot(@mutable dst[|layout|::VOLUME + 3072u64..|layout|::VOLUME + 3584u64], serial);
+        |fat|::info(@mutable dst[|layout|::VOLUME + 512u64..|layout|::VOLUME + 1024u64], plan);
+        |fat|::info(@mutable dst[|layout|::VOLUME + 3584u64..|layout|::VOLUME + 4096u64], plan);
+        |fat|::table(@mutable dst[|layout|::FAT1..|layout|::FAT2], plan);
+        |fat|::table(@mutable dst[|layout|::FAT2..|layout|::DATA], plan);
+        |fat|::directories(@mutable dst[|layout|::DATA..|layout|::DATA + 2048u64], plan);
+        let copy: bool8 = |slice|::copy_bytes_range(image, dst, 0u64, |layout|::offset(plan.loader), image.length);
+        let extra: bool8 = bundle.length == 0u64 || |slice|::copy_bytes_range(bundle, dst, 0u64, |layout|::offset(plan.bundle), bundle.length);
+        copy && extra
+    }
+}

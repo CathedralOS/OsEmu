@@ -7,10 +7,13 @@ use {osemu_devices}/ports.omg;
 use {osemu_devices}/pci.omg;
 use {osemu_lapic}/lapic.omg;
 use {osemu_vga}/vga.omg;
+use {osemu_ide}/ide.omg;
+use {osemu_devices}/pic.omg;
 use pc.omg;
 use physical.omg;
 
 public data System<'mem> {
+    disk: |ide|::Controller<'mem>;
     memory: |physical|::Map<'mem>;
     video: |vga|::Controller;
     vram: @'mem mutable [u8];
@@ -137,12 +140,13 @@ public SystemBus<'m> satisfies |bus|::HardwareBus64<System<'m>> {
 
 machine selected(
     address: u32,
+    function: u32,
     port: u16,
     width: u8
 ) -> bool8
     reaches none
 {
-    port >= 0xCFCu16 && |pci|::handles(port, width) && (address & 0xFFFFFF00u32) == 0x80001000u32
+    port >= 0xCFCu16 && |pci|::handles(port, width) && (address & 0xFFFFFF00u32) == function
 }
 
 machine offset(
@@ -164,12 +168,22 @@ public machine dispatch<'m>(
     let address: u32 = board.pci.address;
     let result: |pc|::Event = match reason {
         |cpu|::Exit::In { port, width } -> {
-            let reply: |vga|::Read = match selected(address, port, width) {
-                true -> |vga|::Read {
+            let reply: |vga|::Read = match {
+                selected(address, |ide|::CONFIG_ADDRESS, port, width) ->
+                    |vga|::Read {
+                        handled: true,
+                        value: |ide|::config_read(@system.disk, offset(address, port), width)
+                    },
+                |ide|::claims(@system.disk, port, width) -> {
+                    let io: |ide|::Read = |ide|::read(@mutable system.disk, port, width);
+                    |vga|::Read { handled: io.handled, value: io.value }
+                },
+                selected(address, 0x80001000u32, port, width) ->
+                    |vga|::Read {
                         handled: true,
                         value: |vga|::config_read(@system.video, offset(address, port), width)
                     },
-                false -> |vga|::read(@mutable system.video, port, width)
+                _ -> |vga|::read(@mutable system.video, port, width)
             };
             match reply.handled {
                 true -> {
@@ -180,9 +194,11 @@ public machine dispatch<'m>(
             }
         },
         |cpu|::Exit::Out { port, width, value } -> {
-            let handled: bool8 = match selected(address, port, width) {
-                true -> |vga|::config_write(@mutable system.video, offset(address, port), width, value),
-                false -> |vga|::write(@mutable system.video, system.vram, port, width, value)
+            let handled: bool8 = match {
+                selected(address, |ide|::CONFIG_ADDRESS, port, width) -> |ide|::config_write(@mutable system.disk, offset(address, port), width, value),
+                |ide|::claims(@system.disk, port, width) -> |ide|::write(@mutable system.disk, port, width, value),
+                selected(address, 0x80001000u32, port, width) -> |vga|::config_write(@mutable system.video, offset(address, port), width, value),
+                _ -> |vga|::write(@mutable system.video, system.vram, port, width, value)
             };
             match handled {
                 true -> |pc|::Event::Continue,
@@ -190,6 +206,13 @@ public machine dispatch<'m>(
             }
         },
         _ -> |pc|::dispatch(board, reason)
+    };
+    match reason in |cpu|::Exit::In || reason in |cpu|::Exit::Out {
+        true -> {
+            let asserted: bool8 = |ide|::interrupt(@system.disk);
+            _ = |pic|::set_irq(@mutable board.devices.pic, |ide|::IRQ, asserted);
+        },
+        false -> {}
     };
     result
 }
@@ -230,7 +253,8 @@ public machine step<'m>(
         false -> |cpu|::run::<System<'m>,
         SystemBus::<'m>>(@mutable board.processor, system, 1u64)
     };
-    dispatch(board, system, reason)
+    let event: |pc|::Event = dispatch(board, system, reason);
+    |pc|::finish_input::<System<'m>, SystemBus::<'m>>(board, system, event)
 }
 
 // Respect the fraction of a PIT clock already consumed at HLT. A local

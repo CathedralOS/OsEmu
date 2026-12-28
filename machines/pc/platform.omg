@@ -112,6 +112,23 @@ machine ordinary<'m>(
         || ((system.video.framebuffer == 0u64 || end <= system.video.framebuffer) && (system.video.mmio == 0u64 || end <= system.video.mmio)))
 }
 
+// Reset execution may also fetch from conventional RAM. Exclude all
+// ISA apertures and check the live VGA BARs before borrowing any bytes.
+public machine bootstrap_word<'m>(
+    system: @System<'m>,
+    address: u64,
+    value: @mutable u64
+) -> bool8
+    reaches none
+{
+    let low: bool8 = address <= 0xA0000u64 - 8u64 && !|vga|::claims(@system.video, address, 8u8);
+    let safe: bool8 = system.memory.ram.base == 0u64 && (low || ordinary(system, address));
+    transition safe {
+        true -> |pc|::fetch_word(@system.memory.ram.data_bytes[..], address, value),
+        false -> false
+    }
+}
+
 // Keep wide code fetches below the first live BAR. Recompute at each
 // instruction boundary because PCI configuration writes can move it.
 machine fetch_end(

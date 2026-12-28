@@ -60,7 +60,7 @@ an in-memory DHCPv4, ARP and ICMP peer. Cold PCs can use VirtIO
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `bc4b432` or newer for the processors and checkpoints.
+directories. Use Silicon `2b9d7c5` or newer for the processors and checkpoints.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```
@@ -84,6 +84,9 @@ each fetch, using page-contained 64-bit reads on ordinary RAM. The cold
 machine restricts this optimization to extended RAM with A20 open,
 below both enabled VGA BARs. It checks the limit again after each
 instruction so moving a BAR cannot leave a cached RAM aperture in use.
+Before paging, the reset decoder can also reuse short instructions in
+conventional RAM after checking the current bytes, code segment default
+size and bounds. VGA, option ROMs and the ISA hole use byte fetches.
 
 ```
 omega build --compare-tests devices/build.omg

@@ -101,13 +101,15 @@ machine bootstrap<'m>(
 {
     let legacy: bool8 = !state.cpu.paged && memory.cores.active == 0u8;
     let irq: bool8 = legacy && |cpu|::interrupt_ready(@state.cpu) && |ports|::interrupt(@board.devices);
-    let reason: |cpu|::Exit = match irq {
-        true -> {
+    mutable word: u64 = 0u64;
+    let reason: |cpu|::Exit = match {
+        irq -> {
             let vector: u8 = |ports|::acknowledge(@mutable board.devices);
             let ip: u64 = state.cpu.rip;
             |reset|::interrupt::<|cold|::System<'m>, |cold|::SystemBus::<'m>>(state, memory, vector, 2u8, ip, false)
         },
-        false -> |reset|::run::<|cold|::System<'m>,
+        !state.cpu.paged && |cold|::bootstrap_word(@$memory, |reset|::linear(@$state), @mutable word) -> |reset|::prefetched::<|cold|::System<'m>,
+        |cold|::SystemBus::<'m>>(state, memory, word), _ -> |reset|::run::<|cold|::System<'m>,
         |cold|::SystemBus::<'m>>(state, memory, 1u64)
     };
     let event: |pc|::Event = match {

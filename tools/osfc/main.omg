@@ -11,6 +11,9 @@ use {osemu_cold_checkpoint}/image.omg;
 use {osemu_storage_state}/payload.omg;
 use {silicon_x86}/checkpoint.omg as processor;
 use catalog.omg;
+use journal.omg;
+use {osemu_replay}/inputs.omg;
+use {omega}/language/core/collections/byte_observation.omg as b;
 
 machine fail(
     message: @[u8]
@@ -109,7 +112,7 @@ machine extract(
         checked in |image|::Status::Checksum -> fail("OSFC checksum mismatch"),
         !(checked in |image|::Status::Ok) -> fail("invalid OSFC container or payload"),
         part in |catalog|::Part::Info ->
-            match describe(h, layout, |image|::processor_summary(primary)) {
+            match primary.length >= 8u64 && field("start=", |b|::load_u64_le(primary, 0u64)) && describe(h, layout, |image|::processor_summary(primary)) {
                 true -> 0i32,
                 false -> fail("failed to write checkpoint summary")
             },
@@ -121,6 +124,41 @@ machine extract(
     status
 }
 
+machine convert(
+    src: @[u8],
+    dump: bool8
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+{
+    // Small journals should also work under omega run. No event needs
+    // more than 48 output bytes or fewer than seven input bytes.
+    let cap: u64 = match {
+        dump -> 128u64 +% (src.length / 32u64) *% 48u64,
+        src.length > |inputs|::MAX_BYTES / 5u64 -> |inputs|::MAX_BYTES,
+        _ -> 56u64 +% src.length *% 5u64
+    };
+    let result: i32 = match |pages|::allocate_zeroed::<u8>(cap) {
+        |pages|::ZeroedAllocation::<u8>::Failed -> fail("could not allocate conversion buffer"),
+        |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
+            mutable memory: |pages|::PageBuffer<u8> = move storage;
+            let dst: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable memory);
+            let count: u64 = match dump {
+                true -> |journal|::dump(src, dst),
+                false -> |journal|::assemble(src, dst)
+            };
+            let rc: i32 = match {
+                count == 0u64 && dump -> fail("invalid OSIN journal or unsupported step limit"),
+                count == 0u64 -> fail("invalid OSIN text, input order or event count"),
+                count <= dst.length && |output|::write(@dst[..count], 0u64) -> 0i32,
+                _ -> fail("incomplete journal export")
+            };
+            |pages|::release_plain::<u8>(move memory);
+            rc
+        }
+    };
+    result
+}
+
 machine run(
     path: @[u8],
     part: |catalog|::Part
@@ -129,8 +167,12 @@ machine run(
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
 {
     let n: u64 = blocks? |input|::image_length(path);
+    let dump: bool8 = part in |catalog|::Part::Dump;
+    let make: bool8 = part in |catalog|::Part::Make;
     let result: i32 = match {
-        n < |image|::FIXED || n > |image|::MAX_IMAGE -> fail("expected a regular OSFC file up to 8 GiB"),
+        dump && (n < 56u64 || n > |inputs|::MAX_BYTES) -> fail("expected an OSIN journal"),
+        make && (n == 0u64 || n > |journal|::MAX_TEXT) -> fail("expected an OSIN text file"),
+        !dump && !make && (n < |image|::FIXED || n > |image|::MAX_IMAGE) -> fail("expected a regular OSFC file up to 8 GiB"),
         _ ->
             match |pages|::allocate_zeroed::<u8>(n) {
                 |pages|::ZeroedAllocation::<u8>::Failed -> fail("could not allocate checkpoint buffer"),
@@ -139,9 +181,10 @@ machine run(
                     let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buf);
                     mutable scratch: [u8; 65536];
                     let read: bool8 = blocks? |input|::read_buffered(path, data, @mutable scratch[..]);
-                    let rc: i32 = match read {
-                        true -> extract(@data[..], part),
-                        false -> fail("could not read complete checkpoint")
+                    let rc: i32 = match {
+                        !read -> fail("could not read complete input"),
+                        dump || make -> convert(@data[..], dump),
+                        _ -> extract(@data[..], part)
                     };
                     |pages|::release_plain::<u8>(move buf);
                     rc
@@ -168,7 +211,7 @@ public machine main()
     let code: i32 = match !(part in |catalog|::Part::Invalid) && end in |args|::ArgumentRead::End && file in |args|::ArgumentRead::Ok && file.length <= 4096u64
             && file.length > 0u64 {
         true -> blocks? run(@path[..file.length], part),
-        false -> fail("usage: osfc (--info | --code | --vars | --primary | --secondary) INPUT.osfc")
+        false -> fail("usage: osfc (--info | --code | --vars | --primary | --secondary) INPUT.osfc | --dump-inputs FILE.osin | --make-inputs FILE.txt")
     };
     |exit|::ProcessExit::exit_process(code);
 }

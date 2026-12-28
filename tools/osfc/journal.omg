@@ -1,0 +1,264 @@
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+use {osemu_replay}/inputs.omg;
+use {osemu_replay}/wire.omg;
+use {osemu_timeline}/schedule.omg;
+use catalog.omg;
+
+// Longest canonical event: 13 step digits, ":mouse:", two signed
+// 11-character displacements, two colons, two button digits and LF.
+public const MAX_TEXT: u64 = 128u64 + 48u64 * |wire|::MAX_EVENTS;
+const MAX_STEPS: u64 = 1000000000000u64;
+
+data Number [copy] {
+    valid: bool8;
+    value: u64;
+}
+
+machine field(
+    line: @[u8],
+    prefix: @[u8]
+) -> Number
+    reaches none
+{
+    let ok: bool8 = |slice|::bytes_starts_with(line, prefix);
+    transition ok && prefix.length < line.length && line.length -% prefix.length <= 20u64 {
+        true -> digits(line, prefix.length, 0u64),
+        false -> Number { .. }
+    }
+
+    machine digits(
+        line: @[u8],
+        pos: u64,
+        n: u64
+    ) -> Number
+        requires pos < line.length
+        terminates by line.length - pos
+        reaches none
+    {
+        let d: u64 = (line[pos] -% 48u8) as u64;
+        let total: u64 = n *% 10u64 +% d;
+        transition {
+            d > 9u64 || n >(0xffffffffffffffffu64 -% d) / 10u64 -> Number { .. },
+            pos + 1u64 == line.length -> Number { valid: true, value: total },
+            _ -> digits(line, pos + 1u64, total)
+        }
+    }
+}
+
+machine header(
+    plan: @mutable |inputs|::Plan,
+    index: u64,
+    line: @[u8]
+) -> bool8
+    reaches none
+{
+    let external: bool8 = |slice|::bytes_starts_with(line, "check=external:");
+    let prefix: @[u8] = match {
+        index == 0u64 -> "start=",
+        index == 1u64 -> "steps=",
+        index == 2u64 -> "reboot=",
+        external -> "check=external:",
+        _ -> "check=inline:"
+    };
+    let n: Number = field(line, prefix);
+    let ok: bool8 = match {
+        index == 3u64 && |slice|::bytes_equal(line, "check=none") -> true,
+        !n.valid -> false,
+        index == 0u64 -> {
+            plan.start = n.value;
+            true
+        },
+        index == 1u64 -> {
+            plan.limit = n.value;
+            n.value <= MAX_STEPS
+        },
+        index == 2u64 -> {
+            plan.reboot = n.value == 1u64;
+            n.value <= 1u64
+        },
+        _ -> {
+            plan.verify = true;
+            plan.detached = external;
+            plan.expected = n.value;
+            true
+        }
+    };
+    ok
+}
+
+public machine assemble(
+    text: @[u8],
+    out: @mutable [u8]
+) -> u64
+    reaches none
+{
+    mutable plan: |inputs|::Plan = |inputs|::Plan { .. };
+    let ok: bool8 = text.length <= MAX_TEXT && lines(text, out, @mutable plan, 0u64, 0u64, 0u64);
+    transition ok {
+        true -> |inputs|::seal(out, plan),
+        false -> 0u64
+    }
+
+    machine lines(
+        text: @[u8],
+        out: @mutable [u8],
+        plan: @mutable |inputs|::Plan,
+        start: u64,
+        row: u64,
+        previous: u64
+    ) -> bool8
+        requires start <= text.length
+        terminates by text.length - start
+        reaches none
+    {
+        let end: u64 = |slice|::find_byte(text, 10u8, start);
+        let stop: u64 = match end > start && end <= text.length && text[end - 1u64] == 13u8 {
+            true -> end - 1u64,
+            false -> end
+        };
+        mutable step: u64 = previous;
+        let ok: bool8 = match {
+            stop <= start || stop > text.length || stop -% start > 64u64 -> false,
+            row < 4u64 -> header(plan, row, @text[start..stop]),
+            _ -> {
+                let e: |wire|::Event = |schedule|::journal_event(@text[start..stop]);
+                let saved: bool8 = e.kind != 0u8 && e.step >= previous && e.step <= plan.limit && plan.count < |wire|::MAX_EVENTS - 1u64 && |wire|::put(
+                    out,
+                    plan.count,
+                    e
+                );
+                step = e.step;
+                plan.count = plan.count +% 1u64;
+                saved
+            }
+        };
+        transition {
+            start == text.length -> row >= 4u64,
+            !ok -> false,
+            end == text.length -> row >= 3u64,
+            _ -> lines(text, out, plan, end + 1u64, row +% 1u64, step)
+        }
+    }
+}
+
+machine append(
+    dst: @mutable [u8],
+    at: @mutable u64,
+    text: @[u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = |slice|::copy_bytes_range(text, dst, 0u64, $at, text.length);
+    $at = $at +% text.length;
+    ok
+}
+
+machine number(
+    dst: @mutable [u8],
+    at: @mutable u64,
+    prefix: @[u8],
+    n: u64
+) -> bool8
+    reaches none
+{
+    mutable buf: [u8; 20];
+    let first: u64 = |catalog|::decimal(n, @mutable buf);
+    first < 20u64 && append(dst, at, prefix) && append(dst, at, @buf[first..])
+}
+
+machine displacement(
+    dst: @mutable [u8],
+    at: @mutable u64,
+    n: u32
+) -> bool8
+    reaches none
+{
+    let v: u64 = n as u64;
+    transition v < 2147483648u64 {
+        true -> number(dst, at, ":-", 2147483648u64 - v),
+        false -> number(dst, at, ":", v - 2147483648u64)
+    }
+}
+
+machine emit(
+    dst: @mutable [u8],
+    at: @mutable u64,
+    e: |wire|::Event
+) -> bool8
+    reaches none
+{
+    let tag: u64 = e.tag as u64;
+    let detail: u64 = e.detail as u64;
+    let ok: bool8 = number(dst, at, "", e.step);
+    let fields: bool8 = match e.kind {
+        |wire|::RECEIVE -> number(dst, at, ":serial:", tag),
+        |wire|::KEY -> number(dst, at, ":key:", tag) && number(dst, at, ":", detail >> 1u64) && number(dst, at, ":", detail & 1u64),
+        |wire|::HID -> number(dst, at, ":hid:", tag) && number(dst, at, ":", detail),
+        |wire|::MOUSE ->
+            append(dst, at, ":mouse") && displacement(dst, at, e.detail) && e.arg <= 0xffffffffu64 && displacement(dst, at, e.arg as u32) && number(
+                dst,
+                at,
+                ":",
+                tag
+            ),
+        |wire|::WHEEL -> append(dst, at, ":wheel") && displacement(dst, at, e.detail) && number(dst, at, ":", tag),
+        |wire|::POINT ->
+            number(dst, at, ":point:", e.arg & 65535u64) && number(dst, at, ":", e.arg >> 16u64) && number(dst, at, ":", tag) && displacement(dst, at, e.detail),
+        |wire|::POWER_BUTTON -> append(dst, at, ":power"),
+        _ -> false
+    };
+    ok && fields && append(dst, at, "\n")
+}
+
+public machine dump(
+    src: @[u8],
+    dst: @mutable [u8]
+) -> u64
+    reaches none
+{
+    let start: u64 = match src.length >= 24u64 {
+        true -> |b|::load_u64_le(src, 16u64),
+        false -> 0u64
+    };
+    let plan: |inputs|::Plan = |inputs|::inspect(src, start, MAX_STEPS);
+    let restart: @[u8] = match plan.reboot {
+        true -> "\nreboot=1\ncheck=",
+        false -> "\nreboot=0\ncheck="
+    };
+    mutable pos: u64 = 0u64;
+    let ok: bool8 = plan.valid && number(dst, @mutable pos, "start=", start) && number(dst, @mutable pos, "\nsteps=", plan.limit) && append(
+        dst,
+        @mutable pos,
+        restart
+    );
+    let check: bool8 = match {
+        !ok -> false,
+        !plan.verify -> append(dst, @mutable pos, "none"),
+        plan.detached -> number(dst, @mutable pos, "external:", plan.expected),
+        _ -> number(dst, @mutable pos, "inline:", plan.expected)
+    };
+    let done: bool8 = check && append(dst, @mutable pos, "\n") && events(src, dst, @mutable pos, 0u64, plan.count);
+    transition done {
+        true -> pos,
+        false -> 0u64
+    }
+
+    machine events(
+        src: @[u8],
+        dst: @mutable [u8],
+        at: @mutable u64,
+        index: u64,
+        left: u64
+    ) -> bool8
+        terminates by left
+        reaches none
+    {
+        let ok: bool8 = left > 0u64 && emit(dst, at, |wire|::get(src, index));
+        transition {
+            left == 0u64 -> true,
+            !ok -> false,
+            _ -> events(src, dst, at, index +% 1u64, left - 1u64)
+        }
+    }
+}

@@ -55,3 +55,58 @@ The two-disk Cathedral user-picker checkpoint produced firmware CODE,
 primary and secondary disks identical to their original files. An Alpine
 checkpoint yielded a 3,672,576-byte OSAD for a 64 GiB SATA disk with 56
 allocated pages. Missing and truncated inputs produced no output.
+
+## Inspect, edit or create a PC input journal
+
+Use `--dump-inputs` on an [OSIN recording](../../machines/replay/#checkpoint-input-journals).
+Keep both files private because they can contain typed passwords.
+
+```
+omega run tools/osfc/build.omg -- --dump-inputs build/in.osin >build/inputs.txt
+omega run tools/osfc/build.omg -- --make-inputs build/inputs.txt >build/copy.osin
+cmp build/in.osin build/copy.osin
+```
+
+For long sessions use the native build. Here is the complete text of a
+recording that typed a 7 and Return in a running Alpine shell. The two
+checksums depend on the exact machine state.
+
+```
+start=5897346880814331046
+steps=34000000
+reboot=0
+check=external:2475021288630077818
+2000000:serial:55
+3000000:serial:13
+```
+
+Use the four header lines in that order. Copy `start=` from `osfc --info`
+on the initial checkpoint. Steps are relative to restore and range from
+zero through one trillion. Set `reboot=1` to follow guest resets. Use
+`check=none` to author new inputs. To verify a known final state, use
+`check=inline:N` or `check=external:N` with the final OSFC's decimal
+`start` value. External verification covers the binding to the saved
+sparse disk. The [desktop runner](../../apps/desktop/) checks these
+values when replaying against actual machine state.
+
+Each subsequent line holds one event in decimal schedule syntax.
+
+```
+0:key:90:0:1
+0:key:90:0:0
+1:mouse:-3:5:1
+2:wheel:-1:0
+3:point:16384:8192:0:1
+4:hid:4:1
+5:hid:4:0
+6:serial:13
+7:power
+```
+
+The file accepts up to 1,048,575 events with nondecreasing timestamps.
+Ties preserve line order, including at the final step. Mouse displacements
+can use the full signed 32-bit range. Device availability and input queue
+capacity are checked during playback. The converter validates the journal
+CRC, record fields, length and ordering. It requires no checkpoint or ISO.
+Both the native build and `omega run` reproduced the Alpine recording
+byte for byte.

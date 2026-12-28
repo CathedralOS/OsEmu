@@ -128,6 +128,8 @@ that produced it.
 journal. The starting OSFC checksum identifies the initial machine.
 The optional final OSFC checksum covers RAM, disks, CPU and devices.
 Keep journals private. They can include typed passwords.
+Use [osfc](../../tools/osfc/#inspect-edit-or-create-a-pc-input-journal)
+to convert between OSIN and an editable text schedule.
 
 OSIN v1 uses the same 24-byte header and 32-byte records as OSRP, with
 magic `OSIN`, an input count excluding the terminal record, and the

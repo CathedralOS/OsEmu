@@ -1,4 +1,6 @@
 use catalog.omg;
+use journal.omg;
+use {osemu_replay}/inputs.omg;
 use {omega}/language/core/collections/slice.omg;
 use {osemu_cold_checkpoint}/image.omg;
 use {osemu_storage_state}/payload.omg;
@@ -22,6 +24,49 @@ machine check(
     {
         crash Trap;
     }
+}
+
+machine journal_round_trip()
+    satisfies CliTests::run
+{
+    let text: @[u8] = "start=18446744073709551615\nsteps=1000000000000\nreboot=1\ncheck=external:18446744073709551614\n0:serial:255\n0:key:131:1:0\n1:hid:224:1\n2:point:32767:0:7:-127\n2:mouse:-2147483648:2147483647:31\n2:wheel:-7:31\n1000000000000:power\n";
+    mutable osin: [u8; 280];
+    mutable dst: [u8; 512];
+    check(|journal|::assemble(text, @mutable osin[..]) == 280u64);
+    let plan: |inputs|::Plan = |inputs|::inspect(@osin[..], 18446744073709551615u64, 1000000000000u64);
+    check(plan.valid && plan.count == 7u64 && plan.reboot && plan.detached && plan.verify && plan.expected == 18446744073709551614u64);
+    let n: u64 = |journal|::dump(@osin[..], @mutable dst[..]);
+    check(n == text.length && n <= 512u64 && |slice|::bytes_equal(@dst[..n], text));
+    check(|journal|::dump(@osin[..], @mutable dst[..20]) == 0u64);
+    osin[32] = osin[32] ^ 1u8;
+    check(|journal|::dump(@osin[..], @mutable dst[..]) == 0u64);
+}
+
+machine journal_boundary()
+    satisfies CliTests::run
+{
+    mutable osin: [u8; 56];
+    check(|journal|::assemble("start=42\r\nsteps=0\r\nreboot=0\r\ncheck=none", @mutable osin[..]) == 56u64);
+    let plan: |inputs|::Plan = |inputs|::inspect(@osin[..], 42u64, 0u64);
+    check(plan.valid && !plan.verify && !plan.detached && !plan.reboot && plan.count == 0u64);
+    check(|journal|::assemble("start=3\nsteps=2\nreboot=1\ncheck=inline:0\n", @mutable osin[..]) == 56u64);
+    let checked: |inputs|::Plan = |inputs|::inspect(@osin[..], 3u64, 2u64);
+    check(checked.valid && checked.verify && checked.expected == 0u64 && !checked.detached);
+    check(|journal|::assemble("start=3\nsteps=2\nreboot=1\ncheck=inline:0\n0:power\n", @mutable osin[..]) == 0u64);
+}
+
+machine journal_refusal()
+    satisfies CliTests::run
+{
+    mutable dst: [u8; 128];
+    check(|journal|::assemble("start=18446744073709551616\nsteps=0\nreboot=1\ncheck=none\n", @mutable dst[..]) == 0u64);
+    check(|journal|::assemble("start=0\nsteps=1\nreboot=0\n", @mutable dst[..]) == 0u64);
+    check(|journal|::assemble("start=0\nsteps=1\nreboot=0\ncheck=inline:\n", @mutable dst[..]) == 0u64);
+    check(|journal|::assemble("start=0\nsteps=1\nreboot=2\ncheck=none\n", @mutable dst[..]) == 0u64);
+    check(|journal|::assemble("start=0\nsteps=1\nreboot=0\ncheck=none\n2:power", @mutable dst[..]) == 0u64);
+    check(|journal|::assemble("start=0\nsteps=1\nreboot=0\ncheck=none\n1:power\n0:power", @mutable dst[..]) == 0u64);
+    check(|journal|::assemble("start=0\nsteps=1\nreboot=0\ncheck=none\n0:serial:256", @mutable dst[..]) == 0u64);
+    check(|journal|::assemble("start=0\nsteps=1\nreboot=0\ncheck=none\n\n", @mutable dst[..]) == 0u64);
 }
 
 machine offsets()

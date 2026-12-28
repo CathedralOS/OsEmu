@@ -201,6 +201,8 @@ to stderr. Use a separate output file and keep the original template.
 Use `--vars-out=NEW.fd` in the same position to leave stdout available
 for serial, frames or a [sparse disk](devices/ata_stream/). This form
 requires an input VARS template and refuses an existing destination.
+For [graphics, variables and disk in one run](devices/ata_stream/#capture-the-installer-display-and-both-writable-images),
+use `--vars-out=NEW.fd --frame=STEPS --sparse=64,256 --disk-out=NEW.osad`.
 
 The [cold PC bus](machines/pc/platform.omg) routes xAPIC MMIO and a
 [PCI VGA adapter](devices/vga/) with 16 MiB of video memory at 00:02.0.

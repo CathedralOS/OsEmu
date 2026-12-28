@@ -159,14 +159,38 @@ machine select_media(
     };
     let end: u64 = |choice|::profile(@mutable profile[..], flag, request);
     let run: |choice|::Run = |choice|::settings(flag);
+    mutable save: [u8; 4096];
+    let next: u64 = match sparse {
+        true -> first +% 1u64,
+        false -> first
+    };
+    let target: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(next, @mutable save[..]);
+    let named: bool8 = target in |args|::ArgumentRead::Ok && target.length <= 4096u64 && |slice|::bytes_starts_with(@save[..target.length], "--disk-out=");
+    let disk_path: @[u8] = match named && target in |args|::ArgumentRead::Ok && target.length > 11u64 && target.length <= 4096u64 {
+        true -> @save[11..target.length],
+        false -> ""
+    };
+    let paths: |primary|::Outputs = |primary|::Outputs { vars: destination, disk: disk_path };
+    let valid: bool8 = match named && sparse && !output && !|slice|::bytes_equal(disk_path, destination) {
+        true -> blocks? unused_path(disk_path),
+        false -> !named
+    };
+    let media: u64 = match named {
+        true -> next +% 1u64,
+        false -> next
+    };
     let result: i32 = match {
+        !valid -> {
+            |stderr|::ErrorConsole::write_line("--disk-out=NEW.osad needs a separate new path immediately after --sparse=GIB[,MIB]");
+            2i32
+        },
         output && run.vars_out -> {
             |stderr|::ErrorConsole::write_line("--vars-out and --sparse-out both require stdout");
             2i32
         },
-        !sparse -> blocks? select_attachment(first, flag, mib, controller, destination),
+        !sparse -> blocks? select_attachment(first, flag, mib, controller, @paths),
         end > 0u64 && end <= 4112u64 -> {
-            blocks? select_attachment(first +% 1u64, @profile[..end], mib, controller, destination)
+            blocks? select_attachment(media, @profile[..end], mib, controller, @paths)
         },
         _ -> {
             |stderr|::ErrorConsole::write_line("expected --sparse=GIB[,MIB] or --sparse-out=GIB[,MIB], 1..127 GiB and optional 1..65536 MiB within disk size");
@@ -181,7 +205,7 @@ machine select_attachment(
     options: @[u8],
     mib: u64,
     controller: |choice|::Bus,
-    destination: @[u8]
+    destination: @|primary|::Outputs
 ) -> i32
     blocks?
     terminates?
@@ -274,16 +298,16 @@ machine boot(
     let request: |choice|::Budget = |choice|::unpack(options);
     let status: i32 = match {
         request.gib == 0u8 -> {
-            let raw: |disk|::Profile = |disk|::Profile {
+            mutable raw: |disk|::Profile = |disk|::Profile {
                 sata: sata && media.length != 0u64,
                 optical: optical,
                 vars_out: |choice|::settings(options).vars_out,
                 ..
             };
-            boot_media(code, vars, ram, vram, media, options, @raw)
+            boot_media(code, vars, ram, vram, media, options, @mutable raw)
         },
         media.length >= 8u64 && options.length >= |choice|::PROFILE -> {
-            let sparse: |disk|::Profile = |disk|::Profile {
+            mutable sparse: |disk|::Profile = |disk|::Profile {
                 sata: sata,
                 optical: optical,
                 vars_out: |choice|::settings(@options[|choice|::PROFILE..]).vars_out,
@@ -292,7 +316,10 @@ machine boot(
                 allocated: |bytes|::load_u32_le(@media[..], 4u64) as u64,
                 output: request.output
             };
-            boot_media(code, vars, ram, vram, @mutable media[8..], @options[|choice|::PROFILE..], @sparse)
+            let result: i32 = boot_media(code, vars, ram, vram, @mutable media[8..], @options[|choice|::PROFILE..], @mutable sparse);
+            // Return the final page count through the private arena prefix.
+            |bytes|::store_u32_le(media, 4u64, (sparse.allocated & 0x1fffffu64) as u32);
+            result
         },
         _ -> 2i32
     };
@@ -306,7 +333,7 @@ machine boot_media(
     vram: @mutable [u8],
     media: @mutable [u8],
     payload: @[u8],
-    profile: @|disk|::Profile
+    profile: @mutable |disk|::Profile
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
@@ -381,7 +408,7 @@ machine with_disk<'s>(
     plan: @mutable |schedule|::Plan,
     capture: bool8,
     session: @mutable |shell|::Session<'s>,
-    profile: @|disk|::Profile
+    profile: @mutable |disk|::Profile
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
@@ -416,7 +443,7 @@ machine start_system<'s>(
     plan: @mutable |schedule|::Plan,
     capture: bool8,
     session: @mutable |shell|::Session<'s>,
-    profile: @|disk|::Profile
+    profile: @mutable |disk|::Profile
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
@@ -458,7 +485,7 @@ machine start_system<'s>(
     // QEMU's PIIX profile wires legacy IDE directly to the ISA ports.
     // OVMF probes these before writing either IDETIM enable bit.
     memory.disk.fixed_ports = true;
-    let primary: |stream|::Status = |disk|::prepare(@mutable memory.disk, profile);
+    let primary: |stream|::Status = |disk|::prepare(@mutable memory.disk, @$profile);
     mutable state: |reset|::State = |reset|::create();
     // A 40-bit bus leaves room for the high RAM bank without asking
     // firmware for a 64 TiB identity map.
@@ -489,6 +516,7 @@ machine start_system<'s>(
             |stderr|::ErrorConsole::write_line("");
             let limit: u64 = plan.limit;
             let result: i32 = execute(@mutable state, @mutable board, @mutable memory, plan, capture || profile.output || profile.vars_out, session, limit);
+            profile.allocated = memory.disk.drive.layout.allocated;
             let status: i32 = match session.command.length > 0u64 && !session.done && result == 0i32 {
                 true -> 1i32,
                 false -> result
@@ -544,7 +572,7 @@ machine start_system<'s>(
                     |stderr|::ErrorConsole::write_line("sparse ATA arena exhausted. Write aborted before data transfer");
                     2i32
                 },
-                profile.output -> |disk|::emit(@memory.disk.drive, status),
+                profile.output -> status,
                 profile.vars_out -> emit_vars(@memory.memory.rom.vars[..], status),
                 capture && status == 2i32 -> 2i32,
                 capture && !|frame|::emit(@memory.video, @memory.vram[..]) -> {

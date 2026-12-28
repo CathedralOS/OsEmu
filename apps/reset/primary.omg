@@ -15,6 +15,12 @@ use {osemu_reset_scanout}/options.omg;
 use {osemu_ata_stream}/stream.omg;
 use {osemu_ata_stream}/paged.omg;
 use {osemu_ata}/sparse.omg;
+use disk.omg as export_disk;
+
+public data Outputs<'p> {
+    vars: @'p [u8];
+    disk: @'p [u8];
+}
 
 machine fail(
     message: @[u8]
@@ -28,7 +34,7 @@ machine fail(
 public machine run<const Engine: |input|::Guest>(
     first: u64,
     flag: @[u8],
-    destination: @[u8]
+    destination: @Outputs
 ) -> i32
     blocks?
     terminates?
@@ -40,7 +46,7 @@ public machine run<const Engine: |input|::Guest>(
     };
     transition request.gib != 0u8 {
         true -> blocks? select::<Engine>(first, flag, request, destination),
-        false -> blocks? |input|::configured_export::<Engine>(true, first, flag, |input|::LIMIT, destination)
+        false -> blocks? |input|::configured_export::<Engine>(true, first, flag, |input|::LIMIT, destination.vars)
     }
 }
 
@@ -48,7 +54,7 @@ machine select<const Engine: |input|::Guest>(
     first: u64,
     flag: @[u8],
     request: |options|::Budget,
-    destination: @[u8]
+    destination: @Outputs
 ) -> i32
     blocks?
     terminates?
@@ -177,7 +183,7 @@ machine reserve<const Engine: |input|::Guest>(
     vars: @[u8],
     flag: @[u8],
     source: Source,
-    destination: @[u8]
+    destination: @Outputs
 ) -> i32
     blocks?
     terminates?
@@ -214,11 +220,20 @@ machine reserve<const Engine: |input|::Guest>(
                     };
                     blocks? close(source);
                     let code: i32 = match status in |stream|::Status::Ok && size <= data.length {
-                        true -> blocks? |input|::prepared_export::<Engine>(vars, @mutable data[..size], flag, destination),
+                        true -> blocks? |input|::prepared_export::<Engine>(vars, @mutable data[..size], flag, destination.vars),
                         false -> fail(|stream|::message(status))
                     };
+                    let output: bool8 = flag.length >= 4u64 && |options|::unpack(@flag[4..]).output;
+                    let result: i32 = match (output || destination.disk.length > 0u64) && (code == 0i32 || code == 1i32) && size >= 8u64 && size <= data.length {
+                        true -> {
+                            mutable final_disk: |sparse|::Layout = d;
+                            final_disk.allocated = |bytes|::load_u32_le(@data[..], 4u64) as u64;
+                            blocks? |export_disk|::emit(@data[8..size], final_disk, destination.disk, code)
+                        },
+                        false -> code
+                    };
                     |pages|::release_plain::<u8>(move buffer);
-                    code
+                    result
                 }
             }
     };

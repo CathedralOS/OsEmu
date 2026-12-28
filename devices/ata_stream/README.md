@@ -8,6 +8,8 @@ previously exported OSAD image. Omit it for a blank disk. The size
 must match on every load.
 
 - `--sparse=GIB[,MIB]` keeps the primary private for the duration of the run.
+  Add `--disk-out=NEW.osad` immediately after this option to save it
+  while leaving stdout available for frames, serial or raw VARS.
 - `--sparse-out=GIB[,MIB]` writes one complete OSAD image to stdout. Serial
   output and diagnostics go to stderr. If `--frame=STEPS,EVENT...`
   is present, the schedule and limit still apply and the disk replaces
@@ -44,6 +46,28 @@ status, including status 1 for a step limit or guest fault. Check the
 stop reason and discard incomplete output on status 2.
 To preserve the firmware store too, combine `--vars-out=NEW.fd` with
 `--sparse-out` as in the [two-boot example](../../firmware/flash/#save-variables-with-a-disk).
+Use [osad-raw](../../tools/osad-raw/) to exchange disks with QEMU.
+
+## Capture the installer display and both writable images
+
+Use the [Alpine menu ISO](../../docs/reset-frame.md) as `$MENU` and
+the first disk from the two-boot example. Give all three outputs new
+paths. The runner refuses existing named destinations and creates
+each exclusively. Shell redirection of stdout remains the caller's
+responsibility. The outputs are separate writes. Discard all on status 2.
+
+```
+build/reset/osemu_reset --vars-out=build/menu.fd \
+  '--frame=1300000000+1650000000,1300000000:key:90:0:1,1304000000:key:90:0:0' \
+  --sparse=64,256 --disk-out=build/menu.osad --cdrom "$MENU" \
+  "$VARS" build/a.osad < "$CODE" > build/menu.ppm 2> build/menu.log
+cmp build/a.osad build/menu.osad
+```
+
+This run stopped at the requested limit with status 1. The two PPM
+images occupied 6,144,032 bytes and matched the disc-only run. The
+68,096-byte OSAD disk retained its last-sector marker. The new VARS
+file contained 540,672 bytes.
 
 ## Test a large round trip
 

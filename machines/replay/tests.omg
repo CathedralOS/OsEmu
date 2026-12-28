@@ -1,0 +1,296 @@
+use wire.omg;
+use events.omg;
+use replay.omg as engine;
+use {osemu_core}/memory.omg as mem;
+use {osemu_pc}/pc.omg;
+use {osemu_pc}/smoke.omg;
+use {osemu_devices}/ports.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public trait ReplayTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine guest_stops()
+    satisfies ReplayTests::run
+{
+    mutable code: [u8; 1] = [0xF4u8];
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable code[..] };
+    mutable board: |pc|::Pc = |pc|::start(0u64);
+    let e: |wire|::Event = |events|::advance(@mutable board, @mutable ram, 0u64, 0u64, false);
+    expect(e.kind == |wire|::STOP && e.tag == |wire|::HALTED);
+}
+
+machine uart_echo()
+    satisfies ReplayTests::run
+{
+    mutable code: [u8; 8] = [0xBAu8, 0xF8u8, 3u8, 0u8, 0u8, 0xECu8, 0xEEu8, 0xF4u8];
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable code[..] };
+    mutable board: |pc|::Pc = |pc|::start(0u64);
+    let keys: [|wire|::Event; 1] = [|wire|::receive(1u64, 65u8)];
+    mutable trace: [u8; 120];
+    let r: |engine|::Result = |engine|::record(@mutable board, @mutable ram, @keys[..], 4u64, 0u64, @mutable trace[..]);
+    expect(r.status in |engine|::Status::Ok && r.size == 120u64 && r.step == 3u64);
+    let sent: |wire|::Event = |wire|::get(@trace[..], 1u64);
+    expect(sent.kind == |wire|::SEND && sent.tag == 65u8 && sent.step == 2u64);
+    mutable again: |pc|::Pc = |pc|::start(0u64);
+    let played: |engine|::Result = |engine|::replay(@mutable again, @mutable ram, @trace[..], 4u64);
+    expect(played.status in |engine|::Status::Ok && played.step == 3u64 && played.actual.tag == |wire|::HALTED);
+}
+
+machine expect(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine version_one()
+    satisfies ReplayTests::run
+{
+    mutable buf: [u8; 88];
+    let event: |wire|::Event = |wire|::mouse(0u64, -1i32, 2i32, 7u8);
+    expect(|wire|::put(@mutable buf[..], 0u64, event));
+    expect(|wire|::put(@mutable buf[..], 1u64, |wire|::Event { step: 0u64, kind: |wire|::STOP, tag: |wire|::HALTED,.. }));
+    expect(|wire|::seal(@mutable buf[..], 2u64, 10u64) == 88u64);
+    let info: |wire|::Info = |wire|::inspect(@buf[..], 1u64);
+    expect(info.status in |wire|::Status::Ok && info.steps == 1u64 && info.count == 2u64 && info.interval == 10u64);
+    let decoded: |wire|::Event = |wire|::get(@buf[..], 0u64);
+    expect(|wire|::same(event, decoded) && |wire|::delta(decoded.detail) == -1i32);
+}
+
+data Guest {
+    ram: [u8; 57344];
+}
+
+machine cathedral_record_play_and_diverge()
+    satisfies ReplayTests::run
+{
+    mutable storage: Guest = Guest { .. };
+    mutable trace: [u8; 120];
+    let none: [|wire|::Event; 1] = [|wire|::Event { .. }];
+    mutable board: |pc|::Pc = |smoke|::prepare(@mutable storage.ram[..]);
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable storage.ram[..] };
+    let r: |engine|::Result = |engine|::record(@mutable board, @mutable ram, @none[0u64..0u64], 100u64, 0u64, @mutable trace[..]);
+    expect(r.status in |engine|::Status::Ok && r.size == 120u64);
+    let s: |wire|::Event = |wire|::get(@trace[..], 0u64);
+    let p: |wire|::Event = |wire|::get(@trace[..], 1u64);
+    expect(s.kind == |wire|::SEND && s.tag == 83u8 && p.kind == |wire|::SEND && p.tag == 80u8);
+    expect(s.step < p.step && p.step < r.step);
+    expect(r.actual.tag == |wire|::OUTPUT_PORT && r.actual.arg == 0x100F4u64 && r.actual.detail == 16u32);
+    let ok: |engine|::Result = run_guest(@trace[..], false);
+    expect(ok.status in |engine|::Status::Ok && ok.step == r.step && ok.index == 2u64);
+    let failure: |engine|::Result = run_guest(@trace[..], true);
+    expect(failure.status in |engine|::Status::Diverged && failure.index == 0u64 && failure.expected.tag == 83u8);
+    expect(failure.step < s.step && failure.actual.kind == |wire|::STOP && failure.actual.detail == 17u32);
+}
+
+machine run_guest(
+    trace: @[u8],
+    changed: bool8
+) -> |engine|::Result
+    reaches none
+{
+    mutable storage: Guest = Guest { .. };
+    mutable board: |pc|::Pc = |smoke|::prepare(@mutable storage.ram[..]);
+    // Change the immediate passed to the ring-0 syscall handler.
+    match changed {
+        true -> {
+            storage.ram[0x600A] = 0x35u8;
+        },
+        false -> {}
+    };
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable storage.ram[..] };
+    |engine|::replay(@mutable board, @mutable ram, trace, 100u64)
+}
+
+machine start_input(
+    board: @mutable |pc|::Pc
+)
+    crashes? Trap
+{
+    _ = |ports|::write(@mutable board.devices, 0x64u16, 0xAEu8);
+    _ = |ports|::write(@mutable board.devices, 0x64u16, 0xA8u8);
+    _ = |ports|::write(@mutable board.devices, 0x64u16, 0xD4u8);
+    _ = |ports|::write(@mutable board.devices, 0x60u16, 0xF4u8);
+    expect(|ports|::read(@mutable board.devices, 0x60u16).value == 0xFAu8);
+}
+
+machine ps2_make_break_and_motion()
+    satisfies ReplayTests::run
+{
+    mutable code: [u8; 1] = [0xF4u8];
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable code[..] };
+    mutable board: |pc|::Pc = |pc|::start(0u64);
+    start_input(@mutable board);
+    let keys: [|wire|::Event; 3] = [
+        |wire|::key(0u64, 0x75u8, true, true),
+        |wire|::key(0u64, 0x75u8, true, false),
+        |wire|::mouse(0u64, -3i32, 5i32, 1u8)
+    ];
+    mutable trace: [u8; 152];
+    let r: |engine|::Result = |engine|::record(@mutable board, @mutable ram, @keys[..], 1u64, 0u64, @mutable trace[..]);
+    expect(r.status in |engine|::Status::Ok && r.size == 152u64 && r.step == 0u64);
+    mutable disabled: |pc|::Pc = |pc|::start(0u64);
+    let rejected: |engine|::Result = |engine|::replay(@mutable disabled, @mutable ram, @trace[..], 1u64);
+    expect(rejected.status in |engine|::Status::InputRefused && rejected.index == 0u64 && disabled.processor.retired == 0u64);
+    mutable again: |pc|::Pc = |pc|::start(0u64);
+    start_input(@mutable again);
+    let played: |engine|::Result = |engine|::replay(@mutable again, @mutable ram, @trace[..], 1u64);
+    expect(played.status in |engine|::Status::Ok);
+    expect(|ports|::read(@mutable again.devices, 0x60u16).value == 0xE0u8);
+    expect(|ports|::read(@mutable again.devices, 0x60u16).value == 0x75u8);
+    expect(|ports|::read(@mutable again.devices, 0x60u16).value == 0xE0u8);
+    expect(|ports|::read(@mutable again.devices, 0x60u16).value == 0xF0u8);
+    expect(|ports|::read(@mutable again.devices, 0x60u16).value == 0x75u8);
+    expect(|ports|::read(@mutable again.devices, 0x60u16).value == 0x19u8);
+    expect(|ports|::read(@mutable again.devices, 0x60u16).value == 0xFDu8);
+    expect(|ports|::read(@mutable again.devices, 0x60u16).value == 5u8);
+}
+
+machine fixed_budget_and_checkpoints()
+    satisfies ReplayTests::run
+{
+    // inc eax / jmp back. Replacing inc with dec preserves RIP and the
+    // retire count while changing the checkpoint's register fingerprint.
+    mutable code: [u8; 4] = [0xFFu8, 0xC0u8, 0xEBu8, 0xFCu8];
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable code[..] };
+    let empty: [|wire|::Event; 1] = [|wire|::Event { .. }];
+    mutable board: |pc|::Pc = |pc|::start(0u64);
+    mutable first: [u8; 120];
+    let a: |engine|::Result = |engine|::record(@mutable board, @mutable ram, @empty[0u64..0u64], 64u64, 32u64, @mutable first[..]);
+    expect(a.status in |engine|::Status::Ok && a.actual.tag == |wire|::BUDGET && a.step == 64u64 && a.size == 120u64);
+    expect(board.processor.retired == 64u64 && board.phase == 0u8 && board.processor.gpr[0] == 32u64);
+    let checkpoint: |wire|::Event = |wire|::get(@first[..], 0u64);
+    expect(checkpoint.step == 31u64 && checkpoint.kind == |wire|::CHECK && checkpoint.rip == 0u64 && checkpoint.arg == 32u64);
+    mutable second: [u8; 120];
+    |slice|::fill_bytes(@mutable second[..], 0xCCu8);
+    mutable repeat: |pc|::Pc = |pc|::start(0u64);
+    let b: |engine|::Result = |engine|::record(@mutable repeat, @mutable ram, @empty[0u64..0u64], 64u64, 32u64, @mutable second[..]);
+    expect(b.status in |engine|::Status::Ok && |slice|::bytes_equal(@first[..], @second[..]));
+    mutable again: |pc|::Pc = |pc|::start(0u64);
+    let small: |engine|::Result = |engine|::replay(@mutable again, @mutable ram, @first[..], 63u64);
+    expect(small.status in |engine|::Status::InvalidTrace && small.wire_status in |wire|::Status::Limit && again.processor.retired == 0u64);
+    let ok: |engine|::Result = |engine|::replay(@mutable again, @mutable ram, @first[..], 1000u64);
+    expect(ok.status in |engine|::Status::Ok && again.processor.retired == 64u64);
+    ram.data_bytes[1] = 0xC8u8;
+    mutable changed: |pc|::Pc = |pc|::start(0u64);
+    let bad: |engine|::Result = |engine|::replay(@mutable changed, @mutable ram, @first[..], 64u64);
+    expect(bad.status in |engine|::Status::Diverged && bad.step == 31u64 && bad.index == 0u64);
+    expect(bad.actual.rip == bad.expected.rip && bad.actual.arg == bad.expected.arg && bad.actual.detail != bad.expected.detail);
+}
+
+machine invalid_trace_cannot_start_guest()
+    satisfies ReplayTests::run
+{
+    mutable trace: [u8; 88];
+    expect(|wire|::put(@mutable trace[..], 0u64, |wire|::receive(0u64, 76u8)));
+    expect(|wire|::put(@mutable trace[..], 1u64, |wire|::Event { kind: |wire|::STOP, tag: |wire|::HALTED, rip: 1u64,.. }));
+    expect(|wire|::seal(@mutable trace[..], 2u64, 0u64) == 88u64);
+    expect(|slice|::bytes_equal(@trace[0u64..4u64], "OSRP"));
+    expect(trace[4] == 1u8 && trace[6] == 32u8 && trace[8] == 2u8 && trace[32] == 1u8 && trace[33] == 76u8);
+    expect(|wire|::inspect(@trace[0u64..16u64], 1u64).status in |wire|::Status::Length);
+    expect(|wire|::inspect(@trace[0u64..87u64], 1u64).status in |wire|::Status::Length);
+    trace[0] = 0u8;
+    expect(|wire|::inspect(@trace[..], 1u64).status in |wire|::Status::Signature);
+    trace[0] = 79u8;
+    trace[4] = 2u8;
+    expect(|wire|::inspect(@trace[..], 1u64).status in |wire|::Status::Version);
+    trace[4] = 1u8;
+    trace[8] = 1u8;
+    expect(|wire|::inspect(@trace[..], 1u64).status in |wire|::Status::Length);
+    trace[8] = 2u8;
+    trace[66] = 1u8;
+    expect(|wire|::inspect(@trace[..], 1u64).status in |wire|::Status::Checksum);
+    // The final record still has a reserved bit set after re-sealing.
+    _ = |wire|::seal(@mutable trace[..], 2u64, 0u64);
+    mutable code: [u8; 1] = [0xF4u8];
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable code[..] };
+    mutable board: |pc|::Pc = |pc|::start(0u64);
+    let result: |engine|::Result = |engine|::replay(@mutable board, @mutable ram, @trace[..], 1u64);
+    expect(result.status in |engine|::Status::InvalidTrace && result.index == 1u64 && result.wire_status in |wire|::Status::Invalid);
+    expect(board.processor.retired == 0u64 && board.phase == 0u8 && board.devices.com1.count == 0u64);
+}
+
+machine invalid_event_or_order()
+    satisfies ReplayTests::run
+{
+    mutable trace: [u8; 88];
+    let stop: |wire|::Event = |wire|::Event { kind: |wire|::STOP, tag: |wire|::HALTED, .. };
+    expect(!|wire|::put(@mutable trace[..], 2u64, stop));
+    expect(!|wire|::put(@mutable trace[..], 0xFFFF_FFFF_FFFF_FFFFu64, stop));
+    expect(!|wire|::put(@mutable trace[..], 0u64, |wire|::Event { kind: 8u8,.. }));
+    expect(!|wire|::put(@mutable trace[..], 0u64, |wire|::mouse(0u64, 1i32, 1i32, 8u8)));
+    expect(!|wire|::put(@mutable trace[..], 0u64, |wire|::key(0u64, 0u8, false, false)));
+    expect(!|wire|::put(@mutable trace[..], 0u64, |wire|::Event { kind: |wire|::STOP, tag: |wire|::OUTPUT_PORT, arg: 0xF4u64,.. }));
+    expect(|wire|::put(@mutable trace[..], 0u64, |wire|::receive(1u64, 1u8)));
+    expect(|wire|::put(@mutable trace[..], 1u64, stop));
+    _ = |wire|::seal(@mutable trace[..], 2u64, 0u64);
+    expect(|wire|::inspect(@trace[..], 2u64).status in |wire|::Status::Order);
+    expect(|wire|::put(@mutable trace[..], 0u64, |wire|::Event { kind: |wire|::SEND,.. }));
+    _ = |wire|::seal(@mutable trace[..], 2u64, 0u64);
+    expect(|wire|::inspect(@trace[..], 2u64).status in |wire|::Status::Order);
+    expect(|wire|::put(@mutable trace[..], 0u64, stop));
+    _ = |wire|::seal(@mutable trace[..], 2u64, 0u64);
+    expect(|wire|::inspect(@trace[..], 2u64).status in |wire|::Status::Terminal);
+    expect(|wire|::put(@mutable trace[..], 0u64, |wire|::receive(0u64, 1u8)));
+    expect(|wire|::put(@mutable trace[..], 1u64, |wire|::receive(1u64, 1u8)));
+    _ = |wire|::seal(@mutable trace[..], 2u64, 0u64);
+    expect(|wire|::inspect(@trace[..], 2u64).status in |wire|::Status::Terminal);
+}
+
+machine extra_and_missing_output()
+    satisfies ReplayTests::run
+{
+    // Same instruction boundaries with and without OUT DX,AL.
+    mutable code: [u8; 7] = [0xBAu8, 0xF8u8, 3u8, 0u8, 0u8, 0xEEu8, 0xF4u8];
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable code[..] };
+    mutable board: |pc|::Pc = |pc|::start(0u64);
+    let empty: [|wire|::Event; 1] = [|wire|::Event { .. }];
+    mutable trace: [u8; 88];
+    let sent: |engine|::Result = |engine|::record(@mutable board, @mutable ram, @empty[0u64..0u64], 3u64, 0u64, @mutable trace[..]);
+    expect(sent.status in |engine|::Status::Ok && sent.size == 88u64);
+    ram.data_bytes[5] = 0x90u8;
+    mutable changed: |pc|::Pc = |pc|::start(0u64);
+    let missing: |engine|::Result = |engine|::replay(@mutable changed, @mutable ram, @trace[..], 3u64);
+    expect(missing.status in |engine|::Status::Diverged && missing.step == 1u64 && missing.expected.kind == |wire|::SEND && missing.actual.kind == 0u8);
+    mutable quiet: |pc|::Pc = |pc|::start(0u64);
+    let silent: |engine|::Result = |engine|::record(@mutable quiet, @mutable ram, @empty[0u64..0u64], 3u64, 0u64, @mutable trace[..]);
+    expect(silent.status in |engine|::Status::Ok && silent.size == 56u64);
+    ram.data_bytes[5] = 0xEEu8;
+    mutable original: |pc|::Pc = |pc|::start(0u64);
+    let extra: |engine|::Result = |engine|::replay(@mutable original, @mutable ram, @trace[0u64..56u64], 3u64);
+    expect(extra.status in |engine|::Status::Diverged && extra.step == 1u64 && extra.index == 0u64 && extra.actual.kind == |wire|::SEND);
+    expect(extra.expected.kind == |wire|::STOP && extra.expected.step == 2u64);
+}
+
+machine schedule_and_capacity_refusals()
+    satisfies ReplayTests::run
+{
+    mutable code: [u8; 1] = [0xF4u8];
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable code[..] };
+    let keys: [|wire|::Event; 2] = [|wire|::receive(1u64, 1u8), |wire|::receive(0u64, 2u8)];
+    mutable board: |pc|::Pc = |pc|::start(0u64);
+    mutable trace: [u8; 120];
+    let bad: |engine|::Result = |engine|::record(@mutable board, @mutable ram, @keys[..], 2u64, 0u64, @mutable trace[..]);
+    expect(bad.status in |engine|::Status::InvalidSchedule && bad.index == 1u64);
+    let short: |engine|::Result = |engine|::record(@mutable board, @mutable ram, @keys[1u64..2u64], 1u64, 0u64, @mutable trace[0u64..87u64]);
+    expect(short.status in |engine|::Status::Capacity && board.processor.retired == 0u64 && board.devices.com1.count == 0u64);
+    let zero: |engine|::Result = |engine|::record(@mutable board, @mutable ram, @keys[0u64..0u64], 0u64, 1u64, @mutable trace[..]);
+    expect(zero.status in |engine|::Status::Ok && zero.actual.tag == |wire|::BUDGET && zero.size == 56u64);
+    let played: |engine|::Result = |engine|::replay(@mutable board, @mutable ram, @trace[0u64..56u64], 0u64);
+    expect(played.status in |engine|::Status::Ok && board.processor.retired == 0u64);
+    let unused: |engine|::Result = |engine|::record(@mutable board, @mutable ram, @keys[0u64..1u64], 2u64, 0u64, @mutable trace[..]);
+    expect(unused.status in |engine|::Status::UnusedInput && unused.step == 0u64 && unused.size == 0u64 && trace[0] == 0u8);
+}

@@ -1,0 +1,414 @@
+// Version 1. Both the producer and consumer work with caller-owned byte
+// slices. No host structures, clocks or byte order enter the wire image.
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+
+public const HEADER: u64 = 24u64;
+public const WIDTH: u64 = 32u64;
+public const MAX_EVENTS: u64 = 1048576u64;
+const MAX_BYTES: u64 = HEADER + MAX_EVENTS * WIDTH;
+const SIGNATURE: u32 = 0x5052_534Fu32; // OSRP
+const VERSION: u32 = 0x0020_0001u32; // version 1, record size 32
+
+public const RECEIVE: u8 = 1u8;
+public const KEY: u8 = 2u8;
+public const MOUSE: u8 = 3u8;
+public const SEND: u8 = 4u8;
+public const DEBUG: u8 = 5u8;
+public const CHECK: u8 = 6u8;
+public const STOP: u8 = 7u8;
+
+public const BUDGET: u8 = 0u8;
+public const HALTED: u8 = 1u8;
+public const RESET: u8 = 2u8;
+public const INPUT_PORT: u8 = 3u8;
+public const OUTPUT_PORT: u8 = 4u8;
+public const INTERRUPT: u8 = 5u8;
+public const UNSUPPORTED: u8 = 6u8;
+public const PROTECTION: u8 = 7u8;
+public const DIVIDE: u8 = 8u8;
+public const PAGE_FAULT: u8 = 9u8;
+public const BUS_FAULT: u8 = 10u8;
+public const GATE_FAULT: u8 = 11u8;
+
+public data Event [copy] {
+    step: u64;
+    kind: u8;
+    tag: u8;
+    detail: u32;
+    rip: u64;
+    arg: u64;
+}
+
+public data Status [copy] {
+    case Ok;
+    case Length;
+    case Signature;
+    case Version;
+    case Checksum;
+    case Invalid;
+    case Order;
+    case Terminal;
+    case Limit;
+}
+
+public data Info [copy] {
+    status: Status;
+    count: u64;
+    interval: u64;
+    steps: u64;
+    index: u64;
+}
+
+public machine receive(
+    step: u64,
+    value: u8
+) -> Event
+    reaches none
+{
+    Event { step: step, kind: RECEIVE, tag: value, .. }
+}
+
+public machine key(
+    step: u64,
+    code: u8,
+    extended: bool8,
+    pressed: bool8
+) -> Event
+    reaches none
+{
+    let prefix: u32 = match extended {
+        true -> 2u32,
+        false -> 0u32
+    };
+    let make: u32 = match pressed {
+        true -> 1u32,
+        false -> 0u32
+    };
+    Event { step: step, kind: KEY, tag: code, detail: prefix | make, .. }
+}
+
+// Offset-binary preserves the complete signed device-count range.
+public machine mouse(
+    step: u64,
+    dx: i32,
+    dy: i32,
+    buttons: u8
+) -> Event
+    reaches none
+{
+    Event {
+        step: step,
+        kind: MOUSE,
+        tag: buttons,
+        detail: ((dx as i64) + 2147483648i64) as u32,
+        arg: ((dy as i64) + 2147483648i64) as u64,
+        ..
+    }
+}
+
+public machine delta(
+    value: u32
+) -> i32
+    reaches none
+{
+    ((value as i64) - 2147483648i64) as i32
+}
+
+public machine input(
+    e: Event
+) -> bool8
+    reaches none
+{
+    e.kind == RECEIVE || e.kind == KEY || e.kind == MOUSE
+}
+
+public machine valid(
+    e: Event
+) -> bool8
+    reaches none
+{
+    let zero: bool8 = e.detail == 0u32 && e.arg == 0u64;
+    let width: u64 = e.arg >> 16u64;
+    let port: bool8 = width == 1u64 || width == 2u64 || width == 4u64;
+    transition {
+        e.kind == RECEIVE -> zero && e.rip == 0u64,
+        e.kind == KEY -> e.rip == 0u64 && e.arg == 0u64 && e.detail < 4u32 && e.tag != 0u8 && (e.tag < 128u8 || e.tag == 0x83u8),
+        e.kind == MOUSE -> e.rip == 0u64 && e.tag < 8u8 && e.arg <= 0xFFFF_FFFFu64,
+        e.kind == SEND || e.kind == DEBUG -> true,
+        e.kind == CHECK -> e.tag == 0u8,
+        e.kind != STOP -> false,
+        e.tag == INPUT_PORT -> port && e.detail == 0u32,
+        e.tag == OUTPUT_PORT -> port,
+        e.tag == INTERRUPT || e.tag == UNSUPPORTED -> e.arg <= 255u64 && e.detail == 0u32,
+        e.tag == GATE_FAULT -> e.arg <= 255u64,
+        e.tag == PAGE_FAULT -> true,
+        e.tag == BUS_FAULT -> e.detail == 0u32,
+        e.tag <= RESET || e.tag == PROTECTION || e.tag == DIVIDE -> zero,
+        _ -> false
+    }
+}
+
+public machine same(
+    a: Event,
+    b: Event
+) -> bool8
+    reaches none
+{
+    a.step == b.step && a.kind == b.kind && a.tag == b.tag && a.detail == b.detail && a.rip == b.rip && a.arg == b.arg
+}
+
+// CRC-32/ISO-HDLC over header and records, treating its field as zero.
+machine crc(
+    data: @[u8],
+    at: u64,
+    state: u32
+) -> u32
+    requires at <= data.length
+    terminates by data.length - at
+    reaches none
+{
+    transition at < data.length {
+        true -> octet(data, at, state),
+        false -> state ^ 0xFFFF_FFFFu32
+    }
+
+    machine octet(
+        data: @[u8],
+        at: u64,
+        state: u32
+    ) -> u32
+        requires at < data.length
+        terminates by data.length - at
+        reaches none
+    {
+        let value: u32 = match at >= 12u64 && at < 16u64 {
+            true -> 0u32,
+            false -> data[at] as u32
+        };
+        let next: u32 = bits(state ^ value, 8u64);
+        crc(data, at + 1u64, next)
+    }
+
+    machine bits(
+        state: u32,
+        count: u64
+    ) -> u32
+        terminates by count
+        reaches none
+    {
+        let mask: u32 = 0u32 -% (state & 1u32);
+        transition count == 0u64 {
+            true -> state,
+            false -> bits((state >> 1u32) ^ (mask & 0xEDB8_8320u32), count - 1u64)
+        }
+    }
+}
+
+public machine put(
+    out: @mutable [u8],
+    index: u64,
+    e: Event
+) -> bool8
+    reaches none
+{
+    let at: u64 = HEADER + (index & 0xFFFFFu64) * WIDTH;
+    let accepted: bool8 = valid(e);
+    transition {
+        !accepted || index >= MAX_EVENTS -> false,
+        at + 32u64 <= out.length -> store(out, at, e),
+        _ -> false
+    }
+
+    machine store(
+        out: @mutable [u8],
+        at: u64,
+        e: Event
+    ) -> bool8
+        requires at <= MAX_BYTES && at + 32u64 <= out.length
+        reaches none
+    {
+        |bytes|::store_u64_le(out, at, e.step);
+        |bytes|::store_u32_le(out, at + 8u64, (e.kind as u32) | ((e.tag as u32) <<% 8u32));
+        |bytes|::store_u32_le(out, at + 12u64, e.detail);
+        |bytes|::store_u64_le(out, at + 16u64, e.rip);
+        |bytes|::store_u64_le(out, at + 24u64, e.arg);
+        true
+    }
+}
+
+public machine get(
+    data: @[u8],
+    index: u64
+) -> Event
+    reaches none
+{
+    let at: u64 = HEADER + (index & 0xFFFFFu64) * WIDTH;
+    transition {
+        index >= MAX_EVENTS -> Event { .. },
+        at + 32u64 <= data.length -> read(data, at),
+        _ -> Event { .. }
+    }
+
+    machine read(
+        data: @[u8],
+        at: u64
+    ) -> Event
+        requires at <= MAX_BYTES && at + 32u64 <= data.length
+        reaches none
+    {
+        // Reserved bytes must stay zero. Kind zero cannot pass validation.
+        let kind: u8 = match data[at + 10u64] == 0u8 && data[at + 11u64] == 0u8 {
+            true -> data[at + 8u64],
+            false -> 0u8
+        };
+        Event {
+            step: |bytes|::load_u64_le(data, at),
+            kind: kind,
+            tag: data[at + 9u64],
+            detail: |bytes|::load_u32_le(data, at + 12u64),
+            rip: |bytes|::load_u64_le(data, at + 16u64),
+            arg: |bytes|::load_u64_le(data, at + 24u64)
+        }
+    }
+}
+
+public machine seal(
+    out: @mutable [u8],
+    count: u64,
+    interval: u64
+) -> u64
+    reaches none
+{
+    let end: u64 = HEADER +% count *% WIDTH;
+    transition count > 0u64 && count <= MAX_EVENTS && end >= HEADER && end <= out.length {
+        true -> finish(out, end, count, interval),
+        false -> 0u64
+    }
+
+    machine finish(
+        out: @mutable [u8],
+        end: u64,
+        count: u64,
+        interval: u64
+    ) -> u64
+        requires end >= 24u64 && end <= out.length && count <= MAX_EVENTS
+        reaches none
+    {
+        |bytes|::store_u32_le(out, 0u64, SIGNATURE);
+        |bytes|::store_u32_le(out, 4u64, VERSION);
+        |bytes|::store_u32_le(out, 8u64, count as u32);
+        |bytes|::store_u64_le(out, 16u64, interval);
+        let check: u32 = crc(@out[0u64..end], 0u64, 0xFFFF_FFFFu32);
+        |bytes|::store_u32_le(out, 12u64, check);
+        end
+    }
+}
+
+// Never fetch or apply an event before checking the entire stream. The
+// consumer sets a separate upper bound on attempted guest steps.
+public machine inspect(
+    data: @[u8],
+    limit: u64
+) -> Info
+    reaches none
+{
+    transition data.length < HEADER || data.length > MAX_BYTES {
+        true -> Info { status: Status::Length, .. },
+        false -> header(data, limit)
+    }
+
+    machine header(
+        data: @[u8],
+        limit: u64
+    ) -> Info
+        requires data.length >= HEADER
+        reaches none
+    {
+        let magic: u32 = |bytes|::load_u32_le(data, 0u64);
+        let version: u32 = |bytes|::load_u32_le(data, 4u64);
+        let count: u64 = |bytes|::load_u32_le(data, 8u64) as u64;
+        let check: u32 = |bytes|::load_u32_le(data, 12u64);
+        let interval: u64 = |bytes|::load_u64_le(data, 16u64);
+        transition {
+            magic != SIGNATURE -> Info { status: Status::Signature, .. },
+            version != VERSION -> Info { status: Status::Version, .. },
+            count == 0u64 || count > MAX_EVENTS || HEADER +% count *% WIDTH != data.length -> Info { status: Status::Length, .. },
+            _ -> verify(data, limit, check, count, interval)
+        }
+    }
+
+    machine verify(
+        data: @[u8],
+        limit: u64,
+        check: u32,
+        count: u64,
+        interval: u64
+    ) -> Info
+        reaches none
+    {
+        let actual: u32 = crc(data, 0u64, 0xFFFF_FFFFu32);
+        transition actual == check {
+            true -> scan(data, limit, count, interval, 0u64, Event { .. }),
+            false -> Info { status: Status::Checksum, .. }
+        }
+    }
+
+    machine scan(
+        data: @[u8],
+        limit: u64,
+        count: u64,
+        interval: u64,
+        index: u64,
+        previous: Event
+    ) -> Info
+        requires index <= count
+        terminates by count - index
+        reaches none
+    {
+        transition index < count {
+            true -> check_event(data, limit, count, interval, index, previous),
+            false -> Info { status: Status::Terminal, index: index, .. }
+        }
+    }
+
+    machine check_event(
+        data: @[u8],
+        limit: u64,
+        count: u64,
+        interval: u64,
+        index: u64,
+        previous: Event
+    ) -> Info
+        requires index < count
+        terminates by count - index
+        reaches none
+    {
+        let e: Event = get(data, index);
+        let due: bool8 = interval != 0u64 && (e.step +% 1u64) % interval == 0u64;
+        let ok: bool8 = valid(e) && (e.kind != CHECK || due);
+        let budget: bool8 = e.kind == STOP && e.tag == BUDGET;
+        let duplicate: bool8 = index > 0u64 && e.step == previous.step;
+        let after_output: bool8 = !input(previous);
+        transition {
+            !ok -> Info { status: Status::Invalid, index: index, .. },
+            e.step < previous.step || (duplicate && (after_output || budget)) -> Info { status: Status::Order, index: index, .. },
+            e.step > limit || (!budget && e.step == limit) -> Info { status: Status::Limit, index: index, .. },
+            e.kind == STOP && index + 1u64 != count -> Info { status: Status::Terminal, index: index, .. },
+            budget -> Info {
+                    status: Status::Ok,
+                    count: count,
+                    interval: interval,
+                    steps: e.step,
+                    ..
+                },
+            e.kind == STOP -> Info {
+                    status: Status::Ok,
+                    count: count,
+                    interval: interval,
+                    steps: e.step +% 1u64,
+                    ..
+                },
+            _ -> scan(data, limit, count, interval, index + 1u64, e)
+        }
+    }
+}

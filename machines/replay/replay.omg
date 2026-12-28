@@ -1,0 +1,344 @@
+// Deterministic, host-independent capture and playback for pc.step.
+// Inputs precede the step with the same timestamp. A step emits at most
+// one observation. Budget is a synthetic stop before a further attempt.
+use {osemu_pc}/pc.omg;
+use {osemu_core}/memory.omg as mem;
+use events.omg;
+use wire.omg as w;
+
+public data Status [copy] {
+    case Ok;
+    case InvalidTrace;
+    case InvalidSchedule;
+    case Capacity;
+    case InputRefused;
+    case UnusedInput;
+    case Diverged;
+}
+
+public data Result [copy] {
+    status: Status;
+    wire_status: |w|::Status;
+    size: u64;
+    index: u64;
+    step: u64;
+    expected: |w|::Event;
+    actual: |w|::Event;
+}
+
+machine check_schedule(
+    inputs: @[|w|::Event],
+    index: u64,
+    last: u64,
+    limit: u64
+) -> u64
+    requires index <= inputs.length
+    terminates by inputs.length - index
+    reaches none
+{
+    transition index < inputs.length {
+        true -> check(inputs, index, last, limit),
+        false -> index
+    }
+
+    machine check(
+        inputs: @[|w|::Event],
+        index: u64,
+        last: u64,
+        limit: u64
+    ) -> u64
+        requires index < inputs.length
+        terminates by inputs.length - index
+        reaches none
+    {
+        let e: |w|::Event = inputs[index];
+        let good: bool8 = |w|::input(e) && |w|::valid(e);
+        transition good && e.step >= last && e.step < limit {
+            true -> check_schedule(inputs, index + 1u64, e.step, limit),
+            false -> index
+        }
+    }
+}
+
+public machine record<'a>(
+    board: @mutable |pc|::Pc,
+    ram: @mutable |mem|::Ram<'a>,
+    inputs: @[|w|::Event],
+    limit: u64,
+    interval: u64,
+    out: @mutable [u8]
+) -> Result
+    reaches none
+{
+    transition {
+        inputs.length >= |w|::MAX_EVENTS || out.length < |w|::HEADER + |w|::WIDTH -> Result { status: Status::Capacity, .. },
+        out.length < |w|::HEADER +% (inputs.length +% 1u64) *% |w|::WIDTH -> Result { status: Status::Capacity, .. },
+        _ -> begin(board, ram, inputs, limit, interval, out)
+    }
+
+    machine begin<'m>(
+        board: @mutable |pc|::Pc,
+        ram: @mutable |mem|::Ram<'m>,
+        inputs: @[|w|::Event],
+        limit: u64,
+        interval: u64,
+        out: @mutable [u8]
+    ) -> Result
+        requires out.length >= 56u64
+        reaches none
+    {
+        let index: u64 = check_schedule(inputs, 0u64, 0u64, limit);
+        // Invalidate a previously sealed header until a new stop is saved.
+        out[0] = 0u8;
+        transition index == inputs.length {
+            true -> capture(board, ram, inputs, out, Cursor { interval: interval,.. }, limit),
+            false -> Result { status: Status::InvalidSchedule, index: index, .. }
+        }
+    }
+}
+
+data Cursor [copy] {
+    step: u64;
+    index: u64;
+    input_index: u64;
+    interval: u64;
+}
+
+// Capture all inputs at this boundary in caller order. Reject rather than
+// retry a full UART FIFO or a disabled keyboard on a later guest step.
+machine feed(
+    board: @mutable |pc|::Pc,
+    inputs: @[|w|::Event],
+    out: @mutable [u8],
+    cursor: @mutable Cursor,
+    index: u64
+) -> Status
+    requires index <= inputs.length
+    terminates by inputs.length - index
+    reaches none
+{
+    transition index < inputs.length {
+        true -> send(board, inputs, out, cursor, index),
+        false -> Status::Ok
+    }
+
+    machine send(
+        board: @mutable |pc|::Pc,
+        inputs: @[|w|::Event],
+        out: @mutable [u8],
+        cursor: @mutable Cursor,
+        index: u64
+    ) -> Status
+        requires index < inputs.length
+        terminates by inputs.length - index
+        reaches none
+    {
+        let e: |w|::Event = inputs[index];
+        let saved: bool8 = e.step == cursor.step && |w|::put(out, cursor.index, e);
+        let injected: bool8 = saved && |events|::inject(board, e);
+        match injected {
+            true -> {
+                cursor.index = cursor.index +% 1u64;
+                cursor.input_index = index + 1u64;
+            },
+            false -> {}
+        };
+        transition {
+            e.step != cursor.step -> Status::Ok,
+            !saved -> Status::Capacity,
+            !injected -> Status::InputRefused,
+            _ -> feed(board, inputs, out, cursor, index + 1u64)
+        }
+    }
+}
+
+machine capture<'a>(
+    board: @mutable |pc|::Pc,
+    ram: @mutable |mem|::Ram<'a>,
+    inputs: @[|w|::Event],
+    out: @mutable [u8],
+    cursor: Cursor,
+    left: u64
+) -> Result
+    terminates by left
+    reaches none
+{
+    mutable next: Cursor = cursor;
+    let status: Status = match cursor.input_index < inputs.length {
+        true -> feed(board, inputs, out, @mutable next, cursor.input_index),
+        false -> Status::Ok
+    };
+    transition status {
+        Status::Ok -> issue(board, ram, inputs, out, next, left),
+        _ -> Result { status: status, step: cursor.step, index: next.index, .. }
+    }
+
+    machine issue<'m>(
+        board: @mutable |pc|::Pc,
+        ram: @mutable |mem|::Ram<'m>,
+        inputs: @[|w|::Event],
+        out: @mutable [u8],
+        cursor: Cursor,
+        left: u64
+    ) -> Result
+        terminates by left
+        reaches none
+    {
+        let actual: |w|::Event = |events|::advance(board, ram, cursor.step, cursor.interval, left == 0u64);
+        let emitted: bool8 = actual.kind != 0u8;
+        let saved: bool8 = !emitted || |w|::put(out, cursor.index, actual);
+        mutable next: Cursor = cursor;
+        next.step = cursor.step +% 1u64;
+        match emitted {
+            true -> {
+                next.index = cursor.index +% 1u64;
+            },
+            false -> {}
+        };
+        transition {
+            !saved -> Result {
+                    status: Status::Capacity,
+                    step: cursor.step,
+                    index: cursor.index,
+                    actual: actual,
+                    ..
+                },
+            actual.kind == |w|::STOP && cursor.input_index != inputs.length ->
+                Result {
+                    status: Status::UnusedInput,
+                    step: cursor.step,
+                    index: cursor.input_index,
+                    actual: actual,
+                    ..
+                },
+            actual.kind == |w|::STOP -> finish(out, cursor, actual),
+            left > 0u64 -> capture(board, ram, inputs, out, next, left - 1u64),
+            _ -> Result { status: Status::Capacity, .. }
+        }
+    }
+
+    machine finish(
+        out: @mutable [u8],
+        cursor: Cursor,
+        actual: |w|::Event
+    ) -> Result
+        reaches none
+    {
+        let length: u64 = |w|::seal(out, cursor.index +% 1u64, cursor.interval);
+        Result {
+            status: Status::Ok,
+            step: cursor.step,
+            index: cursor.index,
+            size: length,
+            actual: actual,
+            ..
+        }
+    }
+}
+
+public machine replay<'a>(
+    board: @mutable |pc|::Pc,
+    ram: @mutable |mem|::Ram<'a>,
+    trace: @[u8],
+    max_steps: u64
+) -> Result
+    reaches none
+{
+    let info: |w|::Info = |w|::inspect(trace, max_steps);
+    transition info.status {
+        |w|::Status::Ok -> play(board, ram, trace, info, 0u64, info.steps),
+        _ -> Result {
+                status: Status::InvalidTrace,
+                wire_status: info.status,
+                index: info.index,
+                ..
+            }
+    }
+}
+
+machine deliver(
+    board: @mutable |pc|::Pc,
+    trace: @[u8],
+    step: u64,
+    index: u64,
+    remaining: u64
+) -> u64
+    terminates by remaining
+    reaches none
+{
+    let e: |w|::Event = |w|::get(trace, index);
+    let due: bool8 = remaining > 0u64 && e.step == step && |w|::input(e);
+    let accepted: bool8 = due && |events|::inject(board, e);
+    transition accepted && remaining > 0u64 {
+        true -> deliver(board, trace, step, index +% 1u64, remaining - 1u64),
+        false -> index
+    }
+}
+
+machine play<'a>(
+    board: @mutable |pc|::Pc,
+    ram: @mutable |mem|::Ram<'a>,
+    trace: @[u8],
+    info: |w|::Info,
+    index: u64,
+    left: u64
+) -> Result
+    terminates by left
+    reaches none
+{
+    let step: u64 = info.steps -% left;
+    let pos: u64 = deliver(board, trace, step, index, info.count -% index);
+    let e: |w|::Event = |w|::get(trace, pos);
+    let refused: bool8 = e.step == step && |w|::input(e);
+    transition refused {
+        true -> Result {
+                status: Status::InputRefused,
+                step: step,
+                index: pos,
+                expected: e,
+                ..
+            },
+        false -> compare(board, ram, trace, info, pos, left, e)
+    }
+
+    machine compare<'m>(
+        board: @mutable |pc|::Pc,
+        ram: @mutable |mem|::Ram<'m>,
+        trace: @[u8],
+        info: |w|::Info,
+        index: u64,
+        left: u64,
+        expected: |w|::Event
+    ) -> Result
+        terminates by left
+        reaches none
+    {
+        let step: u64 = info.steps -% left;
+        let actual: |w|::Event = |events|::advance(board, ram, step, info.interval, left == 0u64);
+        let silent: bool8 = actual.kind == 0u8 && expected.step > step;
+        let equal: bool8 = |w|::same(expected, actual);
+        transition {
+            silent && left > 0u64 && expected.step > step +% 1u64 -> compare(board, ram, trace, info, index, left - 1u64, expected),
+            silent && left > 0u64 -> play(board, ram, trace, info, index, left - 1u64),
+            equal && actual.kind == |w|::STOP ->
+                Result {
+                    status: Status::Ok,
+                    step: step,
+                    index: index,
+                    size: trace.length,
+                    expected: expected,
+                    actual: actual,
+                    ..
+                },
+            equal && left > 0u64 -> play(board, ram, trace, info, index +% 1u64, left - 1u64),
+            _ -> Result {
+                    status: Status::Diverged,
+                    step: step,
+                    index: index,
+                    expected: expected,
+                    actual: actual,
+                    ..
+                }
+        }
+    }
+}

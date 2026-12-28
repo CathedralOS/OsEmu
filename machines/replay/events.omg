@@ -1,0 +1,187 @@
+// Adapter for the RAM-backed PC. A timestamp counts attempted steps, so
+// IRQ delivery and REP iterations need no special treatment.
+use {osemu_pc}/pc.omg;
+use {osemu_core}/memory.omg as mem;
+use {osemu_devices}/ports.omg;
+use {silicon_x86}/cpu.omg;
+use wire.omg as w;
+
+public machine inject(
+    board: @mutable |pc|::Pc,
+    e: |w|::Event
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = |w|::valid(e);
+    let dx: i32 = |w|::delta(e.detail);
+    let dy: i32 = |w|::delta((e.arg & 0xFFFF_FFFFu64) as u32);
+    transition {
+        !ok -> false,
+        e.kind == |w|::RECEIVE -> |ports|::receive(@mutable board.devices, e.tag),
+        e.kind == |w|::KEY -> |ports|::key(@mutable board.devices, e.tag, (e.detail & 2u32) != 0u32, (e.detail & 1u32) != 0u32),
+        e.kind == |w|::MOUSE -> |ports|::mouse(@mutable board.devices, dx, dy, e.tag),
+        _ -> false
+    }
+}
+
+// The checkpoint provides a cheap diagnostic for changes that have yet
+// to reach an I/O port. It deliberately omits RAM and the device queues.
+machine mix(
+    state: u32,
+    value: u64
+) -> u32
+    reaches none
+{
+    let low: u32 = (value & 0xFFFF_FFFFu64) as u32;
+    let high: u32 = (value >> 32u64) as u32;
+    (((state ^ low) *% 16777619u32) ^ high) *% 16777619u32
+}
+
+machine fingerprint(
+    cpu: @|cpu|::Cpu
+) -> u32
+    reaches none
+{
+    let flags: u32 = mix(2166136261u32, cpu.rflags);
+    let state: u32 = mix(flags, cpu.cr2);
+    fold(cpu, state, 0u64)
+
+    machine fold(
+        cpu: @|cpu|::Cpu,
+        state: u32,
+        i: u64
+    ) -> u32
+        requires i <= 16u64
+        terminates by 16u64 - i
+        reaches none
+    {
+        transition i < 16u64 {
+            true -> next(cpu, state, i),
+            false -> state
+        }
+    }
+
+    machine next(
+        cpu: @|cpu|::Cpu,
+        state: u32,
+        i: u64
+    ) -> u32
+        requires i < 16u64
+        terminates by 16u64 - i
+        reaches none
+    {
+        let value: u32 = mix(state, cpu.gpr[i]);
+        fold(cpu, value, i + 1u64)
+    }
+}
+
+machine sample(
+    cpu: @|cpu|::Cpu,
+    step: u64,
+    kind: u8,
+    tag: u8
+) -> |w|::Event
+    reaches none
+{
+    let state: u32 = fingerprint(cpu);
+    |w|::Event {
+        step: step,
+        kind: kind,
+        tag: tag,
+        detail: state,
+        rip: cpu.rip,
+        arg: cpu.retired
+    }
+}
+
+machine stop(
+    step: u64,
+    rip: u64,
+    tag: u8,
+    detail: u32,
+    arg: u64
+) -> |w|::Event
+    reaches none
+{
+    |w|::Event {
+        step: step,
+        kind: |w|::STOP,
+        tag: tag,
+        rip: rip,
+        detail: detail,
+        arg: arg
+    }
+}
+
+machine exit_event(
+    reason: |cpu|::Exit,
+    step: u64,
+    rip: u64
+) -> |w|::Event
+    reaches none
+{
+    transition reason {
+        |cpu|::Exit::Budget -> stop(step, rip, |w|::BUDGET, 0u32, 0u64),
+        |cpu|::Exit::Halted -> stop(step, rip, |w|::HALTED, 0u32, 0u64),
+        |cpu|::Exit::In { port, width } -> stop(step, rip, |w|::INPUT_PORT, 0u32, (port as u64) | ((width as u64) <<% 16u64)),
+        |cpu|::Exit::Out { port, width, value } -> stop(step, rip, |w|::OUTPUT_PORT, value, (port as u64) | ((width as u64) <<% 16u64)),
+        |cpu|::Exit::Interrupt { vector } -> stop(step, rip, |w|::INTERRUPT, 0u32, vector as u64),
+        |cpu|::Exit::Unsupported { opcode } -> stop(step, rip, |w|::UNSUPPORTED, 0u32, opcode as u64),
+        |cpu|::Exit::GeneralProtection -> stop(step, rip, |w|::PROTECTION, 0u32, 0u64),
+        |cpu|::Exit::DivideError -> stop(step, rip, |w|::DIVIDE, 0u32, 0u64),
+        |cpu|::Exit::PageFault { address, error } -> stop(step, rip, |w|::PAGE_FAULT, error, address),
+        |cpu|::Exit::BusFault { address } -> stop(step, rip, |w|::BUS_FAULT, 0u32, address),
+        |cpu|::Exit::GateFault { vector, error } -> stop(step, rip, |w|::GATE_FAULT, error, vector as u64)
+    }
+}
+
+// Call after a single pc.step to capture the observation, or use advance
+// for the standard active-step clock. Kind zero is a silent step.
+public machine observe(
+    board: @|pc|::Pc,
+    step: u64,
+    interval: u64,
+    result: |pc|::Event
+) -> |w|::Event
+    reaches none
+{
+    transition result {
+        |pc|::Event::Continue -> continued(board, step, interval),
+        |pc|::Event::Reset -> stop(step, board.processor.rip, |w|::RESET, 0u32, 0u64),
+        |pc|::Event::Transmit { byte } -> sample(@board.processor, step, |w|::SEND, byte),
+        |pc|::Event::Debug { debug_byte } -> sample(@board.processor, step, |w|::DEBUG, debug_byte),
+        |pc|::Event::Stop { reason } -> exit_event(reason, step, board.processor.rip)
+    }
+
+    machine continued(
+        board: @|pc|::Pc,
+        step: u64,
+        interval: u64
+    ) -> |w|::Event
+        reaches none
+    {
+        transition interval != 0u64 && (step +% 1u64) % interval == 0u64 {
+            true -> sample(@board.processor, step, |w|::CHECK, 0u8),
+            false -> |w|::Event { step: step, .. }
+        }
+    }
+}
+
+public machine advance<'a>(
+    board: @mutable |pc|::Pc,
+    ram: @mutable |mem|::Ram<'a>,
+    step: u64,
+    interval: u64,
+    budget: bool8
+) -> |w|::Event
+    reaches none
+{
+    let result: |pc|::Event = match budget {
+        true -> |pc|::Event::Stop { reason: |cpu|::Exit::Budget },
+        false -> {
+            |pc|::active_step(board);
+            |pc|::step(board, ram)
+        }
+    };
+    observe(board, step, interval, result)
+}

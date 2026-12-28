@@ -39,8 +39,9 @@ build/desktop/osemu_desktop --boot --ram=4096 --cpu=x86-64-v2 \
 
 Place hardware options after `--boot` and before the two firmware paths.
 The default is a 256 MiB PC with legacy IDE. Choose one of `--piix-dma`,
-`--virtio-blk`, `--nvme`, `--nvme-msi`, `--ahci`, `--ahci-msi`, `--ahci-cd`
-or `--ahci-cd-msi`. Only the last two put the optical drive on SATA.
+`--virtio-blk`, `--nvme`, `--nvme-msi`, `--nvme-msix`, `--ahci`,
+`--ahci-msi`, `--ahci-cd` or `--ahci-cd-msi`. Only the last two put
+the optical drive on SATA.
 The [NVMe profile](../../devices/nvme/) requires a primary disk and
 leaves the installer CD on the IDE secondary channel. `--net` connects a
 [private Ethernet peer](../../docs/net.md). `--rtc=YYYY-MM-DD` sets a

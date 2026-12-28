@@ -108,13 +108,14 @@ the next valid acknowledgment.
 
 ## Cold PC
 
-Use `--nvme` for INTx or `--nvme-msi` to offer a single MSI vector in
-the [reset](../../apps/reset/) or [desktop](../../apps/desktop/) app.
+Use `--nvme` for INTx, `--nvme-msi` for a single MSI vector or
+`--nvme-msix` for three MSI-X vectors in the [reset](../../apps/reset/)
+or [desktop](../../apps/desktop/) app.
 The controller replaces the primary disk at PCI 00:03.0. An optional
 CD remains on the PIIX secondary channel. Attach a raw disk or
 [sparse image](../ata_stream/). Omit the controller flag on resume.
-`osfc --info` reports the saved profile as `storage=nvme` or
-`storage=nvme-msi`.
+`osfc --info` reports the saved profile as `storage=nvme`,
+`storage=nvme-msi` or `storage=nvme-msix`.
 
 ### Reproduce the firmware handoff
 
@@ -226,3 +227,30 @@ build/reset/osemu_reset --ram=4096 --nvme-msi --boot=cd --steps=30000000000 \
 The same kernel returned `/mnt: 25112576 bytes trimmed` and
 `NVME-221`. The controller completed 182 commands without errors and
 delivered 160 MSI messages. The final sparse image used 97 pages.
+
+### Exercise one MSI-X vector per queue
+
+Make a second test ISO as above, omitting `nosmp` from its GRUB line.
+In the ext4 example replace `--nvme-msi --boot=cd --steps=30000000000`
+with `--nvme-msix --boot=cd --smp=2 --steps=50000000000`. Append
+` /proc/interrupts` to the guest's final `cat` command.
+
+Ubuntu brought both CPUs online, created two I/O queues and read back
+`NVME-221` after trim and remount. Its interrupt snapshot showed the
+admin and first I/O queue on CPU 0 and the second I/O queue on CPU 1.
+
+| IRQ | Queue | MSI-X index | CPU 0 | CPU 1 |
+| --- | --- | --- | --- | --- |
+| 24 | nvme0q0 | 0 | 9 | 0 |
+| 25 | nvme0q1 | 1 | 61 | 0 |
+| 26 | nvme0q2 | 2 | 0 | 89 |
+
+The controller finished with 184 commands, 162 delivered messages,
+zero refusals and zero command errors. These counts include initialization
+before Linux starts counting interrupts.
+
+The Cathedral boot and restore comparison above also passed using
+`--nvme-msix` in both runners. OVMF polled completions. Its 830 million
+step checkpoint and a further 12 million step checkpoint each matched
+byte for byte between headless and desktop. Resuming the latter reached
+`Ring-3 fault ok`.

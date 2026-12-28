@@ -183,6 +183,8 @@ machine timer_vector()
     state.sys.clock.physical.compare = 10u64;
     state.sys.clock.virtual.control = 1u64;
     state.sys.clock.virtual.compare = 25u64;
+    check(|board|::window(@mutable state, @mutable b, 50u64) == 0u64); // WFI needs ordinary wake handling
+    check(state.pc == |board|::RAM && state.sys.clock.count == 0u64);
     let wait: |board|::Event = |board|::step(@mutable state, @mutable b);
     check(wait in |board|::Event::Stop && wait.reason in |cpu|::Exit::Waiting && state.pc == |board|::RAM + 4u64);
     check(|board|::wake(@mutable state, @mutable b) && state.sys.clock.count == 25u64);
@@ -231,6 +233,7 @@ machine partial_uart_wake()
     _ = |serial|::write(@mutable b.uart, 0x24u64, 13u32);
     _ = |serial|::write(@mutable b.uart, 0x28u64, 1u32);
     check(|serial|::receive(@mutable b.uart, 62u8));
+    check(|board|::window(@mutable state, @mutable b, 20000u64) == 0u64);
     check(|gic|::write(@mutable b.controller, 0x821u64, 1u64, 1u64));
     check(|gic|::write(@mutable b.controller, 0x104u64, 4u64, 2u64));
     check(|gic|::write(@mutable b.controller, 0u64, 4u64, 1u64));
@@ -241,6 +244,37 @@ machine partial_uart_wake()
     check(|board|::wake(@mutable state, @mutable b));
     check(state.sys.clock.count == 17355u64 && |gic|::highest(@b.controller) == 33u64);
     check(|serial|::read(@mutable b.uart, 0u64).value == 62u32 && !|board|::synchronize(@state, @mutable b));
+}
+
+machine ram_timer_window()
+    satisfies VirtTests::run
+{
+    mutable ram: [u8; 1024];
+    |bytes|::store_u32_le(@mutable ram[..], 0u64, 0x91000400u32); // ADD x0,x0,#1
+    |bytes|::store_u32_le(@mutable ram[..], 4u64, 0x17FFFFFFu32); // B -4
+    |bytes|::store_u32_le(@mutable ram[..], 640u64, 0xD503201Fu32);
+    mutable b: |board|::Board = |board|::create(@mutable ram[..]);
+    mutable state: |cpu|::Cpu = |cpu|::create(|board|::RAM);
+    b.uart_phase = 124u64;
+    b.pending = true;
+    check(|board|::window(@mutable state, @mutable b, 100u64) == 0u64);
+    b.pending = false;
+    state.deliver_exceptions = true;
+    state.sys.daif = 0u64;
+    state.sys.vbar = |board|::RAM;
+    check(|gic|::write(@mutable b.controller, 0u64, 4u64, 1u64));
+    check(|gic|::write(@mutable b.controller, 0x10000u64, 4u64, 1u64));
+    check(|gic|::write(@mutable b.controller, 0x10004u64, 4u64, 255u64));
+    check(|gic|::write(@mutable b.controller, 0x100u64, 4u64, 0x08000000u64));
+    state.sys.clock.virtual.control = 1u64;
+    state.sys.clock.virtual.compare = 17u64;
+    check(|board|::window(@mutable state, @mutable b, 100u64) == 17u64);
+    check(state.x[0] == 9u64 && state.retired == 17u64 && state.pc == |board|::RAM + 4u64);
+    check(state.sys.clock.count == 17u64 && b.uart_phase == 65u64);
+    check(|board|::window(@mutable state, @mutable b, 100u64) == 0u64);
+    check(|gic|::highest(@b.controller) == 27u64);
+    check(|board|::step(@mutable state, @mutable b) in |board|::Event::Continue);
+    check(state.sys.elr == |board|::RAM + 4u64 && state.pc == |board|::RAM + 644u64 && state.retired == 18u64);
 }
 
 machine virtio_aperture()

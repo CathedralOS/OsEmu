@@ -400,8 +400,22 @@ machine execute<'a, 's>(
     terminates by left
     reaches |process|::StandardOutput + |process|::StandardError
 {
-    let event: |board|::Event = |board|::step(state, b);
-    |board|::tick(state, b, 1u64);
+    let steps: u64 = match session.active {
+        true -> 0u64,
+        false -> |board|::window(state, b, left)
+    };
+    let event: |board|::Event = match steps == 0u64 {
+        true -> {
+            let step: |board|::Event = |board|::step(state, b);
+            |board|::tick(state, b, 1u64);
+            step
+        },
+        false -> |board|::Event::Continue
+    };
+    let used: u64 = match steps != 0u64 && steps <= left {
+        true -> steps,
+        false -> 1u64
+    };
     let output_byte: bool8 = b.pending;
     match b.pending {
         true -> {
@@ -421,8 +435,9 @@ machine execute<'a, 's>(
     let resume: bool8 = event in |board|::Event::Stop && event.reason in |cpu|::Exit::Waiting && |board|::wake(state, b);
     let matched: bool8 = output_byte && save == PROMPT && |shell|::at_prompt(session.recent);
     transition {
-        !matched && !session.done && left > 1u64 && (event in |board|::Event::Continue || resume) -> execute(state, b, session, left - 1u64, save),
-        resume -> Outcome { event: |board|::Event::Continue, remaining: left -% 1u64 },
-        _ -> Outcome { event: event, remaining: left -% 1u64 }
+        !matched && !session.done && used > 0u64 && left > used && (event in |board|::Event::Continue || resume) ->
+            execute(state, b, session, left - used, save),
+        resume -> Outcome { event: |board|::Event::Continue, remaining: left -% used },
+        _ -> Outcome { event: event, remaining: left -% used }
     }
 }

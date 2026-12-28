@@ -1,0 +1,248 @@
+use ac97.omg;
+use output.omg;
+use mixer.omg;
+use checkpoint.omg;
+use {omega}/language/core/collections/byte_observation.omg as b;
+
+public trait Ac97Tests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    test: bool8
+)
+    crashes? Trap
+{
+    match test {
+        true -> {},
+        false -> {
+            crash Trap;
+        }
+    };
+}
+
+machine cathedral(
+    d: @mutable |ac97|::Device,
+    ram: @[u8]
+)
+    crashes? Trap
+{
+    check(|ac97|::config_read(d, 0u8, 2u8) == 0x8086u32 && |ac97|::config_read(d, 2u8, 2u8) == 0x2415u32);
+    check(|ac97|::config_write(d, ram, 4u8, 2u8, 5u32));
+    _ = |ac97|::write(d, ram, 0xc21bu16, 1u8, 0u32);
+    _ = |ac97|::write(d, ram, 0xc21bu16, 1u8, 2u32);
+    check(|ac97|::read(d, 0xc21bu16, 1u8) == 0u32 && |ac97|::read(d, 0xc216u16, 2u8) == 1u32);
+    check(|ac97|::write(d, ram, 0xc22cu16, 4u8, 2u32));
+    check(|ac97|::read(d, 0xc230u16, 4u8) == 256u32);
+    _ = |ac97|::write(d, ram, 0xc100u16, 2u8, 0u32);
+    _ = |ac97|::write(d, ram, 0xc102u16, 2u8, 0u32);
+    _ = |ac97|::write(d, ram, 0xc118u16, 2u8, 0u32);
+    _ = |ac97|::write(d, ram, 0xc210u16, 4u8, 256u32);
+    _ = |ac97|::write(d, ram, 0xc216u16, 2u8, 28u32);
+    _ = |ac97|::write(d, ram, 0xc215u16, 1u8, 1u32);
+    _ = |ac97|::write(d, ram, 0xc21bu16, 1u8, 1u32);
+}
+
+machine continuation()
+    satisfies Ac97Tests::run
+{
+    mutable d: |ac97|::Device = |ac97|::cold(true);
+    mutable other: |ac97|::Device = |ac97|::cold(true);
+    mutable ram: [u8; 1024];
+    mutable stream: [u8; 224];
+    |b|::store_u64_le(@mutable ram[..], 256u64, 0x8000000400000200u64);
+    |b|::store_u64_le(@mutable ram[..], 264u64, 0x8000000200000300u64);
+    |b|::store_u32_le(@mutable ram[..], 516u64, 0x00010002u32);
+    cathedral(@mutable d, @ram[..]);
+    check(|ac97|::advance(@mutable d, @ram[..], 25u64) && d.last == 0u32);
+    check(!|ac97|::advance(@mutable d, @ram[..], 12u64));
+    _ = |ac97|::write(@mutable d, @ram[..], 0xc21bu16, 1u8, 0u32);
+    check(|ac97|::deadline(@d) == 0u64 && d.pcm.remaining == 2u32);
+    check(|checkpoint|::save(@d, 1024u64, @mutable stream[..]));
+    check(!|checkpoint|::restore(@mutable other, 519u64, @stream[..]));
+    stream[143] = 1u8;
+    check(!|checkpoint|::restore(@mutable other, 1024u64, @stream[..]) && other.frames == 0u64);
+    stream[143] = 0u8;
+    check(|checkpoint|::restore(@mutable other, 1024u64, @stream[..]) && other.frames == 1u64);
+    ram[256] = 7u8;
+    _ = |ac97|::write(@mutable other, @ram[..], 0xc21bu16, 1u8, 1u32);
+    check(|ac97|::deadline(@other) == 13u64 && |ac97|::advance(@mutable other, @ram[..], 13u64));
+    check(other.last == 0x00040008u32 && other.pcm.current == 1u32 && other.completed == 1u64);
+}
+
+machine mixer_controls()
+    satisfies Ac97Tests::run
+{
+    mutable m: |mixer|::Codec = |mixer|::reset();
+    check(|mixer|::render(@m, 0x80017fffu32) == 0u32);
+    |mixer|::write(@mutable m, 2u32, 0u32);
+    |mixer|::write(@mutable m, 24u32, 0x0808u32);
+    check(|mixer|::render(@m, 0x80017fffu32) == 0x80017fffu32);
+    |mixer|::write(@mutable m, 24u32, 0u32);
+    check(|mixer|::render(@m, 0x80017fffu32) == 0x80007fffu32);
+    |mixer|::write(@mutable m, 2u32, 0x0c08u32);
+    check(|mixer|::render(@m, 0x00060004u32) == 0x00060002u32);
+    |mixer|::write(@mutable m, 38u32, 0x0200u32);
+    check(|mixer|::render(@m, 0x00060004u32) == 0u32);
+}
+
+machine ring_wrap()
+    satisfies Ac97Tests::run
+{
+    mutable d: |ac97|::Device = |ac97|::cold(true);
+    mutable ram: [u8; 1024];
+    fill(@mutable ram[..], 32u64);
+    cathedral(@mutable d, @ram[..]);
+    _ = |ac97|::write(@mutable d, @ram[..], 0xc215u16, 1u8, 255u32);
+    _ = |ac97|::write(@mutable d, @ram[..], 0xc21bu16, 1u8, 5u32);
+    check(!|ac97|::advance(@mutable d, @ram[..], 26u64) && d.pcm.phase == 0u64);
+    _ = |ac97|::config_write(@mutable d, @ram[..], 4u8, 1u8, 1u32);
+    check(!|ac97|::advance(@mutable d, @ram[..], 25u64) && |ac97|::deadline(@d) == 0u64);
+    _ = |ac97|::config_write(@mutable d, @ram[..], 4u8, 1u8, 5u32);
+    let elapsed: u64 = play(@mutable d, @ram[..], 32u64, 0u64);
+    check(elapsed == 796u64 && d.frames == 32u64 && |ac97|::interrupt(@d));
+    // On a stopped channel the previous address has no remaining samples.
+    // A new descriptor table may occupy that memory.
+    mutable stopped: |ac97|::Device = d;
+    _ = |ac97|::write(@mutable stopped, @ram[..], 0xc21bu16, 1u8, 0u32);
+    _ = |ac97|::write(@mutable stopped, @ram[..], 0xc210u16, 4u8, 512u32);
+    check(stopped.pcm.address == 516u32 && |checkpoint|::valid(@stopped, 1024u64));
+    check(|ac97|::read(@mutable d, 0xc214u16, 4u8) == 0x00071f1fu32);
+    check(|ac97|::read(@mutable d, 0xc230u16, 4u8) == 320u32 && |ac97|::config_read(@d, 6u8, 2u8) == 8u32);
+    _ = |ac97|::config_write(@mutable d, @ram[..], 5u8, 1u8, 4u32);
+    check(!|ac97|::interrupt(@d) && d.pcm.status == 7u32);
+    _ = |ac97|::write(@mutable d, @ram[..], 0xc215u16, 1u8, 0u32);
+    check(d.pcm.current == 0u32 && d.pcm.status == 4u32 && d.pcm.next == 1u32);
+    _ = |ac97|::write(@mutable d, @ram[..], 0xc216u16, 1u8, 4u32);
+    _ = |ac97|::config_write(@mutable d, @ram[..], 5u8, 1u8, 0u32);
+    check(!|ac97|::interrupt(@d) && d.pcm.status == 0u32 && |ac97|::deadline(@d) == 25u64);
+
+    machine fill(
+        ram: @mutable [u8],
+        n: u64
+    )
+        requires ram.length >= 512u64
+        requires n <= 32u64
+        terminates by n
+        reaches none
+    {
+        match n > 0u64 {
+            true -> |b|::store_u64_le(ram, 248u64 + 8u64 * n, 0x0000000200000200u64),
+            false -> {}
+        };
+        transition n > 0u64 {
+            true -> fill(ram, n - 1u64),
+            false -> {}
+        }
+    }
+
+    machine play(
+        d: @mutable |ac97|::Device,
+        ram: @[u8],
+        n: u64,
+        elapsed: u64
+    ) -> u64
+        terminates by n
+        crashes? Trap
+    {
+        let ticks: u64 = |ac97|::deadline(d);
+        match n > 0u64 {
+            true -> {
+                check(!|ac97|::interrupt(d) && (d.pcm.current as u64) == 32u64 -% n && (ticks == 24u64 || ticks == 25u64));
+                check(|ac97|::advance(d, ram, ticks));
+            },
+            false -> {}
+        };
+        transition n > 0u64 {
+            true -> play(d, ram, n - 1u64, elapsed +% ticks),
+            false -> elapsed
+        }
+    }
+}
+
+machine reject(
+    descriptor: u64
+)
+    crashes? Trap
+{
+    mutable d: |ac97|::Device = |ac97|::cold(true);
+    mutable ram: [u8; 1024];
+    |b|::store_u64_le(@mutable ram[..], 256u64, descriptor);
+    cathedral(@mutable d, @ram[..]);
+    check(d.frames == 0u64 && d.faults == 1u64 && d.pcm.status == 17u32 && d.pcm.current == 0u32);
+    check(d.pcm.control == 0u32 && |ac97|::deadline(@d) == 0u64 && |checkpoint|::valid(@d, 1024u64));
+    _ = |ac97|::write(@mutable d, @ram[..], 0xc21bu16, 1u8, 8u32);
+    check(|ac97|::interrupt(@d));
+    _ = |ac97|::write(@mutable d, @ram[..], 0xc21bu16, 1u8, 2u32);
+    check(!|ac97|::interrupt(@d) && d.pcm.base == 0u32 && d.pcm.control == 8u32);
+}
+
+machine invalid_descriptors()
+    satisfies Ac97Tests::run
+{
+    reject(0x0000000200000100u64);
+    reject(0x0000000200000202u64);
+    reject(0x00000004000003fcu64);
+    reject(0x00000004fffffffcu64);
+    reject(0x0000000300000200u64);
+    reject(0x0000000000000200u64);
+    reject(0x0001000200000200u64);
+    mutable d: |ac97|::Device = |ac97|::cold(true);
+    mutable ram: [u8; 1024];
+    |b|::store_u64_le(@mutable ram[..], 256u64, 0x0000000400000000u64);
+    cathedral(@mutable d, @ram[..]);
+    check(!|ac97|::advance(@mutable d, @ram[..511], 25u64) && d.faults == 1u64 && d.frames == 0u64);
+}
+
+machine pci_controls()
+    satisfies Ac97Tests::run
+{
+    mutable d: |ac97|::Device = |ac97|::cold(false);
+    check(!|ac97|::config_write(@mutable d, "", 4u8, 2u8, 5u32));
+    check(|ac97|::config_read(@d, 0u8, 4u8) == 0xffffffffu32 && !|ac97|::claims(@d, 0xc210u16, 4u8));
+    d = |ac97|::cold(true);
+    check(!|ac97|::config_write(@mutable d, "", 17u8, 2u8, 1u32));
+    check(|ac97|::config_write(@mutable d, "", 16u8, 4u8, 0xffffffffu32));
+    check(|ac97|::config_write(@mutable d, "", 20u8, 4u8, 0xffffffffu32));
+    check(|ac97|::config_read(@d, 16u8, 4u8) == 0xff01u32 && |ac97|::config_read(@d, 20u8, 4u8) == 0xffc1u32);
+    _ = |ac97|::config_write(@mutable d, "", 16u8, 4u8, 0x3101u32);
+    _ = |ac97|::config_write(@mutable d, "", 20u8, 4u8, 0x3201u32);
+    check(!|ac97|::claims(@d, 0x3210u16, 4u8));
+    _ = |ac97|::config_write(@mutable d, "", 4u8, 2u8, 5u32);
+    check(|ac97|::claims(@d, 0x3210u16, 4u8) && !|ac97|::claims(@d, 0x3240u16, 1u8));
+    check(|ac97|::read(@mutable d, 0x3102u16, 2u8) == 0xffffu32);
+    _ = |ac97|::write(@mutable d, "", 0x322cu16, 4u8, 6u32);
+    check(|ac97|::read(@mutable d, 0x322cu16, 4u8) == 2u32 && |ac97|::read(@mutable d, 0x3234u16, 1u8) == 0u32);
+    check(|ac97|::read(@mutable d, 0x3234u16, 1u8) == 1u32);
+    check(|ac97|::read(@mutable d, 0x312cu16, 2u8) == 48000u32 && !d.semaphore);
+    _ = |ac97|::write(@mutable d, "", 0x3102u16, 2u8, 0u32);
+    _ = |ac97|::write(@mutable d, "", 0x322cu16, 4u8, 0u32);
+    check(|checkpoint|::valid(@d, 0u64) && d.codec.master == 0x8000u32);
+    d.codec.master = 0u32;
+    check(!|checkpoint|::valid(@d, 0u64));
+}
+
+machine periods()
+    satisfies Ac97Tests::run
+{
+    mutable d: |ac97|::Device = |ac97|::cold(true);
+    mutable ram: [u8; 1024];
+    |b|::store_u64_le(@mutable ram[..], 256u64, 0x8000000400000200u64);
+    |b|::store_u64_le(@mutable ram[..], 264u64, 0x8000000200000300u64);
+    |b|::store_u32_le(@mutable ram[..], 512u64, 0xffff0001u32);
+    cathedral(@mutable d, @ram[..]);
+    check(|ac97|::deadline(@d) == 25u64 && d.pcm.remaining == 4u32);
+    check(|ac97|::advance(@mutable d, @ram[..], 25u64) && d.last == 0xfffc0004u32);
+    check(|ac97|::advance(@mutable d, @ram[..], 25u64) && d.pcm.current == 1u32 && d.completed == 1u64);
+    check(!|ac97|::interrupt(@d) && d.pcm.status == 8u32);
+    check(|ac97|::advance(@mutable d, @ram[..], 25u64) && d.frames == 3u64 && d.completed == 2u64 && d.nonzero == 1u64);
+    check(|ac97|::deadline(@d) == 0u64 && d.pcm.status == 15u32 && |output|::valid(@d.pcm));
+    _ = |ac97|::write(@mutable d, @ram[..], 0xc21bu16, 1u8, 17u32);
+    check(|ac97|::interrupt(@d));
+    _ = |ac97|::write(@mutable d, @ram[..], 0xc216u16, 2u8, 28u32);
+    check(!|ac97|::interrupt(@d) && d.pcm.status == 3u32);
+    |b|::store_u64_le(@mutable ram[..], 272u64, 0x8000000200000200u64);
+    _ = |ac97|::write(@mutable d, @ram[..], 0xc215u16, 1u8, 2u32);
+    check(d.pcm.current == 2u32 && d.pcm.remaining == 2u32 && d.pcm.status == 0u32);
+}

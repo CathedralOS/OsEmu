@@ -20,6 +20,7 @@ use {osemu_lapic}/cluster.omg;
 use {osemu_hpet}/hpet.omg;
 use {osemu_uhci}/uhci.omg;
 use {osemu_hda}/hda.omg;
+use {osemu_ac97}/ac97.omg;
 use {osemu_ioapic}/ioapic.omg;
 use {osemu_vga}/vga.omg;
 use {silicon_core}/binary_codec.omg as codec;
@@ -546,6 +547,68 @@ machine audio_checkpoint()
     expect(board.config.audio && s.audio.wall == 400u32 && s.audio.fraction == 2000u64 && s.audio.frames == 26u64 && s.usb.host.number == 67u16);
 }
 
+machine legacy_audio_checkpoint()
+    satisfies ColdTests::run
+{
+    mutable ram: [u8; 32768];
+    mutable video: [u8; 262144];
+    mutable vars: [u8; 4096];
+    mutable code: [u8; 4096];
+    mutable media: [u8; 2048];
+    mutable secondary: [u8; 1];
+    mutable bytes: [u8; 16984];
+    mutable board: |pc|::Pc = |pc|::power_on();
+    let profile: |assembly|::Profile = |assembly|::Profile { network: true, virtio: true, tablet: true, ac97: true, .. };
+    mutable s: |cold|::System = |assembly|::bind(
+        profile,
+        @code[..],
+        @mutable vars[..],
+        @mutable ram[..],
+        @mutable video[..],
+        @mutable media[..],
+        "",
+        @mutable secondary[..0]
+    );
+    board.config.network = true;
+    board.config.tablet = true;
+    board.config.audio = true;
+    board.config.spcr = true;
+    // A paused stream retains its cached descriptor. The guest may already
+    // have erased the BDL itself before taking this checkpoint.
+    s.ac97.global = 2u32;
+    s.ac97.command = 5u32;
+    s.ac97.pcm.base = 256u32;
+    s.ac97.pcm.remaining = 4u32;
+    s.ac97.pcm.next = 1u32;
+    s.ac97.pcm.address = 516u32;
+    s.ac97.pcm.phase = 6818u64;
+    s.ac97.frames = 1u64;
+    s.ac97.starts = 1u64;
+    expect(|image|::measure(@s) == bytes.length);
+    expect(|image|::save_serial(@board, @s, 302u64, 0u64, @mutable bytes[..]) in |image|::Status::Ok);
+    let h: |image|::Header = |image|::header(@bytes[..]);
+    expect(!h.audio && h.ac97 && h.audio_start == 14712u64 && h.partner_start == 14936u64 && bytes[91] == 116u8);
+    expect(|image|::inspect(@bytes[..]) in |image|::Status::Ok);
+    s.audio = |hda|::attach();
+    expect(|image|::measure(@s) == 0u64);
+    s.ac97 = |ac97|::cold(false);
+    expect(|image|::restore_fresh(@mutable board, @mutable s, @bytes[..]) in |image|::Status::Machine);
+    s.audio = |hda|::cold(false);
+    s.ac97 = |ac97|::cold(true);
+    board.config.audio = false;
+    let hash: u64 = |b|::load_u64_le(@bytes[..], 0u64);
+    bytes[14786] = 1u8;
+    let bad: u64 = |codec|::fnv1a_hash_bytes(@bytes[8..]);
+    |b|::store_u64_le(@mutable bytes[..], 0u64, bad);
+    expect(!(|image|::inspect(@bytes[..]) in |image|::Status::Ok));
+    expect(|image|::restore_fresh(@mutable board, @mutable s, @bytes[..]) in |image|::Status::Machine);
+    expect(!board.config.audio && s.ac97.frames == 0u64);
+    bytes[14786] = 0u8;
+    |b|::store_u64_le(@mutable bytes[..], 0u64, hash);
+    expect(|image|::restore_fresh(@mutable board, @mutable s, @bytes[..]) in |image|::Status::Ok);
+    expect(board.config.audio && s.ac97.frames == 1u64 && s.ac97.pcm.phase == 6818u64 && s.ac97.pcm.address == 516u32);
+}
+
 machine test_tablet_checkpoint()
     satisfies ColdTests::run
 {
@@ -904,6 +967,7 @@ machine test_resume()
         network: |net|::cold(false),
         usb: |uhci|::cold(false),
         audio: |hda|::cold(false),
+        ac97: |ac97|::cold(false),
         audio_dirty: false,
         pit_edge: true,
         pit_shift: 4u8,

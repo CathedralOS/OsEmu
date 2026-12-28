@@ -11,7 +11,8 @@ On resume the checkpoint supplies the topology. The two-core profile
 requires both processors in long mode to save. Both profiles can follow guest resets
 with `--reboot`, including [across replay](../../tools/smoke-rom/#repeat-the-ipi-exchange-across-a-warm-reset).
 
-Use `--boot --hda` to expose [Intel HD Audio](../../devices/hda/).
+Use `--boot --hda` to expose [Intel HD Audio](../../devices/hda/) or
+`--boot --ac97` for [Intel 82801AA AC’97](../../devices/ac97/).
 Playback advances in guest time and updates deterministic counters.
 This is a silent sink. The desktop opens no host audio device. A
 checkpoint includes the controller, codec and playback position.
@@ -400,6 +401,9 @@ also checks the actual bytes read by the guest driver.
 Repeating the same schedule with `--smp=2 --tablet --usb-kbd --hda`
 on the initial boot also produced three byte-identical checkpoints
 at step 47,001, including the idle audio controller.
+The same check with `--ac97` also matched. The
+[Cathedral audio lab](../../docs/bundle.md#cold-boot-the-audio-lab)
+repeats the scheduled input comparison during active playback.
 
 ### USB keyboard
 

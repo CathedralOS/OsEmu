@@ -12,6 +12,7 @@ use {osemu_msi}/msi.omg;
 use {osemu_hpet}/hpet.omg;
 use {osemu_uhci}/uhci.omg;
 use {osemu_hda}/hda.omg;
+use {osemu_ac97}/ac97.omg;
 use {osemu_ioapic}/ioapic.omg;
 use {osemu_devices}/pit.omg;
 use {osemu_vga}/vga.omg;
@@ -36,6 +37,7 @@ public data System<'mem> {
     network: |net|::Link;
     usb: |uhci|::Device;
     audio: |hda|::Device;
+    ac97: |ac97|::Device;
     audio_dirty: bool8;
     virtio: |blk|::Controller;
     disk: |ide|::Controller<'mem>;
@@ -833,7 +835,7 @@ public machine dispatch<'m>(
     let handled: bool8 = attached && |virtio|::cold(board, system.memory.ram.data_bytes, @mutable system.disk.drive, @mutable system.virtio, reason);
     board.config.network = system.network.device.bar != 0u32 || system.network.wired.present;
     board.config.tablet = system.usb.bar != 0u32;
-    board.config.audio = system.audio.present;
+    board.config.audio = system.audio.present || system.ac97.present;
     match system.audio_dirty {
         true -> {
             system.audio_dirty = false;
@@ -887,6 +889,16 @@ machine legacy<'m>(
                     let result: |fw_cfg|::Read = |fw_cfg|::read_with_rom(@mutable board.config, port, width, board.pci.chipset.pm_base, system.memory.rom.code);
                     |vga|::Read { handled: result.handled, value: result.value }
                 },
+                system.ac97.present && |piix|::selected(address, |ac97|::CONFIG_ADDRESS, port, width) ->
+                    |vga|::Read {
+                        handled: true,
+                        value: |ac97|::config_read(@system.ac97, |piix|::offset(address, port), width)
+                    },
+                system.ac97.present && |ac97|::claims(@system.ac97, port, width) ->
+                    |vga|::Read {
+                        handled: true,
+                        value: |ac97|::read(@mutable system.ac97, port, width)
+                    },
                 system.audio.present && |piix|::selected(address, |hda|::CONFIG_ADDRESS, port, width) ->
                     |vga|::Read {
                         handled: true,
@@ -933,6 +945,26 @@ machine legacy<'m>(
         },
         |cpu|::Exit::Out { port, width, value } -> {
             let handled: bool8 = match {
+                system.ac97.present && (|piix|::selected(address, |ac97|::CONFIG_ADDRESS, port, width) || |ac97|::claims(@system.ac97, port, width)) -> {
+                    let low: u64 = |physical|::low_size(system.memory.ram.data_bytes.length);
+                    let ok: bool8 = match system.memory.ram.base == 0u64 && low <= system.memory.ram.data_bytes.length {
+                        true ->
+                            match |piix|::selected(address, |ac97|::CONFIG_ADDRESS, port, width) {
+                                true ->
+                                    |ac97|::config_write(
+                                        @mutable system.ac97,
+                                        @system.memory.ram.data_bytes[..low],
+                                        |piix|::offset(address, port),
+                                        width,
+                                        value
+                                    ),
+                                false -> |ac97|::write(@mutable system.ac97, @system.memory.ram.data_bytes[..low], port, width, value)
+                            },
+                        false -> false
+                    };
+                    _ = |pic|::set_irq(@mutable board.devices.pic, |ac97|::IRQ, |ac97|::interrupt(@system.ac97));
+                    ok
+                },
                 system.audio.present && |piix|::selected(address, |hda|::CONFIG_ADDRESS, port, width) -> {
                     let low: u64 = |physical|::low_size(system.memory.ram.data_bytes.length);
                     let ok: bool8 = system.memory.ram.base == 0u64 && low <= system.memory.ram.data_bytes.length && |hda|::config_write(
@@ -1200,6 +1232,19 @@ machine tick<'m>(
 {
     |pc|::tick(board, pit);
     |vga|::tick_pit(@mutable system.video, pit);
+    match (system.ac97.pcm.control & 1u32) != 0u32 && (system.ac97.pcm.status & 1u32) == 0u32 && pit > 0u64 {
+        true -> {
+            let low: u64 = |physical|::low_size(system.memory.ram.data_bytes.length);
+            match system.memory.ram.base == 0u64 && low <= system.memory.ram.data_bytes.length {
+                true -> {
+                    _ = |ac97|::advance(@mutable system.ac97, @system.memory.ram.data_bytes[..low], pit);
+                },
+                false -> {}
+            };
+            _ = |pic|::set_irq(@mutable board.devices.pic, |ac97|::IRQ, |ac97|::interrupt(@system.ac97));
+        },
+        false -> {}
+    };
     match (system.audio.gctl & 1u32) != 0u32 && pit > 0u64 {
         true -> {
             let low: u64 = |physical|::low_size(system.memory.ram.data_bytes.length);
@@ -1595,7 +1640,10 @@ public machine wake<'m>(
                 true -> |pc|::pic_deadline(board),
                 false -> 0u64
             };
-            let audio: u64 = |hda|::deadline(@system.audio);
+            let audio: u64 = match system.ac97.present {
+                true -> |ac97|::deadline(@system.ac97),
+                false -> |hda|::deadline(@system.audio)
+            };
             let edge: u64 = first(first(timer, rtc), first(serial, first(first(audio, usb), first(sci, pic))));
             let clocks: u64 = match edge == 0u64 {
                 true -> deadline,

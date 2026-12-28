@@ -17,6 +17,8 @@ Unused fields of present functions read as zero. The cold machine adds
 framebuffer and register BARs on the display adapter.
 With `--hda` the [Intel HD Audio controller](hda/) occupies 00:05.0
 and routes INTA to GSI 7. Its memory BAR is programmable via CF8/CFC.
+Alternatively, `--ac97` puts the [Intel 82801AA](ac97/) in the same
+slot with two programmable I/O BARs and the same interrupt route.
 The legacy CPU-presence bitmap at AF00h reports one bit per local APIC
 ID. Reads through `pci.read_topology` return 1 for the single-core
 profile or 3 for [two cores](../docs/smp.md). The board passes the

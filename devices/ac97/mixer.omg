@@ -1,0 +1,123 @@
+// A primary 48 kHz stereo codec with no capture or variable-rate support.
+public data Codec [copy] {
+    master: u32;
+    pcm: u32;
+    auxiliary: u32;
+    mono: u32;
+    power: u32;
+}
+
+public machine reset(
+) -> Codec
+    reaches none
+{
+    Codec {
+        master: 0x8000u32,
+        pcm: 0x8808u32,
+        auxiliary: 0x8000u32,
+        mono: 0x8000u32,
+        ..
+    }
+}
+
+public machine valid(
+    c: @Codec
+) -> bool8
+    reaches none
+{
+    ((c.master | c.auxiliary | c.pcm) & 0xffff60e0u32) == 0u32 && (c.mono & 0x801fu32) == c.mono && (c.power & 0x7f00u32) == c.power
+}
+
+public machine read(
+    c: @Codec,
+    reg: u32
+) -> u32
+    reaches none
+{
+    transition reg {
+        2u32 -> c.master,
+        4u32 -> c.auxiliary,
+        6u32 -> c.mono,
+        0x18u32 -> c.pcm,
+        0x26u32 -> c.power | ((c.power >> 8u32) ^ 15u32) & 15u32,
+        0x2cu32 -> 48000u32,
+        0x7cu32 -> 0x4f53u32,
+        0x7eu32 -> 0x4501u32,
+        _ -> 0u32
+    }
+}
+
+public machine write(
+    c: @mutable Codec,
+    reg: u32,
+    value: u32
+)
+    reaches none
+{
+    match reg {
+        0u32 -> {
+            $c = reset();
+        },
+        2u32 -> {
+            c.master = value & 0x9f1fu32;
+        },
+        4u32 -> {
+            c.auxiliary = value & 0x9f1fu32;
+        },
+        6u32 -> {
+            c.mono = value & 0x801fu32;
+        },
+        0x18u32 -> {
+            c.pcm = value & 0x9f1fu32;
+        },
+        0x26u32 -> {
+            c.power = value & 0x7f00u32;
+        },
+        _ -> {}
+    };
+}
+
+// Approximate four 1.5 dB steps by a binary shift. The PCM mixer
+// starts at +12 dB. Preserve the sign and saturate each channel.
+machine channel(
+    sample: u32,
+    level: u32
+) -> u32
+    reaches none
+{
+    let negative: bool8 = (sample & 0x8000u32) != 0u32;
+    let magnitude: u32 = match negative {
+        true -> 65536u32 -% sample,
+        false -> sample
+    };
+    let gain: u32 = match level & 3u32 {
+        0u32 -> 16384u32,
+        1u32 -> 13785u32,
+        2u32 -> 11599u32,
+        _ -> 9760u32
+    };
+    let bits: u32 = 12u32 + ((level >> 2u32) & 15u32);
+    let scaled: u32 = (magnitude *% gain +% (1u32 <<% (bits -% 1u32))) >> bits;
+    transition {
+        negative && scaled >= 32768u32 -> 32768u32,
+        negative -> (65536u32 -% scaled) & 65535u32,
+        scaled >= 32767u32 -> 32767u32,
+        _ -> scaled
+    }
+}
+
+public machine render(
+    c: @Codec,
+    word: u32
+) -> u32
+    reaches none
+{
+    let left: u32 = ((c.master >> 8u32) & 31u32) + ((c.pcm >> 8u32) & 31u32);
+    let right: u32 = (c.master & 31u32) + (c.pcm & 31u32);
+    let result: u32 = match {
+        word == 0u32 || ((c.master | c.pcm) & 0x8000u32) != 0u32 || (c.power & 0x6e00u32) != 0u32 -> 0u32,
+        left == 8u32 && right == 8u32 -> word,
+        _ -> channel(word & 65535u32, left) | (channel(word >> 16u32, right) <<% 16u32)
+    };
+    result
+}

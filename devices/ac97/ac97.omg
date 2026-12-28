@@ -1,0 +1,385 @@
+// Intel 82801AA function, primary fixed-rate AC'97 codec and PCM Out.
+// All DMA addresses refer to the caller's contiguous low RAM bank.
+use mixer.omg;
+use output.omg;
+use {omega}/language/core/collections/byte_observation.omg as b;
+
+public const CONFIG_ADDRESS: u32 = 0x80002800u32;
+public const NAM: u16 = 0xc100u16;
+public const NABM: u16 = 0xc200u16;
+public const IRQ: u8 = 7u8;
+
+public data Device [copy] {
+    present: bool8;
+    command: u32;
+    line: u8;
+    nam: u32;
+    nabm: u32;
+    global: u32;
+    semaphore: bool8;
+    codec: |mixer|::Codec;
+    pcm: |output|::Channel;
+    starts: u64;
+    faults: u64;
+    completed: u64;
+    frames: u64;
+    nonzero: u64;
+    digest: u64;
+    last: u32;
+}
+
+public machine cold(
+    present: bool8
+) -> Device
+    reaches none
+{
+    let result: Device = match present {
+        true -> Device {
+                present: true,
+                line: IRQ,
+                nam: NAM as u32,
+                nabm: NABM as u32,
+                codec: |mixer|::reset(),
+                pcm: |output|::reset(),
+                ..
+            },
+        false -> Device { .. }
+    };
+    result
+}
+
+machine ready(
+    d: @Device
+) -> bool8
+    reaches none
+{
+    d.present && (d.global & 10u32) == 2u32
+}
+
+public machine interrupt(
+    d: @Device
+) -> bool8
+    reaches none
+{
+    ready(d) && (d.command & 1024u32) == 0u32 && |output|::pending(@d.pcm)
+}
+
+machine active(
+    d: @Device
+) -> bool8
+    reaches none
+{
+    ready(d) && (d.command & 4u32) != 0u32 && |output|::live(@d.pcm)
+}
+
+machine fail(
+    d: @mutable Device
+)
+    reaches none
+{
+    d.faults = d.faults +% 1u64;
+    |output|::fail(@mutable d.pcm);
+}
+
+machine arm(
+    d: @mutable Device,
+    ram: @[u8]
+)
+    reaches none
+{
+    match active(d) && !|output|::load(@mutable d.pcm, ram) {
+        true -> fail(d),
+        false -> {}
+    };
+}
+
+machine lanes(
+    offset: u32,
+    width: u8
+) -> u32
+    reaches none
+{
+    transition {
+        width == 1u8 -> 255u32,
+        width == 2u8 && (offset & 1u32) == 0u32 -> 65535u32,
+        width == 4u8 && (offset & 3u32) == 0u32 -> 0xffffffffu32,
+        _ -> 0u32
+    }
+}
+
+machine config(
+    d: @Device,
+    field: u8
+) -> u32
+    reaches none
+{
+    let pending: u32 = match interrupt(d) {
+        true -> 0x80000u32,
+        false -> 0u32
+    };
+    transition field {
+        0u8 -> 0x24158086u32,
+        4u8 -> d.command | pending,
+        8u8 -> 0x04010001u32,
+        16u8 -> d.nam | 1u32,
+        20u8 -> d.nabm | 1u32,
+        44u8 -> 0x24158086u32,
+        60u8 -> 0x100u32 | (d.line as u32),
+        _ -> 0u32
+    }
+}
+
+public machine config_read(
+    d: @Device,
+    offset: u8,
+    width: u8
+) -> u32
+    reaches none
+{
+    let mask: u32 = lanes(offset as u32, width);
+    let value: u32 = config(d, offset & 252u8);
+    transition d.present && mask != 0u32 {
+        true -> (value >>((offset & 3u8) * 8u8)) & mask,
+        false -> 0xffffffffu32
+    }
+}
+
+public machine config_write(
+    d: @mutable Device,
+    ram: @[u8],
+    offset: u8,
+    width: u8,
+    value: u32
+) -> bool8
+    reaches none
+{
+    let shift: u8 = (offset & 3u8) * 8u8;
+    let field: u8 = offset & 252u8;
+    let mask: u32 = lanes(offset as u32, width) <<% shift;
+    let next: u32 = (config(d, field) & (mask ^ 0xffffffffu32)) | ((value <<% shift) & mask);
+    match {
+        !d.present || mask == 0u32 -> {},
+        field == 4u8 -> {
+            d.command = next & 0x405u32;
+            arm(d, ram);
+        },
+        field == 16u8 -> {
+            d.nam = next & 0xff00u32;
+        },
+        field == 20u8 -> {
+            d.nabm = next & 0xffc0u32;
+        },
+        field == 60u8 -> {
+            d.line = (next & 255u32) as u8;
+        },
+        _ -> {}
+    };
+    d.present && mask != 0u32
+}
+
+public machine claims(
+    d: @Device,
+    port: u16,
+    width: u8
+) -> bool8
+    reaches none
+{
+    let p: u32 = port as u32;
+    d.present && (d.command & 1u32) != 0u32 && lanes(p, width) != 0u32 && ((d.nam >= 0x1000u32 && p -% d.nam < 256u32) || (d.nabm >= 0x1000u32
+        && p -% d.nabm < 64u32))
+}
+
+machine bus_read(
+    d: @mutable Device,
+    reg: u32
+) -> u32
+    reaches none
+{
+    let primary: u32 = match ready(d) {
+        true -> 256u32,
+        false -> 0u32
+    };
+    let point: u32 = match |output|::pending(@d.pcm) {
+        true -> 64u32,
+        false -> 0u32
+    };
+    let result: u32 = match reg {
+        4u32 -> 0x10000u32, // PCM in halted
+        0x10u32 -> d.pcm.base,
+        0x14u32 -> d.pcm.current | (d.pcm.last <<% 8u32) | (d.pcm.status <<% 16u32),
+        0x18u32 -> d.pcm.remaining | (d.pcm.next <<% 16u32) | (d.pcm.control <<% 24u32),
+        0x24u32 -> 0x10000u32, // mic in halted
+        0x2cu32 -> d.global,
+        0x30u32 -> primary | point,
+        0x34u32 -> {
+            let old: u32 = match d.semaphore {
+                true -> 1u32,
+                false -> 0u32
+            };
+            d.semaphore = true;
+            old
+        },
+        _ -> 0u32
+    };
+    result
+}
+
+public machine read(
+    d: @mutable Device,
+    port: u16,
+    width: u8
+) -> u32
+    reaches none
+{
+    let p: u32 = port as u32;
+    let reg: u32 = p -% d.nam;
+    let mask: u32 = lanes(p, width);
+    let result: u32 = match {
+        !claims(d, port, width) -> 0xffffffffu32,
+        reg < 256u32 -> {
+            d.semaphore = false;
+            match reg >= 128u32 || !ready(d) || width != 2u8 {
+                true -> mask,
+                false -> |mixer|::read(@d.codec, reg)
+            }
+        },
+        _ -> (bus_read(d, (p -% d.nabm) & 60u32) >>((p & 3u32) * 8u32)) & mask
+    };
+    result
+}
+
+machine global_control(
+    d: @mutable Device,
+    value: u32
+)
+    reaches none
+{
+    d.global = value & 59u32;
+    match (value & 2u32) == 0u32 {
+        true -> {
+            d.semaphore = false;
+            d.pcm = |output|::reset();
+            d.codec = |mixer|::reset();
+        },
+        false -> {}
+    };
+}
+
+public machine write(
+    d: @mutable Device,
+    ram: @[u8],
+    port: u16,
+    width: u8,
+    value: u32
+) -> bool8
+    reaches none
+{
+    let accepted: bool8 = claims(d, port, width);
+    let p: u32 = port as u32;
+    let reg: u32 = p -% d.nabm;
+    let nam: u32 = p -% d.nam;
+    match {
+        !accepted -> {},
+        nam < 256u32 -> {
+            d.semaphore = false;
+            match width == 2u8 && nam < 128u32 && ready(d) {
+                true -> |mixer|::write(@mutable d.codec, nam, value),
+                false -> {}
+            };
+        },
+        reg == 0x2cu32 && width == 4u8 -> {
+            global_control(d, value);
+            arm(d, ram);
+        },
+        !ready(d) -> {},
+        reg == 0x10u32 && width == 4u8 && (d.pcm.control & 1u32) == 0u32 && d.pcm.remaining == 0u32 -> {
+            d.pcm.base = value & 0xfffffff8u32;
+        },
+        reg == 0x15u32 && width == 1u8 -> {
+            |output|::last(@mutable d.pcm, value);
+            arm(d, ram);
+        },
+        reg == 0x16u32 && width <= 2u8 -> {
+            d.pcm.status = d.pcm.status & ((value & 28u32) ^ 31u32);
+        },
+        reg == 0x1bu32 && width == 1u8 -> {
+            let old: u32 = d.pcm.control;
+            |output|::control(@mutable d.pcm, value);
+            match (d.pcm.control & 1u32) != 0u32 && (old & 1u32) == 0u32 {
+                true -> {
+                    d.starts = d.starts +% 1u64;
+                },
+                false -> {}
+            };
+            arm(d, ram);
+        },
+        _ -> {}
+    };
+    accepted
+}
+
+public machine deadline(
+    d: @Device
+) -> u64
+    reaches none
+{
+    let running: bool8 = active(d);
+    transition running {
+        true -> (|output|::PIT -% d.pcm.phase +% (|output|::RATE - 1u64)) / |output|::RATE,
+        false -> 0u64
+    }
+}
+
+// Advance at most to the next sample. On true, last contains the
+// rendered L/R signed stereo pair in little-endian order.
+public machine advance(
+    d: @mutable Device,
+    ram: @[u8],
+    ticks: u64
+) -> bool8
+    reaches none
+{
+    let limit: u64 = deadline(d);
+    let result: bool8 = match {
+        limit == 0u64 || ticks > limit -> false,
+        ticks < limit -> {
+            d.pcm.phase = d.pcm.phase +% ticks *% |output|::RATE;
+            false
+        },
+        _ -> {
+            d.pcm.phase = d.pcm.phase +% ticks *% |output|::RATE -% |output|::PIT;
+            let loaded: bool8 = |output|::load(@mutable d.pcm, ram);
+            let at: u64 = d.pcm.address as u64;
+            let bytes: u64 = (d.pcm.remaining as u64) <<% 1u64;
+            match loaded && (d.pcm.base as u64) +% 256u64 <= ram.length && d.pcm.remaining >= 2u32 && at <= 0xfffffffcu64 && at +% bytes <= ram.length
+                    && at + 4u64 <= ram.length {
+                false -> {
+                    fail(d);
+                    false
+                },
+                true -> {
+                    let word: u32 = |b|::load_u32_le(ram, at);
+                    d.last = |mixer|::render(@d.codec, word);
+                    d.frames = d.frames +% 1u64;
+                    d.digest = (d.digest ^ (d.last as u64)) *% 1099511628211u64;
+                    match d.last != 0u32 {
+                        true -> {
+                            d.nonzero = d.nonzero +% 1u64;
+                        },
+                        false -> {}
+                    };
+                    |output|::consume(@mutable d.pcm);
+                    match d.pcm.remaining == 0u32 {
+                        true -> {
+                            d.completed = d.completed +% 1u64;
+                            arm(d, ram);
+                        },
+                        false -> {}
+                    };
+                    true
+                }
+            }
+        }
+    };
+    result
+}

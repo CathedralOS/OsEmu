@@ -57,13 +57,15 @@ selects the corresponding relocation and checksum records. Older
 images keep the original firmware stream, even when saved during
 a partial read or rebooted after restore.
 
-Bit 6 adds a 224-byte [Intel HD Audio](../../devices/hda/) record
-after USB and before the second CPU or RAM. It saves ring pointers,
-codec controls, DMA progress, fractional clocks and the output digest.
+Bit 6 adds a 224-byte audio record after USB and before the second
+CPU or RAM. The first four bytes select [Intel HD Audio](../../devices/hda/)
+(`OSHD`) or [Intel AC’97](../../devices/ac97/) (`OSAC`). It saves
+ring pointers, codec controls, DMA progress, fractional clocks and
+the output digest.
 DMA-visible buffers stay in the guest RAM image. Restore checks the
 controller shape and validates the record before applying it. The
 firmware selector uses the longer ACPI file when this bit is set.
-Profiles without HDA retain their existing layout.
+Profiles with no audio hardware retain their existing layout.
 
 The checkpoint contains RAM, video memory, firmware CODE, writable VARS
 and, by default, private copies of all attached hard disks.

@@ -14,6 +14,7 @@ use {osemu_lapic}/cluster.omg;
 use {osemu_hpet}/hpet.omg;
 use {osemu_uhci}/uhci.omg;
 use {osemu_hda}/hda.omg;
+use {osemu_ac97}/ac97.omg;
 use {osemu_ioapic}/ioapic.omg;
 use {osemu_devices}/pic.omg;
 use {osemu_vga}/vga.omg;
@@ -242,6 +243,7 @@ machine fixture<'f>(
         network: |net|::cold(false),
         usb: |uhci|::cold(false),
         audio: |hda|::cold(false),
+        ac97: |ac97|::cold(false),
         audio_dirty: false,
         local: |lapic|::reset(),
         timer: |hpet|::Hpet { .. },
@@ -971,6 +973,38 @@ machine sound_irq()
     expect((system.io.asserted & 128u32) != 0u32 && !system.audio_dirty);
     write_mmio(@mutable system, 0xfebe000cu64, 65537u64);
     _ = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::Budget);
+    |cold|::synchronize(@board, @mutable system);
+    expect((system.io.asserted & 128u32) == 0u32);
+}
+
+machine legacy_audio_irq()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    storage.ram[257] = 2u8;
+    storage.ram[260] = 2u8;
+    storage.ram[263] = 128u8;
+    storage.ram[512] = 1u8;
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    system.ac97 = |ac97|::cold(true);
+    send(@mutable board, @mutable system, 0xcf8u16, 4u8, |ac97|::CONFIG_ADDRESS);
+    _ = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::In { port: 0xcfcu16, width: 4u8 });
+    expect(board.processor.gpr[0] == 0x24158086u64 && board.config.audio);
+    send(@mutable board, @mutable system, 0xcf8u16, 4u8, |ac97|::CONFIG_ADDRESS + 4u32);
+    send(@mutable board, @mutable system, 0xcfcu16, 2u8, 5u32);
+    send(@mutable board, @mutable system, 0xc22cu16, 4u8, 2u32);
+    send(@mutable board, @mutable system, 0xc102u16, 2u8, 0u32);
+    send(@mutable board, @mutable system, 0xc118u16, 2u8, 0x0808u32);
+    send(@mutable board, @mutable system, 0xc210u16, 4u8, 256u32);
+    send(@mutable board, @mutable system, 0xc21bu16, 1u8, 17u32);
+    board.processor.halted = true;
+    board.processor.rflags = 0x202u64;
+    expect(|cold|::wake(@mutable board, @mutable system) && system.ac97.frames == 1u64 && system.ac97.last == 1u32);
+    expect((system.io.asserted & 128u32) != 0u32);
+    _ = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::In { port: 0xc216u16, width: 2u8 });
+    expect((board.processor.gpr[0] & 65535u64) == 15u64);
+    send(@mutable board, @mutable system, 0xc216u16, 2u8, 28u32);
     |cold|::synchronize(@board, @mutable system);
     expect((system.io.asserted & 128u32) == 0u32);
 }

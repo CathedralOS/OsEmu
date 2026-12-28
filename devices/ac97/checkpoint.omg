@@ -1,0 +1,143 @@
+// OSAC v1 shares the length of the cold PC's optional audio slot.
+// RAM remains in the enclosing record. The active descriptor is
+// captured along with the exact next sample address, even on pause.
+use ac97.omg;
+use mixer.omg;
+use output.omg;
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+
+public const SIZE: u64 = 224u64;
+public const MAGIC: u32 = 0x4341534fu32;
+
+public machine valid(
+    d: @|ac97|::Device,
+    low: u64
+) -> bool8
+    reaches none
+{
+    let c: |output|::Channel = d.pcm;
+    let pci: bool8 = (d.command & 0x405u32) == d.command && (d.nam & 0xff00u32) == d.nam && (d.nabm & 0xffc0u32) == d.nabm;
+    let table: u64 = c.base as u64;
+    let end: u64 = (c.address as u64) +% ((c.remaining as u64) <<% 1u64);
+    let off: bool8 = c.status == 1u32 && c.control == 0u32 && c.remaining == 0u32 && c.base == 0u32 && c.phase == 0u64 && c.flags == 0u32 && c.address == 0u32
+        && c.next == 0u32 && c.last == 0u32 && c.current == 0u32 && d.codec.master == 0x8000u32 && d.codec.pcm == 0x8808u32 && d.codec.auxiliary == 0x8000u32
+        && d.codec.mono == 0x8000u32 && d.codec.power == 0u32;
+    let link: bool8 = (d.global & 59u32) == d.global && ((d.global & 2u32) != 0u32 || off);
+    let loaded: bool8 = match c.remaining == 0u32 {
+        true -> !(|output|::live(@c) && (d.command & 4u32) != 0u32 && (d.global & 10u32) == 2u32),
+        false -> table +% 256u64 <= low && end <= low
+    };
+    !d.present || (pci && link && loaded && |output|::valid(@c) && |mixer|::valid(@d.codec))
+}
+
+public machine save(
+    d: @|ac97|::Device,
+    low: u64,
+    out: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = d.present && valid(d, low) && out.length == SIZE;
+    match ok && out.length == SIZE {
+        true -> {
+            |slice|::fill_bytes(out, 0u8);
+            |b|::store_u32_le(out, 0u64, MAGIC);
+            out[4] = 1u8;
+            out[5] = d.line;
+            out[6] = match d.semaphore {
+                true -> 1u8,
+                false -> 0u8
+            };
+            |b|::store_u32_le(out, 8u64, d.command);
+            |b|::store_u32_le(out, 12u64, d.nam);
+            |b|::store_u32_le(out, 16u64, d.nabm);
+            |b|::store_u32_le(out, 20u64, d.global);
+            |b|::store_u32_le(out, 24u64, d.codec.master);
+            |b|::store_u32_le(out, 28u64, d.codec.pcm);
+            |b|::store_u32_le(out, 32u64, d.codec.auxiliary);
+            |b|::store_u32_le(out, 36u64, d.codec.mono);
+            |b|::store_u32_le(out, 40u64, d.codec.power);
+            |b|::store_u32_le(out, 44u64, d.pcm.base);
+            |b|::store_u32_le(out, 48u64, d.pcm.current);
+            |b|::store_u32_le(out, 52u64, d.pcm.last);
+            |b|::store_u32_le(out, 56u64, d.pcm.status);
+            |b|::store_u32_le(out, 60u64, d.pcm.control);
+            |b|::store_u32_le(out, 64u64, d.pcm.next);
+            |b|::store_u32_le(out, 68u64, d.pcm.remaining);
+            |b|::store_u32_le(out, 72u64, d.pcm.address);
+            |b|::store_u32_le(out, 76u64, d.pcm.flags);
+            |b|::store_u64_le(out, 80u64, d.pcm.phase);
+            |b|::store_u64_le(out, 88u64, d.starts);
+            |b|::store_u64_le(out, 96u64, d.faults);
+            |b|::store_u64_le(out, 104u64, d.completed);
+            |b|::store_u64_le(out, 112u64, d.frames);
+            |b|::store_u64_le(out, 120u64, d.nonzero);
+            |b|::store_u64_le(out, 128u64, d.digest);
+            |b|::store_u32_le(out, 136u64, d.last);
+        },
+        false -> {}
+    };
+    ok
+}
+
+public machine restore(
+    d: @mutable |ac97|::Device,
+    low: u64,
+    src: @[u8]
+) -> bool8
+    reaches none
+{
+    let result: bool8 = match d.present && src.length == SIZE {
+        false -> false,
+        true -> {
+            let codec: |mixer|::Codec = |mixer|::Codec {
+                master: |b|::load_u32_le(src, 24u64),
+                pcm: |b|::load_u32_le(src, 28u64),
+                auxiliary: |b|::load_u32_le(src, 32u64),
+                mono: |b|::load_u32_le(src, 36u64),
+                power: |b|::load_u32_le(src, 40u64)
+            };
+            let stream: |output|::Channel = |output|::Channel {
+                base: |b|::load_u32_le(src, 44u64),
+                current: |b|::load_u32_le(src, 48u64),
+                last: |b|::load_u32_le(src, 52u64),
+                status: |b|::load_u32_le(src, 56u64),
+                control: |b|::load_u32_le(src, 60u64),
+                next: |b|::load_u32_le(src, 64u64),
+                remaining: |b|::load_u32_le(src, 68u64),
+                address: |b|::load_u32_le(src, 72u64),
+                flags: |b|::load_u32_le(src, 76u64),
+                phase: |b|::load_u64_le(src, 80u64)
+            };
+            let candidate: |ac97|::Device = |ac97|::Device {
+                present: true,
+                line: src[5],
+                semaphore: src[6] != 0u8,
+                command: |b|::load_u32_le(src, 8u64),
+                nam: |b|::load_u32_le(src, 12u64),
+                nabm: |b|::load_u32_le(src, 16u64),
+                global: |b|::load_u32_le(src, 20u64),
+                codec: codec,
+                pcm: stream,
+                starts: |b|::load_u64_le(src, 88u64),
+                faults: |b|::load_u64_le(src, 96u64),
+                completed: |b|::load_u64_le(src, 104u64),
+                frames: |b|::load_u64_le(src, 112u64),
+                nonzero: |b|::load_u64_le(src, 120u64),
+                digest: |b|::load_u64_le(src, 128u64),
+                last: |b|::load_u32_le(src, 136u64)
+            };
+            mutable check: [u8; 224];
+            let ok: bool8 = save(@candidate, low, @mutable check[..]) && |slice|::bytes_equal(src, @check[..]);
+            match ok {
+                true -> {
+                    $d = candidate;
+                },
+                false -> {}
+            };
+            ok
+        }
+    };
+    result
+}

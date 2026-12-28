@@ -444,7 +444,8 @@ Alpine bound `uhci_hcd` on 00:01.2 and reported line 5 as IO-APIC
 fasteoi. Firmware loader tests relocate and verify checksums for both
 the tablet alone and the combined profile.
 
-With [HD Audio](../hda/), slot 5 INTA routes to GSI 7. The route
+With [HD Audio](../hda/) or [AC’97](../ac97/), slot 5 INTA routes
+to GSI 7. The route
 adds 12 bytes to the DSDT and moves HPET and the optional SPCR another
 16 bytes. With dual CPUs, networking, USB and audio the DSDT occupies
 549 bytes. The complete table file with SPCR occupies 1,188 bytes.

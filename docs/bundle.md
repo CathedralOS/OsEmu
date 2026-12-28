@@ -288,6 +288,78 @@ status 1 and `0x15f1f3377` retired instructions. All 27 lines beginning
 with `Cathedral` matched QEMU after sorting. The checker read NEW USER
 and the entire PPM matched both QEMU and the synthetic frame above.
 
+With [AC’97](../devices/ac97/), the same desktop reached the picker
+without `Cathedral desktop: audio stopped`. Pass `--ac97` before
+`--frame` and add `-audiodev none,id=silent -device AC97,audiodev=silent,addr=05.0`
+to the reference command. Both captures matched all 2,359,312 bytes
+of the original picker. The picker did not start PCM playback.
+
+## Cold boot the audio lab
+
+Use the same kernel and OVMF files. Run the
+[user builder](#build-the-user-image) for `platform/drivers/ac97/native`,
+`platform/services/audio/native` and `distribution/lab/audio/native`
+under `$CATHEDRAL/source`. Build the budgets tool as for the session
+bundle. The [audio profile](https://github.com/CathedralOS/Cathedral/blob/9e8e288a/tools/boot/profiles/audio.json)
+starts seven processes. It reuses the lab ELF for the initial process
+and four producers.
+
+```
+"$BIN/budgets/omega-program" --plan-startup "$CATHEDRAL/tools/boot/profiles/audio.json" > "$OUT/audio.spec"
+```
+
+Append these paths to `audio.spec`.
+
+```text
+CATHEDRAL_INIT_ELF=build/omega-user/distribution/lab/audio/native/program.elf
+CATHEDRAL_LAUNCH_0_ELF=build/omega-user/platform/drivers/ac97/native/program.elf
+CATHEDRAL_LAUNCH_1_ELF=build/omega-user/platform/services/audio/native/program.elf
+CATHEDRAL_LAUNCH_2_ELF=build/omega-user/distribution/lab/audio/native/program.elf
+CATHEDRAL_LAUNCH_3_ELF=build/omega-user/distribution/lab/audio/native/program.elf
+CATHEDRAL_LAUNCH_4_ELF=build/omega-user/distribution/lab/audio/native/program.elf
+CATHEDRAL_LAUNCH_5_ELF=build/omega-user/distribution/lab/audio/native/program.elf
+```
+
+Package and run with just one PIIX disk. Repeat with a checkpoint
+inside playback.
+
+```
+(cd "$CATHEDRAL" && "$BIN/bundle/omega-program" "$OUT/audio.spec" "$OUT/audio.bin")
+build/esp/osemu_esp "$OUT/audio.bin" < build/guest/out/omega-program.exe > "$OUT/audio.raw"
+build/reset/osemu_reset --ac97 --steps=8000000000 "$VARS" "$OUT/audio.raw" \
+  < "$CODE" > "$OUT/audio.serial" 2> "$OUT/audio.log"
+build/reset/osemu_reset --ac97 --steps=6000000000 \
+  '--save-dialog=phase1 dual+system nested zero-copy playback ok' "$VARS" "$OUT/audio.raw" \
+  < "$CODE" > "$OUT/audio.osfc" 2> "$OUT/save.log"
+build/reset/osemu_reset --load --steps=6000000000 \
+  < "$OUT/audio.osfc" > "$OUT/resume.serial" 2> "$OUT/resume.log"
+```
+
+For the QEMU check use the cold desktop command with AC’97, replace
+`desktop.raw` with `audio.raw`, drop the volume drive and device,
+and use `-monitor none`. Both machines completed all five phases,
+printed `Cathedral audio: verified` and reached debug exit `0x10`.
+That maps to process status 0 in OsEmu and 33 in QEMU 11.0.2.
+The lab exercises shared playback, exclusivity, stalled and revoked
+producers, DSP and stale DMA on teardown. Guest timing and underrun
+counts differed between the two emulators.
+
+This build used a prebuilt December 14 Omega compiler with the
+[pinned guest library](cathedral.md#build-the-guest) for the lab
+and reused the archived desktop driver and service. The ESP SHA-256
+was `d29fa54335f3c1a06ae3bb58f8352bb714bc4fa560d6ce441975904d6da8f116`.
+Two OsEmu boots saved identical checkpoints at step 1,354,969,424
+after eight buffers and 8,206 frames. Both uninterrupted and resumed
+runs ended after 50 completed buffers, 51,328 stereo frames and
+zero DMA faults with output digest `f6cd20213429da67`.
+
+For a [desktop replay comparison](../apps/desktop/#compare-a-scheduled-run),
+start with that phase-one checkpoint and
+`PLAN=2000000,120000:key:28:0:1,190000:key:28:0:0`.
+The headless runner, hidden desktop recording and OSIN replay all
+saved identical bytes during the tenth buffer, SHA-256
+`54d724858ff0c34c14b40667b4ae045dbedbda8937a8a8e4934acb1d3889384d`.
+
 ## Sign in and run Colors
 
 Start with the fresh stock disk and bundle above. For these input

@@ -196,15 +196,20 @@ public machine main()
         true -> keys +% 1u64,
         false -> keys
     };
-    mutable audio_arg: [u8; 5];
+    mutable audio_arg: [u8; 6];
     let audio_kind: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(sound, @mutable audio_arg[..]);
-    let audio: bool8 = audio_kind in |args|::ArgumentRead::Ok && audio_kind.length == 5u64 && |slice|::bytes_equal(@audio_arg[..], "--hda");
-    let observation: u64 = match audio {
+    let audio: bool8 = audio_kind in |args|::ArgumentRead::Ok && audio_kind.length == 5u64 && |slice|::bytes_equal(@audio_arg[..5], "--hda");
+    let ac97: bool8 = audio_kind in |args|::ArgumentRead::Ok && audio_kind.length == 6u64 && |slice|::bytes_equal(@audio_arg[..], "--ac97");
+    let observation: u64 = match audio || ac97 {
         true -> sound +% 1u64,
         false -> sound
     };
     mutable cadence: [u8; 4096];
     let option: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(observation, @mutable cadence[..]);
+    let duplicate_audio: bool8 = (audio || ac97) && option in |args|::ArgumentRead::Ok && option.length <= 4096u64 && (|slice|::bytes_equal(
+        @cadence[..option.length],
+        "--hda"
+    ) || |slice|::bytes_equal(@cadence[..option.length], "--ac97"));
     let progress: u8 = match option in |args|::ArgumentRead::Ok && option.length <= 4096u64 {
         true -> |choice|::progress(@cadence[..option.length]),
         false -> 0u8
@@ -264,11 +269,14 @@ public machine main()
         true -> serial_table | 2u8,
         false -> serial_table
     };
-    match audio {
-        true -> {
+    match {
+        audio -> {
             flag[9] = flag[9] | 4u8;
         },
-        false -> {}
+        ac97 -> {
+            flag[9] = flag[9] | 8u8;
+        },
+        _ -> {}
     };
     flag[10] = match {
         pause.resume -> 2u8,
@@ -326,8 +334,8 @@ public machine main()
             |stderr|::ErrorConsole::write_line("use --usb-kbd immediately after --tablet on a fresh boot");
             2i32
         },
-        audio && load -> {
-            |stderr|::ErrorConsole::write_line("use --hda on a fresh boot. --load restores the audio profile");
+        duplicate_audio || ((audio || ac97) && load) -> {
+            |stderr|::ErrorConsole::write_line("choose at most one of --hda and --ac97 on a fresh boot. --load restores the audio profile");
             2i32
         },
         tablet && load -> {
@@ -881,6 +889,7 @@ machine boot_media(
     action.dual = payload.length >= 9u64 && (payload[8] & 128u8) != 0u8;
     action.tablet = (payload.length >= 9u64 && (payload[8] & 64u8) != 0u8) || |snapshot|::header(image).tablet;
     action.audio = (payload.length >= 10u64 && (payload[9] & 4u8) != 0u8) || |snapshot|::header(image).audio;
+    action.ac97 = (payload.length >= 10u64 && (payload[9] & 8u8) != 0u8) || |snapshot|::header(image).ac97;
     action.keyboard = (payload.length >= 9u64 && (payload[8] & 32u8) != 0u8) || |snapshot|::header(image).keyboard;
     action.progress = match payload.length >= 9u64 {
         true -> |choice|::period(payload[8]),
@@ -1170,6 +1179,7 @@ machine start_system<'s>(
         tablet: action.tablet,
         keyboard: action.keyboard,
         audio: action.audio,
+        ac97: action.ac97,
         sata: profile.sata,
         optical: profile.optical,
         msi: profile.msi,
@@ -1328,6 +1338,24 @@ machine start_system<'s>(
                     |diag|::number(memory.disk.master.first.errors +% memory.disk.master.second.errors);
                     |stderr|::ErrorConsole::write(" timing=");
                     |diag|::number(memory.disk.master.timing as u64);
+                    |stderr|::ErrorConsole::write_line("");
+                },
+                false -> {}
+            };
+            match memory.ac97.present {
+                true -> {
+                    |stderr|::ErrorConsole::write("AC97 starts=");
+                    |diag|::number(memory.ac97.starts);
+                    |stderr|::ErrorConsole::write(" completed=");
+                    |diag|::number(memory.ac97.completed);
+                    |stderr|::ErrorConsole::write(" frames=");
+                    |diag|::number(memory.ac97.frames);
+                    |stderr|::ErrorConsole::write(" nonzero=");
+                    |diag|::number(memory.ac97.nonzero);
+                    |stderr|::ErrorConsole::write(" dma-errors=");
+                    |diag|::number(memory.ac97.faults);
+                    |stderr|::ErrorConsole::write(" digest=");
+                    |diag|::number(memory.ac97.digest);
                     |stderr|::ErrorConsole::write_line("");
                 },
                 false -> {}

@@ -1,0 +1,197 @@
+// ICH PCM Out. One cached descriptor and a live, guest-owned BDL.
+use {omega}/language/core/collections/byte_observation.omg as b;
+
+public const PIT: u64 = 1193182u64;
+public const RATE: u64 = 48000u64;
+public const HALT: u32 = 1u32;
+public const END: u32 = 2u32;
+public const LAST: u32 = 4u32;
+public const DONE: u32 = 8u32;
+public const ERROR: u32 = 16u32;
+
+public data Channel [copy] {
+    base: u32;
+    current: u32;
+    last: u32;
+    status: u32;
+    control: u32;
+    next: u32;
+    remaining: u32;
+    address: u32;
+    flags: u32;
+    phase: u64;
+}
+
+public machine reset(
+) -> Channel
+    reaches none
+{
+    Channel { status: HALT, .. }
+}
+
+public machine pending(
+    c: @Channel
+) -> bool8
+    reaches none
+{
+    (c.status & c.control & LAST) != 0u32 || ((c.status & DONE) != 0u32 && (c.control & 16u32) != 0u32) || ((c.status & ERROR) != 0u32 && (c.control & 8u32) != 0u32)
+}
+
+public machine live(
+    c: @Channel
+) -> bool8
+    reaches none
+{
+    (c.control & 1u32) != 0u32 && (c.status & HALT) == 0u32 && c.phase < PIT
+}
+
+public machine valid(
+    c: @Channel
+) -> bool8
+    reaches none
+{
+    let end: bool8 = (c.status & END) != 0u32;
+    let running: bool8 = (c.control & 1u32) != 0u32;
+    let stopped: bool8 = (c.status & HALT) != 0u32;
+    let off: u64 = c.address as u64;
+    let bytes: u64 = (c.remaining as u64) <<% 1u64;
+    let table: u64 = c.base as u64;
+    let extent: bool8 = off +% bytes <= 0x100000000u64 && (off +% bytes <= table || table +% 256u64 <= off);
+    (c.base & 7u32) == 0u32 && c.current < 32u32 && c.last < 32u32 && c.next < 32u32 && c.status < 32u32 && (c.control & 29u32) == c.control && (c.remaining & 65534u32) == c.remaining
+        && (c.address & 3u32) == 0u32 && (c.flags & 0xc0000000u32) == c.flags && c.phase < PIT && (!end || (c.last == c.current && c.remaining == 0u32))
+        && stopped == (!running || end) && (c.remaining == 0u32 || extent) && ((c.remaining == 0u32 && !end) || c.next == ((c.current +% 1u32) & 31u32))
+}
+
+// Invalid descriptors do not expose partial frames or advance CIV.
+// The descriptor list and the complete sample span must be in low RAM.
+machine descriptor(
+    ram: @[u8],
+    at: u64
+) -> u64
+    reaches none
+{
+    let raw: u64 = match at < ram.length && ram.length - at >= 8u64 {
+        true -> |b|::load_u64_le(ram, at),
+        false -> 0u64
+    };
+    raw
+}
+
+public machine load(
+    c: @mutable Channel,
+    ram: @[u8]
+) -> bool8
+    reaches none
+{
+    let table: u64 = c.base as u64;
+    let at: u64 = table +% ((c.current as u64) <<% 3u64);
+    let capacity: u64 = table +% 256u64;
+    let good: bool8 = match {
+        !live(c) || c.remaining > 0u32 -> true,
+        c.current <= 31u32 && (c.base & 7u32) == 0u32 && capacity <= ram.length && capacity <= 0x100000000u64 && at <= 0xfffffff8u64 && at + 8u64 <= ram.length -> {
+            let raw: u64 = descriptor(ram, at);
+            let address: u32 = (raw & 0xffffffffu64) as u32;
+            let record: u32 = (raw >> 32u64) as u32;
+            let count: u32 = record & 65535u32;
+            let start: u64 = address as u64;
+            let end: u64 = start +% ((count as u64) <<% 1u64);
+            let ok: bool8 = (address & 3u32) == 0u32 && count != 0u32 && (record & 0x3fff0001u32) == 0u32 && end <= ram.length && end <= 0x100000000u64
+                && (end <= table || start >= capacity);
+            match ok {
+                true -> {
+                    c.address = address;
+                    c.flags = record & 0xc0000000u32;
+                    c.remaining = count;
+                    c.next = (c.current +% 1u32) & 31u32;
+                },
+                false -> {}
+            };
+            ok
+        },
+        _ -> false
+    };
+    good
+}
+
+public machine fail(
+    c: @mutable Channel
+)
+    reaches none
+{
+    c.control = c.control & 28u32;
+    c.status = c.status | HALT | ERROR;
+    c.remaining = 0u32;
+}
+
+public machine last(
+    c: @mutable Channel,
+    value: u32
+)
+    reaches none
+{
+    c.last = value & 31u32;
+    match (c.status & END) != 0u32 && c.last != c.current {
+        true -> {
+            c.current = c.next;
+            c.status = c.status & 28u32;
+            match (c.control & 1u32) == 0u32 {
+                true -> {
+                    c.status = c.status | HALT;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+public machine control(
+    c: @mutable Channel,
+    value: u32
+)
+    reaches none
+{
+    match {
+        (value & 2u32) != 0u32 && (c.control & 1u32) == 0u32 -> {
+            let interrupts: u32 = c.control & 28u32;
+            $c = reset();
+            c.control = interrupts;
+        },
+        (value & 2u32) != 0u32 -> {},
+        _ -> {
+            c.control = value & 29u32;
+            c.status = match (value & 1u32) == 0u32 || (c.status & END) != 0u32 {
+                true -> c.status | HALT,
+                false -> c.status & 30u32
+            };
+        }
+    };
+}
+
+public machine consume(
+    c: @mutable Channel
+)
+    reaches none
+{
+    c.remaining = c.remaining -% 2u32;
+    c.address = c.address +% 4u32;
+    match c.remaining == 0u32 {
+        true -> {
+            match (c.flags & 0x80000000u32) != 0u32 {
+                true -> {
+                    c.status = c.status | DONE;
+                },
+                false -> {}
+            };
+            match c.current == c.last {
+                true -> {
+                    c.status = c.status | HALT | END | LAST;
+                },
+                false -> {
+                    c.current = c.next;
+                }
+            };
+        },
+        false -> {}
+    };
+}

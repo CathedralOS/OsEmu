@@ -2,20 +2,24 @@
 // its entire FIFO with the local peer before the next snapshot boundary.
 use net.omg;
 use virtio.omg;
+use physical.omg;
+use {osemu_e1000}/checkpoint.omg as intel;
 use {osemu_virtio_net}/virtio_net.omg as nic;
 use {osemu_virtio_net}/queues.omg;
 use {omega}/language/core/collections/byte_observation.omg as b;
 
 public const SIZE: u64 = 56u64;
+public const INTEL: u64 = 24u64 + |intel|::SIZE;
 
 public machine measure(
     link: @|net|::Link
 ) -> u64
     reaches none
 {
-    transition link.device.bar != 0u32 {
-        true -> SIZE,
-        false -> 0u64
+    transition {
+        link.wired.present -> INTEL,
+        link.device.bar != 0u32 -> SIZE,
+        _ -> 0u64
     }
 }
 
@@ -30,15 +34,17 @@ public machine valid(
     let rx: |queues|::Queue = q.rx;
     let tx: |queues|::Queue = q.tx;
     let absent: bool8 = d.bar == 0u32;
+    let intel: bool8 = !link.wired.present || (absent && |intel|::valid::<|physical|::packed>(@link.wired, ram));
     let low: u64 = |virtio|::banks().low_end;
     let high: u64 = |virtio|::banks().high;
     transition {
         q.count != 0u64 || q.front >= 8u64 || q.banks.origin != 0u64 || q.isr > 3u8 -> false,
         (rx.pfn == 0u32 && rx.seq != 0u16) || (tx.pfn == 0u32 && tx.seq != 0u16) -> false,
+        !intel -> false,
         absent ->
             d.command == 0u32 && !d.link && d.line == 0u8 && d.features == 0u32 && d.selector == 0u16 && d.status == 0u8 && !q.broken && !q.pending
-                && q.isr == 0u8 && rx.pfn == 0u32 && tx.pfn == 0u32 && q.front == 0u64 && q.banks.low_end == 0u64 && q.banks.high == 0u64 && link.tx == 0u64
-                && link.rx == 0u64 && link.missed == 0u64,
+                && q.isr == 0u8 && rx.pfn == 0u32 && tx.pfn == 0u32 && q.front == 0u64 && q.banks.low_end == 0u64 && q.banks.high == 0u64 && (link.wired.present
+                || (link.tx == 0u64 && link.rx == 0u64 && link.missed == 0u64)),
         (d.command & 0x405u32) != d.command || (d.bar & 31u32) != 1u32 || (d.features & |nic|::FEATURES) != d.features || (d.status & 0x8fu8) != d.status ->
             false,
         q.banks.low_end != low || q.banks.high != high -> false,
@@ -71,8 +77,14 @@ public machine save(
     let d: @|nic|::Device = @link.device;
     let q: @|queues|::Pair = @d.pair;
     let ready: bool8 = valid(link, ram) && out.length == measure(link);
-    match ready && out.length == SIZE {
-        true -> {
+    let saved: bool8 = match {
+        ready && out.length == INTEL -> {
+            |b|::store_u64_le(out, 0u64, link.tx);
+            |b|::store_u64_le(out, 8u64, link.rx);
+            |b|::store_u64_le(out, 16u64, link.missed);
+            |intel|::save::<|physical|::packed>(@link.wired, ram, @mutable out[24..])
+        },
+        ready && out.length == SIZE -> {
             |b|::store_u32_le(out, 0u64, d.command);
             |b|::store_u32_le(out, 4u64, d.bar);
             |b|::store_u32_le(out, 8u64, d.features);
@@ -87,10 +99,11 @@ public machine save(
             |b|::store_u64_le(out, 32u64, link.tx);
             |b|::store_u64_le(out, 40u64, link.rx);
             |b|::store_u64_le(out, 48u64, link.missed);
+            true
         },
-        false -> {}
+        _ -> ready
     };
-    ready
+    saved
 }
 
 public machine restore(
@@ -103,6 +116,20 @@ public machine restore(
     let result: bool8 = match {
         src.length != measure(@$link) -> false,
         src.length == 0u64 -> true,
+        src.length == INTEL -> {
+            mutable next: |net|::Link = |net|::profile(true, true);
+            next.tx = |b|::load_u64_le(src, 0u64);
+            next.rx = |b|::load_u64_le(src, 8u64);
+            next.missed = |b|::load_u64_le(src, 16u64);
+            let ok: bool8 = |intel|::restore::<|physical|::packed>(@mutable next.wired, ram, @src[24..]);
+            match ok {
+                true -> {
+                    $link = move next;
+                },
+                false -> {}
+            };
+            ok
+        },
         src.length == SIZE && src[29] < 8u8 && src[31] == 0u8 -> {
             mutable next: |net|::Link = |net|::cold(true);
             next.device.command = |b|::load_u32_le(src, 0u64);

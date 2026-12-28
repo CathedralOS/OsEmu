@@ -993,6 +993,57 @@ machine test_isolated_network_with_block()
     expect((system.io.asserted & 0xc00u32) == 0u32);
 }
 
+machine test_e1000_mmio_and_irq()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    system.network = |net|::profile(true, true);
+    send(@mutable board, @mutable system, 0xcf8u16, 4u8, 0x80002000u32);
+    _ = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::In { port: 0xcfcu16, width: 4u8 });
+    expect(board.processor.gpr[0] == 0x100e8086u64 && board.config.network);
+    let base: u64 = 0x81000000u64;
+    send(@mutable board, @mutable system, 0xcf8u16, 4u8, 0x80002010u32);
+    send(@mutable board, @mutable system, 0xcfcu16, 4u8, 0x81000000u32);
+    let reg: |bus|::BusAccess64 = transaction(base + 0x400u64, |bus|::BusWidth::Word32);
+    expect(|cold|::write(@mutable system, reg, 2u64).fault_kind != |fault|::HardwareFaultKind::None);
+    send(@mutable board, @mutable system, 0xcf8u16, 4u8, 0x80002004u32);
+    send(@mutable board, @mutable system, 0xcfcu16, 2u8, 7u32);
+    send(@mutable board, @mutable system, 0xc100u16, 4u8, 8u32);
+    _ = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::In { port: 0xc104u16, width: 4u8 });
+    expect(board.processor.gpr[0] == 0x83u64);
+    // A guest ARP request and exactly one posted receive buffer.
+    let arp: [u8; 42] = [
+        255, 255, 255, 255, 255, 255, 2, 0, 0, 0, 0, 1, 8, 6, 0, 1, 8, 0, 6, 4, 0, 1, 2, 0, 0, 0, 0, 1, 192, 0, 2, 2, 0, 0, 0, 0, 0, 0, 192, 0, 2, 1
+    ];
+    expect(|mem|::load(@mutable system.memory.ram, 0x1000u64, @arp[..]));
+    write_mmio(@mutable system, 0x100u64, 0x1000u64);
+    write_mmio(@mutable system, 0x108u64, 0x0b00002au64);
+    write_mmio(@mutable system, 0x200u64, 0x1800u64);
+    write_mmio(@mutable system, base + 0x3800u64, 0x100u64);
+    write_mmio(@mutable system, base + 0x3808u64, 128u64);
+    write_mmio(@mutable system, base + 0x400u64, 2u64);
+    write_mmio(@mutable system, base + 0x2800u64, 0x200u64);
+    write_mmio(@mutable system, base + 0x2808u64, 128u64);
+    write_mmio(@mutable system, base + 0x2818u64, 1u64);
+    write_mmio(@mutable system, base + 0x100u64, 0x04000002u64);
+    write_mmio(@mutable system, base + 0xd0u64, 0x80u64);
+    write_mmio(@mutable system, base + 0x3818u64, 1u64);
+    expect(system.network.tx == 1u64 && system.network.rx == 1u64 && system.network.missed == 0u64);
+    let reply: |bus|::BusAccess64 = transaction(0x181cu64, |bus|::BusWidth::Word32);
+    expect(|cold|::read(@mutable system, reply).value == 0x010200c0u64);
+    _ = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::Budget);
+    |cold|::synchronize(@board, @mutable system);
+    expect((system.io.asserted & 0x400u32) != 0u32);
+    mutable cause: |bus|::BusAccess64 = transaction(base + 0xc0u64, |bus|::BusWidth::Word32);
+    cause.kind = |bus|::BusAccessKind::DataRead;
+    expect((|cold|::read(@mutable system, cause).value & 0x80u64) != 0u64);
+    _ = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::Budget);
+    |cold|::synchronize(@board, @mutable system);
+    expect((system.io.asserted & 0x400u32) == 0u32);
+}
+
 machine test_cold_sata_pci_dma_irq()
     satisfies BusTests::run
 {

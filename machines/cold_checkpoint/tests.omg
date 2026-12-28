@@ -577,6 +577,62 @@ machine keyboard_checkpoint()
     expect(s.usb.host.keyboard && !s.usb.host.pipe.configured && s.usb.host.keys.count == 0u64);
 }
 
+machine test_e1000_checkpoint()
+    satisfies ColdTests::run
+{
+    mutable ram: [u8; 32768];
+    mutable video: [u8; 262144];
+    mutable vars: [u8; 4096];
+    mutable code: [u8; 4096];
+    mutable media: [u8; 2048];
+    mutable secondary: [u8; 1];
+    mutable bytes: [u8; 17544];
+    mutable board: |pc|::Pc = |pc|::power_on();
+    let profile: |assembly|::Profile = |assembly|::Profile { network: true, e1000: true, virtio: true, .. };
+    mutable s: |cold|::System = |assembly|::bind(
+        profile,
+        @code[..],
+        @mutable vars[..],
+        @mutable ram[..],
+        @mutable video[..],
+        @mutable media[..],
+        "",
+        @mutable secondary[..0]
+    );
+    s.network.tx = 17u64;
+    s.network.rx = 7u64;
+    s.network.wired.command = 7u32;
+    s.network.wired.cause = 0x80u32;
+    s.network.wired.mask = 0x80u32;
+    s.network.wired.rctl = 2u32;
+    s.network.wired.rx.base = 0x1000u64;
+    s.network.wired.rx.bytes = 128u32;
+    s.network.wired.rx.tail = 7u32;
+    expect(|image|::measure(@s) == bytes.length);
+    expect(|image|::save_serial(@board, @s, 7u64, 0u64, @mutable bytes[..]) in |image|::Status::Ok);
+    let h: |image|::Header = |image|::header(@bytes[..]);
+    expect(h.network && h.e1000 && h.network_start == 14576u64 && h.ram_start == 15496u64);
+    expect(|image|::inspect(@bytes[..]) in |image|::Status::Ok);
+    s.network = |net|::cold(true);
+    expect(|image|::restore_fresh(@mutable board, @mutable s, @bytes[..]) in |image|::Status::Machine);
+    s.network = |net|::profile(true, true);
+    // OSEN begins after three 64-bit link counters. Reject an invalid
+    // receive tail even with a valid enclosing checksum.
+    bytes[14694] = 8u8;
+    let wrong: u64 = |codec|::fnv1a_hash_bytes(@bytes[8..]);
+    |b|::store_u64_le(@mutable bytes[..], 0u64, wrong);
+    expect(|image|::inspect(@bytes[..]) in |image|::Status::Machine);
+    expect(|image|::restore_fresh(@mutable board, @mutable s, @bytes[..]) in |image|::Status::Machine);
+    expect(s.network.wired.rx.tail == 0u32 && s.network.rx == 0u64);
+    bytes[14694] = 7u8;
+    let right: u64 = |codec|::fnv1a_hash_bytes(@bytes[8..]);
+    |b|::store_u64_le(@mutable bytes[..], 0u64, right);
+    expect(|image|::restore_fresh(@mutable board, @mutable s, @bytes[..]) in |image|::Status::Ok);
+    expect(board.config.network && s.network.wired.cause == 0x80u32 && s.network.wired.rx.tail == 7u32 && s.network.rx == 7u64 && s.network.tx == 17u64);
+    expect(|reboot|::restart(@mutable board, @mutable s, 512u64));
+    expect(s.network.wired.present && s.network.device.bar == 0u32 && s.network.wired.command == 0u32 && s.network.tx == 0u64);
+}
+
 machine test_network_checkpoint()
     satisfies ColdTests::run
 {

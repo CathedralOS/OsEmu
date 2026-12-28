@@ -7,7 +7,7 @@ including MSI, raw disks and sparse primary storage. Legacy VirtIO
 block and [NVMe](../../devices/nvme/) support a raw or sparse
 primary and both RAM banks. The
 [isolated Ethernet lab](../../docs/net.md#cold-boot-with-a-disk-and-network)
-adds an independent VirtIO network adapter. Use the same
+adds an independent VirtIO or [Intel 82540EM](../../devices/e1000/) network adapter. Use the same
 OsEmu and Silicon builds when comparing runs.
 The guest sees no special save or resume instructions.
 
@@ -413,9 +413,11 @@ over bytes 8 through EOF, magic and version, absolute step, backing
 sizes, ISO fingerprint, RAM payload size, fw_cfg cursor, PIT state,
 flash command, pending device synchronization and the disk payload
 length at offset 112. The low 40 bits at offset 120 hold the last five
-COM1 output bytes, newest byte first. Byte 125 holds the optional
-Ethernet record length. Bytes 126 and 127 are reserved and zero.
-Older images with zeroes here resume without a NIC. Records follow
+COM1 output bytes, newest byte first. Bytes 125 through 127 hold the
+optional Ethernet record length. Zero selects no NIC and 56 selects
+the original VirtIO layout. A length of 920 selects the Intel 82540EM
+and includes three 64-bit counters followed by its 896-byte OSEN v1
+controller record. Packet buffers remain in guest RAM. Records follow
 in this order.
 
 | Bytes | Contents |
@@ -428,7 +430,7 @@ in this order.
 | Variable | Firmware CODE, then VARS |
 | 0 or 64 | [HPET](../../devices/hpet/checkpoint.omg) |
 | 0, 24, 304 or 360 | [VirtIO PCI transport](../../devices/virtio_blk/state.omg) or [NVMe transport](../../devices/nvme/checkpoint.omg) |
-| 0 or 56 | [Isolated Ethernet](../pc/net_state.omg), PCI state, both queues and frame counters |
+| 0, 56 or 920 | [Isolated Ethernet](../pc/net_state.omg), PCI state, both queues and frame counters |
 | Variable | Sparse RAM and VRAM page streams |
 | Variable | Raw or OSAD primary followed by any raw secondary disk |
 

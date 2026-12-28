@@ -16,6 +16,7 @@ use {osemu_vga}/vga.omg;
 use {osemu_ide}/ide.omg;
 use {osemu_ahci}/ahci.omg;
 use {osemu_nvme}/nvme.omg;
+use {osemu_e1000}/e1000.omg as intel;
 use {osemu_nvme}/state.omg as express;
 use {osemu_ahci}/pair.omg;
 use {osemu_devices}/pic.omg;
@@ -169,6 +170,17 @@ public machine dma_bytes(
     }
 }
 
+machine ethernet_bar<'m>(
+    system: @System<'m>,
+    access: |bus|::BusAccess64
+) -> bool8
+    reaches none
+{
+    let bar: u64 = system.network.wired.bar as u64;
+    bar >= 0x100000u64 && bar >= |physical|::low_size(system.memory.ram.data_bytes.length) && bar <= TOP - |flash|::MAX_SIZE - 131072u64 && access.width == |bus|::BusWidth::Word32
+        && system.memory.ram.base == 0u64 && |intel|::claims(@system.network.wired, access.address)
+}
+
 machine express_bar<'m>(
     system: @System<'m>,
     access: |bus|::BusAccess64
@@ -278,6 +290,10 @@ public machine read<'m>(
                 false -> |bus|::fault_read64(|fault|::HardwareFaultKind::UnmappedRead, 0u64, 0u32)
             }
         },
+        system.network.wired.present && access.kind == |bus|::BusAccessKind::DataRead && ethernet_bar(system, access) -> {
+            let value: u32 = |intel|::read(@mutable system.network.wired, (address & 131071u64) as u32);
+            |bus|::ok_read64(value as u64, 0u32)
+        },
         system.express.present && access.kind == |bus|::BusAccessKind::DataRead && express_bar(system, access) -> {
             let offset: u32 = (address & 16383u64) as u32;
             let value: u64 = |nvme|::read(@system.express, offset) as u64;
@@ -360,6 +376,16 @@ public machine write<'m>(
                 true -> |bus|::ok_write(0u32),
                 false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
             }
+        },
+        system.network.wired.present && access.kind == |bus|::BusAccessKind::DataWrite && ethernet_bar(system, access) -> {
+            settle(system);
+            let offset: u32 = (address & 131071u64) as u32;
+            |intel|::write(@mutable system.network.wired, offset, (value & 0xffffffffu64) as u32);
+            match system.network.wired.tx.head != system.network.wired.tx.tail && |net|::transmit_register(offset) {
+                true -> |net|::wired_exchange(@mutable system.network, system.memory.ram.data_bytes),
+                false -> {}
+            };
+            |bus|::ok_write(0u32)
         },
         system.express.present && access.kind == |bus|::BusAccessKind::DataWrite && express_bar(system, access) -> {
             settle(system);
@@ -639,7 +665,7 @@ public machine dispatch<'m>(
 {
     let attached: bool8 = system.virtio.bar != 0u32 && system.memory.ram.base == 0u64;
     let handled: bool8 = attached && |virtio|::cold(board, system.memory.ram.data_bytes, @mutable system.disk.drive, @mutable system.virtio, reason);
-    board.config.network = system.network.device.bar != 0u32;
+    board.config.network = system.network.device.bar != 0u32 || system.network.wired.present;
     board.config.tablet = system.usb.bar != 0u32;
     let ethernet: bool8 = !handled && board.config.network && system.memory.ram.base == 0u64 && |net|::handle(
         board,
@@ -647,6 +673,12 @@ public machine dispatch<'m>(
         @mutable system.network,
         reason
     );
+    // A preceding MMIO access can change ICR during any CPU slice,
+    // including one that ends at an unrelated disk I/O port.
+    match system.network.wired.present {
+        true -> |net|::sample(board, @system.network),
+        false -> {}
+    };
     transition handled || ethernet {
         true -> |pc|::Event::Continue,
         false -> legacy(board, system, reason)

@@ -9,12 +9,31 @@ use pc.omg;
 use piix.omg;
 use virtio.omg;
 use net_peer.omg as peer;
+use {osemu_e1000}/e1000.omg as intel;
+use {osemu_e1000}/state.omg as gbe;
+use {osemu_e1000}/tx.omg as send;
+use {osemu_e1000}/rx.omg as receive;
+use physical.omg;
 
 public data Link {
     device: |nic|::Device;
+    wired: |gbe|::Device;
     tx: u64;
     rx: u64;
     missed: u64;
+}
+
+public machine profile(
+    network: bool8,
+    e1000: bool8
+) -> Link
+    reaches none
+{
+    let link: Link = match e1000 {
+        true -> Link { wired: |gbe|::attach(), .. },
+        false -> cold(network)
+    };
+    link
 }
 
 public machine isolated(
@@ -83,6 +102,22 @@ public machine handle(
     reaches none
 {
     let address: u32 = board.pci.address;
+    let handled: bool8 = match link.wired.present {
+        true -> wired_handle(board, ram, link, reason),
+        false -> virtio_handle(board, ram, link, reason, address)
+    };
+    handled
+}
+
+machine virtio_handle(
+    board: @mutable |pc|::Pc,
+    ram: @mutable [u8],
+    link: @mutable Link,
+    reason: |cpu|::Exit,
+    address: u32
+) -> bool8
+    reaches none
+{
     let handled: bool8 = match reason {
         |cpu|::Exit::In { port, width } -> {
             let response: |nic|::Read = match {
@@ -121,6 +156,128 @@ public machine handle(
         false -> {}
     };
     handled
+}
+
+machine wired_handle(
+    board: @mutable |pc|::Pc,
+    ram: @mutable [u8],
+    link: @mutable Link,
+    reason: |cpu|::Exit
+) -> bool8
+    reaches none
+{
+    let address: u32 = board.pci.address;
+    let before: u32 = link.wired.command;
+    mutable kick: bool8 = false;
+    let handled: bool8 = match reason {
+        |cpu|::Exit::In { port, width } -> {
+            let config: bool8 = |piix|::selected(address, |gbe|::CONFIG_ADDRESS, port, width);
+            let ports: bool8 = |intel|::ports(@link.wired, port, width);
+            let value: u32 = match {
+                config -> |intel|::config_read(@link.wired, |piix|::offset(address, port), width),
+                ports -> |intel|::port_read(@mutable link.wired, port),
+                _ -> 0u32
+            };
+            match config || ports {
+                true -> |cpu|::complete_in(@mutable board.processor, width, value),
+                false -> {}
+            };
+            config || ports
+        },
+        |cpu|::Exit::Out { port, width, value } ->
+            match {
+                |piix|::selected(address, |gbe|::CONFIG_ADDRESS, port, width) ->
+                    |intel|::config_write(@mutable link.wired, |piix|::offset(address, port), width, value),
+                |intel|::ports(@link.wired, port, width) -> {
+                    |intel|::port_write(@mutable link.wired, port, value);
+                    kick = (port & 4u16) != 0u16 && transmit_register(link.wired.selected);
+                    true
+                },
+                _ -> false
+            },
+        _ -> false
+    };
+    let enabled: bool8 = (before & 4u32) == 0u32 && (link.wired.command & 4u32) != 0u32;
+    match (kick || enabled) && link.wired.tx.head != link.wired.tx.tail {
+        true -> wired_exchange(link, ram),
+        false -> {}
+    };
+    handled
+}
+
+// Re-evaluate a pending chain only on TDT, TCTL, MDIC power changes
+// or PCI bus-master enable. A read or IRQ acknowledgement cannot retry
+// a refused DMA operation.
+public machine transmit_register(
+    offset: u32
+) -> bool8
+    reaches none
+{
+    offset == 0x3818u32 || offset == 0x400u32 || offset == 0x20u32
+}
+
+public machine sample(
+    board: @mutable |pc|::Pc,
+    link: @Link
+)
+    reaches none
+{
+    let high: bool8 = |gbe|::interrupt(@link.wired);
+    let raised: bool8 = (|pic|::asserted(@board.devices.pic) & 0x400u32) != 0u32;
+    match high != raised {
+        true -> {
+            _ = |pic|::set_irq(@mutable board.devices.pic, |gbe|::IRQ, high);
+        },
+        false -> {}
+    };
+}
+
+public machine wired_exchange(
+    link: @mutable Link,
+    ram: @mutable [u8]
+)
+    reaches none
+{
+    mutable packet: [u8; 1518];
+    drain(link, ram, @mutable packet[..], |gbe|::MAX_DESC)
+
+    machine drain(
+        link: @mutable Link,
+        ram: @mutable [u8],
+        packet: @mutable [u8],
+        left: u32
+    )
+        terminates by left
+        reaches none
+    {
+        let result: |send|::Result = |send|::drain::<|physical|::packed>(@mutable link.wired, ram, packet);
+        match result in |send|::Result::Packet {
+            true -> {
+                link.tx = link.tx +% 1u64;
+                let bytes: u64 = |peer|::reply(packet, result.length);
+                match bytes > 0u64 && bytes <= packet.length {
+                    true -> {
+                        let delivery: |receive|::Delivery = |receive|::inject::<|physical|::packed>(@mutable link.wired, ram, @packet[..bytes]);
+                        match delivery in |receive|::Delivery::Delivered {
+                            true -> {
+                                link.rx = link.rx +% 1u64;
+                            },
+                            false -> {
+                                link.missed = link.missed +% 1u64;
+                            }
+                        };
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        let progress: bool8 = result in |send|::Result::Packet || result in |send|::Result::Context || result in |send|::Result::Unsupported;
+        transition progress && left > 1u32 && link.wired.tx.head != link.wired.tx.tail {
+            true -> drain(link, ram, packet, left - 1u32),
+            false -> {}
+        }
+    }
 }
 
 machine exchange(

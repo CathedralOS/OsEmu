@@ -40,9 +40,12 @@ Reading the counter never advances it.
 
 The timer status bit latches on each change of counter bit 23. PM1 status
 at PMBA + 0 is write-one-to-clear. PM1 enable at +2 and SCI_EN at +4 gate
-`pci.sci`. The board owns interrupt delivery. `pci.until_sci_pit` reports
-the next rising edge in PIT input clocks, or zero when already asserted
-or disabled. Sleep transitions, SMBus,
+`pci.sci`. Each status bit has an independent enable in the
+[fixed event registers](https://uefi.org/specs/ACPI/6.5/04_ACPI_Hardware_Specification.html).
+The board routes RTC alarms to PM1 independently of IRQ8. Callers can
+also signal a global lock release or a power button press explicitly.
+`pc.sci_deadline` compares timer and alarm deadlines in PIT input clocks.
+Sleep transitions, SMBus,
 SMM, PCI interrupt routing and USB functions are outside this profile.
 
 Run `omega build --compare-tests devices/build.omg` from OsEmu. The

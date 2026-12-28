@@ -507,3 +507,26 @@ machine firmware_debug_and_pm_timer()
         }
     }
 }
+
+machine acpi_alarm_without_irq8()
+    satisfies PcTests::run
+{
+    mutable b: |pc|::Pc = |pc|::power_on();
+    b.pci.chipset.pm_events = 0x04000000u32;
+    _ = |ports|::write(@mutable b.devices, 0x70u16, 1u8);
+    _ = |ports|::write(@mutable b.devices, 0x71u16, 0xC0u8);
+    _ = |ports|::write(@mutable b.devices, 0x70u16, 3u8);
+    _ = |ports|::write(@mutable b.devices, 0x71u16, 0xC0u8);
+    _ = |ports|::write(@mutable b.devices, 0x70u16, 5u8);
+    _ = |ports|::write(@mutable b.devices, 0x71u16, 0xC0u8);
+    expect(|ports|::rtc_deadline(@b.devices) == 0u64 && |pc|::sci_deadline(@b) == 1193182u64);
+    |pc|::tick(@mutable b, 1193181u64);
+    expect(|pc|::sci_deadline(@b) == 1u64 && b.pci.chipset.pm_events == 0x04000000u32);
+    |pc|::tick(@mutable b, 1u64);
+    expect(|pc|::sci_deadline(@b) == 0u64 && b.pci.chipset.pm_events == 0x04000400u32);
+    b.pci.chipset.pm_events = 0x04000000u32;
+    |pc|::tick(@mutable b, 1u64);
+    expect(b.pci.chipset.pm_events == 0x04000000u32 && |pc|::sci_deadline(@b) == 1193181u64);
+    |pc|::tick(@mutable b, 1193181u64);
+    expect(b.pci.chipset.pm_events == 0x04000400u32);
+}

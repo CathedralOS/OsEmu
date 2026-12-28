@@ -102,6 +102,10 @@ public machine tick(
 )
     reaches none
 {
+    match pc.pci.chipset.present && |ports|::alarm_in(@pc.devices, clocks) {
+        true -> |pci|::signal(@mutable pc.pci, |pci|::FixedEvent::Alarm),
+        false -> {}
+    };
     |ports|::tick(@mutable pc.devices, clocks);
     |pci|::tick_pit(@mutable pc.pci, clocks);
     sync_sci(pc)
@@ -263,13 +267,29 @@ public machine active_issue<'m>(
     }
 }
 
+public machine sci_deadline(
+    pc: @Pc
+) -> u64
+    reaches none
+{
+    let timer: u64 = |pci|::until_sci_pit(@pc.pci);
+    let alarm: u64 = match |pci|::alarm_armed(@pc.pci) && !|pci|::sci(@pc.pci) {
+        true -> |ports|::alarm_deadline(@pc.devices),
+        false -> 0u64
+    };
+    transition alarm != 0u64 && (timer == 0u64 || alarm < timer) {
+        true -> alarm,
+        false -> timer
+    }
+}
+
 public machine pic_deadline(
     pc: @Pc
 ) -> u64
     reaches none
 {
     let timer: u64 = |ports|::next_wake(@pc.devices);
-    let sci: u64 = |pci|::until_sci_pit(@pc.pci);
+    let sci: u64 = sci_deadline(pc);
     let visible: bool8 = |ports|::visible(pc.devices.pic, 9u8);
     transition sci != 0u64 && (timer == 0u64 || sci < timer) && visible {
         true -> sci,

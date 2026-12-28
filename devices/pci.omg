@@ -41,12 +41,46 @@ public machine tick_pit(
     |chipset|::tick_pit(@mutable bus.chipset, pit_clocks)
 }
 
+public data FixedEvent [copy] {
+    case GlobalLock;
+    case PowerButton;
+    case Alarm;
+}
+
+public machine signal(
+    bus: @mutable Bus,
+    event: FixedEvent
+)
+    reaches none
+{
+    let flag: u32 = match event {
+        FixedEvent::GlobalLock -> 32u32,
+        FixedEvent::PowerButton -> 256u32,
+        FixedEvent::Alarm -> 1024u32
+    };
+    match bus.chipset.present {
+        true -> {
+            bus.chipset.pm_events = bus.chipset.pm_events | flag;
+        },
+        false -> {}
+    };
+}
+
+public machine alarm_armed(
+    bus: @Bus
+) -> bool8
+    reaches none
+{
+    bus.chipset.present && (bus.chipset.pm_control & 1u32) != 0u32 && (bus.chipset.pm_events & 0x04000400u32) == 0x04000000u32
+}
+
 public machine sci(
     bus: @Bus
 ) -> bool8
     reaches none
 {
-    (bus.chipset.pm_control & 1u32) != 0u32 && (bus.chipset.pm_events & 0x10001u32) == 0x10001u32
+    let pending: u32 = bus.chipset.pm_events;
+    (bus.chipset.pm_control & 1u32) != 0u32 && (pending & (pending >> 16u32) & |chipset|::EVENTS) != 0u32
 }
 
 // PIT input clocks to the next enabled SCI edge. The board can compare
@@ -58,7 +92,8 @@ public machine until_sci_pit(
 {
     let ticks: u64 = 0x800000u64 -% ((bus.chipset.timer as u64) & 0x7FFFFFu64);
     let numerator: u64 = ticks *% 1193182u64 -% bus.chipset.remainder;
-    transition bus.chipset.present && (bus.chipset.pm_control & 1u32) != 0u32 && (bus.chipset.pm_events & 0x10001u32) == 0x10000u32 {
+    let high: bool8 = sci(bus);
+    transition !high && bus.chipset.present && (bus.chipset.pm_control & 1u32) != 0u32 && (bus.chipset.pm_events & 0x10001u32) == 0x10000u32 {
         true -> (numerator +% 3579544u64) / 3579545u64,
         false -> 0u64
     }

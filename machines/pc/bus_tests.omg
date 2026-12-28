@@ -12,6 +12,7 @@ use pc.omg;
 use {osemu_lapic}/lapic.omg;
 use {osemu_lapic}/cluster.omg;
 use {osemu_hpet}/hpet.omg;
+use {osemu_uhci}/uhci.omg;
 use {osemu_ioapic}/ioapic.omg;
 use {osemu_devices}/pic.omg;
 use {osemu_vga}/vga.omg;
@@ -211,6 +212,7 @@ machine fixture<'f>(
         sata_dirty: false,
         virtio: |cold|::block_adapter(false),
         network: |net|::cold(false),
+        usb: |uhci|::cold(false),
         local: |lapic|::reset(),
         timer: |hpet|::Hpet { .. },
         io: |ioapic|::reset(),
@@ -779,6 +781,35 @@ machine test_i8042_multi_byte_irq_edges()
     i8042_response(@mutable board, @mutable system, 0x4Cu8, 0u64);
     |cold|::synchronize(@board, @mutable system);
     expect(system.local.requested == 0u8 && (system.io.asserted & 0x1002u32) == 0u32);
+}
+
+machine test_pci_usb_irq_and_halt()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    // Frame zero terminates. Frame one dereferences a QH beyond RAM.
+    storage.ram[0] = 1u8;
+    storage.ram[4] = 2u8;
+    storage.ram[5] = 0x20u8;
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    expect(!|cold|::point(@mutable system, 12u16, 34u16, 1u8, 0i32));
+    system.usb = |uhci|::cold(true);
+    expect(|cold|::point(@mutable system, 12u16, 34u16, 1u8, 0i32) && system.usb.host.tablet.x == 12u16);
+    send(@mutable board, @mutable system, 0xCF8u16, 4u8, |uhci|::CONFIG_ADDRESS);
+    let event: |pc|::Event = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::In { port: 0xCFCu16, width: 4u8 });
+    expect(event in |pc|::Event::Continue && board.processor.gpr[0u64] == 0x71128086u64 && board.config.tablet);
+    send(@mutable board, @mutable system, 0xCF8u16, 4u8, |uhci|::CONFIG_ADDRESS + 4u32);
+    send(@mutable board, @mutable system, 0xCFCu16, 2u8, 5u32);
+    send(@mutable board, @mutable system, |uhci|::BASE, 2u8, 1u32);
+    board.processor.halted = true;
+    board.processor.rflags = 0x202u64;
+    expect(|cold|::wake(@mutable board, @mutable system) && system.usb.host.number == 1u16 && system.usb.host.status == 0u16);
+    expect(|cold|::wake(@mutable board, @mutable system) && system.usb.host.status == 40u16);
+    expect((system.io.asserted & 32u32) != 0u32);
+    send(@mutable board, @mutable system, |uhci|::BASE + 2u16, 2u8, 8u32);
+    |cold|::synchronize(@board, @mutable system);
+    expect((system.io.asserted & 32u32) == 0u32);
 }
 
 machine test_pci_framebuffer()

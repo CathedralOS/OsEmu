@@ -352,6 +352,14 @@ the DSDT grows from 435 to 447 bytes to route slot 4 INTA to GSI 10.
 The loader checksums the longer DSDT. All table offsets and file sizes
 stay fixed. Omitting the option preserves the original table stream.
 
+With the [UHCI tablet](../uhci/), PCI slot 1 INTD routes to GSI 5.
+That option adds 13 bytes to the DSDT and moves HPET another 16 bytes,
+independently of the second processor and network options. The largest
+combination has a 473-byte DSDT and 1,000 bytes in `etc/acpi/tables`.
+Alpine bound `uhci_hcd` on 00:01.2 and reported line 5 as IO-APIC
+fasteoi. Firmware loader tests relocate and verify checksums for both
+the tablet alone and the combined profile.
+
 The PIT uses GSI 2 for ISA IRQ0. IRQ9 uses GSI 9 with active-high level
 triggering. The PM ports assume the
 [OVMF PIIX4 base](https://github.com/tianocore/edk2/blob/master/OvmfPkg/Include/OvmfPlatforms.h)

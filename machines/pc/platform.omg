@@ -9,6 +9,7 @@ use {osemu_lapic}/lapic.omg;
 use {osemu_lapic}/cluster.omg;
 use {osemu_msi}/msi.omg;
 use {osemu_hpet}/hpet.omg;
+use {osemu_uhci}/uhci.omg;
 use {osemu_ioapic}/ioapic.omg;
 use {osemu_devices}/pit.omg;
 use {osemu_vga}/vga.omg;
@@ -27,6 +28,7 @@ use {osemu_flash}/flash.omg;
 
 public data System<'mem> {
     network: |net|::Link;
+    usb: |uhci|::Device;
     virtio: |blk|::Controller;
     disk: |ide|::Controller<'mem>;
     sata: |ahci|::Controller;
@@ -555,6 +557,19 @@ machine primary_port(
     (port >= 0x1f0u16 && port <= 0x1f7u16) || port == 0x3f6u16
 }
 
+// The absolute USB reports are separate from relative i8042 input.
+public machine point<'m>(
+    system: @mutable System<'m>,
+    x: u16,
+    y: u16,
+    buttons: u8,
+    wheel: i32
+) -> bool8
+    reaches none
+{
+    |uhci|::point(@mutable system.usb, x, y, buttons, wheel)
+}
+
 public machine dispatch<'m>(
     board: @mutable |pc|::Pc,
     system: @mutable System<'m>,
@@ -565,6 +580,7 @@ public machine dispatch<'m>(
     let attached: bool8 = system.virtio.bar != 0u32 && system.memory.ram.base == 0u64;
     let handled: bool8 = attached && |virtio|::cold(board, system.memory.ram.data_bytes, @mutable system.disk.drive, @mutable system.virtio, reason);
     board.config.network = system.network.device.bar != 0u32;
+    board.config.tablet = system.usb.bar != 0u32;
     let ethernet: bool8 = !handled && board.config.network && system.memory.ram.base == 0u64 && |net|::handle(
         board,
         system.memory.ram.data_bytes,
@@ -598,6 +614,13 @@ machine legacy<'m>(
                 false -> {}
             };
             let reply: |vga|::Read = match {
+                system.usb.bar != 0u32 && |piix|::selected(address, |uhci|::CONFIG_ADDRESS, port, width) ->
+                    |vga|::Read {
+                        handled: true,
+                        value: |uhci|::config_read(@system.usb, |piix|::offset(address, port), width)
+                    },
+                system.usb.bar != 0u32 && |uhci|::claims(@system.usb, port, width) ->
+                    |vga|::Read { handled: true, value: |uhci|::read(@system.usb, port, width) },
                 (system.sata.present || system.optical.present) && |piix|::selected(address, |ahci|::CONFIG_ADDRESS, port, width) ->
                     |vga|::Read {
                         handled: true,
@@ -622,6 +645,9 @@ machine legacy<'m>(
         },
         |cpu|::Exit::Out { port, width, value } -> {
             let handled: bool8 = match {
+                system.usb.bar != 0u32 && |piix|::selected(address, |uhci|::CONFIG_ADDRESS, port, width) ->
+                    |uhci|::config_write(@mutable system.usb, |piix|::offset(address, port), width, value),
+                system.usb.bar != 0u32 && |uhci|::claims(@system.usb, port, width) -> |uhci|::write(@mutable system.usb, port, width, value),
                 (system.sata.present || system.optical.present) && |piix|::selected(address, |ahci|::CONFIG_ADDRESS, port, width) -> {
                     system.sata_dirty = true;
                     |ahci|::config_write(@mutable system.sata, |piix|::offset(address, port), width, value)
@@ -641,6 +667,12 @@ machine legacy<'m>(
             }
         },
         _ -> |pc|::dispatch(board, reason)
+    };
+    match system.usb.bar != 0u32 && reason in |cpu|::Exit::Out {
+        true -> {
+            _ = |pic|::set_irq(@mutable board.devices.pic, |uhci|::IRQ, |uhci|::interrupt(@system.usb));
+        },
+        false -> {}
     };
     match system.sata_dirty {
         true -> {
@@ -774,8 +806,31 @@ public machine advance<'m>(
     };
     match phase == 0u64 {
         true -> {
-            |pc|::tick(board, 1u64);
-            |vga|::tick_pit(@mutable system.video, 1u64);
+            tick(board, system, 1u64);
+        },
+        false -> {}
+    };
+}
+
+machine tick<'m>(
+    board: @mutable |pc|::Pc,
+    system: @mutable System<'m>,
+    pit: u64
+)
+    reaches none
+{
+    |pc|::tick(board, pit);
+    |vga|::tick_pit(@mutable system.video, pit);
+    match (system.usb.host.command & 1u16) != 0u16 && pit > 0u64 {
+        true -> {
+            let low: u64 = |physical|::low_size(system.memory.ram.data_bytes.length);
+            match system.memory.ram.base == 0u64 && low <= system.memory.ram.data_bytes.length {
+                true -> {
+                    _ = |uhci|::advance(@mutable system.usb, @mutable system.memory.ram.data_bytes[..low], pit);
+                },
+                false -> {}
+            };
+            _ = |pic|::set_irq(@mutable board.devices.pic, |uhci|::IRQ, |uhci|::interrupt(@system.usb));
         },
         false -> {}
     };
@@ -936,8 +991,7 @@ public machine idle_slice<'m>(
     set_elapsed(board, system, (phase +% clocks) & (ratio -% 1u64));
     match clocks == left {
         true -> {
-            |pc|::tick(board, 1u64);
-            |vga|::tick_pit(@mutable system.video, 1u64);
+            tick(board, system, 1u64);
         },
         false -> {}
     };
@@ -1117,20 +1171,22 @@ public machine wake<'m>(
             let rtc: u64 = routed(system, 8u8, |ports|::rtc_deadline(@board.devices));
             let sci: u64 = routed(system, 9u8, |pc|::sci_deadline(board));
             let serial: u64 = routed(system, 4u8, |ports|::serial_deadline(@board.devices));
-            let edge: u64 = first(first(timer, rtc), first(serial, first(sci, |pc|::pic_deadline(board))));
+            let usb: u64 = |uhci|::deadline(@system.usb);
+            let edge: u64 = first(first(timer, rtc), first(serial, first(usb, first(sci, |pc|::pic_deadline(board)))));
             let clocks: u64 = match edge == 0u64 {
                 true -> deadline,
                 false -> first(deadline, edge *% ratio -% phase)
             };
             let pit: u64 = (clocks +% phase) / ratio;
             board.processor.tsc_offset = board.processor.tsc_offset +% clocks;
-            |pc|::tick(board, pit);
+            tick(board, system, pit);
             set_elapsed(board, system, (clocks +% phase) & (ratio -% 1u64));
-            |vga|::tick_pit(@mutable system.video, pit);
             |lapic|::tick(@mutable system.local, clocks);
             |hpet|::advance(@mutable system.timer, clocks, system.pit_shift);
             synchronize(board, system);
-            |ports|::interrupt(@board.devices) || |lapic|::pending(@system.local)
+            // An idle poll may NAK. Leave HLT set and allow another
+            // scheduler turn instead of dropping a later wake source.
+            (usb != 0u64 && pit == usb) || |ports|::interrupt(@board.devices) || |lapic|::pending(@system.local)
         }
     };
     elapsed

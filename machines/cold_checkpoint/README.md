@@ -12,13 +12,21 @@ The guest sees no special save or resume instructions.
 
 The [two-core profile](../../docs/smp.md#resume-both-processors)
 uses bit 1 of header byte 91. Zero preserves the original layout.
-Setting bit 1 adds a 2,224-byte record after the network payload and before
+Setting bit 1 adds a 2,224-byte record after the optional input payload and before
 RAM. It contains the AP step count, next turn, current APIC owner,
 remaining quantum, AP CPU record and inactive local APIC. The primary
 interrupt record contains the active local APIC and shared I/O APIC.
 Both processors must be in long mode with matching board clocks.
 Restore the pair together on a fresh board. Single-CPU loaders reject
 this extension. Host input and presentation state remain external.
+
+Bit 2 of byte 91 adds the [UHCI tablet](../../devices/uhci/)'s
+80-byte device record after Ethernet and before the second CPU or RAM.
+This preserves controller registers, USB frame phase, partially read
+descriptors, the guest's configured device address and any pending
+report. The frame list, transfer descriptors and queue heads live
+in the RAM image. The loader checks the controller shape and state
+before restoring RAM. Older single-pointer profiles add zero bytes.
 
 The checkpoint contains RAM, video memory, firmware CODE, writable VARS
 and, by default, private copies of all attached hard disks.

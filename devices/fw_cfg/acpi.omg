@@ -43,6 +43,33 @@ public machine hpet_offset(
     }
 }
 
+public machine timer_offset(
+    dual: bool8,
+    tablet: bool8
+) -> u64
+    reaches none
+{
+    let base: u64 = hpet_offset(dual);
+    transition tablet {
+        true -> base +% 16u64,
+        false -> base
+    }
+}
+
+public machine routed_length(
+    network: bool8,
+    dual: bool8,
+    tablet: bool8
+) -> u64
+    reaches none
+{
+    let base: u64 = dsdt_length(network, dual);
+    transition tablet {
+        true -> base +% 13u64,
+        false -> base
+    }
+}
+
 public machine dsdt_length(
     network: bool8,
     dual: bool8
@@ -234,6 +261,7 @@ machine dsdt(
     ram: u64,
     network: bool8,
     dual: bool8,
+    tablet: bool8,
     index: u64
 ) -> u8
     reaches none
@@ -340,11 +368,21 @@ machine dsdt(
     // Slot 4 INTA goes to GSI 10. The extra package fits in the
     // existing DSDT-to-HPET gap and changes no other table addresses.
     let nic: [u8; 12] = [0x12, 11, 4, 0x0C, 0xFF, 0xFF, 4, 0, 0, 0, 0x0A, 10];
-    let start: u64 = match network {
+    // Root slot 1 INTD is the PIIX4 USB function. Pin 3 needs a
+    // BytePrefix rather than the single ZeroOp used for INTA.
+    let usb: [u8; 13] = [0x12, 12, 4, 0x0C, 0xFF, 0xFF, 1, 0, 0x0A, 3, 0, 0x0A, 5];
+    let usb_at: u64 = match network {
         true -> 261u64,
         false -> 249u64
     };
-    let size: u64 = dsdt_length(network, dual);
+    let start: u64 = match tablet {
+        true -> usb_at +% 13u64,
+        false -> usb_at
+    };
+    let added: u64 = start -% 249u64;
+    let scope: u64 = 366u64 +% added;
+    let pci: u64 = 357u64 +% added;
+    let size: u64 = routed_length(network, dual, tablet);
     // Extend Scope (\_PR_) and insert Processor (CPU1, 1, 0, 0)
     // immediately after CPU0. The following scopes are unchanged.
     let ap: [u8; 13] = [0x5B, 0x83, 0x0B, 0x43, 0x50, 0x55, 0x31, 1, 0, 0, 0, 0, 0];
@@ -356,15 +394,18 @@ machine dsdt(
         at < 36u64 -> header("DSDT", size, at),
         dual && index == 37u64 -> 0x20u8,
         dual && index >= 56u64 && index < 69u64 -> literal(@ap[..], index -% 56u64),
-        network && at == 57u64 -> 0x4Au8, // Scope (_SB_) package length 378
-        network && at == 66u64 -> 0x41u8, // Device (PCI0) length 369
-        network && (at == 58u64 || at == 67u64) -> 0x17u8,
+        at == 57u64 -> 0x40u8 | ((scope & 15u64) as u8),
+        at == 58u64 -> ((scope >> 4u64) & 255u64) as u8,
+        at == 66u64 -> 0x40u8 | ((pci & 15u64) as u8),
+        at == 67u64 -> ((pci >> 4u64) & 255u64) as u8,
         at < 117u64 -> literal(@aml[..], at -% 36u64),
         at < 229u64 -> resources(ram, at -% 117u64),
-        network && at == 235u64 -> 26u8,
-        network && at == 236u64 -> 2u8,
+        at == 235u64 -> ((14u64 +% added) & 255u64) as u8,
+        at == 236u64 && network && tablet -> 3u8,
+        at == 236u64 && (network || tablet) -> 2u8,
         at < 249u64 -> literal(@routes[..], at -% 229u64),
-        at < start -> literal(@nic[..], at -% 249u64),
+        at < usb_at -> literal(@nic[..], at -% 249u64),
+        at < start -> literal(@usb[..], at -% usb_at),
         at < start +% 174u64 -> isa(at -% start),
         _ -> literal(@off[..], at -% start -% 174u64)
     }
@@ -501,8 +542,20 @@ public machine topology(
 ) -> u8
     reaches none
 {
-    let size: u64 = dsdt_length(network, dual);
-    let timer: u64 = hpet_offset(dual);
+    routed(ram, at, network, dual, false)
+}
+
+public machine routed(
+    ram: u64,
+    at: u64,
+    network: bool8,
+    dual: bool8,
+    tablet: bool8
+) -> u8
+    reaches none
+{
+    let size: u64 = routed_length(network, dual, tablet);
+    let timer: u64 = timer_offset(dual, tablet);
     transition {
         at < 4u64 -> literal("FACS", at),
         at < FADT -> little(64u64, at -% 4u64),
@@ -512,7 +565,7 @@ public machine topology(
         at < RSDT + 40u64 -> little(FADT, at -% (RSDT + 36u64)),
         at < RSDT + 44u64 -> little(MADT, at -% (RSDT + 40u64)),
         at < DSDT -> little(timer, at -% (RSDT + 44u64)),
-        at < DSDT +% size -> dsdt(ram, network, dual, at -% DSDT),
+        at < DSDT +% size -> dsdt(ram, network, dual, tablet, at -% DSDT),
         at >= timer && at < timer +% HPET_SIZE -> event_timer(at -% timer),
         _ -> 0u8
     }

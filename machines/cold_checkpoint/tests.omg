@@ -16,6 +16,7 @@ use {osemu_ahci}/ahci.omg;
 use {osemu_lapic}/lapic.omg;
 use {osemu_lapic}/cluster.omg;
 use {osemu_hpet}/hpet.omg;
+use {osemu_uhci}/uhci.omg;
 use {osemu_ioapic}/ioapic.omg;
 use {osemu_vga}/vga.omg;
 use {silicon_core}/binary_codec.omg as codec;
@@ -334,6 +335,57 @@ machine two_cpus()
     expect(|image|::save_scheduled(@board, @s, @ap, part, 151u64, 0u64, @mutable bytes[..]) in |image|::Status::Cpu);
 }
 
+machine test_tablet_checkpoint()
+    satisfies ColdTests::run
+{
+    mutable ram: [u8; 32768];
+    mutable video: [u8; 262144];
+    mutable vars: [u8; 4096];
+    mutable code: [u8; 4096];
+    mutable media: [u8; 2048];
+    mutable secondary: [u8; 1];
+    mutable bytes: [u8; 16760];
+    mutable board: |pc|::Pc = |pc|::power_on();
+    let profile: |assembly|::Profile = |assembly|::Profile { network: true, virtio: true, tablet: true, .. };
+    mutable s: |cold|::System = |assembly|::bind(
+        profile,
+        @code[..],
+        @mutable vars[..],
+        @mutable ram[..],
+        @mutable video[..],
+        @mutable media[..],
+        "",
+        @mutable secondary[..0]
+    );
+    expect(|cold|::point(@mutable s, 0x1234u16, 2345u16, 3u8, -2i32));
+    s.usb.host.number = 798u16;
+    s.usb.host.phase = 2321u64;
+    s.usb.host.tablet.address = 4u8;
+    s.usb.host.tablet.configured = true;
+    board.config.tablet = true;
+    board.config.selector = 0x21u16;
+    board.config.cursor = 978u64;
+    expect(|image|::measure(@s) == bytes.length);
+    expect(|image|::save_serial(@board, @s, 7u64, 0u64, @mutable bytes[..]) in |image|::Status::Ok);
+    let h: |image|::Header = |image|::header(@bytes[..]);
+    expect(h.tablet && h.network && h.virtio && h.tablet_start == 14632u64 && h.ram_start == 14712u64);
+    expect(|image|::inspect(@bytes[..]) in |image|::Status::Ok);
+    s.usb = |uhci|::cold(false);
+    expect(|image|::restore_fresh(@mutable board, @mutable s, @bytes[..]) in |image|::Status::Machine);
+    s.usb = |uhci|::cold(true);
+    board.config.tablet = false;
+    expect(|image|::restore_fresh(@mutable board, @mutable s, @bytes[..]) in |image|::Status::Ok);
+    expect(board.config.tablet && board.config.cursor == 978u64 && s.usb.host.number == 798u16 && s.usb.host.phase == 2321u64);
+    expect(s.usb.host.tablet.configured && s.usb.host.tablet.pending && s.usb.host.tablet.x == 0x1234u16 && s.usb.host.tablet.wheel == -2i32);
+    expect(|reboot|::restart(@mutable board, @mutable s, 512u64));
+    expect(s.usb.bar != 0u32 && s.usb.host.number == 0u16 && !s.usb.host.tablet.configured);
+    bytes[14632 + 48] = 255u8;
+    let invalid: u64 = |codec|::fnv1a_hash_bytes(@bytes[8..]);
+    |b|::store_u64_le(@mutable bytes[..], 0u64, invalid);
+    expect(!(|image|::inspect(@bytes[..]) in |image|::Status::Ok));
+    expect(|image|::restore_fresh(@mutable board, @mutable s, @bytes[..]) in |image|::Status::Machine);
+}
+
 machine test_network_checkpoint()
     satisfies ColdTests::run
 {
@@ -471,6 +523,7 @@ machine test_resume()
         sata_dirty: false,
         virtio: |cold|::block_adapter(false),
         network: |net|::cold(false),
+        usb: |uhci|::cold(false),
         pit_edge: true,
         pit_shift: 4u8,
         pit_group: 11u8,

@@ -198,7 +198,7 @@ machine checksum(
 
 data Image {
     rsdp: [u8; 20];
-    tables: [u8; 984];
+    tables: [u8; 1000];
 }
 
 machine load(
@@ -207,23 +207,26 @@ machine load(
 )
     crashes? Trap
 {
-    routing(image, base, false, false)
+    routing(image, base, false, false, false)
 }
 
 machine routing(
     image: @mutable Image,
     base: u32,
     network: bool8,
-    dual: bool8
+    dual: bool8,
+    tablet: bool8
 )
     crashes? Trap
 {
     mutable d: |cfg|::Device = |cfg|::reset(256u64);
     d.network = network;
     d.dual = dual;
-    let length: u64 = match dual {
-        true -> 984u64,
-        false -> 968u64
+    d.tablet = tablet;
+    let length: u64 = match {
+        dual && tablet -> 1000u64,
+        dual || tablet -> 984u64,
+        _ -> 968u64
     };
     |util|::select_item(@mutable d, 0x21u32);
     fetch(@mutable d, @mutable image.tables[..], 0u64);
@@ -389,7 +392,7 @@ machine test_nic_route()
     satisfies AcpiTests::run
 {
     mutable image: Image = Image { .. };
-    routing(@mutable image, 0xBFFF_F000u32, true, false);
+    routing(@mutable image, 0xBFFF_F000u32, true, false, false);
     expect(|bytes|::load_u32_le(@image.tables[..], 468u64) == 447u32 && sum(@image.tables[464..911], 447u64, 0u8) == 0u8);
     expect(image.tables[521] == 0x4Au8 && image.tables[522] == 0x17u8 && image.tables[530] == 0x41u8 && image.tables[531] == 0x17u8);
     expect(image.tables[699] == 26u8 && image.tables[700] == 2u8 && image.tables[712] == 11u8);
@@ -402,8 +405,8 @@ machine dual_processor_tables()
     satisfies AcpiTests::run
 {
     mutable image: Image = Image { .. };
-    routing(@mutable image, 0x0FFF_F000u32, false, true);
-    dual_tables(@image.tables[..])
+    routing(@mutable image, 0x0FFF_F000u32, false, true, false);
+    dual_tables(@image.tables[..984u64])
 }
 
 machine dual_tables(
@@ -435,7 +438,7 @@ machine dual_network_keeps_timer_and_routing()
     satisfies AcpiTests::run
 {
     mutable image: Image = Image { .. };
-    routing(@mutable image, 0xBFFF_F000u32, true, true);
+    routing(@mutable image, 0xBFFF_F000u32, true, true, false);
     table(@image.tables[464..924], "DSDT");
     expect(image.tables[534] == 0x4Au8 && image.tables[535] == 0x17u8 && image.tables[543] == 0x41u8);
     expect(image.tables[712] == 26u8 && image.tables[713] == 2u8 && image.tables[725] == 11u8);
@@ -444,6 +447,25 @@ machine dual_network_keeps_timer_and_routing()
     expect(|slice|::bytes_equal(@image.tables[913..917], "_S5_"));
     table(@image.tables[928..984], "HPET");
     expect(|bytes|::load_u32_le(@image.tables[..], 460u64) == 0xBFFF_F3A0u32);
+}
+
+machine tablet_irq_and_timer()
+    satisfies AcpiTests::run
+{
+    mutable image: Image = Image { .. };
+    routing(@mutable image, 0xBFFF_F000u32, false, false, true);
+    table(@image.tables[464..912], "DSDT");
+    expect(image.tables[699] == 27u8 && image.tables[700] == 2u8);
+    expect(|bytes|::load_u32_le(@image.tables[..], 717u64) == 0x0001ffffu32 && image.tables[722] == 3u8 && image.tables[725] == 5u8);
+    table(@image.tables[928..984], "HPET");
+    routing(@mutable image, 0xBFFF_F000u32, true, true, true);
+    table(@image.tables[464..937], "DSDT");
+    expect(image.tables[534] == 0x47u8 && image.tables[535] == 0x18u8 && image.tables[543] == 0x4Eu8 && image.tables[544] == 0x17u8);
+    expect(image.tables[712] == 39u8 && image.tables[713] == 3u8 && image.tables[737] == 10u8);
+    expect(|bytes|::load_u32_le(@image.tables[..], 742u64) == 0x0001ffffu32 && image.tables[747] == 3u8 && image.tables[750] == 5u8);
+    child_resources(@image.tables[769..816], "KBD_", 0x0303D041u32, 2u16);
+    table(@image.tables[944..1000], "HPET");
+    expect(|bytes|::load_u32_le(@image.tables[..], 460u64) == 0xBFFF_F3B0u32);
 }
 
 machine inspect_routes(

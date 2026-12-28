@@ -142,7 +142,7 @@ machine relocate(
         crashes? Trap
     {
         let target: u32 = |bytes|::load_u32_le(dst, offset);
-        expect(target < 725u32);
+        expect(target < 899u32);
         |bytes|::store_u32_le(dst, offset, base +% target);
     }
 }
@@ -184,7 +184,7 @@ machine checksum(
 
 data Image {
     rsdp: [u8; 20];
-    tables: [u8; 725];
+    tables: [u8; 899];
 }
 
 machine load(
@@ -196,7 +196,7 @@ machine load(
     mutable d: |cfg|::Device = |cfg|::reset(256u64);
     |util|::select_item(@mutable d, 0x21u32);
     fetch(@mutable d, @mutable image.tables[..], 0u64);
-    eof(@mutable d, 725u64);
+    eof(@mutable d, 899u64);
     |util|::select_item(@mutable d, 0x23u32);
     fetch(@mutable d, @mutable image.rsdp[..], 0u64);
     eof(@mutable d, 20u64);
@@ -246,7 +246,7 @@ machine test_link_at_top_of_256_mib()
     expect(|bytes|::load_u32_le(@image.tables[..], 232u64) == 0x0FFF_F1D0u32);
     expect(|slice|::bytes_equal(@image.tables[0u64..4u64], "FACS"));
     expect(|bytes|::load_u32_le(@image.tables[..], 4u64) == 64u32);
-    table(@image.tables[464u64..725u64], "DSDT");
+    table(@image.tables[464u64..899u64], "DSDT");
     table(@image.tables[320u64..404u64], "APIC");
     // A stale RSDT checksum must not validate after moving its target.
     image.tables[452] = image.tables[452] ^ 1u8;
@@ -266,17 +266,17 @@ machine test_power_management_and_aml()
     expect(|bytes|::load_u32_le(@image.tables[..], 268u64) == 0xB008u32);
     expect(|bytes|::load_u32_le(@image.tables[..], 280u64) == 0x0400_0204u32);
     expect((|bytes|::load_u32_le(@image.tables[..], 304u64) & 0x100u32) == 0u32);
-    inspect_aml(@image.tables[500..713]);
-    expect(image.tables[713] == 8u8 && |slice|::bytes_equal(@image.tables[714..718], "_S5_"));
-    expect(image.tables[718] == 0x12u8 && image.tables[719] == 6u8 && image.tables[720] == 4u8);
-    expect(|bytes|::load_u32_le(@image.tables[..], 721u64) == 0u32);
+    inspect_aml(@image.tables[500..887]);
+    expect(image.tables[887] == 8u8 && |slice|::bytes_equal(@image.tables[888..892], "_S5_"));
+    expect(image.tables[892] == 0x12u8 && image.tables[893] == 6u8 && image.tables[894] == 4u8);
+    expect(|bytes|::load_u32_le(@image.tables[..], 895u64) == 0u32);
     inspect_resources(@image.tables[591..693]);
 }
 
 machine inspect_aml(
     aml: @[u8]
 )
-    requires aml.length == 213u64
+    requires aml.length == 387u64
     crashes? Trap
 {
     expect(aml[0] == 16u8 && aml[1] == 19u8 && aml[7] == 91u8 && aml[8] == 131u8 && aml[9] == 11u8);
@@ -288,6 +288,42 @@ machine inspect_aml(
     expect(|slice|::bytes_equal(@aml[67..71], "PM03") && |bytes|::load_u32_le(aml, 77u64) == 0x10003u32);
     expect(aml[81] == 8u8 && |slice|::bytes_equal(@aml[82..86], "_CRS") && aml[86] == 17u8);
     expect(end(aml, 87u64) == 193u64 && aml[89] == 10u8 && aml[90] == 102u8);
+    expect(aml[213] == 91u8 && aml[214] == 130u8 && end(aml, 215u64) == aml.length);
+    expect(|slice|::bytes_equal(@aml[217..221], "ISA0") && |bytes|::load_u32_le(aml, 227u64) == 0x10000u32);
+}
+
+machine child_resources(
+    item: @[u8],
+    name: @[u8],
+    id: u32,
+    irq: u16
+)
+    requires item.length >= 31u64
+    crashes? Trap
+{
+    expect(item[0] == 91u8 && item[1] == 130u8 && (item[2] as u64) == item.length - 2u64);
+    expect(|slice|::bytes_equal(@item[3..7], name) && item[7] == 8u8 && |slice|::bytes_equal(@item[8..12], "_HID"));
+    expect(item[12] == 12u8 && |bytes|::load_u32_le(item, 13u64) == id);
+    expect(item[17] == 8u8 && |slice|::bytes_equal(@item[18..22], "_CRS") && item[22] == 17u8);
+    expect((item[23] as u64) == item.length - 23u64 && item[24] == 10u8 && (item[25] as u64) == item.length - 26u64);
+    let mask: u16 = (item[item.length - 4u64] as u16) | ((item[item.length - 3u64] as u16) <<% 8u16);
+    expect(item[item.length - 5u64] == 0x22u8 && mask == irq);
+    expect(item[item.length - 2u64] == 0x79u8 && item[item.length - 1u64] == 0u8);
+}
+
+machine test_isa_resources()
+    satisfies AcpiTests::run
+{
+    mutable image: Image = Image { .. };
+    load(@mutable image, 0x0FFF_F000u32);
+    child_resources(@image.tables[731..778], "KBD_", 0x0303D041u32, 2u16);
+    child_resources(@image.tables[778..809], "MOU_", 0x130FD041u32, 4096u16);
+    child_resources(@image.tables[809..848], "COM1", 0x0105D041u32, 16u16);
+    child_resources(@image.tables[848..887], "RTC_", 0x000BD041u32, 256u16);
+    expect(|bytes|::load_u64_le(@image.tables[..], 757u64) == 0x0101006000600147u64);
+    expect(|bytes|::load_u64_le(@image.tables[..], 765u64) == 0x0101006400640147u64);
+    expect(|bytes|::load_u64_le(@image.tables[..], 835u64) == 0x080103F803F80147u64);
+    expect(|bytes|::load_u64_le(@image.tables[..], 874u64) == 0x0201007000700147u64);
 }
 
 machine test_slot_three_inta_hardwired_irq()
@@ -330,7 +366,7 @@ machine end(
     aml: @[u8],
     at: u64
 ) -> u64
-    requires aml.length == 213u64 && at <= 211u64
+    requires aml.length == 387u64 && at <= 385u64
     crashes? Trap
 {
     expect((aml[at] & 0xF0u8) == 0x40u8);
@@ -341,7 +377,7 @@ machine large_low_ram_window()
     satisfies AcpiTests::run
 {
     mutable d: |cfg|::Device = |cfg|::reset(3072u64);
-    mutable blob: [u8; 725];
+    mutable blob: [u8; 899];
     |util|::select_item(@mutable d, 0x21u32);
     fetch(@mutable d, @mutable blob[..], 0u64);
     expect(|bytes|::load_u32_le(@blob[..], 675u64) == 0xC0000000u32);

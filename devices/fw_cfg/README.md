@@ -22,7 +22,7 @@ programmed I/O.
 | 0005h, 000Fh | Boot CPU count and APIC ID limit, both 1 |
 | 0019h | Big-endian count and six 64-byte file records |
 | 0020h | `etc/e820`, two or three packed little-endian address ranges |
-| 0021h | `etc/acpi/tables`, 725 bytes of relocatable ACPI data |
+| 0021h | `etc/acpi/tables`, 899 bytes of relocatable ACPI data |
 | 0022h | `etc/table-loader`, twelve 128-byte linker commands |
 | 0023h | `etc/acpi/rsdp`, 20-byte revision 0 root pointer |
 | 0024h | `etc/smbios/smbios-anchor`, 24-byte SMBIOS 3.0 entry point |
@@ -140,7 +140,27 @@ OVMF discovers tables from the pointer targets and builds its own root tables.
 | 0C0h | FADT (`FACP`) | SCI 9, PM1 events at B000h, control at B004h, 24-bit timer at B008h |
 | 140h | MADT (`APIC`) | Local APIC 0 at FEE00000h, I/O APIC 0 at FEC00000h, legacy PIC pair |
 | 1A0h | RSDT | Pointers to FADT and MADT |
-| 1D0h | DSDT | Processor 0, PCI bus 0, PCI root windows, slot 3 INTA, PIIX4 PM at 00:01.3 and root `_S5` |
+| 1D0h | DSDT | Processor 0, PCI bus 0, PCI root windows, ISA bridge, slot 3 INTA, PIIX4 PM at 00:01.3 and root `_S5` |
+
+Under PCI0, ISA0 names the bridge at 00:01.0. Its children use
+[I/O and IRQ resource descriptors](https://uefi.org/specs/ACPI/6.5/06_Device_Configuration.html#small-resource-data-types).
+The keyboard owns the two shared controller ports. The mouse declares
+only its interrupt. Compare QEMU's [i8042](https://github.com/qemu/qemu/blob/master/hw/input/pckbd.c),
+[serial](https://github.com/qemu/qemu/blob/master/hw/char/serial-isa.c) and
+[RTC](https://github.com/qemu/qemu/blob/master/hw/rtc/mc146818rtc.c) declarations.
+
+| Device | Hardware ID | Ports | IRQ |
+| --- | --- | --- | --- |
+| KBD | PNP0303 | 60h and 64h | 1 |
+| MOU | PNP0F13 | Shared with KBD | 12 |
+| COM1 | PNP0501 | 3F8h–3FFh | 4 |
+| RTC | PNP0B00 | 70h–71h | 8 |
+
+On an Alpine cold boot with I/O APIC routing, Linux enumerated all
+four IDs under `/sys/bus/acpi/devices`. The serial log identified
+the controller by both PNP IDs and registered ttyS0 and rtc0. The guest
+reported interrupts on both i8042 lines and COM1. Windows enumeration
+is still unverified.
 
 PCI0.`_CRS` uses fixed [address descriptors](https://uefi.org/specs/ACPI/6.5/06_Device_Configuration.html#address-space-resource-descriptors)
 for buses 00–FF, the I/O space outside CF8–CFF, the legacy VGA window

@@ -23,6 +23,12 @@ immutable firmware topology independently of guest CMOS writes.
 writes and does not implement the [modern CPU hotplug registers](https://www.qemu.org/docs/master/specs/acpi_cpu_hotplug.html)
 that QEMU 11 exposes at the same ports.
 
+The ACPI-only profile has no SMM execution or SMRAM. PIIX4 PM offset
+5Bh reports a fixed 02h, matching the initial DEVACTB value in
+[QEMU with SMM disabled](https://github.com/qemu/qemu/blob/master/hw/acpi/piix4.c).
+[SeaBIOS](https://github.com/coreboot/seabios/blob/master/src/fw/smm.c)
+checks this bit before trying to install an SMI handler in the VGA window.
+
 ## Shadow memory
 
 PAM0 at configuration offset 59h controls F0000h through FFFFFh with its

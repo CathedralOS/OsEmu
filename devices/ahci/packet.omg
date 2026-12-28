@@ -86,6 +86,33 @@ machine identify_command<const Map: |dma|::Translate>(
     complete(0xa1u8, io, 512u64)
 }
 
+public machine metadata<const Map: |dma|::Translate>(
+    ram: @mutable [u8],
+    list: |dma|::List,
+    reply: @|mmc|::Reply
+) -> |dma|::Check
+    reaches none
+{
+    transition {
+        reply.disc || reply.length > |mmc|::MAX_METADATA -> |dma|::Check { .. },
+        reply.length <= 64u64 -> |dma|::packet_input::<Map>(ram, list, @reply.bytes[..], 0u64, reply.length),
+        _ -> padded(ram, list, reply)
+    }
+
+    machine padded(
+        ram: @mutable [u8],
+        list: |dma|::List,
+        reply: @|mmc|::Reply
+    ) -> |dma|::Check
+        reaches none
+    {
+        mutable page: [u8; 2052];
+        _ = |slice|::copy_bytes_range(@reply.bytes[..], @mutable page[..], 0u64, 0u64, 64u64);
+        |slice|::fill_bytes(@mutable page[64..], 0u8);
+        |dma|::packet_input::<Map>(ram, list, @page[..], 0u64, reply.length)
+    }
+}
+
 machine packet<const Map: |dma|::Translate>(
     device: @mutable Device,
     disc: @[u8],
@@ -117,7 +144,7 @@ machine packet<const Map: |dma|::Translate>(
         _ -> {
             let io: |dma|::Check = match reply.disc {
                 true -> |dma|::packet_input::<Map>(ram, list, disc, reply.start, reply.length),
-                false -> |dma|::packet_input::<Map>(ram, list, @reply.bytes[..], 0u64, reply.length)
+                false -> metadata::<Map>(ram, list, @reply)
             };
             match io.valid {
                 true -> {

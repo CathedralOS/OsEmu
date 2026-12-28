@@ -32,6 +32,18 @@ machine supported<'d>(
         || |atapi|::valid_media(length))
 }
 
+machine same_reply(
+    response: @|mmc|::Reply,
+    saved: @|mmc|::Reply
+) -> bool8
+    reaches none
+{
+    response.sense == 0u8 && response.disc == saved.disc && response.length == saved.length && response.start == saved.start && |slice|::bytes_equal(
+        @response.bytes[..],
+        @saved.bytes[..]
+    )
+}
+
 machine data_in(
     t: @|atapi|::Controller,
     length: u64
@@ -59,10 +71,22 @@ machine data_in(
         },
         false -> {}
     };
-    let response: |mmc|::Reply = |mmc|::execute(@mutable medium, @t.packet, length >> 11u64);
+    let blocks: u64 = length >> 11u64;
+    let response: |mmc|::Reply = |mmc|::execute(@mutable medium, @t.packet, blocks);
+    // Older OSCD v1 checkpoints used CD-ROM profiles even on large
+    // discs. Only MODE SENSE and GET CONFIGURATION changed their bytes.
+    let op: u8 = t.packet[0];
+    let legacy: bool8 = blocks > |mmc|::CD_BLOCKS && (op == 0x46u8 || op == 0x1Au8 || op == 0x5Au8);
+    let replay: bool8 = match {
+        same_reply(@response, @t.reply) -> true,
+        legacy -> {
+            let old: |mmc|::Reply = |mmc|::execute(@mutable medium, @t.packet, |mmc|::CD_BLOCKS);
+            same_reply(@old, @t.reply)
+        },
+        _ -> false
+    };
     t.count == 2u8 && (t.features & 3u8) == 0u8 && t.remaining > 0u64 && t.remaining <= burst && start <= t.cursor && t.cursor < t.reply.length
-        && valid_start && amount == burst && response.sense == 0u8 && response.disc == t.reply.disc && response.length == t.reply.length && response.start == t.reply.start
-        && medium.change == t.medium.change && |slice|::bytes_equal(@response.bytes[..], @t.reply.bytes[..])
+        && valid_start && amount == burst && medium.change == t.medium.change && replay
 }
 
 machine sense(
@@ -74,7 +98,7 @@ machine sense(
     transition key {
         0u8 -> code == 0u8,
         2u8 -> code == 0x3Au8,
-        5u8 -> code == 0x20u8 || code == 0x21u8 || code == 0x24u8 || code == 0x53u8,
+        5u8 -> code == 0x20u8 || code == 0x21u8 || code == 0x24u8 || code == 0x30u8 || code == 0x53u8,
         6u8 -> code == 0x28u8,
         7u8 -> code == 0x27u8,
         _ -> false
@@ -87,11 +111,25 @@ machine valid(
 ) -> bool8
     reaches none
 {
-    let t: |atapi|::Controller = s.task;
+    s.command <= 1u32 && (s.timing & 0x0C00_0C00u32) == 0u32 && s.slave <= 255u32 && valid_task(@s.task, length)
+}
+
+// Validate the transfer against a disc byte length without reading or
+// allocating the medium. The enclosing checkpoint binds the actual image.
+public machine valid_task(
+    t: @|atapi|::Controller,
+    length: u64
+) -> bool8
+    reaches none
+{
     let r: |mmc|::Reply = t.reply;
     let bounds: bool8 = match r.disc {
         true -> (r.start & 2047u64) == 0u64 && (r.length & 2047u64) == 0u64 && r.start <= length && r.length <= length -% r.start,
-        false -> r.start == 0u64 && r.length <= 64u64
+        // The DVD structure has a 64-byte prefix and implicit zeros.
+        // DataIn also checks the full expected response against the CDB.
+        false ->
+            r.start == 0u64 && (r.length <= 64u64 || (length >> 11u64 > |mmc|::CD_BLOCKS && r.length <= |mmc|::MAX_METADATA && r.bytes[0] == 8u8
+                && r.bytes[1] == 2u8))
     };
     let reset: bool8 = (t.control & 4u8) != 0u8;
     let active: bool8 = !reset && t.status == 0x58u8 && t.error == 0u8 && (t.head & 16u8) == 0u8 && (t.cursor & 1u64) == 0u64;
@@ -107,11 +145,12 @@ machine valid(
         |atapi|::Phase::Packet ->
             active && !t.irq && t.count == 1u8 && (t.features & 3u8) == 0u8 && t.cursor < 12u64 && t.remaining == 0u64 && (t.limit == t.cylinder as u64
                 || (t.cylinder == 65535u16 && t.limit == 65534u64)),
-        |atapi|::Phase::DataIn -> active && data_in(@t, length)
+        |atapi|::Phase::DataIn -> active && data_in(t, length)
     };
-    s.command <= 1u32 && (s.timing & 0x0C00_0C00u32) == 0u32 && s.slave <= 255u32 && bounds && phase && t.limit <= 65534u64 && r.sense == 0u8
-        && r.asc == 0u8 && sense(t.medium.sense, t.medium.asc) && (t.medium.change == 0u8 || t.medium.change == 2u8 || t.medium.change == 3u8)
-        && (!t.medium.attention || (!t.medium.tray_open && length > 0u64))
+    (length == 0u64 || |atapi|::valid_media(length)) && bounds && phase && t.limit <= 65534u64 && r.sense == 0u8 && r.asc == 0u8 && sense(
+        t.medium.sense,
+        t.medium.asc
+    ) && (t.medium.change == 0u8 || t.medium.change == 2u8 || t.medium.change == 3u8) && (!t.medium.attention || (!t.medium.tray_open && length > 0u64))
 }
 
 machine bit(

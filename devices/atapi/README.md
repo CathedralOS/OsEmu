@@ -1,6 +1,6 @@
-# ATAPI CD-ROM
+# ATAPI CD-ROM and DVD-ROM
 
-`osemu_atapi` models a read-only CD-ROM as the secondary IDE master.
+`osemu_atapi` models a read-only optical drive as the secondary IDE master.
 `atapi.attach(media)` borrows a caller-owned slice of 2048-byte blocks.
 The drive works with a single data track and a 32-bit logical block
 address. An empty, incomplete or oversized image leaves an identifiable
@@ -76,10 +76,38 @@ uses the same packet replies with DMA. The IDE profile omits DMA, overlapping
 commands, audio, raw sector headers, subchannels, multi-track media,
 drive latency and replacing the image while attached.
 
+## DVD-ROM images
+
+The drive selects its profile by image size, following the
+[QEMU approach to bare ISOs](https://github.com/qemu/qemu/blob/master/hw/ide/atapi.c#L54-L67).
+OsEmu uses 360,000 blocks as the CD limit, equivalent to 80 minutes
+at 75 blocks per second. Larger images select DVD-ROM. The drive
+identity string stays fixed. MODE SENSE reports DVD-ROM read support
+and GET CONFIGURATION reports current profile 10h with the tray closed.
+Opening the tray clears the current profile.
+
+READ DISC STRUCTURE (ADh) reports supported formats (FFh), physical
+format (00h), no copyright management or region restrictions (01h),
+and blank manufacturing information (04h). The [layer descriptor](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddcdvd/ns-ntddcdvd-_dvd_layer_descriptor)
+models one virtual layer starting at physical sector 30000h, even for
+images larger than a physical single-layer DVD. Logical block addresses
+still start at zero. The physical format request fails if the last
+sector cannot fit in 24 bits. All images up to the runner's 8 GiB
+limit fit. There is no layer switching, CSS or Blu-ray support.
+
+The 2,052-byte responses consist of a 64-byte prefix followed by zeros.
+PIO emits the zeros on demand. AHCI validates the scatter/gather list
+and writes only the requested response length. [PIIX checkpoints](../ide/optical_state.omg)
+retain the original record size and validate each active reply by
+replaying its packet against the saved medium state. Earlier CD-only
+MODE SENSE and GET CONFIGURATION responses on large images are
+accepted when they match the earlier profile exactly.
+
 ## Verification
 
-From OsEmu run `omega build --compare-tests devices/atapi/build.omg`
-and `omega build --compare-tests devices/ide/build.omg`. The tests use
+From OsEmu run `omega build --compare-tests devices/atapi/build.omg`,
+`omega build --compare-tests devices/ahci/build.omg` and
+`omega build --compare-tests devices/ide/build.omg`. The tests use
 synthetic media and real task-file transfers, including firmware-style
 packet writes, split reads, error recovery, tray events, independent IRQ
 acknowledgements and optical-only PCI decode. They do not establish

@@ -2,6 +2,11 @@
 // A block read describes a checked source range, never a host allocation.
 use {omega}/language/core/collections/slice.omg;
 
+// No disc metadata accompanies a bare ISO. Treat up to 80 minutes
+// at 75 blocks per second as CD-ROM. Larger images select DVD-ROM.
+public const CD_BLOCKS: u64 = 360000u64;
+public const MAX_METADATA: u64 = 2052u64;
+
 public data Medium [copy] {
     locked: bool8;
     tray_open: bool8;
@@ -12,6 +17,7 @@ public data Medium [copy] {
 }
 
 public data Reply [copy] {
+    // Metadata beyond this prefix is zero-filled by both transports.
     bytes: [u8; 64];
     length: u64;
     disc: bool8;
@@ -280,7 +286,8 @@ machine toc(
 // sr probes the MMC capabilities page through either MODE SENSE form.
 machine mode_sense(
     c: @[u8; 12],
-    locked: bool8
+    locked: bool8,
+    dvd: bool8
 ) -> Reply
     reaches none
 {
@@ -307,7 +314,10 @@ machine mode_sense(
     };
     r.bytes[at] = 0x2Au8;
     r.bytes[at + 1u64] = 20u8;
-    r.bytes[at + 2u64] = 3u8;
+    r.bytes[at + 2u64] = match dvd {
+        true -> 11u8,
+        false -> 3u8
+    };
     r.bytes[at + 6u64] = match locked {
         true -> 0x2Bu8,
         false -> 0x29u8
@@ -322,32 +332,91 @@ machine mode_sense(
 
 machine configuration(
     c: @[u8; 12],
-    loaded: bool8
+    loaded: bool8,
+    dvd: bool8
 ) -> Reply
     reaches none
 {
     let allocation: u64 = word(c[7], c[8]);
     let profiles: bool8 = c[2] == 0u8 && c[3] == 0u8;
-    let length: u64 = match profiles {
-        true -> 16u64,
-        false -> 8u64
+    let length: u64 = match {
+        !profiles -> 8u64,
+        dvd -> 20u64,
+        _ -> 16u64
     };
     mutable r: Reply = Reply { length: min(length, allocation), .. };
     r.bytes[3] = (length - 4u64) as u8;
-    r.bytes[7] = match loaded {
-        true -> 8u8,
-        false -> 0u8
+    r.bytes[7] = match {
+        !loaded -> 0u8,
+        dvd -> 16u8,
+        _ -> 8u8
     };
     r.bytes[10] = 3u8;
-    r.bytes[11] = 4u8;
-    r.bytes[13] = 8u8;
+    r.bytes[11] = match dvd {
+        true -> 8u8,
+        false -> 4u8
+    };
+    r.bytes[13] = match dvd {
+        true -> 16u8,
+        false -> 8u8
+    };
     r.bytes[14] = match loaded {
         true -> 1u8,
+        false -> 0u8
+    };
+    r.bytes[17] = match dvd {
+        true -> 8u8,
         false -> 0u8
     };
     transition c[1] < 3u8 {
         true -> r,
         false -> error(5u8, 0x24u8)
+    }
+}
+
+// READ DISC STRUCTURE. Model a single read-only layer, with 24-bit
+// physical sector numbers. READ CAPACITY and READ still use zero-based LBA.
+machine structure(
+    c: @[u8; 12],
+    blocks: u64
+) -> Reply
+    reaches none
+{
+    let allocation: u64 = word(c[8], c[9]);
+    let format: u8 = c[7];
+    let length: u64 = match format {
+        0xFFu8 -> 16u64,
+        1u8 -> 8u64,
+        _ -> MAX_METADATA
+    };
+    mutable r: Reply = Reply { length: min(length, allocation), .. };
+    let field: u64 = length -% 2u64;
+    r.bytes[0] = ((field >> 8u64) & 255u64) as u8;
+    r.bytes[1] = (field & 255u64) as u8;
+    match format {
+        0u8 -> {
+            r.bytes[4] = 1u8;
+            r.bytes[5] = 15u8;
+            r.bytes[6] = 1u8;
+            store(@mutable r, 8u64, 0x30000u64);
+            store(@mutable r, 12u64, 0x2FFFFu64 +% blocks);
+            store(@mutable r, 16u64, 0x2FFFFu64 +% blocks);
+        },
+        0xFFu8 -> {
+            // Physical format, copyright status, manufacturing information.
+            store(@mutable r, 4u64, 0x0040_0804u64);
+            store(@mutable r, 8u64, 0x0140_0008u64);
+            store(@mutable r, 12u64, 0x0440_0804u64);
+        },
+        _ -> {}
+    };
+    transition {
+        (c[1] | c[2] | c[3] | c[4] | c[5] | c[6] | c[10]) != 0u8 -> error(5u8, 0x24u8),
+        format == 0xFFu8 -> r,
+        blocks <= CD_BLOCKS -> error(5u8, 0x30u8),
+        format == 0u8 && blocks > 0xFD0000u64 -> error(5u8, 0x24u8),
+        format == 0u8 || format == 1u8 || format == 4u8 -> r,
+        _ -> error(5u8, 0x24u8)
     }
 }
 
@@ -423,12 +492,15 @@ public machine execute(
 {
     let op: u8 = c[0];
     let loaded: bool8 = blocks != 0u64 && !m.tray_open;
+    let read: bool8 = op == 0x28u8 || op == 0xA8u8 || op == 0xBEu8;
+    let probe: bool8 = op == 0u8 || op == 0x25u8 || op == 0x43u8 || op == 0x51u8 || op == 0x52u8 || op == 0xADu8;
     let result: Reply = match {
         op == 0x03u8 -> request_sense(m, c),
         op == 0x12u8 -> inquiry(c),
         op == 0x4Au8 -> notification(m, c, loaded),
-        op == 0x46u8 -> configuration(c, loaded),
-        op == 0x1Au8 || op == 0x5Au8 -> mode_sense(c, m.locked),
+        op == 0x46u8 -> configuration(c, loaded, blocks > CD_BLOCKS),
+        op == 0x1Au8 || op == 0x5Au8 -> mode_sense(c, m.locked, blocks > CD_BLOCKS),
+        op == 0xADu8 && c[7] == 0xFFu8 -> structure(c, blocks),
         op == 0x1Bu8 -> tray(m, c[4], blocks),
         op == 0x1Eu8 && c[4] <= 1u8 -> {
             m.locked = c[4] != 0u8;
@@ -436,7 +508,7 @@ public machine execute(
         },
         op == 0x1Eu8 -> error(5u8, 0x24u8),
         op == 0x2Au8 || op == 0xAAu8 -> error(7u8, 0x27u8),
-        op != 0u8 && op != 0x25u8 && op != 0x28u8 && op != 0xA8u8 && op != 0xBEu8 && op != 0x43u8 && op != 0x51u8 && op != 0x52u8 -> error(5u8, 0x20u8),
+        !read && !probe -> error(5u8, 0x20u8),
         m.attention -> {
             m.attention = false;
             error(6u8, 0x28u8)
@@ -448,6 +520,7 @@ public machine execute(
         op == 0x43u8 -> toc(c, blocks),
         op == 0x51u8 -> disc_info(c),
         op == 0x52u8 -> track_info(c, blocks),
+        op == 0xADu8 -> structure(c, blocks),
         _ -> read_blocks(c, blocks)
     };
     result

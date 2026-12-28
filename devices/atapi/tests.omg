@@ -1,4 +1,6 @@
 use atapi.omg as cd;
+use mmc.omg;
+use {omega}/language/core/collections/slice.omg;
 
 public trait AtapiTests {
     machine run()
@@ -301,6 +303,76 @@ machine closed_session_and_last_recorded_address()
     phase(@mutable d, 4u32);
     check(pair(@mutable d) == 0x0101_1E00u32);
     done(@mutable d)
+}
+
+machine optical_profile_by_block_count()
+    satisfies AtapiTests::run
+{
+    mutable medium: |mmc|::Medium = |mmc|::Medium { .. };
+    mutable c: [u8; 12];
+    |slice|::fill_bytes(@mutable c[..], 0u8);
+    c[0] = 0x46u8;
+    c[8] = 64u8;
+    let small: |mmc|::Reply = |mmc|::execute(@mutable medium, @c, 360000u64);
+    check(small.length == 16u64 && small.bytes[7] == 8u8);
+    let dvd: |mmc|::Reply = |mmc|::execute(@mutable medium, @c, 360001u64);
+    check(dvd.length == 20u64 && dvd.bytes[3] == 16u8 && dvd.bytes[7] == 16u8);
+    check(dvd.bytes[11] == 8u8 && dvd.bytes[13] == 16u8 && dvd.bytes[14] == 1u8 && dvd.bytes[17] == 8u8 && dvd.bytes[18] == 0u8);
+    medium.tray_open = true;
+    let empty: |mmc|::Reply = |mmc|::execute(@mutable medium, @c, 360001u64);
+    check(empty.length == 20u64 && empty.bytes[7] == 0u8 && empty.bytes[14] == 0u8);
+    c[0] = 0x5Au8;
+    c[2] = 0x2Au8;
+    let page: |mmc|::Reply = |mmc|::execute(@mutable medium, @c, 360001u64);
+    check(page.length == 30u64 && page.bytes[10] == 11u8);
+}
+
+machine dvd_structures()
+    satisfies AtapiTests::run
+{
+    mutable medium: |mmc|::Medium = |mmc|::Medium { .. };
+    mutable c: [u8; 12];
+    |slice|::fill_bytes(@mutable c[..], 0u8);
+    c[0] = 0xADu8;
+    c[8] = 8u8;
+    c[9] = 4u8;
+    let dvd: |mmc|::Reply = |mmc|::execute(@mutable medium, @c, 0x400000u64);
+    check(dvd.length == 2052u64 && dvd.bytes[0] == 8u8 && dvd.bytes[1] == 2u8);
+    check(dvd.bytes[4] == 1u8 && dvd.bytes[5] == 15u8 && dvd.bytes[6] == 1u8 && dvd.bytes[7] == 0u8);
+    check(dvd.bytes[9] == 3u8 && dvd.bytes[10] == 0u8 && dvd.bytes[11] == 0u8);
+    check(dvd.bytes[13] == 0x42u8 && dvd.bytes[14] == 255u8 && dvd.bytes[15] == 255u8);
+    check(dvd.bytes[17] == 0x42u8 && dvd.bytes[18] == 255u8 && dvd.bytes[19] == 255u8);
+    check(|mmc|::execute(@mutable medium, @c, 0xFD0001u64).asc == 0x24u8);
+    c[6] = 1u8;
+    check(|mmc|::execute(@mutable medium, @c, 0x400000u64).asc == 0x24u8);
+    c[6] = 0u8;
+    c[7] = 1u8;
+    let copyright: |mmc|::Reply = |mmc|::execute(@mutable medium, @c, 0x400000u64);
+    check(copyright.length == 8u64 && copyright.bytes[1] == 6u8 && copyright.bytes[4] == 0u8 && copyright.bytes[5] == 0u8);
+    c[7] = 3u8;
+    check(|mmc|::execute(@mutable medium, @c, 0x400000u64).asc == 0x24u8);
+    c[7] = 4u8;
+    c[8] = 0u8;
+    let short: |mmc|::Reply = |mmc|::execute(@mutable medium, @c, 0x400000u64);
+    check(short.length == 4u64 && short.bytes[0] == 8u8 && short.bytes[1] == 2u8);
+}
+
+machine dvd_media_checks()
+    satisfies AtapiTests::run
+{
+    mutable image: [u8; 2048];
+    mutable d: |cd|::Drive = |cd|::attach(@image[..]);
+    packet(@mutable d, 64u32, 0xADu32, 0xFF00_0000u32, 0x1000u32);
+    phase(@mutable d, 16u32);
+    check(pair(@mutable d) == 0x0E00u32 && pair(@mutable d) == 0x0408_4000u32);
+    check(pair(@mutable d) == 0x0800_4001u32 && pair(@mutable d) == 0x0408_4004u32);
+    done(@mutable d);
+    packet(@mutable d, 64u32, 0xADu32, 0u32, 0x0408u32);
+    rejected(@mutable d, 5u32, 0x30u32);
+    packet(@mutable d, 0u32, 0x1Bu32, 2u32, 0u32);
+    done(@mutable d);
+    packet(@mutable d, 64u32, 0xADu32, 0u32, 0x0408u32);
+    rejected(@mutable d, 2u32, 0x3Au32);
 }
 
 machine invalid_disc_and_track_requests()

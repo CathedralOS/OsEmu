@@ -2,6 +2,9 @@ use {osemu_ata}/ata.omg;
 use transfer.omg as dma;
 use ahci.omg;
 use pair.omg;
+use packet.omg;
+use {osemu_atapi}/mmc.omg;
+use {omega}/language/core/collections/slice.omg;
 
 public trait PacketTests {
     machine run()
@@ -108,6 +111,38 @@ machine restart(
     send(h, 0x190u32, 0xffffffffu32);
     send(h, 8u32, 2u32);
     send(h, 0x198u32, 0x11u32);
+}
+
+machine packet_dvd_metadata()
+    satisfies PacketTests::run
+{
+    mutable h: Host = Host { .. };
+    setup(@mutable h);
+    mutable medium: |mmc|::Medium = |mmc|::Medium { .. };
+    mutable c: [u8; 12];
+    |slice|::fill_bytes(@mutable c[..], 0u8);
+    c[0] = 0xADu8;
+    c[8] = 8u8;
+    c[9] = 4u8;
+    let dvd: |mmc|::Reply = |mmc|::execute(@mutable medium, @c, 0x400000u64);
+    let list: |dma|::List = |dma|::List {
+        clb: 0x400u64,
+        fb: 0x800u64,
+        table: 0x1000u64,
+        count: 2u64,
+        ..
+    };
+    |slice|::fill_bytes(@mutable h.ram[0x2000..], 0x5au8);
+    |dma|::put(@mutable h.ram[..], 0x108cu64, 63u32);
+    |dma|::put(@mutable h.ram[..], 0x1090u64, 0x3000u32);
+    |dma|::put(@mutable h.ram[..], 0x109cu64, 1985u32);
+    check(!|packet|::metadata::<|dma|::flat>(@mutable h.ram[..], list, @dvd).valid);
+    check(h.ram[0x2000] == 0x5au8 && h.ram[0x3000] == 0x5au8);
+    |dma|::put(@mutable h.ram[..], 0x109cu64, 2047u32);
+    check(|packet|::metadata::<|dma|::flat>(@mutable h.ram[..], list, @dvd).valid);
+    check(|dma|::get(@h.ram[..], 0x2000u64) == 0x0208u32 && |dma|::get(@h.ram[..], 0x200cu64) == 0xffff4200u32);
+    check(h.ram[0x203f] == 0u8 && h.ram[0x2040] == 0x5au8 && h.ram[0x3000] == 0u8);
+    check(h.ram[0x37c3] == 0u8 && h.ram[0x37c4] == 0x5au8);
 }
 
 machine packet_short_reply()

@@ -1,5 +1,6 @@
 use ide.omg;
 use optical_state.omg as optical;
+use {osemu_atapi}/mmc.omg;
 use {omega}/language/core/collections/slice.omg;
 
 public trait IdeTests {
@@ -138,6 +139,69 @@ machine optical_sense_checkpoint()
     check(|optical|::restore(@mutable ctl, @saved[..]) && ctl.cd.controller.medium.sense == 5u8);
     check(|ide|::read(@mutable ctl, 0x170u16, 2u8).value == 0x21u32 && ctl.cd.controller.medium.sense == 0u8);
     check(|optical|::save(@ctl, @mutable saved[..]) && |optical|::restore(@mutable ctl, @saved[..]));
+}
+
+machine optical_structure_checkpoint()
+    satisfies IdeTests::run
+{
+    mutable absent: [u8; 1];
+    mutable image: [u8; 2048];
+    mutable saved: [u8; 176];
+    mutable ctl: |ide|::Controller = |ide|::attach_cd(@mutable absent[0u64..0u64], @image[..]);
+    enable(@mutable ctl);
+    packet(@mutable ctl, 0xADu32, 0u32, 0x0408u32);
+    check(ctl.cd.controller.medium.asc == 0x30u8 && |optical|::save(@ctl, @mutable saved[..]));
+    put(@mutable ctl, 0x177u16, 8u32);
+    check(|optical|::restore(@mutable ctl, @saved[..]) && ctl.cd.controller.medium.asc == 0x30u8);
+    packet(@mutable ctl, 0xADu32, 0xFF00_0000u32, 0x0408u32);
+    check(|ide|::read(@mutable ctl, 0x170u16, 4u8).value == 0x0E00u32);
+    check(|optical|::save(@ctl, @mutable saved[..]));
+    saved[116] = 4u8;
+    check(!|optical|::restore(@mutable ctl, @saved[..]));
+    saved[116] = 0u8;
+    check(|optical|::restore(@mutable ctl, @saved[..]));
+    check(|ide|::read(@mutable ctl, 0x170u16, 4u8).value == 0x0408_4000u32);
+    // A CD cannot supply a DVD layer descriptor, even with valid counters.
+    ctl.cd.controller.reply.length = 2052u64;
+    ctl.cd.controller.reply.bytes[0] = 8u8;
+    ctl.cd.controller.reply.bytes[1] = 2u8;
+    ctl.cd.controller.cylinder = 2048u16;
+    ctl.cd.controller.remaining = 2040u64;
+    ctl.cd.controller.packet[7] = 0u8;
+    check(!|optical|::save(@ctl, @mutable saved[..]));
+    let size: u64 = 0x2_0000_0000u64;
+    check(!|optical|::valid_task(@ctl.cd.controller, size));
+    mutable medium: |mmc|::Medium = |mmc|::Medium { .. };
+    ctl.cd.controller.reply = |mmc|::execute(@mutable medium, @ctl.cd.controller.packet, size >> 11u64);
+    check(|optical|::valid_task(@ctl.cd.controller, size));
+    check(!|optical|::valid_task(@ctl.cd.controller, size - 2048u64));
+    ctl.cd.controller.cursor = 2048u64;
+    ctl.cd.controller.cylinder = 4u16;
+    ctl.cd.controller.remaining = 4u64;
+    check(|optical|::valid_task(@ctl.cd.controller, size));
+    ctl.cd.controller.reply.bytes[63] = 1u8;
+    check(!|optical|::valid_task(@ctl.cd.controller, size));
+}
+
+machine optical_legacy_profile_replay()
+    satisfies IdeTests::run
+{
+    mutable absent: [u8; 1];
+    mutable image: [u8; 2048];
+    mutable ctl: |ide|::Controller = |ide|::attach_cd(@mutable absent[0u64..0u64], @image[..]);
+    enable(@mutable ctl);
+    packet(@mutable ctl, 0x46u32, 0u32, 64u32);
+    _ = |ide|::read(@mutable ctl, 0x170u16, 4u8);
+    let size: u64 = 0x2_0000_0000u64;
+    check(|optical|::valid_task(@ctl.cd.controller, size));
+    ctl.cd.controller.reply.bytes[7] = 16u8;
+    check(!|optical|::valid_task(@ctl.cd.controller, size));
+    put(@mutable ctl, 0x177u16, 8u32);
+    packet(@mutable ctl, 0x002A_005Au32, 0u32, 64u32);
+    _ = |ide|::read(@mutable ctl, 0x170u16, 4u8);
+    check(|optical|::valid_task(@ctl.cd.controller, size));
+    ctl.cd.controller.reply.bytes[10] = 7u8;
+    check(!|optical|::valid_task(@ctl.cd.controller, size));
 }
 
 machine optical_change_checkpoint()

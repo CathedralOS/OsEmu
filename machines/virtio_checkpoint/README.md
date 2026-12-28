@@ -6,6 +6,45 @@ sector, even for read-only media, so the source image is unnecessary on
 resume. Private guest writes never go back to the original host file.
 The format is separate from OSCP and uses OSCP internally.
 
+## Linux runner
+
+Build the runner from the OsEmu checkout. The examples use the
+[Alpine netboot pair and generated root disk](../../tools/rootfs/).
+Use fresh output paths. Redirection truncates existing files before the
+runner starts. Keep a capture only when the process exits successfully.
+
+```
+omega build --build-dir build/linux-app apps/linux/build.omg
+build/linux-app/osemu_linux '--save-root-shell=cat /etc/alpine-release' build/linux/initramfs-virt build/rootfs/alpine.squashfs < build/linux/vmlinuz-virt > build/root.osvb
+build/linux-app/osemu_linux '--load-virtio-shell=grep /dev/vda /proc/mounts' < build/root.osvb
+```
+
+`--save-root-shell=COMMAND` waits for Alpine's normal initramfs to mount
+the read-only SquashFS root before starting the shell. To start in the
+initramfs with a private writable drive instead, use
+`--save-virtio-shell=COMMAND`. The guest must load any required drivers.
+
+```
+build/linux-app/osemu_linux '--save-virtio-shell=/bin/busybox uname -r' build/linux/initramfs-virt build/rootfs/alpine.squashfs < build/linux/vmlinuz-virt > build/drive.osvb
+build/linux-app/osemu_linux '--load-virtio-shell=/bin/busybox uname -m' < build/drive.osvb
+```
+
+Both save modes send a nonempty command at the first matching shell
+prompt and save at the next prompt. The prompt indicates the command
+returned, without checking its exit status. Guest serial output and
+diagnostics go to stderr. Only the binary checkpoint goes to stdout.
+The runner accepts an initramfs and one sector-aligned disk from 2 KiB
+through 128 MiB.
+
+`--load-virtio-shell=COMMAND` takes only the capture on stdin. The runner
+restores the disk's original mode, sends the new command and writes serial
+output to stdout until the prompt returns. Each invocation starts from
+the same saved state. Disk changes belong to that process's private copy.
+
+The existing `--save-shell` mode captures at the first prompt before
+input, with no attached storage. Use `--load-shell=COMMAND` for those
+OSCP images. The runner rejects mismatched formats.
+
 ## Caller contract
 
 Pause at a `virtio.step` boundary. The device handles notifications
@@ -77,11 +116,18 @@ restore, byte-identical recapture, acknowledge and readback on the next
 ring slot, a broken read-only drive, malformed metadata and atomic
 rejection of damaged disk and PC records.
 
-A separate local Omega probe booted the [Alpine 3.22.2 netboot pair](../../tools/rootfs/)
+The Linux runner booted the [Alpine 3.22.2 netboot pair](../../tools/rootfs/)
 to its initramfs shell with a writable in-memory copy of the 8,355,840-byte
 disk. The guest loaded virtio_blk, wrote a marker to the first sector,
 synced and dropped page caches. At step `0x6161e6f1` the snapshot occupied
 115,341,776 bytes. A fresh process restored the marker and read disk
 statistics. A second restore wrote and read a different marker. A third
 restore reproduced the first serial stream byte for byte. The host source
-image still compared equal to the original.
+image still compared equal to the original. A separate `--save-shell`
+run reproduced the earlier 106,813,504-byte RAM-only snapshot exactly.
+
+With `--save-root-shell=cat /etc/alpine-release`, the same guest mounted
+its read-only root and saved 117,270,656 bytes at step `0x983328eb`.
+Two independent restores reported Alpine 3.22.2, a read-only SquashFS
+mount at `/` on `/dev/vda` and `1` in `/sys/block/vda/ro`. The serial
+streams compared equal.

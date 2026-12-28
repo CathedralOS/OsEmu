@@ -2,6 +2,7 @@ use {omega}/language/core/authority/process_authority.omg as process;
 use {omega}/language/core/authority/filesystem_authority.omg as access;
 use {omega}/language/core/process/process_exit.omg as exit;
 use {system}/virtual_memory/virtual_memory.omg as vm;
+use {system}/virtual_memory/pages.omg;
 use {system}/console/console.omg;
 use {system}/console/stderr.omg;
 use {osemu_images}/input.omg;
@@ -18,6 +19,7 @@ use {osemu_pc}/virtio.omg;
 use {osemu_virtio_blk}/virtio_blk.omg as blk;
 use {osemu_linux}/boot_options.omg as flags;
 use {osemu_checkpoint}/checkpoint.omg as snap;
+use {osemu_virtio_checkpoint}/checkpoint.omg as storage;
 use {osemu_checkpoint}/pages.omg as sparse;
 use {osemu_inspect}/window.omg;
 use capture.omg;
@@ -39,14 +41,15 @@ public machine main()
         false -> |flags|::Plan { .. }
     };
     let code: i32 = match {
-        plan.load && !plan.shell ->
-            match second in |args|::ArgumentRead::End {
-                true -> blocks? |input|::checkpoint::<Resume>("", MAX_IMAGE),
-                false -> reject_load()
-            },
-        plan.load && arg in |args|::ArgumentRead::Ok && arg.length >= 13u64 && arg.length <= 4096u64 ->
-            match arg.length > 13u64 && second in |args|::ArgumentRead::End {
-                true -> blocks? |input|::checkpoint::<Resume>(@flag[13..arg.length], MAX_IMAGE),
+        plan.load && arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 ->
+            match (!plan.shell || plan.offset < arg.length) && second in |args|::ArgumentRead::End {
+                true -> {
+                    let limit: u64 = match plan.media in |flags|::Storage::Virtio {
+                        true -> |storage|::limit(|linux|::MAX_RAM_SIZE),
+                        false -> MAX_IMAGE
+                    };
+                    blocks? |input|::checkpoint::<Resume>(@flag[0..arg.length], limit)
+                },
                 false -> reject_load()
             },
         plan.offset != 0u64 && arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 ->
@@ -82,7 +85,7 @@ Linux satisfies |input|::Guest {
             _ -> "console=ttyS0 earlyprintk=serial,ttyS0,115200 nokaslr noapic nosmp"
         };
         let command: @[u8] = match {
-            plan.save && plan.shell -> options,
+            plan.save && plan.shell && plan.media in |flags|::Storage::None -> options,
             plan.shell && plan.offset < options.length -> @options[plan.offset..options.length],
             _ -> ""
         };
@@ -161,7 +164,7 @@ machine reject_load(
 ) -> i32
     reaches |process|::StandardError
 {
-    |stderr|::ErrorConsole::write_line("expected --resume or --load-shell=COMMAND and a compatible Linux checkpoint on stdin");
+    |stderr|::ErrorConsole::write_line("expected --resume, --load-shell=COMMAND or --load-virtio-shell=COMMAND and a compatible Linux checkpoint on stdin");
     2i32
 }
 
@@ -197,25 +200,96 @@ Resume satisfies |input|::Guest {
     ) -> i32
         reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
     {
-        mutable board: |pc|::Pc = create(0u64, ram.length);
-        mutable memory: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: ram };
-        let result: |snap|::Result = |snap|::restore(@mutable board, @mutable memory, primary);
-        mutable disk: |ide|::Controller = |ide|::attach(media);
-        mutable block: |blk|::Drive = |blk|::attach(secondary, true);
-        mutable console: |shell|::Session = |shell|::Session { command: options, active: options.length != 0u64, .. };
-        match result.status in |snap|::Status::Ok {
-            true -> {
-                |stderr|::ErrorConsole::write("resuming at step ");
-                |diag|::number(result.step);
-                |stderr|::ErrorConsole::write_line("");
-                |shell|::feed(@mutable console, @mutable board.devices);
-            },
-            false -> {}
+        let plan: |flags|::Plan = |flags|::parse(options);
+        let command: @[u8] = match plan.shell && plan.offset < options.length {
+            true -> @options[plan.offset..options.length],
+            false -> ""
         };
-        transition result.status in |snap|::Status::Ok {
-            true -> execute(@mutable board, @mutable memory, @mutable console, BUDGET, |flags|::Plan { .. }, @mutable disk, @mutable block),
-            false -> reject_load()
+        transition plan.media in |flags|::Storage::Virtio {
+            true -> resume_drive(primary, ram, command, plan),
+            false -> resume(primary, ram, command, plan, secondary, true)
         }
+    }
+}
+
+machine resume_drive(
+    input: @[u8],
+    ram: @mutable [u8],
+    command: @[u8],
+    plan: |flags|::Plan
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+{
+    let info: |storage|::Info = |storage|::inspect(input);
+    let result: i32 = match info.status in |storage|::Status::Ok && info.ram_bytes == ram.length {
+        false -> reject_load(),
+        true ->
+            match |pages|::allocate_bytes(info.media_bytes) {
+                |pages|::ZeroedAllocation::<u8>::Failed -> no_disk_memory(),
+                |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
+                    mutable buffer: |pages|::PageBuffer<u8> = move storage;
+                    let out: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buffer);
+                    let code: i32 = match info.media_bytes <= out.length {
+                        true -> resume(input, ram, command, plan, @mutable out[0..info.media_bytes], info.read_only),
+                        false -> no_disk_memory()
+                    };
+                    |pages|::release_plain::<u8>(move buffer);
+                    code
+                }
+            }
+    };
+    result
+
+    machine no_disk_memory(
+    ) -> i32
+        reaches |process|::StandardError
+    {
+        |stderr|::ErrorConsole::write_line("cannot allocate VirtIO checkpoint disk");
+        1i32
+    }
+}
+
+machine resume(
+    input: @[u8],
+    ram: @mutable [u8],
+    command: @[u8],
+    plan: |flags|::Plan,
+    sectors: @mutable [u8],
+    read_only: bool8
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+{
+    mutable board: |pc|::Pc = create(0u64, ram.length);
+    mutable memory: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: ram };
+    mutable empty: [u8; 1];
+    mutable disk: |ide|::Controller = |ide|::attach(@mutable empty[0..0]);
+    mutable block: |blk|::Drive = |blk|::attach(sectors, read_only);
+    mutable console: |shell|::Session = |shell|::Session { command: command, active: command.length != 0u64, .. };
+    mutable step: u64 = 0u64;
+    let restored: bool8 = match plan.media in |flags|::Storage::Virtio {
+        true -> {
+            let result: |storage|::Result = |storage|::restore(@mutable board, @mutable memory, @mutable block, input);
+            step = result.step;
+            result.status in |storage|::Status::Ok
+        },
+        false -> {
+            let result: |snap|::Result = |snap|::restore(@mutable board, @mutable memory, input);
+            step = result.step;
+            result.status in |snap|::Status::Ok
+        }
+    };
+    match restored {
+        true -> {
+            |stderr|::ErrorConsole::write("resuming at step ");
+            |diag|::number(step);
+            |stderr|::ErrorConsole::write_line("");
+            |shell|::feed(@mutable console, @mutable board.devices);
+        },
+        false -> {}
+    };
+    transition restored {
+        true -> execute(@mutable board, @mutable memory, @mutable console, BUDGET, plan, @mutable disk, @mutable block),
+        false -> reject_load()
     }
 }
 
@@ -302,7 +376,10 @@ machine execute<'a, 's, 'd, 'v>(
         },
         _ -> {}
     };
-    match console.active && !plan.save {
+    // A RAM-only shell snapshot stops before input. Disk snapshots run
+    // the setup command first, then capture at the next prompt.
+    let before_input: bool8 = plan.save && plan.media in |flags|::Storage::None;
+    match console.active && !before_input {
         true -> |shell|::feed(console, @mutable board.devices),
         false -> {}
     };
@@ -310,8 +387,9 @@ machine execute<'a, 's, 'd, 'v>(
     transition {
         event in |pc|::Event::Reset -> |diag|::reset(),
         event in |pc|::Event::Stop && !wake -> stopped(event.reason, @board.processor, @$ram),
+        plan.save && left > 0u64 && (console.done || (before_input && console.active) || plan.step == BUDGET - (left - 1u64)) ->
+            |capture|::emit(board, ram, drive, BUDGET - (left - 1u64)),
         console.done -> 0i32,
-        plan.save && left > 0u64 && (console.active || plan.step == BUDGET - (left - 1u64)) -> |capture|::emit(board, ram, BUDGET - (left - 1u64)),
         left > 0u64 -> execute(board, ram, console, left - 1u64, plan, disk, drive),
         _ -> 1i32
     }

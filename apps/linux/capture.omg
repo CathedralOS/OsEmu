@@ -1,5 +1,7 @@
 use {omega}/language/core/authority/process_authority.omg as process;
 use {osemu_checkpoint}/checkpoint.omg as snap;
+use {osemu_virtio_checkpoint}/checkpoint.omg as storage;
+use {osemu_virtio_blk}/virtio_blk.omg as blk;
 use {osemu_core}/memory.omg as mem;
 use {osemu_pc}/pc.omg;
 use {osemu_diagnostics}/stop.omg as diag;
@@ -9,14 +11,19 @@ use {system}/console/console.omg;
 use {system}/console/stderr.omg;
 use {system}/filesystem/filesystem.omg as fs;
 
-public machine emit<'a>(
+public machine emit<'a, 'v>(
     board: @|pc|::Pc,
     ram: @|mem|::Ram<'a>,
+    drive: @|blk|::Drive<'v>,
     step: u64
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
-    let size: u64 = |snap|::measure(ram);
+    let attached: bool8 = drive.image.storage.length != 0u64;
+    let size: u64 = match attached {
+        true -> |storage|::measure(ram, drive),
+        false -> |snap|::measure(ram)
+    };
     |stderr|::ErrorConsole::write("saving checkpoint at step ");
     |diag|::number(step);
     |stderr|::ErrorConsole::write(" bytes=");
@@ -27,8 +34,16 @@ public machine emit<'a>(
         |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
             mutable buffer: |pages|::PageBuffer<u8> = move storage;
             let out: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buffer);
-            let sent: bool8 = size > 0u64 && size <= out.length && |snap|::save(board, ram, step, @mutable out[0..size]) in |snap|::Status::Ok
-                && send(@out[0..size]);
+            let sent: bool8 = match size > 0u64 && size <= out.length {
+                true -> {
+                    let saved: bool8 = match attached {
+                        true -> |storage|::save(board, ram, drive, step, @mutable out[0..size]) in |storage|::Status::Ok,
+                        false -> |snap|::save(board, ram, step, @mutable out[0..size]) in |snap|::Status::Ok
+                    };
+                    saved && send(@out[0..size])
+                },
+                false -> false
+            };
             |pages|::release_plain::<u8>(move buffer);
             sent
         }
@@ -51,7 +66,7 @@ public machine emit<'a>(
     ) -> i32
         reaches |process|::StandardError
     {
-        |stderr|::ErrorConsole::write_line("cannot save shell checkpoint");
+        |stderr|::ErrorConsole::write_line("cannot save Linux checkpoint");
         1i32
     }
 }

@@ -14,7 +14,7 @@ reached interactive shells in Alpine and Ubuntu.
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `832dbb8` or newer for the x86-64 interpreter and checkpoints.
+directories. Use Silicon `521c3d6` or newer for the x86-64 interpreter and checkpoints.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```
@@ -373,8 +373,8 @@ its CPU feature discovery path. The feature bits remain unchanged.
 For a normal kernel command line use `--save-at=STEPS` to stop after
 1 through 10 billion execution attempts. A fresh `--resume` process
 continues from the next instruction or interrupt with its own budget.
-It leaves the guest serial input alone. A checkpoint does not include
-disk state, and capture flags cannot be combined with attached media.
+It leaves the guest serial input alone. OSCP excludes disk state.
+For a guest with a VirtIO disk, use [OSVB](machines/virtio_checkpoint/).
 
 ```
 build/linux-app/osemu_linux --save-at=4100000000 amd64/initrd < amd64/linux > build/init.oscp
@@ -415,7 +415,8 @@ cold firmware boots or a [legacy VirtIO block device](devices/virtio_blk/)
 at 00:03.0 with IRQ11. Put the initrd first and a raw disk or optical
 image second. The input limit is 128 MiB per path. Disk writes stay
 private to this run. Use a whole number of 2048-byte blocks for a CD.
-This mode has no storage checkpoints.
+Only the VirtIO modes have storage checkpoints. Restoring one requires
+no additional image files.
 
 | Option | Guest entry |
 | --- | --- |
@@ -426,6 +427,9 @@ This mode has no storage checkpoints.
 | `--virtio=CMDLINE` | Private writable VirtIO disk and a caller-supplied kernel command line |
 | `--virtio-shell=COMMAND` | Private writable VirtIO disk and an initramfs shell |
 | `--root-shell=COMMAND` | Read-only VirtIO SquashFS root and a shell after the initramfs mounts it |
+| `--save-virtio-shell=COMMAND` | Save the PC and private writable drive after the initramfs shell command |
+| `--save-root-shell=COMMAND` | Save the PC and read-only drive after the mounted root shell command |
+| `--load-virtio-shell=COMMAND` | Restore an OSVB capture from stdin and run a new command |
 
 ```
 build/linux-app/osemu_linux '--ide=console=ttyS0 nokaslr noapic nosmp root=/dev/sda1 ro' initrd disk.raw < vmlinuz
@@ -434,8 +438,8 @@ build/linux-app/osemu_linux '--root-shell=cat /etc/alpine-release; readlink /pro
 ```
 
 The kernel and initrd must include the required device and filesystem
-drivers. Only `--root-shell` runs the normal initramfs initialization
-among the shell modes. Ubuntu 24.04.4 mounted the Alpine 3.22.2 virt
+drivers. Both root shell modes run the normal initramfs initialization.
+Ubuntu 24.04.4 mounted the Alpine 3.22.2 virt
 ISO on `sr0` and listed its kernel, initramfs and bootloaders. Alpine
 mounted the Cathedral ESP on `/dev/vda1` and found `BOOTX64.EFI`.
 With the [minirootfs disk](tools/rootfs/), Alpine reported `3.22.2`,

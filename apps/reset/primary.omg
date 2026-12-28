@@ -9,6 +9,7 @@ use {system}/virtual_memory/virtual_memory.omg as vm;
 use {system}/console/stderr.omg;
 use {system}/arguments/arguments.omg as args;
 use {osemu_images}/input.omg;
+use {osemu_images}/optical.omg;
 use {osemu_reset_scanout}/options.omg;
 use {osemu_ata_stream}/stream.omg;
 use {osemu_ata_stream}/paged.omg;
@@ -19,6 +20,22 @@ use {osemu_pc_host}/arena.omg;
 public data Outputs<'p> {
     vars: @'p [u8];
     disk: @'p [u8];
+    detached: bool8;
+    limit: u64;
+}
+
+public machine resume<const Engine: |input|::Guest>(
+    path: @[u8],
+    disc: @[u8],
+    flag: @[u8],
+    destination: @Outputs
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    let source: |arena|::Source = blocks? |arena|::open(path, 0u64, |stream|::MAX_PAGED_SLOTS, false);
+    blocks? reserve::<Engine>(disc, flag, source, destination)
 }
 
 machine fail(
@@ -86,18 +103,18 @@ machine select<const Engine: |input|::Guest>(
 }
 
 machine reserve<const Engine: |input|::Guest>(
-    vars: @[u8],
+    auxiliary: @[u8],
     flag: @[u8],
     source: |arena|::Source,
     destination: @Outputs
 ) -> i32
     blocks?
     terminates?
-    reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+    reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
 {
     let d: |sparse|::Layout = source.cursor.layout;
     let need: u64 = |sparse|::required(d.sectors, d.capacity);
-    let size: u64 = need +% 8u64;
+    let size: u64 = need +% 16u64;
     let result: i32 = match {
         !(source.cursor.status in |stream|::Status::Ok) -> {
             blocks? |arena|::close(source);
@@ -120,21 +137,23 @@ machine reserve<const Engine: |input|::Guest>(
                 |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
                     mutable buffer: |pages|::PageBuffer<u8> = move storage;
                     let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buffer);
-                    let status: |stream|::Status = match size > 8u64 && size <= data.length {
-                        true -> blocks? load(source, @mutable data[..size]),
+                    let status: |stream|::Status = match size > 16u64 && size <= data.length {
+                        true -> blocks? load(source, @mutable data[..size], destination.detached),
                         false -> |stream|::Status::Capacity
                     };
                     blocks? |arena|::close(source);
-                    let code: i32 = match status in |stream|::Status::Ok && size <= data.length {
-                        true -> blocks? |input|::prepared_export::<Engine>(vars, @mutable data[..size], flag, destination.vars),
-                        false -> fail(|stream|::message(status))
+                    let code: i32 = match {
+                        !(status in |stream|::Status::Ok) || size > data.length -> fail(|stream|::message(status)),
+                        destination.limit != 0u64 -> blocks? |optical|::paired::<Engine>(auxiliary, @mutable data[..size], flag, destination.limit),
+                        _ -> blocks? |input|::prepared_export::<Engine>(auxiliary, @mutable data[..size], flag, destination.vars)
                     };
-                    let output: bool8 = flag.length >= 4u64 && |options|::unpack(@flag[4..]).output;
-                    let result: i32 = match (output || destination.disk.length > 0u64) && (code == 0i32 || code == 1i32) && size >= 8u64 && size <= data.length {
+                    let output: bool8 = destination.limit == 0u64 && flag.length >= 4u64 && |options|::unpack(@flag[4..]).output;
+                    let result: i32 = match (output || destination.disk.length > 0u64) && (code == 0i32 || (!destination.detached && code == 1i32))
+                            && size >= 16u64 && size <= data.length {
                         true -> {
                             mutable final_disk: |sparse|::Layout = d;
                             final_disk.allocated = |bytes|::load_u32_le(@data[..], 4u64) as u64;
-                            blocks? |export_disk|::emit(@data[8..size], final_disk, destination.disk, code)
+                            blocks? |export_disk|::emit(@data[16..size], final_disk, destination.disk, code)
                         },
                         false -> code
                     };
@@ -146,18 +165,23 @@ machine reserve<const Engine: |input|::Guest>(
     result
 }
 
-// The first eight bytes convey the validated capacity and committed
-// record count to the board. No private prefix is placed on the wire.
+// Private prefix carries capacity, save mode, record count and sectors.
 machine load(
     source: |arena|::Source,
-    data: @mutable [u8]
+    data: @mutable [u8],
+    detached: bool8
 ) -> |stream|::Status
     blocks?
-    requires data.length >= 8u64
+    requires data.length >= 16u64
     reaches |access|::FilesystemContentRead
 {
-    let c: |paged|::Cursor = blocks? |arena|::load(source, @mutable data[8..]);
-    |bytes|::store_u32_le(data, 0u64, (c.layout.capacity & 0x1fffffu64) as u32);
+    let c: |paged|::Cursor = blocks? |arena|::load(source, @mutable data[16..]);
+    let flag: u32 = match detached {
+        true -> 0x80000000u32,
+        false -> 0u32
+    };
+    |bytes|::store_u32_le(data, 0u64, flag | ((c.layout.capacity & 0x1fffffu64) as u32));
     |bytes|::store_u32_le(data, 4u64, (c.layout.allocated & 0x1fffffu64) as u32);
+    |bytes|::store_u64_le(data, 8u64, c.layout.sectors);
     c.status
 }

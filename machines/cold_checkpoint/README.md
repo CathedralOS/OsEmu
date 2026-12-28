@@ -22,7 +22,9 @@ this extension. Host input and presentation state remain external.
 
 The checkpoint contains RAM, video memory, firmware CODE, writable VARS
 and, by default, private copies of all attached hard disks.
-The [external primary option](../../apps/desktop/#keep-a-sparse-primary-disk-outside-the-checkpoint)
+The external primary option in the
+[reset runner](../../devices/ata_stream/#save-a-sparse-disk-beside-a-checkpoint)
+and [desktop](../../apps/desktop/#keep-a-sparse-primary-disk-outside-the-checkpoint)
 sets bit 7 of byte 91. Only the 2,048-byte OSAD header of the primary
 is stored in the disk payload. A secondary disk still follows inline.
 The header records geometry, allocation and a checksum covering page
@@ -192,7 +194,7 @@ agreed on 61 MSI messages. The controller recorded no errors.
 The complete OSFC file must fit in 8 GiB. A sparse disk can be much
 larger because only allocated pages are included. Use a raw disk for
 the optional secondary drive. A CD and secondary disk share one slot.
-Omit separate disk and VARS exports when saving.
+Omit independent `--disk-out` and `--vars-out` exports when saving.
 
 ## Stop on serial output
 

@@ -45,6 +45,7 @@ public machine run_limit<const Engine: |input|::Guest>(
     reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
 {
     mutable name: [u8; 4096];
+    mutable none: [u8; 1];
     mutable initrd: [u8; 4096];
     mutable empty: [u8; 1];
     let at: u64 = match with_initrd {
@@ -60,11 +61,29 @@ public machine run_limit<const Engine: |input|::Guest>(
     transition {
         !(end in |args|::ArgumentRead::End) -> fail("unexpected argument after optical image"),
         !with_initrd && arg in |args|::ArgumentRead::Ok && arg.length > 0u64 && arg.length <= 4096u64 ->
-            blocks? image::<Engine>(@name[..arg.length], "", options, checkpoint_limit, primary_limit),
+            blocks? image::<Engine>(@name[..arg.length], "", options, checkpoint_limit, primary_limit, @mutable none[..0]),
         with_initrd && arg in |args|::ArgumentRead::Ok && arg.length > 0u64 && arg.length <= 4096u64 && aux in |args|::ArgumentRead::Ok && aux.length > 0u64 && aux.length <= 4096u64 ->
-            blocks? image::<Engine>(@name[..arg.length], @initrd[..aux.length], options, checkpoint_limit, primary_limit),
+            blocks? image::<Engine>(@name[..arg.length], @initrd[..aux.length], options, checkpoint_limit, primary_limit, @mutable none[..0]),
         with_initrd -> fail("expected initrd and ISO image paths"),
         _ -> fail("expected one ISO image path")
+    }
+}
+
+public machine paired<const Engine: |input|::Guest>(
+    path: @[u8],
+    disk: @mutable [u8],
+    options: @[u8],
+    limit: u64
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    mutable empty: [u8; 1];
+    transition {
+        limit == 0u64 -> fail("invalid checkpoint limit"),
+        path.length == 0u64 -> blocks? |input|::paired_checkpoint::<Engine>(disk, @mutable empty[..0], options, limit),
+        _ -> blocks? image::<Engine>(path, "", options, limit, 0u64, disk)
     }
 }
 
@@ -73,7 +92,8 @@ machine image<const Engine: |input|::Guest>(
     initrd: @[u8],
     options: @[u8],
     checkpoint_limit: u64,
-    primary_limit: u64
+    primary_limit: u64,
+    arena: @mutable [u8]
 ) -> i32
     blocks?
     terminates?
@@ -110,7 +130,7 @@ machine image<const Engine: |input|::Guest>(
                         complete && size <= disk.length && initrd.length != 0u64 ->
                             blocks? |input|::prepared_limit::<Engine>(initrd, @mutable disk[..size], options, primary_limit),
                         complete && size <= disk.length && checkpoint_limit != 0u64 ->
-                            blocks? |input|::optical_checkpoint::<Engine>(@mutable disk[..size], options, checkpoint_limit),
+                            blocks? |input|::paired_checkpoint::<Engine>(arena, @mutable disk[..size], options, checkpoint_limit),
                         complete && size <= disk.length -> blocks? |input|::with_secondary::<Engine>(@mutable disk[..size]),
                         _ -> fail("cannot read entire ISO image")
                     };

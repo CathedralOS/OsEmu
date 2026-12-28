@@ -69,9 +69,15 @@ public machine open(
                         true -> blocks? read_exact(file, @mutable header[..], 0u64),
                         false -> false
                     };
-                    let cursor: |paged|::Cursor = match ok {
-                        true -> |paged|::begin(@header[..], size, sectors, slots, expand),
-                        false -> bad
+                    // A checkpoint import can discover the original geometry
+                    // before the OSFC arrives. Never expand that disk.
+                    let cursor: |paged|::Cursor = match {
+                        !ok -> bad,
+                        sectors == 0u64 && !expand -> {
+                            let info: |stream|::Info = |stream|::header(@header[..], size, slots);
+                            |paged|::begin(@header[..], size, info.sectors, info.capacity, false)
+                        },
+                        _ -> |paged|::begin(@header[..], size, sectors, slots, expand)
                     };
                     Source { opened: true, file: file, cursor: cursor }
                 },

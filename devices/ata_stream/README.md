@@ -35,7 +35,7 @@ budget up to the original limit.
 **Host memory pressure is real.** The runner reserves the chosen
 budget plus four bytes per logical page (4 MiB for a 64 GiB disk,
 just under 128 MiB at the largest size)
-and eight bytes of private bookkeeping. On macOS, host pages become
+and 16 bytes of private bookkeeping. On macOS, host pages become
 resident as they are touched. Other hosts may charge the whole
 reservation immediately. Importing or writing many pages can exhaust
 host RAM and swap, particularly alongside guest RAM and the private
@@ -50,6 +50,47 @@ stop reason and discard incomplete output on status 2.
 To preserve the firmware store too, combine `--vars-out=NEW.fd` with
 `--sparse-out` as in the [two-boot example](../../firmware/flash/#save-variables-with-a-disk).
 Use [osad-raw](../../tools/osad-raw/) to exchange disks with QEMU.
+
+## Save a sparse disk beside a checkpoint
+
+By default a checkpoint packs disk pages into the 8 GiB OSFC file.
+To keep those pages outside it, put `--save-osad=NEW.osad` immediately
+after `--sparse` on a cold boot with a checkpoint action. Redirect
+stdout to a new OSFC. Keep both files together and check for status 0.
+The named destination must be new. An interrupted save can leave
+incomplete files. Shell redirection can overwrite an existing checkpoint.
+
+On resume give `--load-osad=ORIGINAL.osad` after the run options and
+before any CD. The runner takes geometry and budget from the disk,
+checks it against the saved state and keeps edits private. Add
+`--save-osad=NEW.osad` immediately after the input disk to save a new
+pair. Omitting the output disk on a checkpoint action repacks the
+primary into the OSFC if it fits. A packed input cannot take a disk
+override. The [desktop](../../apps/desktop/#keep-a-sparse-primary-disk-outside-the-checkpoint)
+reads and writes the same pairs.
+
+These commands use the [APIC Alpine disc](../fw_cfg/#check-the-pci-interrupt-route-under-linux)
+and a blank 64 GiB guest disk with a 16 GiB allocation budget.
+They write only two pages. Choose a smaller budget for a smaller host.
+
+```
+build/reset/osemu_reset --ram=4096 --cpu=x86-64-v2 --ahci-cd-msi --smp=2 --steps=8000000000 \
+  '--save-shell=b=/bin/busybox; $b mkdir -p /proc /sys /dev; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b mount -t devtmpfs devtmpfs /dev; $b modprobe sd_mod; echo EXTERNAL-$((6*7)) | $b dd of=/dev/sda bs=512 seek=134217727; $b sync' \
+  --sparse=64,16384 --save-osad=build/disk.osad --cdrom build/apic.iso "$VARS" \
+  < "$CODE" > build/disk.osfc 2> build/disk.log
+build/reset/osemu_reset --ram=4096 --load --steps=300000000 \
+  '--save-shell=echo 3 >/proc/sys/vm/drop_caches; $b dd if=/dev/sda bs=512 skip=134217727 count=1 | $b hexdump -C; echo MORE-$((7*7)) | $b dd of=/dev/sda bs=512 seek=1; $b sync' \
+  --load-osad=build/disk.osad --save-osad=build/more.osad --cdrom build/apic.iso \
+  < build/disk.osfc > build/more.osfc 2> build/more.log
+build/reset/osemu_reset --ram=4096 --load --steps=300000000 \
+  '--shell=echo 3 >/proc/sys/vm/drop_caches; $b dd if=/dev/sda bs=512 skip=1 count=1 | $b hexdump -C' \
+  --load-osad=build/more.osad --cdrom build/apic.iso < build/more.osfc
+```
+
+After dropping the guest page cache Alpine read `EXTERNAL-42` from
+the last sector on the first restore and `MORE-49` from sector 1 on
+the second. Resuming the second pair for 10,000 steps in the desktop
+and reset runner produced byte-identical OSFC and OSAD outputs.
 
 ## Capture the installer display and both writable images
 

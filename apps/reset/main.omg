@@ -295,13 +295,24 @@ machine select_media(
         false -> first
     };
     let target: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(next, @mutable save[..]);
-    let named: bool8 = target in |args|::ArgumentRead::Ok && target.length <= 4096u64 && |slice|::bytes_starts_with(@save[..target.length], "--disk-out=");
-    let disk_path: @[u8] = match named && target in |args|::ArgumentRead::Ok && target.length > 11u64 && target.length <= 4096u64 {
-        true -> @save[11..target.length],
-        false -> ""
+    let detached: bool8 = target in |args|::ArgumentRead::Ok && target.length <= 4096u64 && |slice|::bytes_starts_with(@save[..target.length], "--save-osad=");
+    let named: bool8 = detached || (target in |args|::ArgumentRead::Ok && target.length <= 4096u64 && |slice|::bytes_starts_with(
+        @save[..target.length],
+        "--disk-out="
+    ));
+    let disk_path: @[u8] = match {
+        detached && target in |args|::ArgumentRead::Ok && target.length > 12u64 && target.length <= 4096u64 -> @save[12..target.length],
+        !detached && named && target in |args|::ArgumentRead::Ok && target.length > 11u64 && target.length <= 4096u64 -> @save[11..target.length],
+        _ -> ""
     };
-    let paths: |primary|::Outputs = |primary|::Outputs { vars: destination, disk: disk_path };
-    let valid: bool8 = match named && sparse && !output && !|slice|::bytes_equal(disk_path, destination) {
+    let paths: |primary|::Outputs = |primary|::Outputs {
+        vars: destination,
+        disk: disk_path,
+        detached: detached,
+        limit: 0u64
+    };
+    let saving: bool8 = flag.length >= 9u64 && |choice|::action(@flag[9..]).save;
+    let valid: bool8 = match named && sparse && !output && disk_path.length > 0u64 && !|slice|::bytes_equal(disk_path, destination) {
         true -> blocks? unused_path(disk_path),
         false -> !named
     };
@@ -311,11 +322,11 @@ machine select_media(
     };
     let result: i32 = match {
         !valid -> {
-            |stderr|::ErrorConsole::write_line("--disk-out=NEW.osad needs a separate new path immediately after --sparse=GIB[,MIB]");
+            |stderr|::ErrorConsole::write_line("expected a separate new disk path immediately after --sparse=GIB[,MIB]");
             2i32
         },
-        (output || named) && flag.length >= 9u64 && |choice|::action(@flag[9..]).save -> {
-            |stderr|::ErrorConsole::write_line("checkpoints include the disk and cannot be combined with a disk export");
+        (detached && !saving) || (!detached && (output || named) && saving) -> {
+            |stderr|::ErrorConsole::write_line("use --save-osad=NEW.osad with a checkpoint action, --disk-out=NEW.osad without one");
             2i32
         },
         output && run.vars_out -> {
@@ -379,18 +390,69 @@ machine resume_source(
 {
     mutable options: [u8; 4109];
     let end: u64 = |choice|::board_header(@mutable options[..], flag, mib, false);
-    mutable name: [u8; 16];
+    mutable name: [u8; 4096];
     let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(first, @mutable name[..]);
     let bound: u64 = |snapshot|::MAX_IMAGE;
     let result: i32 = match {
         end < 13u64 || end > 4109u64 -> 2i32,
         arg in |args|::ArgumentRead::End -> blocks? |input|::checkpoint::<Resume>(@options[..end], bound),
+        arg in |args|::ArgumentRead::Ok && arg.length > 12u64 && arg.length <= 4096u64 && |slice|::bytes_starts_with(@name[..arg.length], "--load-osad=") ->
+            blocks? resume_external(first +% 1u64, @name[12..arg.length], @options[..end], flag.length >= 9u64 && |choice|::action(@flag[9..]).save),
         arg in |args|::ArgumentRead::Ok && arg.length == 7u64 && |slice|::bytes_equal(@name[..7], "--cdrom") ->
             blocks? |iso|::run::<Resume>(first +% 1u64, false, @options[..end], bound),
         _ -> {
-            |stderr|::ErrorConsole::write_line("expected --load [run options] [--cdrom ORIGINAL.iso] with the checkpoint on stdin");
+            |stderr|::ErrorConsole::write_line("expected --load [run options] [--load-osad=ORIGINAL.osad [--save-osad=NEW.osad]] [--cdrom ORIGINAL.iso]");
             2i32
         }
+    };
+    result
+}
+
+machine resume_external(
+    first: u64,
+    path: @[u8],
+    options: @[u8],
+    saving: bool8
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    mutable out: [u8; 4096];
+    mutable tag: [u8; 16];
+    mutable iso_name: [u8; 4096];
+    mutable extra: [u8; 1];
+    let item: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(first, @mutable out[..]);
+    let save: bool8 = item in |args|::ArgumentRead::Ok && item.length <= 4096u64 && |slice|::bytes_starts_with(@out[..item.length], "--save-osad=");
+    let dest: @[u8] = match save && item in |args|::ArgumentRead::Ok && item.length > 12u64 && item.length <= 4096u64 {
+        true -> @out[12..item.length],
+        false -> ""
+    };
+    let at: u64 = match save {
+        true -> first +% 1u64,
+        false -> first
+    };
+    let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(at, @mutable tag[..]);
+    let name: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(at +% 1u64, @mutable iso_name[..]);
+    let end: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(at +% 2u64, @mutable extra[..]);
+    let disc: @[u8] = match arg in |args|::ArgumentRead::Ok && arg.length == 7u64 && |slice|::bytes_equal(@tag[..7], "--cdrom") && name in |args|::ArgumentRead::Ok
+            && name.length > 0u64 && name.length <= 4096u64 && end in |args|::ArgumentRead::End {
+        true -> @iso_name[..name.length],
+        false -> ""
+    };
+    let outputs: |primary|::Outputs = |primary|::Outputs {
+        vars: "",
+        disk: dest,
+        detached: save,
+        limit: |snapshot|::MAX_IMAGE
+    };
+    let ready: bool8 = !save || (saving && dest.length > 0u64 && blocks? unused_path(dest));
+    let result: i32 = match {
+        !ready || (disc.length == 0u64 && !(arg in |args|::ArgumentRead::End)) -> {
+            |stderr|::ErrorConsole::write_line("expected a new --save-osad path with a checkpoint action, or --cdrom IMAGE.iso");
+            2i32
+        },
+        _ -> blocks? |primary|::resume::<Resume>(path, disc, options, @outputs)
     };
     result
 }
@@ -415,8 +477,12 @@ Resume satisfies |input|::Guest {
     {
         let h: |snapshot|::Header = |snapshot|::header(primary);
         let end: u64 = |snapshot|::FIXED +% h.code;
-        let valid: bool8 = h.valid && h.ram == ram.length && h.vram == |vga|::DEFAULT_BYTES && secondary.length == 0u64;
+        let valid: bool8 = h.valid && h.ram == ram.length && h.vram == |vga|::DEFAULT_BYTES;
         let result: i32 = match {
+            h.detached != (secondary.length > 0u64) -> {
+                |stderr|::ErrorConsole::write_line("use --load-osad=ORIGINAL.osad only for a checkpoint with an external primary");
+                2i32
+            },
             !valid || options.length < 12u64 || end < |snapshot|::FIXED || end > primary.length -> {
                 |stderr|::ErrorConsole::write_line("invalid OSFC image or --ram mismatch");
                 2i32
@@ -444,7 +510,7 @@ machine resume_video(
     code: @[u8],
     vars: @mutable [u8],
     ram: @mutable [u8],
-    empty: @mutable [u8],
+    external: @mutable [u8],
     options: @[u8],
     image: @[u8],
     disc: @[u8]
@@ -456,7 +522,7 @@ machine resume_video(
         |pages|::ZeroedAllocation::<u8>::Failed -> 2i32,
         |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
             mutable video: |pages|::PageBuffer<u8> = move storage;
-            let value: i32 = boot_media(code, vars, ram, |pages|::as_mut_slice::<u8>(@mutable video), empty, options, @mutable profile, image, disc);
+            let value: i32 = boot_media(code, vars, ram, |pages|::as_mut_slice::<u8>(@mutable video), external, options, @mutable profile, image, disc);
             |pages|::release_plain::<u8>(move video);
             value
         }
@@ -561,7 +627,7 @@ machine boot(
             };
             boot_media(code, vars, ram, vram, media, options, @mutable raw, "", "")
         },
-        media.length >= 8u64 && options.length >= |choice|::PROFILE -> {
+        media.length >= 16u64 && options.length >= |choice|::PROFILE -> {
             mutable sparse: |disk|::Profile = |disk|::Profile {
                 sata: sata,
                 virtio: virtio,
@@ -570,12 +636,13 @@ machine boot(
                 optical: optical,
                 vars_out: |choice|::settings(@options[|choice|::PROFILE..]).vars_out,
                 sectors: request.gib <<% 21u64,
-                capacity: |bytes|::load_u32_le(@media[..], 0u64) as u64,
+                capacity: (|bytes|::load_u32_le(@media[..], 0u64) & 0x1fffffu32) as u64,
+                detached: (media[3] & 128u8) != 0u8,
                 allocated: |bytes|::load_u32_le(@media[..], 4u64) as u64,
                 output: request.output,
                 ..
             };
-            let result: i32 = boot_media(code, vars, ram, vram, @mutable media[8..], @options[|choice|::PROFILE..], @mutable sparse, "", "");
+            let result: i32 = boot_media(code, vars, ram, vram, @mutable media[16..], @options[|choice|::PROFILE..], @mutable sparse, "", "");
             // Return the final page count through the private arena prefix.
             |bytes|::store_u32_le(media, 4u64, (sparse.allocated & 0x1fffffu64) as u32);
             result
@@ -660,7 +727,7 @@ machine boot_media(
             2i32
         },
         image.length != 0u64 && valid && layout.media == 0u8 && layout.valid ->
-            resume_disks(code, vars, ram, vram, attached_disc, @mutable plan, capture, @mutable session, image, action, run.v2),
+            resume_disks(code, vars, ram, vram, media, attached_disc, @mutable plan, capture, @mutable session, image, action, run.v2),
         profile.output && plan.frame_count != 0u64 -> {
             |stderr|::ErrorConsole::write_line("multiple frames and --sparse-out both require stdout");
             2i32
@@ -736,6 +803,7 @@ machine resume_disks<'s>(
     vars: @mutable [u8],
     ram: @mutable [u8],
     vram: @mutable [u8],
+    external: @mutable [u8],
     disc: @[u8],
     plan: @mutable |schedule|::Plan,
     capture: bool8,
@@ -747,6 +815,16 @@ machine resume_disks<'s>(
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
     let layout: |drives|::Layout = |snapshot|::topology(image);
+    let h: |snapshot|::Header = |snapshot|::header(image);
+    mutable profile: |disk|::Profile = |disk|::Profile {
+        sata: layout.sata,
+        virtio: h.virtio,
+        dma: layout.dma,
+        optical: layout.sata_cd,
+        msi: layout.msi,
+        v2: v2 || |snapshot|::processor_summary(image).x86_64_v2,
+        ..
+    };
     let size: u64 = layout.first.bytes;
     let capacity: u64 = match size == 0u64 {
         true -> 1u64,
@@ -761,6 +839,19 @@ machine resume_disks<'s>(
             |stderr|::ErrorConsole::write_line("OSFC needs the original --cdrom image");
             2i32
         },
+        h.detached && external.length >= 16u64 && external.length -% 16u64 == size -> {
+            profile.capacity = (|bytes|::load_u32_le(@external[..], 0u64) & 0x1fffffu32) as u64;
+            profile.allocated = |bytes|::load_u32_le(@external[..], 4u64) as u64;
+            profile.sectors = |bytes|::load_u64_le(@external[..], 8u64);
+            profile.detached = (external[3] & 128u8) != 0u8;
+            let value: i32 = resume_pair(code, vars, ram, vram, @mutable external[16..], disc, plan, capture, session, image, action, layout, @mutable profile);
+            |bytes|::store_u32_le(external, 4u64, (profile.allocated & 0x1fffffu64) as u32);
+            value
+        },
+        h.detached || external.length != 0u64 -> {
+            |stderr|::ErrorConsole::write_line("external OSAD geometry does not match the checkpoint");
+            2i32
+        },
         _ ->
             match |pages|::allocate_bytes(capacity) {
                 |pages|::ZeroedAllocation::<u8>::Failed -> {
@@ -771,7 +862,7 @@ machine resume_disks<'s>(
                     mutable buffer: |pages|::PageBuffer<u8> = move storage;
                     let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buffer);
                     let value: i32 = match size <= data.length {
-                        true -> resume_pair(code, vars, ram, vram, @mutable data[..size], disc, plan, capture, session, image, action, layout, v2),
+                        true -> resume_pair(code, vars, ram, vram, @mutable data[..size], disc, plan, capture, session, image, action, layout, @mutable profile),
                         false -> 2i32
                     };
                     |pages|::release_plain::<u8>(move buffer);
@@ -795,23 +886,14 @@ machine resume_pair<'s>(
     image: @[u8],
     action: |choice|::Action,
     layout: |drives|::Layout,
-    v2: bool8
+    profile: @mutable |disk|::Profile
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
-    mutable profile: |disk|::Profile = |disk|::Profile {
-        sata: layout.sata,
-        virtio: |snapshot|::header(image).virtio,
-        dma: layout.dma,
-        optical: layout.sata_cd,
-        msi: layout.msi,
-        v2: v2 || |snapshot|::processor_summary(image).x86_64_v2,
-        ..
-    };
     mutable empty: [u8; 1];
     let size: u64 = layout.second.bytes;
     let result: i32 = match {
-        size == 0u64 -> start_system(code, vars, ram, vram, media, disc, @mutable empty[..0], plan, capture, session, @mutable profile, image, action),
+        size == 0u64 -> start_system(code, vars, ram, vram, media, disc, @mutable empty[..0], plan, capture, session, profile, image, action),
         _ ->
             match |pages|::allocate_bytes(size) {
                 |pages|::ZeroedAllocation::<u8>::Failed -> {
@@ -822,7 +904,7 @@ machine resume_pair<'s>(
                     mutable buffer: |pages|::PageBuffer<u8> = move storage;
                     let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buffer);
                     let value: i32 = match size <= data.length {
-                        true -> start_system(code, vars, ram, vram, media, disc, @mutable data[..size], plan, capture, session, @mutable profile, image, action),
+                        true -> start_system(code, vars, ram, vram, media, disc, @mutable data[..size], plan, capture, session, profile, image, action),
                         false -> 2i32
                     };
                     |pages|::release_plain::<u8>(move buffer);
@@ -860,7 +942,8 @@ machine start_system<'s>(
         msi: profile.msi,
         dma: profile.dma,
         virtio: profile.virtio,
-        pit_shift: profile.pit_shift
+        pit_shift: profile.pit_shift,
+        ..
     };
     mutable memory: |cold|::System = |assembly|::bind(config, code, vars, ram, vram, media, disc, secondary);
     let primary: |stream|::Status = |disk|::prepare(@mutable memory.disk, @$profile);
@@ -1050,11 +1133,13 @@ machine start_system<'s>(
                 false -> {}
             };
             match {
-                saving && result == 3i32 && !memory.disk.drive.layout.exhausted && stop.dual -> {
-                    mutable check: |savepoint|::Verification = |savepoint|::Verification { publish: true, .. };
-                    |savepoint|::finish_pair(@board, @memory, @pair, base +% stop.elapsed, session.recent, @mutable check)
+                saving && result == 3i32 && !memory.disk.drive.layout.exhausted -> {
+                    mutable check: |savepoint|::Verification = |savepoint|::Verification { publish: true, detached: profile.detached, .. };
+                    match stop.dual {
+                        true -> |savepoint|::finish_pair(@board, @memory, @pair, base +% stop.elapsed, session.recent, @mutable check),
+                        false -> |savepoint|::finish(@board, @memory, base +% stop.elapsed, session.recent, @mutable check)
+                    }
                 },
-                saving && result == 3i32 && !memory.disk.drive.layout.exhausted -> |savepoint|::emit(@board, @memory, base +% stop.elapsed, session.recent),
                 saving -> {
                     |stderr|::ErrorConsole::write_line("guest did not reach the requested long-mode checkpoint");
                     2i32

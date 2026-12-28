@@ -13,6 +13,12 @@ ISO, guest RAM and the [sparse disk](../devices/ata_stream/). Here the
 guest sees 64 GiB of storage with a 1 GiB write budget. Keep the ISO
 unchanged and the checkpoints private.
 
+For a longer installation, size the write budget for the installed
+system. To keep disk pages outside the 8 GiB checkpoint limit, add
+[`--save-osad=NEW.osad`](../devices/ata_stream/#save-a-sparse-disk-beside-a-checkpoint)
+after `--sparse` and provide the matching `--load-osad` on each restore.
+The examples below use the default packed format.
+
 ```
 omega build --build-dir build/reset apps/reset/build.omg
 omega build --build-dir build/desktop apps/desktop/build.omg

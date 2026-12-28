@@ -30,7 +30,7 @@ an x86 Linux guest against an in-memory ARP and ICMP peer.
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `77de98e` or newer for the processors and checkpoints.
+directories. Use Silicon `3e322e8` or newer for the processors and checkpoints.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```
@@ -400,8 +400,10 @@ and the initrd limit is 128 MiB. The PC starts in long mode at the
 decompressor with interrupts disabled. No EFI callbacks are available here.
 The CLI allocates 1 GiB and allows ten billion execution attempts. The
 loader also supports 256 MiB through 1 GiB in 2 MiB increments. Linux
-and the reset runner advance the PIT once per 64 active steps.
-This is a deterministic rate for polling and clock calibration.
+and the reset runner advance the PIT once per 64 active steps by default.
+For longer firmware boots the reset runner also accepts a
+[clock ratio](devices/fw_cfg/#virtual-clocks-on-the-cold-pc) of up to
+1024 steps per PIT tick.
 
 The optional `--shell=COMMAND` mode adds `rdinit=/bin/sh` to the guest
 command line. It waits for a root prompt (`~ # `, `/ # ` or `# `), sends one

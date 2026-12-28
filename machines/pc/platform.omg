@@ -30,6 +30,10 @@ public data System<'mem> {
     local: |lapic|::Local;
     io: |ioapic|::Controller;
     pit_edge: bool8;
+    // A PIT clock spans 64 << pit_shift CPU attempts. The low six
+    // phase bits stay in Pc for compatibility with the original rate.
+    pit_shift: u8;
+    pit_group: u8;
 }
 
 // This profile has no TPM. TIS discovery sees undriven data throughout
@@ -511,6 +515,42 @@ public machine ram_window(
     }
 }
 
+machine period<'m>(
+    system: @System<'m>
+) -> u64
+    ensures result >= 64u64 && result <= 1024u64
+    reaches none
+{
+    transition system.pit_shift {
+        1u8 -> 128u64,
+        2u8 -> 256u64,
+        3u8 -> 512u64,
+        4u8 -> 1024u64,
+        _ -> 64u64
+    }
+}
+
+machine elapsed<'m>(
+    board: @|pc|::Pc,
+    system: @System<'m>
+) -> u64
+    reaches none
+{
+    let mask: u64 = period(system) -% 1u64;
+    (((system.pit_group as u64) <<% 6u64) | ((board.phase as u64) & 63u64)) & mask
+}
+
+machine set_elapsed<'m>(
+    board: @mutable |pc|::Pc,
+    system: @mutable System<'m>,
+    phase: u64
+)
+    reaches none
+{
+    board.phase = (phase & 63u64) as u8;
+    system.pit_group = ((phase >> 6u64) & 15u64) as u8;
+}
+
 public machine advance<'m>(
     board: @mutable |pc|::Pc,
     system: @mutable System<'m>
@@ -536,10 +576,14 @@ public machine advance<'m>(
     };
     system.memory.pam_low = board.pci.chipset.pam_low;
     system.memory.pam_high = board.pci.chipset.pam_high;
-    |pc|::active_step(board);
+    let phase: u64 = (elapsed(@$board, @$system) +% 1u64) & (period(@$system) -% 1u64);
+    set_elapsed(board, system, phase);
     |lapic|::tick(@mutable system.local, 1u64);
-    match board.phase == 0u8 {
-        true -> |vga|::tick_pit(@mutable system.video, 1u64),
+    match phase == 0u64 {
+        true -> {
+            |pc|::tick(board, 1u64);
+            |vga|::tick_pit(@mutable system.video, 1u64);
+        },
         false -> {}
     };
 }
@@ -617,7 +661,12 @@ public machine active_slice<'m>(
 {
     advance(board, system);
     synchronize(board, system);
-    let window: u64 = 64u64 - ((board.phase & 63u8) as u64);
+    let ratio: u64 = period(@$system);
+    let phase: u64 = elapsed(@$board, @$system);
+    let window: u64 = match phase < ratio {
+        true -> ratio - phase,
+        false -> 1u64
+    };
     let pic: bool8 = |ports|::interrupt(@board.devices);
     transition window < limit {
         true -> issue(board, system, pic, window, 0u64),
@@ -639,7 +688,6 @@ machine issue<'m>(
 {
     match done != 0u64 {
         true -> {
-            board.phase = (board.phase +% 1u8) & 63u8;
             |lapic|::tick(@mutable system.local, 1u64);
         },
         false -> {}
@@ -674,9 +722,6 @@ machine issue<'m>(
     // The CPU already charged any partial REP inside its own window.
     let ticks: u64 = start +% window.steps;
     board.processor.tsc_offset = ticks -% board.processor.retired;
-    // The first subclock is already included. A window cannot cross
-    // the next PIT boundary, so account for its remaining clocks here.
-    board.phase = (board.phase +% (((window.steps - 1u64) & 63u64) as u8)) & 63u8;
     // EOI and route writes can make an IOAPIC vector deliverable. Return
     // for synchronization before the next attempt, even with IF clear.
     transition {
@@ -693,9 +738,14 @@ machine issue<'m>(
         steps: u64,
         ticks: u64
     ) -> |pc|::Advance
+        requires steps > 0u64
         ensures result.steps == steps
         reaches none
     {
+        // No port or timer boundary can be crossed inside the window.
+        // Charge the remaining subclocks exactly once across all exits.
+        let phase: u64 = elapsed(@$board, @$system) +% (steps - 1u64);
+        set_elapsed(board, system, phase);
         match writes != board.processor.cr8_writes {
             true -> {
                 system.local.tpr = board.processor.cr8 <<% 4u8;
@@ -757,7 +807,8 @@ public machine wake<'m>(
         false -> ready && pending,
         true -> {
             let deadline: u64 = |lapic|::until_timer(@system.local);
-            let phase: u64 = board.phase as u64;
+            let phase: u64 = elapsed(@$board, @$system);
+            let ratio: u64 = period(@$system);
             let timer: u64 = routed(system, 2u8, |pit|::until_irq0(@board.devices.pit));
             let rtc: u64 = routed(system, 8u8, |ports|::rtc_deadline(@board.devices));
             let sci: u64 = routed(system, 9u8, |pc|::sci_deadline(board));
@@ -765,12 +816,12 @@ public machine wake<'m>(
             let edge: u64 = first(first(timer, rtc), first(serial, first(sci, |pc|::pic_deadline(board))));
             let clocks: u64 = match edge == 0u64 {
                 true -> deadline,
-                false -> first(deadline, edge *% 64u64 -% phase)
+                false -> first(deadline, edge *% ratio -% phase)
             };
-            let pit: u64 = (clocks +% phase) / 64u64;
+            let pit: u64 = (clocks +% phase) / ratio;
             board.processor.tsc_offset = board.processor.tsc_offset +% clocks;
             |pc|::tick(board, pit);
-            board.phase = ((clocks +% phase) & 63u64) as u8;
+            set_elapsed(board, system, (clocks +% phase) & (ratio -% 1u64));
             |vga|::tick_pit(@mutable system.video, pit);
             |lapic|::tick(@mutable system.local, clocks);
             synchronize(board, system);

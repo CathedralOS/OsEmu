@@ -236,12 +236,23 @@ attempt. Repeated string instructions count each element. Interrupt
 delivery consumes a tick. A halted guest advances to the next deliverable
 timer event. An interrupt already pending costs no waiting time.
 
-The PIT advances once every 64 ticks. One virtual second corresponds to
+By default the PIT advances once every 64 ticks. One virtual second corresponds to
 76,363,648 timestamp ticks, 1,193,182 PIT clocks and 3,579,545 PM timer
 ticks. The PC bus tests check that ratio across a one-second halt,
 including the RTC seconds register. The x86 CPU keeps retirement
 statistics separately. Word 127 of the version 1 CPU checkpoint
 stores the extra elapsed ticks. Original images have zero there.
+
+The reset runner accepts `--tsc-per-pit=64`, `128`, `256`, `512` or
+`1024` after any firmware output option and before `--steps`. This sets
+the number of CPU and local APIC ticks in one PIT period. The RTC, PM
+timer and VGA follow the PIT. A larger ratio gives the guest more work
+per virtual second, including during early userspace device discovery.
+Polling for a fixed time can therefore consume more execution steps.
+At 1024 an Alpine cold boot through OVMF and GRUB refined its TSC to
+1221.818 MHz and reported 0.81 and 1.81 seconds of uptime around
+`sleep 1`. The PC tests split a repeated store across the clock
+boundary and wake a halted CPU partway through a period.
 
 The Alpine boot above reported a refined TSC frequency of 76.363 MHz
 and `current_clocksource` returned `tsc`. The initial fast calibration

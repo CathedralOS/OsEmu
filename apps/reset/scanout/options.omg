@@ -13,6 +13,23 @@ public const MAX_STEPS: u64 = 1000000000000u64;
 public data Run [copy] {
     limit: u64;
     vars_out: bool8;
+    pit_shift: u8;
+}
+
+public machine rate(
+    text: @[u8]
+) -> u8
+    reaches none
+{
+    let shift: u8 = match {
+        |slice|::bytes_equal(text, "--tsc-per-pit=64") -> 0u8,
+        |slice|::bytes_equal(text, "--tsc-per-pit=128") -> 1u8,
+        |slice|::bytes_equal(text, "--tsc-per-pit=256") -> 2u8,
+        |slice|::bytes_equal(text, "--tsc-per-pit=512") -> 3u8,
+        |slice|::bytes_equal(text, "--tsc-per-pit=1024") -> 4u8,
+        _ -> 255u8
+    };
+    shift
 }
 
 // The tag is always T or V, never the leading S of a sparse header.
@@ -25,8 +42,8 @@ public machine control(
         true -> 86u64,
         false -> 84u64
     };
-    transition request.limit > 0u64 && request.limit <= MAX_STEPS {
-        true -> (request.limit <<% 8u64) | tag,
+    transition request.limit > 0u64 && request.limit <= MAX_STEPS && request.pit_shift <= 4u8 {
+        true -> (request.limit <<% 8u64) | tag | ((request.pit_shift as u64) <<% 56u64),
         false -> 0u64
     }
 }
@@ -37,11 +54,11 @@ public machine settings(
     reaches none
 {
     let limit: u64 = match src.length >= 8u64 {
-        true -> |b|::load_u64_le(src, 0u64) >> 8u64,
+        true -> (|b|::load_u64_le(src, 0u64) >> 8u64) & 0xFFFF_FFFF_FFFFu64,
         false -> 0u64
     };
-    transition src.length >= 8u64 && (src[0] == 84u8 || src[0] == 86u8) && limit > 0u64 && limit <= MAX_STEPS {
-        true -> Run { limit: limit, vars_out: src[0] == 86u8 },
+    transition src.length >= 8u64 && (src[0] == 84u8 || src[0] == 86u8) && limit > 0u64 && limit <= MAX_STEPS && src[7] <= 4u8 {
+        true -> Run { limit: limit, vars_out: src[0] == 86u8, pit_shift: src[7] },
         false -> Run { .. }
     }
 }

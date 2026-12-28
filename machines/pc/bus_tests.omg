@@ -208,6 +208,8 @@ machine fixture<'f>(
         local: |lapic|::reset(),
         io: |ioapic|::reset(),
         pit_edge: false,
+        pit_shift: 0u8,
+        pit_group: 0u8,
         video: |vga|::reset(0x40000u64),
         vram: @mutable storage.video[..],
         memory: |physical|::Map {
@@ -729,6 +731,42 @@ machine write_mmio<'m>(
 {
     let result: |bus|::BusWriteResult = |cold|::write(system, transaction(address, |bus|::BusWidth::Word32), value);
     expect(result.fault_kind == |fault|::HardwareFaultKind::None);
+}
+
+machine scaled_pit_and_wake()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    system.pit_shift = 4u8;
+    // REP STOSB crossing several 64-attempt groups. The last iteration
+    // is the first attempt of the next PIT clock.
+    let code: [u8; 2] = [0xF3, 0xAA];
+    expect(|mem|::load(@mutable system.memory.ram, 0u64, @code[..]));
+    board.processor.gpr[1] = 1024u64;
+    board.processor.gpr[7] = 4096u64;
+    let part: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 513u64);
+    expect(part.steps == 513u64 && board.phase == 1u8 && system.pit_group == 8u8);
+    let edge: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 1024u64);
+    expect(edge.steps == 510u64 && board.phase == 63u8 && system.pit_group == 15u8);
+    expect(board.pci.chipset.timer == 0u32 && board.processor.gpr[1] == 1u64);
+    _ = |cold|::active_slice(@mutable board, @mutable system, 1u64);
+    expect(board.pci.chipset.timer == 2u32 && board.phase == 0u8 && system.pit_group == 0u8);
+    expect(|cpu|::timestamp(@board.processor) == 1024u64 && board.processor.retired == 1u64);
+    write_mmio(@mutable system, 0xFEE000F0u64, 0x1FFu64);
+    write_mmio(@mutable system, 0xFEC00000u64, 0x14u64);
+    write_mmio(@mutable system, 0xFEC00010u64, 0x41u64);
+    send(@mutable board, @mutable system, 0x43u16, 1u8, 0x30u32);
+    send(@mutable board, @mutable system, 0x40u16, 1u8, 3u32);
+    send(@mutable board, @mutable system, 0x40u16, 1u8, 0u32);
+    board.processor.rflags = 0x202u64;
+    board.processor.halted = true;
+    system.pit_group = 7u8;
+    board.phase = 15u8;
+    expect(|cold|::wake(@mutable board, @mutable system));
+    expect(board.phase == 0u8 && system.pit_group == 0u8);
+    expect(|cpu|::timestamp(@board.processor) == 4657u64);
 }
 
 machine test_ioapic_wakes_masked_isa_timer()

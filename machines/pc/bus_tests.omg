@@ -8,6 +8,7 @@ use physical.omg;
 use platform.omg as cold;
 use pc.omg;
 use {osemu_lapic}/lapic.omg;
+use {osemu_hpet}/hpet.omg;
 use {osemu_ioapic}/ioapic.omg;
 use {osemu_devices}/pic.omg;
 use {osemu_vga}/vga.omg;
@@ -206,6 +207,7 @@ machine fixture<'f>(
         disc: "",
         sata_dirty: false,
         local: |lapic|::reset(),
+        timer: |hpet|::Hpet { .. },
         io: |ioapic|::reset(),
         pit_edge: false,
         pit_shift: 0u8,
@@ -426,6 +428,72 @@ machine test_high_code_window()
     |cold|::advance(@mutable board, @mutable system);
     expect(board.processor.code_cache.ram_start >= board.processor.code_cache.ram_end);
     expect(|cold|::read(@mutable system, access).fault_kind != |fault|::HardwareFaultKind::None);
+}
+
+machine test_hpet_wake_and_clear()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    mutable reg: |bus|::BusAccess64 = transaction(0xfed00000u64, |bus|::BusWidth::Doubleword64);
+    reg.kind = |bus|::BusAccessKind::DataRead;
+    expect(|cold|::read(@mutable system, reg).value == |hpet|::ID | (|hpet|::PERIOD <<% 32u64));
+    reg.kind = |bus|::BusAccessKind::InstructionFetch;
+    expect(|cold|::read(@mutable system, reg).fault_kind == |fault|::HardwareFaultKind::MmuPermissionViolation);
+    reg.kind = |bus|::BusAccessKind::DataWrite;
+    reg.address = 0xfed00010u64;
+    reg.privilege = |bus|::BusPrivilege::User;
+    expect(|cold|::write(@mutable system, reg, 1u64).fault_kind != |fault|::HardwareFaultKind::None && !system.timer.enabled);
+    write_mmio(@mutable system, 0xFEE000F0u64, 0x1FFu64);
+    write_mmio(@mutable system, 0xFEC00000u64, 0x3Cu64);
+    write_mmio(@mutable system, 0xFEC00010u64, 0x8051u64);
+    // Earlier comparator 0 is masked. Only GSI 22 can wake the CPU.
+    write_mmio(@mutable system, 0xfed00100u64, 0x2804u64);
+    write_mmio(@mutable system, 0xfed00108u64, 1u64);
+    write_mmio(@mutable system, 0xfed00140u64, 0x2c06u64);
+    write_mmio(@mutable system, 0xfed00148u64, 13u64);
+    write_mmio(@mutable system, 0xfed00010u64, 1u64);
+    system.pit_shift = 4u8;
+    board.processor.rflags = 0x202u64;
+    board.processor.halted = true;
+    expect(|cold|::wake(@mutable board, @mutable system));
+    expect(|cpu|::timestamp(@board.processor) == 1110u64 && system.timer.counter == 13u64 && system.timer.phase == 8u64);
+    expect(system.io.asserted == 0x400000u32 && system.timer.status == 4u8 && system.timer.pulses == 0u8);
+    expect(|lapic|::acknowledge(@mutable system.local) == 0x51u8);
+    write_mmio(@mutable system, 0xfed00020u64, 4u64);
+    write_mmio(@mutable system, 0xFEE000B0u64, 0u64);
+    |cold|::synchronize(@board, @mutable system);
+    expect(system.io.asserted == 0u32 && system.timer.status == 0u8 && !|lapic|::pending(@system.local));
+}
+
+machine test_hpet_cached_expiry()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    storage.rom[0] = 0x90u8;
+    storage.rom[1] = 0x90u8;
+    storage.rom[2] = 0x90u8;
+    storage.rom[3] = 0x90u8;
+    storage.rom[4] = 0x90u8;
+    storage.rom[5] = 0xF4u8;
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    write_mmio(@mutable system, 0xFEE000F0u64, 0x1FFu64);
+    write_mmio(@mutable system, 0xFEC00000u64, 0x38u64);
+    write_mmio(@mutable system, 0xFEC00010u64, 0x51u64);
+    write_mmio(@mutable system, 0xfed00100u64, 0x2804u64);
+    write_mmio(@mutable system, 0xfed00108u64, 1u64);
+    write_mmio(@mutable system, 0xfed00010u64, 1u64);
+    board.processor.rflags = 0x202u64;
+    board.processor.rip = 0xFFFFF000u64;
+    board.processor.code_cache.enabled = true;
+    let run: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 64u64);
+    expect(run.steps == 5u64 && system.timer.counter == 0u64 && system.timer.phase == 960u64);
+    let irq: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 64u64);
+    expect(irq.steps == 1u64 && irq.event in |pc|::Event::Stop && irq.event.reason in |cpu|::Exit::Interrupt && irq.event.reason.vector == 0x51u8);
+    expect(board.phase == 6u8 && board.processor.rip == 0xFFFFF005u64 && !board.processor.halted);
+    expect(system.timer.counter == 1u64 && system.timer.phase == 128u64 && system.timer.pulses == 0u8);
 }
 
 machine test_local_timer_subclock_wakeup()

@@ -36,7 +36,9 @@ all guest text to stderr. Keep the image only for exit status zero.
 A stop before the requested step or before long mode returns status 2.
 
 `--load` follows the RAM option and takes the checkpoint on stdin.
-It restores the PIT ratio and clock phase. The caller can choose a fresh
+It restores the PIT ratio and clock phase. A programmed HPET adds 64
+bytes between VARS and the RAM pages. The length at header offset 100
+is zero for reset state and for older images. The caller can choose a fresh
 `--shell`, `--dialog` or `--frame` plan. Host input schedules, partial
 dialog matches and output destinations are outside the record. Time
 offsets in a new plan are relative to the resume point.

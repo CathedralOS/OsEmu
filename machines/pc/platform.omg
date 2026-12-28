@@ -5,6 +5,7 @@ use {silicon_core}/fault.omg;
 use {silicon_x86}/cpu.omg;
 use {osemu_devices}/ports.omg;
 use {osemu_lapic}/lapic.omg;
+use {osemu_hpet}/hpet.omg;
 use {osemu_ioapic}/ioapic.omg;
 use {osemu_devices}/pit.omg;
 use {osemu_vga}/vga.omg;
@@ -28,6 +29,7 @@ public data System<'mem> {
     video: |vga|::Controller;
     vram: @'mem mutable [u8];
     local: |lapic|::Local;
+    timer: |hpet|::Hpet;
     io: |ioapic|::Controller;
     pit_edge: bool8;
     // A PIT clock spans 64 << pit_shift CPU attempts. The low six
@@ -226,6 +228,13 @@ public machine read<'m>(
                 false -> |bus|::fault_read64(|fault|::HardwareFaultKind::MmuPermissionViolation, 0u64, 0u32)
             }
         },
+        touches(|hpet|::BASE, address, size) -> {
+            let offset: u64 = address -% |hpet|::BASE;
+            match access.privilege == |bus|::BusPrivilege::Supervisor && access.kind == |bus|::BusAccessKind::DataRead && |hpet|::access(offset, size) {
+                true -> |bus|::ok_read64(|hpet|::read(@system.timer, offset, size), 0u32),
+                false -> |bus|::fault_read64(|fault|::HardwareFaultKind::MmuPermissionViolation, 0u64, 0u32)
+            }
+        },
         |vga|::claims(@system.video, address, size) -> {
             let reply: |vga|::MemoryRead = match access.kind == |bus|::BusAccessKind::InstructionFetch {
                 true -> |vga|::MemoryRead { .. },
@@ -284,6 +293,21 @@ public machine write<'m>(
                 false -> |bus|::fault_write(|fault|::HardwareFaultKind::MmuPermissionViolation, 0u32)
             }
         },
+        touches(|hpet|::BASE, address, size) -> {
+            let accepted: bool8 = access.privilege == |bus|::BusPrivilege::Supervisor && access.kind == |bus|::BusAccessKind::DataWrite && |hpet|::write(
+                @mutable system.timer,
+                address -% |hpet|::BASE,
+                size,
+                value
+            );
+            match accepted {
+                true -> {
+                    timer_lines(@mutable system.io, system.timer.status);
+                    |bus|::ok_write(0u32)
+                },
+                false -> |bus|::fault_write(|fault|::HardwareFaultKind::MmuPermissionViolation, 0u32)
+            }
+        },
         |vga|::claims(@system.video, address, size) -> {
             let accepted: bool8 = |vga|::memory_write(@mutable system.video, system.vram, address, size, value);
             match accepted {
@@ -329,10 +353,13 @@ Clock<'m> satisfies |cpu|::WindowClock<System<'m>> {
     ) -> bool8
         reaches none
     {
-        transition {
-            board.sata_dirty || board.local.requested != 0u8 || board.io.ready != 0u32 || (board.local.tpr >> 4u8) != priority -> false,
-            _ -> |lapic|::try_clock(@mutable board.local)
-        }
+        let ok: bool8 = !board.sata_dirty && board.local.requested == 0u8 && board.io.ready == 0u32 && (board.local.tpr >> 4u8) == priority && (!board.timer.enabled
+            || !|hpet|::boundary(@board.timer, board.pit_shift)) && |lapic|::try_clock(@mutable board.local);
+        match ok && board.timer.enabled {
+            true -> |hpet|::subclock(@mutable board.timer, board.pit_shift),
+            false -> {}
+        };
+        ok
     }
 }
 
@@ -604,10 +631,30 @@ public machine advance<'m>(
     let phase: u64 = (elapsed(@$board, @$system) +% 1u64) & (period(@$system) -% 1u64);
     set_elapsed(board, system, phase);
     |lapic|::tick(@mutable system.local, 1u64);
+    match system.timer.enabled {
+        true -> |hpet|::subclock(@mutable system.timer, system.pit_shift),
+        false -> {}
+    };
     match phase == 0u64 {
         true -> {
             |pc|::tick(board, 1u64);
             |vga|::tick_pit(@mutable system.video, 1u64);
+        },
+        false -> {}
+    };
+}
+
+machine timer_lines(
+    io: @mutable |ioapic|::Controller,
+    levels: u8
+)
+    reaches none
+{
+    match ((io.asserted >> 20u32) & 7u32) != (levels as u32) {
+        true -> {
+            _ = |ioapic|::set_irq(io, 20u8, (levels & 1u8) != 0u8);
+            _ = |ioapic|::set_irq(io, 21u8, (levels & 2u8) != 0u8);
+            _ = |ioapic|::set_irq(io, 22u8, (levels & 4u8) != 0u8);
         },
         false -> {}
     };
@@ -622,6 +669,7 @@ public machine synchronize<'m>(
     reaches none
 {
     let pins: u32 = |pic|::asserted(@board.devices.pic);
+    timer_lines(@mutable system.io, system.timer.status | system.timer.pulses);
     match (system.io.asserted & 0xFFFFu32) != pins {
         true -> wire(@mutable system.io, pins, 1u8),
         false -> {}
@@ -636,6 +684,13 @@ public machine synchronize<'m>(
         false -> {}
     };
     _ = |ioapic|::service(@mutable system.io, @mutable system.local);
+    match system.timer.pulses != 0u8 {
+        true -> {
+            system.timer.pulses = 0u8;
+            timer_lines(@mutable system.io, system.timer.status);
+        },
+        false -> {}
+    };
 
     machine wire(
         io: @mutable |ioapic|::Controller,
@@ -714,6 +769,10 @@ machine issue<'m>(
     match done != 0u64 {
         true -> {
             |lapic|::tick(@mutable system.local, 1u64);
+            match system.timer.enabled {
+                true -> |hpet|::subclock(@mutable system.timer, system.pit_shift),
+                false -> {}
+            };
         },
         false -> {}
     };
@@ -749,8 +808,9 @@ machine issue<'m>(
     board.processor.tsc_offset = ticks -% board.processor.retired;
     // EOI and route writes can make an IOAPIC vector deliverable. Return
     // for synchronization before the next attempt, even with IF clear.
+    let boundary: bool8 = system.timer.enabled && |hpet|::boundary(@system.timer, system.pit_shift);
     transition {
-        reason in |cpu|::Exit::Budget && steps < budget && !interrupt && !system.sata_dirty && system.io.ready == 0u32 && board.processor.cr8_writes == writes ->
+        reason in |cpu|::Exit::Budget && steps < budget && !interrupt && !boundary && !system.sata_dirty && system.io.ready == 0u32 && board.processor.cr8_writes == writes ->
             issue(board, system, pic, budget, steps),
         _ -> finish(board, system, reason, writes, steps, ticks)
     }
@@ -817,6 +877,19 @@ machine routed<'m>(
     }
 }
 
+machine comparator<'m>(
+    system: @System<'m>,
+    index: u8
+) -> u64
+    reaches none
+{
+    let clocks: u64 = |hpet|::cycles(@system.timer, index as u64, system.pit_shift);
+    transition clocks == 0u64 {
+        true -> 0u64,
+        false -> routed(system, 20u8 +% index, clocks)
+    }
+}
+
 // Respect the fraction of a PIT clock already consumed at HLT. A local
 // deadline can fall before the first complete PIT tick.
 public machine wake<'m>(
@@ -831,7 +904,11 @@ public machine wake<'m>(
     let elapsed: bool8 = match ready && !pending {
         false -> ready && pending,
         true -> {
-            let deadline: u64 = |lapic|::until_timer(@system.local);
+            let hp: u64 = match system.timer.enabled {
+                true -> first(comparator(system, 0u8), first(comparator(system, 1u8), comparator(system, 2u8))),
+                false -> 0u64
+            };
+            let deadline: u64 = first(|lapic|::until_timer(@system.local), hp);
             let phase: u64 = elapsed(@$board, @$system);
             let ratio: u64 = period(@$system);
             let timer: u64 = routed(system, 2u8, |pit|::until_irq0(@board.devices.pit));
@@ -849,6 +926,7 @@ public machine wake<'m>(
             set_elapsed(board, system, (clocks +% phase) & (ratio -% 1u64));
             |vga|::tick_pit(@mutable system.video, pit);
             |lapic|::tick(@mutable system.local, clocks);
+            |hpet|::advance(@mutable system.timer, clocks, system.pit_shift);
             synchronize(board, system);
             |ports|::interrupt(@board.devices) || |lapic|::pending(@system.local)
         }

@@ -8,6 +8,7 @@ use {osemu_flash}/flash.omg;
 use {osemu_ide}/ide.omg;
 use {osemu_ahci}/ahci.omg;
 use {osemu_lapic}/lapic.omg;
+use {osemu_hpet}/hpet.omg;
 use {osemu_ioapic}/ioapic.omg;
 use {osemu_vga}/vga.omg;
 use {silicon_core}/binary_codec.omg as codec;
@@ -114,7 +115,7 @@ machine test_resume()
     mutable vars: [u8; 4096];
     mutable code: [u8; 4096];
     mutable media: [u8; 1];
-    mutable bytes: [u8; 22760];
+    mutable bytes: [u8; 22824];
     ram[8191] = 52u8;
     video[9] = 42u8;
     vars[42] = 55u8;
@@ -132,6 +133,7 @@ machine test_resume()
         pit_edge: true,
         pit_shift: 4u8,
         pit_group: 11u8,
+        timer: |hpet|::Hpet { enabled: true, phase: 1020u64, counter: 18u64, .. },
         local: |lapic|::reset(),
         io: |ioapic|::reset(),
         video: |vga|::reset(262144u64),
@@ -154,6 +156,10 @@ machine test_resume()
     expect(|image|::measure(@system) == bytes.length);
     expect(|image|::save_serial(@board, @system, 999u64, 0x0A2F202320u64, @mutable bytes[..]) in |image|::Status::Ok);
     expect(|image|::header(@bytes[..]).step == 999u64);
+    expect(bytes[100] == 64u8);
+    bytes[100] = 63u8;
+    expect(!|image|::header(@bytes[..]).valid);
+    bytes[100] = 64u8;
     expect(|image|::header(@bytes[..]).recent == 0x0A2F202320u64);
     bytes[125] = 1u8;
     expect(!|image|::header(@bytes[..]).valid);
@@ -161,6 +167,7 @@ machine test_resume()
     board.phase = 1u8;
     board.processor.rip = 65u64;
     system.pit_group = 2u8;
+    system.timer = |hpet|::Hpet { .. };
     system.memory.rom.command = 0u8;
     system.memory.rom.vars[42] = 1u8;
     system.memory.ram.data_bytes[0] = 2u8;
@@ -171,12 +178,14 @@ machine test_resume()
     |b|::store_u64_le(@mutable bytes[..], 0u64, hash);
     expect(|image|::restore(@mutable board, @mutable system, @bytes[..]) in |image|::Status::Format);
     expect(board.phase == 1u8 && board.processor.rip == 65u64 && system.vram[9] == 3u8);
+    expect(!system.timer.enabled);
     bytes[92] = 33u8;
     let fixed: u64 = |codec|::fnv1a_hash_bytes(@bytes[8..]);
     |b|::store_u64_le(@mutable bytes[..], 0u64, fixed);
     expect(|image|::restore(@mutable board, @mutable system, @bytes[..]) in |image|::Status::Ok);
     expect(board.processor.rip == 0x1234u64 && board.config.cursor == 712u64 && board.phase == 33u8);
     expect(system.pit_group == 11u8 && system.pit_edge && system.memory.rom.command == 0x40u8);
+    expect(system.timer.enabled && system.timer.counter == 18u64 && system.timer.phase == 1020u64);
     expect(system.memory.ram.data_bytes[0] == 0u8 && system.memory.ram.data_bytes[8191] == 52u8);
     expect(system.vram[9] == 42u8 && system.memory.rom.vars[42] == 55u8);
 }

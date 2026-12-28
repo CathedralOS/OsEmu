@@ -19,7 +19,26 @@ use {osemu_ata}/sparse.omg;
 use {osemu_ata_stream}/paged.omg;
 use {osemu_ata_stream}/stream.omg;
 
-public const HEADER: u64 = 24u64;
+// Three u64 disk fields and one host output selector. No host paths
+// are exposed to the board or saved in guest snapshots.
+public const HEADER: u64 = 32u64;
+public const STDOUT: u8 = 1u8;
+public const NAMED: u8 = 2u8;
+public const INVALID: u8 = 255u8;
+
+public machine variables(
+    text: @[u8]
+) -> u8
+    reaches none
+{
+    let kind: u8 = match {
+        |slice|::bytes_equal(text, "--vars-out") -> STDOUT,
+        text.length > 11u64 && |slice|::bytes_starts_with(text, "--vars-out=") && |bytes|::no_nul(text) -> NAMED,
+        |slice|::bytes_starts_with(text, "--vars-out") -> INVALID,
+        _ -> 0u8
+    };
+    kind
+}
 
 public machine selected(
     flag: @[u8]
@@ -109,23 +128,17 @@ machine fail(
 // Avoid a long boot when the destination already exists. The writer
 // still uses exclusive creation after the guest finishes.
 machine available(
-    output: @[u8]
+    path: @[u8]
 ) -> bool8
     blocks?
     reaches |access|::FilesystemMetadataQuery
 {
-    let free: bool8 = match output.length > 13u64 && |slice|::bytes_starts_with(output, "--target-out=") {
-        true -> {
-            let path: @[u8] = @output[13..];
-            match |bytes|::no_nul(path) {
-                true ->
-                    match blocks? |fs|::Filesystem::metadata_path(path as + |paths|::Path) {
-                        |fs|::MetadataResult::Error { kind } -> kind in |fs|::ErrorKind::NotFound,
-                        _ -> false
-                    },
-                false -> false
-            }
-        },
+    let free: bool8 = match path.length > 0u64 && |bytes|::no_nul(path) {
+        true ->
+            match blocks? |fs|::Filesystem::metadata_path(path as + |paths|::Path) {
+                |fs|::MetadataResult::Error { kind } -> kind in |fs|::ErrorKind::NotFound,
+                _ -> false
+            },
         false -> false
     };
     free
@@ -137,7 +150,8 @@ public machine launch<const Engine: |input|::Guest, const Reader: |mapped|::Read
     first: u64,
     options: @[u8],
     limit: u64,
-    view: bool8
+    view: bool8,
+    store: @[u8]
 ) -> i32
     blocks?
     terminates?
@@ -156,15 +170,24 @@ public machine launch<const Engine: |input|::Guest, const Reader: |mapped|::Read
     };
     let d: |sparse|::Layout = fresh(flag);
     let load: bool8 = flag.length > 14u64 && |slice|::bytes_starts_with(flag, "--target-osad=");
-    let fresh_path: bool8 = blocks? available(output);
+    let kind: u8 = variables(store);
+    let dest: @[u8] = match kind == NAMED && store.length > 11u64 {
+        true -> @store[11..],
+        false -> ""
+    };
+    let path: @[u8] = match output.length > 13u64 && |slice|::bytes_starts_with(output, "--target-out=") {
+        true -> @output[13..],
+        false -> ""
+    };
+    let attached: bool8 = flag.length > 0u64;
+    let fresh_path: bool8 = !attached || blocks? available(path);
     let code: i32 = match {
+        kind == INVALID || (kind == NAMED && (!blocks? available(dest) || |slice|::bytes_equal(dest, path))) ->
+            fail("--vars-out=PATH requires a separate new file"),
         view && second == 0u64 -> fail("--map-iso requires an ISO path"),
-        view && flag.length == 0u64 && file in |args|::ArgumentRead::Ok && file.length > 0u64 && file.length <= 4096u64 && second <= 4096u64 ->
-            blocks? |mapped|::run::<Reader>(@a[..file.length], @b[..second], @mutable extra[..0], options, limit),
-        view && flag.length == 0u64 -> fail("expected a firmware image and one ISO path"),
         !fresh_path -> fail("supply --target-out=NEW.osad with a new file path after the target option"),
-        !load && d.sectors == 0u64 -> fail("expected --target=GIB,MIB or --target-osad=DISK"),
-        file in |args|::ArgumentRead::Ok && file.length > 0u64 && file.length <= 4096u64 && second <= 4096u64 && output.length >= 13u64 -> {
+        attached && !load && d.sectors == 0u64 -> fail("expected --target=GIB,MIB or --target-osad=DISK"),
+        file in |args|::ArgumentRead::Ok && file.length > 0u64 && file.length <= 4096u64 && second <= 4096u64 -> {
             let source: |arena|::Source = match load && flag.length > 14u64 {
                 true -> blocks? |arena|::open(@flag[14..], 0u64, |stream|::MAX_PAGED_SLOTS, false),
                 false -> |arena|::blank(d.sectors, d.capacity)
@@ -175,7 +198,7 @@ public machine launch<const Engine: |input|::Guest, const Reader: |mapped|::Read
                 second > 0u64 && (size < 2048u64 || (size & 511u64) != 0u64 || size > 0x200000000u64) ->
                     fail("expected a boot disk of 4 or more sectors up to 8 GiB"),
                 _ -> {
-                    blocks? reserve::<Engine, Reader>(source, @a[..file.length], @b[..second], size, @output[13..], options, limit, view)
+                    blocks? reserve::<Engine, Reader>(source, @a[..file.length], @b[..second], size, path, options, limit, view, kind, dest)
                 }
             };
             blocks? |arena|::close(source);
@@ -194,7 +217,9 @@ machine reserve<const Engine: |input|::Guest, const Reader: |mapped|::ReadOnlyGu
     output: @[u8],
     options: @[u8],
     limit: u64,
-    view: bool8
+    view: bool8,
+    kind: u8,
+    destination: @[u8]
 ) -> i32
     blocks?
     terminates?
@@ -209,19 +234,23 @@ machine reserve<const Engine: |input|::Guest, const Reader: |mapped|::ReadOnlyGu
     let cut: u64 = HEADER +% need;
     let total: u64 = cut +% size;
     let result: i32 = match {
-        need == 0u64 || config.capacity > |stream|::MAX_PAGED_SLOTS || total < cut -> fail("invalid ARM64 disk geometry"),
+        (need == 0u64) != (output.length == 0u64) || config.capacity > |stream|::MAX_PAGED_SLOTS || total < cut -> fail("invalid ARM64 disk geometry"),
         _ ->
             match |pages|::allocate_bytes(total) {
                 |pages|::ZeroedAllocation::<u8>::Failed -> fail("cannot reserve ARM64 media"),
                 |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
                     mutable buffer: |pages|::PageBuffer<u8> = move storage;
                     let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buffer);
-                    let status: i32 = match total <= data.length && cut <= total && cut > HEADER && cut <= data.length && data.length >= HEADER {
+                    let status: i32 = match total <= data.length && cut <= total && cut >= HEADER && cut <= data.length && data.length >= HEADER {
                         true -> {
-                            let decoded: |paged|::Cursor = blocks? |arena|::load(source, @mutable data[HEADER..cut]);
+                            let decoded: |paged|::Cursor = match need > 0u64 {
+                                true -> blocks? |arena|::load(source, @mutable data[HEADER..cut]),
+                                false -> source.cursor
+                            };
                             |bytes|::store_u64_le(data, 0u64, decoded.layout.sectors);
                             |bytes|::store_u64_le(data, 8u64, decoded.layout.capacity);
                             |bytes|::store_u64_le(data, 16u64, decoded.layout.allocated);
+                            data[24] = kind;
                             let loaded: bool8 = match decoded.status in |stream|::Status::Ok && size > 0u64 {
                                 true -> blocks? |input|::read_image(boot, @mutable data[cut..total]),
                                 false -> size == 0u64
@@ -229,11 +258,11 @@ machine reserve<const Engine: |input|::Guest, const Reader: |mapped|::ReadOnlyGu
                             let code: i32 = match {
                                 !(decoded.status in |stream|::Status::Ok) -> fail(|stream|::message(decoded.status)),
                                 !loaded -> fail("cannot read entire boot disk"),
-                                view -> blocks? |mapped|::run::<Reader>(firmware, boot, @mutable data[..total], options, limit),
-                                limit > 0u64 -> blocks? |input|::prepared_checkpoint::<Engine>(firmware, @mutable data[..total], options, limit),
-                                _ -> blocks? |input|::prepared::<Engine>(firmware, @mutable data[..total], options)
+                                view -> blocks? |mapped|::run_export::<Reader>(firmware, boot, @mutable data[..total], options, limit, destination),
+                                limit > 0u64 -> blocks? |input|::prepared_export_limit::<Engine>(firmware, @mutable data[..total], options, limit, destination),
+                                _ -> blocks? |input|::prepared_export::<Engine>(firmware, @mutable data[..total], options, destination)
                             };
-                            match code == 0i32 {
+                            match code == 0i32 && need > 0u64 {
                                 true -> {
                                     let d: |sparse|::Layout = describe(@data[..total]);
                                     blocks? |disk|::emit(@data[HEADER..cut], d, output, code)

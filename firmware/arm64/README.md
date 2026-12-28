@@ -44,7 +44,7 @@ PL031 is present. The first 64 MiB flash bank is
 read-only code and the next is a private copy of the variable image.
 The [flash model](../../machines/virt/nor.omg) handles 32-bit paired
 commands, status, block lock queries, programming, 128-byte write
-buffers and 256 KiB erase blocks. Variable changes disappear on exit.
+buffers and 256 KiB erase blocks. Variable changes are private by default.
 OSAV v5 captures the private variable bank and pending flash commands.
 
 From the repository root, substitute your local QEMU data directory.
@@ -79,14 +79,89 @@ prefixes matched, including those diagnostics and terminal escapes.
 | First prompt | `0x2cb4c556` | `badf5ab1fe86d57a17d226de4ba3b5f6390110fed3cc2ca960836be55a97c424` |
 | Prompt after `ver` | `0x2cd5b9a1` | `4d82792c04cc72fb7037b71dcfb22cd313d88acc7a3939a114dc9d327120e7ef` |
 
+### Keep the firmware boot order
+
+Put `--vars-out=NEW.fd` first to write a new 64 MiB EDK2 variable
+bank after matching the requested serial prompt. The guest UART stays
+on stdout. With bare `--vars-out`, redirect stdout to a fresh file and
+read serial output from stderr. Both forms work with `--uefi-shell`,
+`--uefi-dialog`, `--load-uefi-dialog` and `--load-uefi-send`, including
+mapped media and a writable target. For checkpoints use the ordinary
+save options, which include the variable bank already.
+
+The firmware template and code inputs stay unchanged. Keep the store
+private. Check exit status before using any output file, especially
+when also exporting a target. Separate output writes can fail
+independently. On a cold restart, supply the exported bank in the
+usual variable file position. No RAM or pending device commands are
+restored during a cold restart.
+
+This lab uses the Alpine ISO from the
+[login lab](#from-firmware-reset-to-the-alpine-login-prompt), with
+EDK2 stable202408. Run from `build/arm64/edk`. Start with no disk.
+The firmware registered `UiApp` followed by `EFI Internal Shell`.
+From the saved prompt move the shell to the front, then attach the
+ISO in a new process. The input to the resumed command is the code
+image plus the OSAV, which contains its own variable bank.
+
+```
+ROM=/opt/homebrew/share/qemu/edk2-aarch64-code.fd
+VARS=/opt/homebrew/share/qemu/edk2-arm-vars.fd
+ISO=../live/alpine-virt-3.22.2-aarch64.iso
+app/osemu_arm64 '--save-uefi-dialog=Shell> ' "$VARS" <"$ROM" >shellvars.osav 2>shellvars.log
+app/osemu_arm64 --vars-out=first.fd $'--load-uefi-send=bcfg boot mv 1 0\nShell> \nbcfg boot dump\nShell> ' "$ROM" <shellvars.osav >mv.serial
+app/osemu_arm64 --map-iso $'--uefi-dialog=Shell> \nbcfg boot dump\nShell> ' first.fd "$ISO" <"$ROM" >isodump.serial
+```
+
+Check the listing. The tested firmware started `Boot0001` first and
+listed the shell, `UiApp` and `UEFI Misc Device` in that order. The
+last entry was the ISO at `0x0a000000`. The `bcfg` arguments below
+are **positions** in this order. Verify them before moving the ISO
+from position 2 to position 0.
+
+```
+app/osemu_arm64 --vars-out=bootiso.fd --map-iso $'--uefi-dialog=Shell> \nbcfg boot mv 2 0\nShell> \nbcfg boot dump\nShell> ' first.fd "$ISO" <"$ROM" >pick.serial
+app/osemu_arm64 --map-iso '--uefi-dialog=GNU GRUB' bootiso.fd "$ISO" <"$ROM" >pickboot.serial
+```
+
+The last cold boot started `Boot0002` and reached GRUB after
+`0x19b9de92` instructions. The same stores also worked with QEMU
+11.0.2. To compare, run the command below once with `first.fd` and
+once with `bootiso.fd`, changing `logfile=qvars.serial` to
+`logfile=qboot.serial` on the second
+run. Enter `bcfg boot dump` at the shell on the first run. Stop with
+Ctrl-A then X after the next prompt, or after GRUB on the second run.
+
+```
+app/osemu_arm64 --uefi-dtb "$VARS" "$ISO" <"$ROM" >alpine.dtb
+qemu-system-aarch64 -machine virt,accel=tcg,gic-version=2 -cpu cortex-a53 \
+  -smp 1 -m 256M -nodefaults -display none \
+  -chardev stdio,id=term,mux=on,signal=off,logfile=qvars.serial \
+  -mon chardev=term,mode=readline -serial chardev:term \
+  -rtc base=2026-01-01T00:00:00,clock=vm -dtb alpine.dtb \
+  -drive if=pflash,format=raw,unit=0,file="$ROM",readonly=on \
+  -drive if=pflash,format=raw,unit=1,file=first.fd,snapshot=on \
+  -drive if=none,file="$ISO",readonly=on,format=raw,id=disk \
+  -device virtio-blk-device,drive=disk,bus=virtio-mmio-bus.0
+head -c 3549 qvars.serial | cmp - isodump.serial
+head -c 956 qboot.serial | cmp - pickboot.serial
+```
+
+Both prefixes matched byte for byte. The first covers the complete
+boot listing and the second prompt. The other ends at `GNU GRUB`.
+The variable bank produced on resume had the same SHA-256 with
+named and stdout export. An independent two-disk run saved at
+`BdsDxe: starting` and restored to GRUB with mapped media. It produced
+the same 64 MiB bank and OSAD as an uninterrupted copied-media run.
+
 ### Saving and restoring firmware
 
 Use an absolute step number. Each save writes the checkpoint to stdout
 and sends serial output and the stop report to stderr. A restore needs
 the same code image and optional disk. The private variables come from
 the checkpoint. The restore validates the complete checkpoint, code
-and media before applying any guest changes. No firmware files are
-written. Use a fresh dialog plan on resume.
+and media before applying any guest changes. The following commands
+leave firmware files untouched. Use a fresh dialog plan on resume.
 
 ```
 app/osemu_arm64 --save-uefi-at=350000003 /opt/homebrew/share/qemu/edk2-arm-vars.fd </opt/homebrew/share/qemu/edk2-aarch64-code.fd >phase.osav

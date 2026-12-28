@@ -356,6 +356,15 @@ machine large_disk(
     large
 }
 
+public machine exports(
+    mode: @[u8]
+) -> bool8
+    reaches none
+{
+    |slice|::bytes_equal(mode, "--uefi-shell") || |slice|::bytes_starts_with(mode, "--uefi-dialog=") || |slice|::bytes_starts_with(mode, "--load-uefi-dialog=")
+        || |slice|::bytes_starts_with(mode, "--load-uefi-send=")
+}
+
 public machine main()
     blocks?
     terminates?
@@ -364,7 +373,17 @@ public machine main()
     // Keep the optional clock or RAM prefix alongside the mode for the
     // image loader. The command and dialog parsers only see the mode.
     mutable flag: [u8; 4125];
-    let first: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable flag[..4096]);
+    mutable destination: [u8; 4096];
+    let save: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable destination[..]);
+    let store: @[u8] = match save in |args|::ArgumentRead::Ok && save.length <= 4096u64 && |drive|::variables(@destination[..save.length]) != 0u8 {
+        true -> @destination[..save.length],
+        false -> ""
+    };
+    let first_index: u64 = match store.length > 0u64 {
+        true -> 2u64,
+        false -> 1u64
+    };
+    let first: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(first_index, @mutable flag[..4096]);
     let memory: u64 = match first in |args|::ArgumentRead::Ok && first.length == 13u64 {
         true -> ram_override(@flag[..13]),
         false -> 0u64
@@ -374,7 +393,7 @@ public machine main()
         false -> 0u64
     };
     let option: |args|::ArgumentRead = match start == 13u64 {
-        true -> |args|::ProcessArgumentReader::read_argument(2u64, @mutable flag[13..4109]),
+        true -> |args|::ProcessArgumentReader::read_argument(first_index +% 1u64, @mutable flag[13..4109]),
         false -> first
     };
     let clock: Prefix = match option in |args|::ArgumentRead::Ok && option.length <= 4096u64 && start <= 13u64 {
@@ -388,9 +407,9 @@ public machine main()
         false -> start
     };
     let index: u64 = match {
-        memory != 0u64 && clock.rtc -> 3u64,
-        memory != 0u64 || clock.rtc -> 2u64,
-        _ -> 1u64
+        memory != 0u64 && clock.rtc -> first_index +% 2u64,
+        memory != 0u64 || clock.rtc -> first_index +% 1u64,
+        _ -> first_index
     };
     let selected: |args|::ArgumentRead = match clock.rtc && skip <= 29u64 {
         true -> |args|::ProcessArgumentReader::read_argument(index, @mutable flag[skip..skip + 4096u64]),
@@ -422,24 +441,25 @@ public machine main()
     };
     let step: u64 = target (mode);
     let max_save: u64 = |snapshot|::firmware_limit(memory);
-    let large: bool8 = match !view && (uefi(mode) || uefi_load(mode)) {
+    let large: bool8 = match store.length == 0u64 && !view && (uefi(mode) || uefi_load(mode)) {
         true -> blocks? large_disk(base +% 2u64),
         false -> false
     };
     let code: i32 = match {
         invalid -> fail("expected --rtc or --rtc=YYYY-MM-DD in 2000..2099"),
-        |drive|::selected(mode) && skip <= input.length -> blocks? target_mode(mode, @input[..skip], base +% 1u64, max_save, view),
+        |drive|::selected(mode) && skip <= input.length -> blocks? target_mode(mode, @input[..skip], base +% 1u64, max_save, view, store),
+        store.length != 0u64 && !exports(mode) -> fail("--vars-out requires a UEFI shell or a non-saving firmware dialog"),
         view && !uefi(mode) && !uefi_load(mode) -> fail("--map-iso requires an ARM64 firmware mode"),
         memory != 0u64 && !uefi(mode) && !uefi_load(mode) -> fail("--server=1024 or --server=2048 requires an ARM64 firmware mode"),
         clock.rtc && (loading(mode) || |slice|::bytes_equal(mode, "--raw") || |slice|::bytes_equal(mode, "--fb-ppm") || |slice|::bytes_equal(mode, "--gzip-payload") || |slice|::bytes_equal(mode, "--zstd-payload")) ->
             fail("--rtc applies only to a fresh firmware or Linux boot or device tree"),
         invalid_dialog(mode) -> fail("expected alternating serial waits and input lines, ending with a wait"),
-        view -> {
+        view || store.length > 0u64 -> {
             let limit: u64 = match uefi_load(mode) {
                 true -> max_save,
                 false -> 0u64
             };
-            blocks? |drive|::launch::<TargetVirt, MappedVirt>("", "", base +% 1u64, input, limit, true)
+            blocks? |drive|::launch::<TargetVirt, MappedVirt>("", "", base +% 1u64, input, limit, view, store)
         },
         large && uefi(mode) -> blocks? |optical|::run::<Virt>(base +% 1u64, true, input, 0u64),
         large && uefi_load(mode) -> blocks? |optical|::run::<Virt>(base +% 1u64, true, input, max_save),
@@ -480,6 +500,7 @@ machine usage(
     |stderr|::ErrorConsole::write_line("       insert --target=GIB,MIB or --target-osad=DISK then --target-out=NEW.osad before a UEFI option");
     |stderr|::ErrorConsole::write_line("       --map-iso before the target or UEFI option requires a stable read-only ISO");
     |stderr|::ErrorConsole::write_line("       --rtc=YYYY-MM-DD after any --server option sets midnight UTC on a fresh boot (2000..2099)");
+    |stderr|::ErrorConsole::write_line("       put --vars-out[=NEW.fd] first to export the variable bank after a matched firmware dialog");
     |stderr|::ErrorConsole::write_line("       osemu_arm64 [--rtc] --fb-dtb|--fb-shell=COMMAND initrd [disk] < Image");
     |stderr|::ErrorConsole::write_line("       osemu_arm64 --fb-ppm < frame.xrgb > frame.ppm");
     |stderr|::ErrorConsole::write_line("       osemu_arm64 [--rtc] --live-login|--live-dialog=PLAN|--live-dtb|--save-live-at=STEP initrd disk.iso < Image");
@@ -496,7 +517,8 @@ machine target_mode(
     header: @[u8],
     first: u64,
     maximum: u64,
-    view: bool8
+    view: bool8,
+    store: @[u8]
 ) -> i32
     blocks?
     terminates?
@@ -524,8 +546,17 @@ machine target_mode(
                     };
                     match {
                         limit != 0u64 && prefix(header).rtc -> fail("a firmware checkpoint restores its own RTC"),
+                        store.length != 0u64 && !exports(mode) -> fail("--vars-out requires a UEFI shell or a non-saving firmware dialog"),
                         (limit != 0u64 || uefi(mode)) && !invalid_dialog(mode) -> {
-                            blocks? |drive|::launch::<TargetVirt, MappedVirt>(flag, @out[..path.length], first +% 2u64, @buf[..skip + arg.length], limit, view)
+                            blocks? |drive|::launch::<TargetVirt, MappedVirt>(
+                                flag,
+                                @out[..path.length],
+                                first +% 2u64,
+                                @buf[..skip + arg.length],
+                                limit,
+                                view,
+                                store
+                            )
                         },
                         _ -> fail("expected a UEFI mode after --target-out=NEW.osad")
                     }
@@ -610,17 +641,14 @@ machine staged(
         iso.length != 0u64 -> firmware_ram(iso.length),
         _ -> firmware_ram(media.length -% cut)
     };
-    mutable none: [u8; 1];
     let code: i32 = match {
-        media.length == 0u64 && uefi_load(mode) ->
-            firmware_resume(primary, @secondary[..], ram, media, mode, target (mode), size, @mutable none[..0], @mutable d, iso),
-        media.length == 0u64 -> cold(primary, secondary, ram, media, mode, size, @mutable none[..0], @mutable d, iso, clock.seconds),
-        cut > |drive|::HEADER && cut <= media.length && media.length >= |drive|::HEADER -> {
+        cut >= |drive|::HEADER && cut <= media.length && media.length >= |drive|::HEADER -> {
+            let kind: u8 = media[24];
             let result: i32 = match uefi_load(mode) {
                 true ->
                     firmware_resume(
                         primary,
-                        @secondary[..],
+                        secondary,
                         ram,
                         @mutable media[cut..],
                         mode,
@@ -628,12 +656,19 @@ machine staged(
                         size,
                         @mutable media[|drive|::HEADER..cut],
                         @mutable d,
-                        iso
+                        iso,
+                        kind
                     ),
-                false -> cold(primary, secondary, ram, @mutable media[cut..], mode, size, @mutable media[|drive|::HEADER..cut], @mutable d, iso, clock.seconds)
+                false ->
+                    cold(primary, secondary, ram, @mutable media[cut..], mode, size, @mutable media[|drive|::HEADER..cut], @mutable d, iso, clock.seconds, kind)
             };
             |bytes|::store_u64_le(media, 16u64, d.allocated);
-            result
+            // The common host can also export a stopped PC (status 1).
+            // ARM exports only after matching the requested serial stop.
+            match result == 1i32 && kind == |drive|::NAMED {
+                true -> fail("firmware dialog did not match, skipping variable export"),
+                false -> result
+            }
         },
         _ -> fail("invalid target extent")
     };
@@ -694,8 +729,8 @@ Virt satisfies |input|::Guest {
         mutable none: [u8; 1];
         mutable empty: |sparse|::Layout = |sparse|::Layout { .. };
         let code: i32 = match {
-            uefi_load(options) -> firmware_resume(primary, @secondary[..], ram, media, options, save, bank, @mutable none[..0], @mutable empty, ""),
-            uefi(options) -> cold(primary, secondary, ram, media, options, bank, @mutable none[..0], @mutable empty, "", clock.seconds),
+            uefi_load(options) -> firmware_resume(primary, secondary, ram, media, options, save, bank, @mutable none[..0], @mutable empty, "", 0u8),
+            uefi(options) -> cold(primary, secondary, ram, media, options, bank, @mutable none[..0], @mutable empty, "", clock.seconds, 0u8),
             loading(options) -> resume(primary, ram, media, options, save),
             |slice|::bytes_equal(options, "--fb-ppm") ->
                 match secondary.length == 0u64 && |frame|::raw(primary) {
@@ -787,7 +822,8 @@ machine cold(
     arena: @mutable [u8],
     layout: @mutable |sparse|::Layout,
     iso: @[u8],
-    seconds: u32
+    seconds: u32,
+    store: u8
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
@@ -822,7 +858,8 @@ machine cold(
                         _ -> "Shell> "
                     };
                     let status: i32 = match !attached || b.target in |mmio|::Socket::Disk {
-                        true -> run(@mutable state, @mutable b, plan, save, 0u64, 0u64, initial(plan.length != 0u64, false), limit, false),
+                        true ->
+                            run(@mutable state, @mutable b, plan, save, 0u64, 0u64, initial(plan.length != 0u64, false), limit, false, store == |drive|::STDOUT),
                         false -> fail("invalid sparse target")
                     };
                     match b.target in |mmio|::Socket::Disk {
@@ -842,7 +879,7 @@ machine cold(
 
 machine firmware_resume(
     src: @[u8],
-    code: @[u8],
+    code: @mutable [u8],
     ram: @mutable [u8],
     media: @mutable [u8],
     options: @[u8],
@@ -850,7 +887,8 @@ machine firmware_resume(
     size: u64,
     arena: @mutable [u8],
     layout: @mutable |sparse|::Layout,
-    iso: @[u8]
+    iso: @[u8],
+    store: u8
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
@@ -873,7 +911,7 @@ machine firmware_resume(
                         true -> {
                             mutable b: |board|::Board = |board|::boot_disk(@mutable ram[..info.ram], media, iso);
                             b.target = |mmio|::attach_target(arena, $layout);
-                            b.flash = |nor|::attach(code, @mutable variables[..|nor|::BANK]);
+                            b.flash = |nor|::attach(@code[..], @mutable variables[..|nor|::BANK]);
                             b.scaled = |snapshot|::server_ram(size);
                             |board|::install_rtc(@mutable b);
                             mutable state: |cpu|::Cpu = |cpu|::create(0u64);
@@ -893,7 +931,8 @@ machine firmware_resume(
                                         info.recent,
                                         initial(plan.length != 0u64, send_first(options)),
                                         limit,
-                                        false
+                                        false,
+                                        store == |drive|::STDOUT
                                     ),
                                 false -> fail("damaged firmware checkpoint or mismatched code or disk")
                             };
@@ -907,8 +946,14 @@ machine firmware_resume(
                         },
                         false -> fail("short variable bank")
                     };
+                    // Once the board has released its read-only code bank,
+                    // reuse that private host buffer for the named output.
+                    let ready: bool8 = status != 0i32 || store != |drive|::NAMED || |slice|::copy_bytes_range(@variables[..], code, 0u64, 0u64, |nor|::BANK);
                     |pages|::release_plain::<u8>(move buffer);
-                    status
+                    match ready {
+                        true -> status,
+                        false -> fail("cannot stage the restored variable bank")
+                    }
                 }
             },
         _ -> fail("insufficient RAM for firmware")
@@ -1034,7 +1079,7 @@ machine continue_boot(
                 _ -> ""
             };
             match |snapshot|::restore(@mutable state, @mutable b, src) {
-                true -> run(@mutable state, @mutable b, command, save, info.step, info.recent, serial, limit, false),
+                true -> run(@mutable state, @mutable b, command, save, info.step, info.recent, serial, limit, false, false),
                 false -> fail("damaged ARM64 checkpoint or mismatched ISO")
             }
         },
@@ -1085,7 +1130,7 @@ machine boot<'a>(
     state.deliver_exceptions = dtb != 0u64;
     |cpu|::set_tlb(@mutable state, true);
     let serial: Start = initial(dialog, false);
-    run(@mutable state, b, command, save, 0u64, 0u64, serial, limit, scanout)
+    run(@mutable state, b, command, save, 0u64, 0u64, serial, limit, scanout, false)
 }
 
 machine run<'a>(
@@ -1097,7 +1142,8 @@ machine run<'a>(
     recent: u64,
     serial: Start,
     limit: u64,
-    scanout: bool8
+    scanout: bool8,
+    vars_stdout: bool8
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
@@ -1128,7 +1174,7 @@ machine run<'a>(
     };
     let outcome: Outcome = match save == PROMPT && ready {
         true -> Outcome { event: |board|::Event::Continue, remaining: budget, .. },
-        false -> execute(state, b, @mutable session, budget, save, scanout)
+        false -> execute(state, b, @mutable session, budget, save, scanout || vars_stdout)
     };
     let event: |board|::Event = outcome.event;
     let step: u64 = start +% budget -% outcome.remaining;
@@ -1165,6 +1211,8 @@ machine run<'a>(
     let frame_ready: bool8 = !scanout || !session.done || |frame|::emit(@b.ram.data_bytes[..]);
     transition {
         saving -> emit(@$state, @$b, step, session.recent),
+        vars_stdout && session.done && b.flash in |nor|::Socket::Pair -> output(@b.flash.variables[..]),
+        vars_stdout -> 1i32,
         !frame_ready -> fail("incomplete framebuffer output"),
         session.done || (save == 0u64 && command.length == 0u64 && event in |board|::Event::Off) -> 0i32,
         _ -> 1i32

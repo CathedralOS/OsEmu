@@ -161,7 +161,25 @@ public machine prepared<const Engine: Guest>(
     terminates?
     reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
 {
-    blocks? open::<Engine>(path, media, options, LIMIT, "")
+    blocks? prepared_limit::<Engine>(path, media, options, LIMIT)
+}
+
+// A prepared disk is independent of the kernel capacity. ARM64 Image
+// files may exceed the ordinary 64 MiB primary allowance.
+public machine prepared_limit<const Engine: Guest>(
+    path: @[u8],
+    media: @mutable [u8],
+    options: @[u8],
+    limit: u64
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    transition limit > 0u64 && limit <= 0x8000000u64 {
+        true -> blocks? open::<Engine>(path, media, options, limit, ""),
+        false -> fail("invalid primary input capacity")
+    }
 }
 
 public machine prepared_export<const Engine: Guest>(
@@ -399,7 +417,7 @@ public machine optical_checkpoint<const Engine: Guest>(
     reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
     mutable empty: [u8; 1];
-    transition limit > 0u64 && limit <= 0x7FFFE000u64 {
+    transition limit > 0u64 && limit <= 0x200000000u64 {
         true -> blocks? primary::<Engine>(@mutable empty[..0], media, options, limit),
         false -> fail("invalid optical checkpoint capacity")
     }

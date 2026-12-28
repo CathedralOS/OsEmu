@@ -30,6 +30,20 @@ public machine run<const Engine: |input|::Guest>(
     terminates?
     reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
 {
+    blocks? run_limit::<Engine>(first, with_initrd, options, checkpoint_limit, |input|::LIMIT)
+}
+
+public machine run_limit<const Engine: |input|::Guest>(
+    first: u64,
+    with_initrd: bool8,
+    options: @[u8],
+    checkpoint_limit: u64,
+    primary_limit: u64
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
     mutable name: [u8; 4096];
     mutable initrd: [u8; 4096];
     mutable empty: [u8; 1];
@@ -46,9 +60,9 @@ public machine run<const Engine: |input|::Guest>(
     transition {
         !(end in |args|::ArgumentRead::End) -> fail("unexpected argument after optical image"),
         !with_initrd && arg in |args|::ArgumentRead::Ok && arg.length > 0u64 && arg.length <= 4096u64 ->
-            blocks? image::<Engine>(@name[..arg.length], "", options, checkpoint_limit),
+            blocks? image::<Engine>(@name[..arg.length], "", options, checkpoint_limit, primary_limit),
         with_initrd && arg in |args|::ArgumentRead::Ok && arg.length > 0u64 && arg.length <= 4096u64 && aux in |args|::ArgumentRead::Ok && aux.length > 0u64 && aux.length <= 4096u64 ->
-            blocks? image::<Engine>(@name[..arg.length], @initrd[..aux.length], options, 0u64),
+            blocks? image::<Engine>(@name[..arg.length], @initrd[..aux.length], options, 0u64, primary_limit),
         with_initrd -> fail("expected initrd and ISO image paths"),
         _ -> fail("expected one ISO image path")
     }
@@ -58,7 +72,8 @@ machine image<const Engine: |input|::Guest>(
     path: @[u8],
     initrd: @[u8],
     options: @[u8],
-    checkpoint_limit: u64
+    checkpoint_limit: u64,
+    primary_limit: u64
 ) -> i32
     blocks?
     terminates?
@@ -90,7 +105,8 @@ machine image<const Engine: |input|::Guest>(
                         false -> false
                     };
                     let result: i32 = match {
-                        complete && size <= disk.length && initrd.length != 0u64 -> blocks? |input|::prepared::<Engine>(initrd, @mutable disk[..size], options),
+                        complete && size <= disk.length && initrd.length != 0u64 ->
+                            blocks? |input|::prepared_limit::<Engine>(initrd, @mutable disk[..size], options, primary_limit),
                         complete && size <= disk.length && checkpoint_limit != 0u64 ->
                             blocks? |input|::optical_checkpoint::<Engine>(@mutable disk[..size], options, checkpoint_limit),
                         complete && size <= disk.length -> blocks? |input|::with_secondary::<Engine>(@mutable disk[..size]),

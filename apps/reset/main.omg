@@ -38,6 +38,7 @@ use frame.omg;
 use {osemu_timeline}/schedule.omg;
 use {osemu_serial}/shell.omg;
 use {osemu_reset_scanout}/options.omg as choice;
+use {osemu_reset_scanout}/disk_target.omg;
 
 machine unused_path(
     path: @[u8]
@@ -286,8 +287,12 @@ public machine main()
             |stderr|::ErrorConsole::write_line("--load restores the saved network profile. Omit --net");
             2i32
         },
-        (action.save || load) && (vars_out || named || (load && !(controller in |choice|::Bus::Piix)) || (action.timed && timed)) -> {
-            |stderr|::ErrorConsole::write_line("use --save-at instead of --steps, omit VARS export and let --load restore the controller");
+        load && named -> {
+            |stderr|::ErrorConsole::write_line("use --vars-out before --load and redirect stdout to a new firmware store");
+            2i32
+        },
+        (action.save && (vars_out || named || (action.timed && timed))) || (load && !(controller in |choice|::Bus::Piix)) -> {
+            |stderr|::ErrorConsole::write_line("omit VARS export when saving, omit --steps with --save-at and let --load restore the controller");
             2i32
         },
         load && selected && arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 -> blocks? resume_source(first +% 1u64, @flag[..9u64 + arg.length], mib),
@@ -327,21 +332,20 @@ machine select_media(
         false -> first
     };
     let target: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(next, @mutable save[..]);
-    let detached: bool8 = target in |args|::ArgumentRead::Ok && target.length <= 4096u64 && |slice|::bytes_starts_with(@save[..target.length], "--save-osad=");
-    let named: bool8 = detached || (target in |args|::ArgumentRead::Ok && target.length <= 4096u64 && |slice|::bytes_starts_with(
-        @save[..target.length],
-        "--disk-out="
-    ));
-    let disk_path: @[u8] = match {
-        detached && target in |args|::ArgumentRead::Ok && target.length > 12u64 && target.length <= 4096u64 -> @save[12..target.length],
-        !detached && named && target in |args|::ArgumentRead::Ok && target.length > 11u64 && target.length <= 4096u64 -> @save[11..target.length],
-        _ -> ""
+    let kind: |disk_target|::Target = match target in |args|::ArgumentRead::Ok && target.length <= 4096u64 {
+        true -> |disk_target|::parse(@save[..target.length]),
+        false -> |disk_target|::Target { .. }
+    };
+    let named: bool8 = kind.skip > 0u64;
+    let disk_path: @[u8] = match named && target in |args|::ArgumentRead::Ok && target.length > kind.skip && target.length <= 4096u64 {
+        true -> @save[kind.skip..target.length],
+        false -> ""
     };
     let paths: |primary|::Outputs = |primary|::Outputs {
         vars: destination,
         disk: disk_path,
         view: "",
-        detached: detached,
+        detached: kind.detached,
         limit: 0u64
     };
     let saving: bool8 = flag.length >= 9u64 && |choice|::action(@flag[9..]).save;
@@ -358,7 +362,7 @@ machine select_media(
             |stderr|::ErrorConsole::write_line("expected a separate new disk path immediately after --sparse=GIB[,MIB]");
             2i32
         },
-        (detached && !saving) || (!detached && (output || named) && saving) -> {
+        !|disk_target|::accepts(kind, saving, disk_path.length) || (output && saving) -> {
             |stderr|::ErrorConsole::write_line("use --save-osad=NEW.osad with a checkpoint action, --disk-out=NEW.osad without one");
             2i32
         },
@@ -461,7 +465,7 @@ machine resume_source(
         arg in |args|::ArgumentRead::Ok && arg.length == 7u64 && |slice|::bytes_equal(@name[..7], "--cdrom") ->
             blocks? |iso|::run::<Resume>(first +% 1u64, false, @options[..end], bound),
         _ -> {
-            |stderr|::ErrorConsole::write_line("expected --load [run options] [--load-osad=ORIGINAL.osad | --sparse=GIB,MIB] [--save-osad=NEW.osad] [--cdrom ORIGINAL.iso | --map-iso ORIGINAL.iso]");
+            |stderr|::ErrorConsole::write_line("expected --load [run options] [--load-osad=ORIGINAL.osad | --sparse=GIB,MIB] [--save-osad=NEW.osad | --disk-out=NEW.osad] [--cdrom ORIGINAL.iso | --map-iso ORIGINAL.iso]");
             2i32
         }
     };
@@ -484,12 +488,15 @@ machine resume_external(
     mutable iso_name: [u8; 4096];
     mutable extra: [u8; 1];
     let item: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(first, @mutable out[..]);
-    let save: bool8 = item in |args|::ArgumentRead::Ok && item.length <= 4096u64 && |slice|::bytes_starts_with(@out[..item.length], "--save-osad=");
-    let dest: @[u8] = match save && item in |args|::ArgumentRead::Ok && item.length > 12u64 && item.length <= 4096u64 {
-        true -> @out[12..item.length],
+    let kind: |disk_target|::Target = match item in |args|::ArgumentRead::Ok && item.length <= 4096u64 {
+        true -> |disk_target|::parse(@out[..item.length]),
+        false -> |disk_target|::Target { .. }
+    };
+    let dest: @[u8] = match kind.skip > 0u64 && item in |args|::ArgumentRead::Ok && item.length > kind.skip && item.length <= 4096u64 {
+        true -> @out[kind.skip..item.length],
         false -> ""
     };
-    let at: u64 = match save {
+    let at: u64 = match kind.skip > 0u64 {
         true -> first +% 1u64,
         false -> first
     };
@@ -509,13 +516,13 @@ machine resume_external(
             true -> disc,
             false -> ""
         },
-        detached: save,
+        detached: kind.detached,
         limit: |snapshot|::MAX_IMAGE
     };
-    let ready: bool8 = !save || (saving && dest.length > 0u64 && blocks? unused_path(dest));
+    let ready: bool8 = kind.skip == 0u64 || (|disk_target|::accepts(kind, saving, dest.length) && (path.length > 0u64 || budget.gib > 0u64) && blocks? unused_path(dest));
     let result: i32 = match {
         !ready || (disc.length == 0u64 && !(arg in |args|::ArgumentRead::End)) -> {
-            |stderr|::ErrorConsole::write_line("expected a new --save-osad path with a checkpoint action, --cdrom IMAGE.iso or --map-iso IMAGE.iso");
+            |stderr|::ErrorConsole::write_line("use a new --save-osad path with a checkpoint action or --disk-out without one, then optionally --cdrom IMAGE.iso or --map-iso IMAGE.iso");
             2i32
         },
         _ -> blocks? |primary|::resume::<Resume,
@@ -869,7 +876,7 @@ machine boot_media(
             2i32
         },
         image.length != 0u64 && valid && layout.media == 0u8 && layout.valid ->
-            resume_disks(code, vars, ram, vram, media, attached_disc, @mutable plan, capture, @mutable session, image, action, run.v2),
+            resume_disks(code, vars, ram, vram, media, attached_disc, @mutable plan, capture, @mutable session, image, action, run),
         profile.output && plan.frame_count != 0u64 -> {
             |stderr|::ErrorConsole::write_line("multiple frames and --sparse-out both require stdout");
             2i32
@@ -954,7 +961,7 @@ machine resume_disks<'s>(
     session: @mutable |shell|::Session<'s>,
     image: @[u8],
     action: |choice|::Action,
-    v2: bool8
+    run: |choice|::Run
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
@@ -966,7 +973,8 @@ machine resume_disks<'s>(
         dma: layout.dma,
         optical: layout.sata_cd,
         msi: layout.msi,
-        v2: v2 || |snapshot|::processor_summary(image).x86_64_v2,
+        v2: run.v2 || |snapshot|::processor_summary(image).x86_64_v2,
+        vars_out: run.vars_out,
         ..
     };
     let size: u64 = layout.first.bytes;

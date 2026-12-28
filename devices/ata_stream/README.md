@@ -65,7 +65,7 @@ before any CD. The runner takes geometry and budget from the disk,
 checks it against the saved state and keeps edits private. Add
 `--save-osad=NEW.osad` immediately after the input disk to save a new
 pair. Omitting the output disk on a checkpoint action repacks the
-primary into the OSFC if it fits. A packed input cannot take a disk
+primary into the OSFC if it fits. A packed input cannot take a
 replacement disk. The [desktop](../../apps/desktop/#keep-a-sparse-primary-disk-outside-the-checkpoint)
 reads and writes the same pairs.
 
@@ -91,6 +91,35 @@ After dropping the guest page cache Alpine read `EXTERNAL-42` from
 the last sector on the first restore and `MORE-49` from sector 1 on
 the second. Resuming the second pair for 10,000 steps in the desktop
 and reset runner produced byte-identical OSFC and OSAD outputs.
+
+## Export a resumed disk for a cold boot
+
+Use `--disk-out=NEW.osad` after `--sparse=GIB,MIB` for a packed OSFC
+or after `--load-osad=ORIGINAL.osad` for a detached one. This saves the
+updated primary without writing another RAM image. Use `--vars-out`
+before `--load` to collect the updated UEFI store on stdout. With this
+flag the serial transcript and diagnostics share stderr. Give each
+output a new path.
+
+```
+build/reset/osemu_reset --ram=4096 --vars-out --load --steps=300000000 \
+  '--shell=sync' --load-osad=build/more.osad --disk-out=build/synced.osad \
+  --map-iso build/apic.iso < build/more.osfc > build/synced.fd 2> build/synced.log
+```
+
+Wait for the process to finish and check its status. Status 1 can
+still export a disk stopped mid-write at the instruction budget.
+For an installed system, wait for the guest to finish flushing its
+filesystems before using the disk. Choose `--save-osad` and a checkpoint
+action instead if the next run should resume the guest in place.
+
+On a packed Alpine checkpoint with an AHCI primary, the guest wrote
+`RESUMED-121` at sector 134,217,727 and synced. The exported OSAD
+contained the marker and the 528 KiB VARS matched the input store.
+The two-core ROM test below also produced identical disk and VARS
+bytes from the packed and external forms. The runner refused an
+existing destination, mismatched geometry and a simultaneous
+checkpoint and disk-only export.
 
 ## Increase the write budget of a saved disk
 

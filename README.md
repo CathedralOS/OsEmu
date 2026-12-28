@@ -280,6 +280,9 @@ to stderr. Use a separate output file and keep the original template.
 Use `--vars-out=NEW.fd` in the same position to leave stdout available
 for serial, frames or a [sparse disk](devices/ata_stream/). This form
 requires an input VARS template and refuses an existing destination.
+For a resumed machine, put `--vars-out` before `--load`. Add
+[`--disk-out`](devices/ata_stream/#export-a-resumed-disk-for-a-cold-boot)
+to retain the primary disk for a fresh boot.
 For [graphics, variables and disk in one run](devices/ata_stream/#capture-the-installer-display-and-both-writable-images),
 use `--vars-out=NEW.fd --frame=STEPS --sparse=64,256 --disk-out=NEW.osad`.
 

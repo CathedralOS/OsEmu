@@ -542,7 +542,7 @@ machine primary<const Engine: Guest>(
         |pages|::ZeroedAllocation::<u8>::Failed -> fail("cannot allocate input storage"),
         |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
             mutable buffer: |pages|::PageBuffer<u8> = move storage;
-            let result: i32 = blocks? ingest::<Engine>(|pages|::as_mut_slice::<u8>(@mutable buffer), secondary, media, options, 0u64, limit);
+            let result: i32 = blocks? ingest::<Engine>(|pages|::as_mut_slice::<u8>(@mutable buffer), secondary, media, options, limit);
             |pages|::release_plain::<u8>(move buffer);
             result
         }
@@ -597,7 +597,6 @@ machine read_bounded<const Engine: Guest>(
                 @mutable secondary[0..0],
                 @mutable media[0..0],
                 options,
-                0u64,
                 limit
             );
             |pages|::release_plain::<u8>(move buffer);
@@ -612,41 +611,66 @@ machine ingest<const Engine: Guest>(
     secondary: @mutable [u8],
     media: @mutable [u8],
     options: @[u8],
-    offset: u64,
     limit: u64
 ) -> i32
-    requires offset <= input.length
     blocks?
     terminates?
     reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
-    let io: |fs|::IoResult = blocks? |console|::Console::read_stdin_bytes(@mutable input[offset..input.length]);
-    transition {
-        io in |fs|::IoResult::Error -> fail("failed to read image on stdin"),
-        io in |fs|::IoResult::Ok && io.count <= input.length - offset -> blocks? advance(input, secondary, media, options, offset, io.count, limit),
-        _ -> fail("invalid stdin byte count")
+    let size: u64 = blocks? read_primary(input, limit);
+    transition size > 0u64 && size <= input.length {
+        true -> allocate::<Engine>(@input[..size], secondary, media, options),
+        false -> 2i32
+    }
+}
+
+// Both copied and mapped media loaders reserve room for at least one
+// byte beyond the limit. Zero signals an input error already reported.
+public machine read_primary(
+    input: @mutable [u8],
+    limit: u64
+) -> u64
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardError
+{
+    transition input.length > limit {
+        true -> blocks? advance(input, 0u64, limit),
+        false -> reject("short input buffer")
+    }
+
+    machine reject(
+        message: @[u8]
+    ) -> u64
+        reaches |process|::StandardError
+    {
+        _ = fail(message);
+        0u64
     }
 
     machine advance(
         input: @mutable [u8],
-        secondary: @mutable [u8],
-        media: @mutable [u8],
-        options: @[u8],
         offset: u64,
-        count: u64,
         limit: u64
-    ) -> i32
-        requires offset <= input.length && count <= input.length - offset
+    ) -> u64
+        requires offset <= input.length
         blocks?
         terminates?
-        reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+        reaches |process|::StandardInput + |process|::StandardError
     {
+        let io: |fs|::IoResult = blocks? |console|::Console::read_stdin_bytes(@mutable input[offset..]);
+        let count: u64 = match io in |fs|::IoResult::Ok {
+            true -> io.count,
+            false -> 0u64
+        };
         transition {
-            offset + count > limit && limit == LIMIT -> fail("input exceeds 64 MiB"),
-            offset + count > limit -> fail("input exceeds configured capacity"),
-            count == 0u64 && offset == 0u64 -> fail("provide an image on stdin"),
-            count == 0u64 -> allocate::<Engine>(@input[0u64..offset], secondary, media, options),
-            _ -> blocks? ingest::<Engine>(input, secondary, media, options, offset + count, limit)
+            io in |fs|::IoResult::Error -> reject("failed to read image on stdin"),
+            count > input.length - offset -> reject("invalid stdin byte count"),
+            offset + count > limit && limit == LIMIT -> reject("input exceeds 64 MiB"),
+            offset + count > limit -> reject("input exceeds configured capacity"),
+            count == 0u64 && offset == 0u64 -> reject("provide an image on stdin"),
+            count == 0u64 -> offset,
+            _ -> blocks? advance(input, offset + count, limit)
         }
     }
 }

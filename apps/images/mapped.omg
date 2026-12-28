@@ -1,0 +1,191 @@
+// Optional demand-paged optical media. Keep the file unmodified and
+// untruncated for the entire invocation. The guest receives only an
+// immutable slice. Never expose a file or mapping ticket to a device.
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/authority/filesystem_authority.omg as access;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {system}/virtual_memory/pages.omg;
+use {system}/console/stderr.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+use {system}/filesystem/mapping.omg;
+use input.omg;
+
+public trait ReadOnlyGuest {
+    machine ram_size(
+        options: @[u8]
+    ) -> u64
+        reaches none;
+
+    machine start(
+        primary: @[u8],
+        secondary: @mutable [u8],
+        ram: @mutable [u8],
+        media: @mutable [u8],
+        iso: @[u8],
+        options: @[u8]
+    ) -> i32
+        reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory;
+}
+
+machine fail(
+    message: @[u8]
+) -> i32
+    reaches |process|::StandardError
+{
+    |stderr|::ErrorConsole::write_line(message);
+    2i32
+}
+
+public machine valid(
+    size: u64
+) -> bool8
+    reaches none
+{
+    size >= 2048u64 && size <= 0x200000000u64 && (size & 2047u64) == 0u64
+}
+
+// An empty firmware path produces an empty secondary slice. Set limit
+// to zero to use the ordinary 64 MiB primary bound, otherwise pass the
+// checkpoint capacity. An optional writable disk remains independent.
+public machine run<const Engine: ReadOnlyGuest>(
+    firmware: @[u8],
+    iso: @[u8],
+    media: @mutable [u8],
+    options: @[u8],
+    limit: u64
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    let size: u64 = blocks? |input|::image_length(iso);
+    let clean: bool8 = |bytes|::no_nul(iso);
+    let bound: u64 = match limit == 0u64 {
+        true -> |input|::LIMIT,
+        false -> limit
+    };
+    let result: i32 = match {
+        !valid(size) -> fail("expected a stable regular ISO of whole 2048-byte sectors up to 8 GiB"),
+        bound > 0x200000000u64 -> fail("invalid primary input capacity"),
+        clean ->
+            match blocks? |fs|::Filesystem::open(iso as + |paths|::Path) {
+                |fs|::OpenResult::Ok { file } -> {
+                    let status: i32 = match blocks? |mapping|::map_read_slice(file) {
+                        |mapping|::MapReadResult::Error -> fail("cannot map ISO read-only"),
+                        |mapping|::MapReadResult::Ok { mapped } -> {
+                            let data: @[u8] = |mapping|::as_read_slice(@mapped);
+                            let code: i32 = match data.length == size {
+                                true -> blocks? load::<Engine>(firmware, media, data, options, bound),
+                                false -> fail("ISO size changed while opening")
+                            };
+                            let released: bool8 = blocks? |mapping|::unmap_read_slice(move mapped);
+                            match released {
+                                true -> code,
+                                false -> fail("cannot unmap ISO")
+                            }
+                        }
+                    };
+                    let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
+                    match closed in |fs|::UnitResult::Ok {
+                        true -> status,
+                        false -> fail("cannot close ISO")
+                    }
+                },
+                _ -> fail("cannot open ISO")
+            },
+        _ -> fail("invalid ISO path")
+    };
+    result
+}
+
+machine load<const Engine: ReadOnlyGuest>(
+    path: @[u8],
+    media: @mutable [u8],
+    iso: @[u8],
+    options: @[u8],
+    limit: u64
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    let size: u64 = blocks? |input|::image_length(path);
+    let result: i32 = match {
+        (size == 0u64 && path.length != 0u64) || size > 0x8000000u64 -> fail("invalid secondary image, expected up to 128 MiB"),
+        _ ->
+            match |pages|::allocate_bytes(size +% 4096u64) {
+                |pages|::ZeroedAllocation::<u8>::Failed -> fail("cannot allocate image storage"),
+                |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
+                    mutable buffer: |pages|::PageBuffer<u8> = move storage;
+                    let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buffer);
+                    let ready: bool8 = match {
+                        size == 0u64 -> true,
+                        size < data.length -> blocks? |input|::read_image(path, @mutable data[..size]),
+                        _ -> false
+                    };
+                    let result: i32 = match {
+                        ready && size < data.length -> blocks? ingest::<Engine>(@mutable data[..size], media, iso, options, limit),
+                        _ -> fail("cannot read entire secondary image")
+                    };
+                    |pages|::release_plain::<u8>(move buffer);
+                    result
+                }
+            }
+    };
+    result
+}
+
+machine ingest<const Engine: ReadOnlyGuest>(
+    secondary: @mutable [u8],
+    media: @mutable [u8],
+    iso: @[u8],
+    options: @[u8],
+    limit: u64
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+{
+    let result: i32 = match |pages|::allocate_bytes(limit +% 4096u64) {
+        |pages|::ZeroedAllocation::<u8>::Failed -> fail("cannot allocate primary storage"),
+        |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
+            mutable buffer: |pages|::PageBuffer<u8> = move storage;
+            let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buffer);
+            let count: u64 = blocks? |input|::read_primary(data, limit);
+            let status: i32 = match count > 0u64 && count <= data.length {
+                true -> start::<Engine>(data, count, secondary, media, iso, options),
+                false -> 2i32
+            };
+            |pages|::release_plain::<u8>(move buffer);
+            status
+        }
+    };
+    result
+}
+
+machine start<const Engine: ReadOnlyGuest>(
+    primary: @mutable [u8],
+    count: u64,
+    secondary: @mutable [u8],
+    media: @mutable [u8],
+    iso: @[u8],
+    options: @[u8]
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+{
+    let outcome: i32 = match |pages|::allocate_bytes(Engine::ram_size(options)) {
+        |pages|::ZeroedAllocation::<u8>::Failed -> fail("cannot allocate guest RAM"),
+        |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
+            mutable ram: |pages|::PageBuffer<u8> = move storage;
+            let result: i32 = match count <= primary.length {
+                true -> Engine::start(@primary[..count], secondary, |pages|::as_mut_slice::<u8>(@mutable ram), media, iso, options),
+                false -> fail("short primary buffer")
+            };
+            |pages|::release_plain::<u8>(move ram);
+            result
+        }
+    };
+    outcome
+}

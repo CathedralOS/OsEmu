@@ -1,4 +1,6 @@
 use media.omg;
+use ring.omg;
+use state.omg as transport;
 use mmio.omg;
 use virtio_blk.omg as blk;
 use {omega}/language/core/collections/byte_observation.omg as b;
@@ -120,6 +122,69 @@ machine request(
     ram[0x3100] = 0xFFu8;
     |b|::store_u32_le(ram, 0x1800u64, 0x0001_0000u32);
     |b|::store_u32_le(ram, 0x1804u64, 0u32);
+}
+
+machine split_bank_transfer()
+    satisfies VirtioBlkTests::run
+{
+    // Place just 4 KiB below the gap and pack the rest behind it.
+    // Queue and status are high. Header and one segment are low.
+    let banks: |ring|::Banks = |ring|::Banks { low_end: 4096u64, high: 0x100000000u64, .. };
+    mutable disk: [u8; 2048];
+    mutable ram: [u8; 32768];
+    disk[0] = 0x42u8;
+    disk[511] = 0xaau8;
+    mutable d: |blk|::Drive = |blk|::attach(@mutable disk[..], false);
+    setup(@mutable d, @mutable ram[..]);
+    check(|blk|::write_mapped(@mutable d, @mutable ram[..], banks, 0xc008u16, 4u8, 0x100000u32));
+    check(!d.controller.ring.broken && get(@mutable d, 8u16, 4u8) == 0x100000u32);
+    check(|transport|::valid_mapped(@d.controller, false, ram.length, banks) && !|transport|::valid(@d.controller, false, ram.length));
+    request(@mutable ram[..], 0u32, 0u64, 512u32, 2u32);
+    desc(@mutable ram[..], 0u64, 0x100u64, 16u32, 1u32, 1u32);
+    desc(@mutable ram[..], 1u64, 0xf00u64, 256u32, 3u32, 3u32);
+    desc(@mutable ram[..], 3u64, 0x100003000u64, 256u32, 3u32, 2u32);
+    desc(@mutable ram[..], 2u64, 0x100002100u64, 1u32, 2u32, 0u32);
+    check(|blk|::write_mapped(@mutable d, @mutable ram[..], banks, 0xc010u16, 2u8, 0u32));
+    check(ram[0xf00] == 0x42u8 && ram[0x40ff] == 0xaau8 && ram[0x3100] == 0u8 && d.controller.ring.sequence == 1u16);
+    check(|b|::load_u32_le(@ram[..], 0x2000u64) == 65536u32 && |blk|::interrupt(@d));
+    ram[0x100] = 1u8;
+    ram[0x108] = 1u8;
+    ram[0x3100] = 0xffu8;
+    ram[0x40ff] = 0x33u8;
+    ram[0x1802] = 2u8;
+    desc(@mutable ram[..], 1u64, 0xf00u64, 256u32, 1u32, 3u32);
+    desc(@mutable ram[..], 3u64, 0x100003000u64, 256u32, 1u32, 2u32);
+    check(|blk|::write_mapped(@mutable d, @mutable ram[..], banks, 0xc010u16, 2u8, 0u32));
+    check(d.image.storage.length == 2048u64 && d.image.storage[512] == 0x42u8 && d.image.storage[1023] == 0x33u8);
+    check(ram[0x3100] == 0u8 && d.controller.ring.sequence == 2u16);
+}
+
+machine split_bank_refusal()
+    satisfies VirtioBlkTests::run
+{
+    let banks: |ring|::Banks = |ring|::Banks { low_end: 0x4000u64, high: 0x100000000u64, .. };
+    check(|ring|::packed(banks, 0x3f00u64, 256u64) == 0x3f00u64);
+    check(|ring|::packed(banks, 0x3f00u64, 257u64) == |ring|::INVALID);
+    check(|ring|::packed(banks, 0x4000u64, 1u64) == |ring|::INVALID);
+    check(|ring|::packed(banks, 0x100000000u64, 1u64) == 0x4000u64);
+    check(|ring|::packed(banks, 0xffffffffffffffffu64, 2u64) == |ring|::INVALID);
+    mutable disk: [u8; 2048];
+    mutable ram: [u8; 32768];
+    disk[0] = 0x42u8;
+    mutable d: |blk|::Drive = |blk|::attach(@mutable disk[..], false);
+    setup(@mutable d, @mutable ram[..]);
+    request(@mutable ram[..], 0u32, 0u64, 512u32, 2u32);
+    // Data points at the hole, despite fitting in the packed array.
+    check(|blk|::write_mapped(@mutable d, @mutable ram[..], banks, 0xc010u16, 2u8, 0u32));
+    check(d.controller.ring.broken && ram[0x4000] == 0u8 && ram[0x3100] == 0xffu8);
+    setup(@mutable d, @mutable ram[..]);
+    desc(@mutable ram[..], 1u64, 0x100003f00u64, 512u32, 3u32, 2u32);
+    check(|blk|::write_mapped(@mutable d, @mutable ram[..], banks, 0xc010u16, 2u8, 0u32));
+    check(d.controller.ring.broken && ram[0x7f00] == 0u8 && ram[0x3100] == 0xffu8);
+    setup(@mutable d, @mutable ram[..]);
+    // The descriptor table fits. Its used ring would land in the gap.
+    check(|blk|::write_mapped(@mutable d, @mutable ram[..], banks, 0xc008u16, 4u8, 3u32));
+    check(d.controller.ring.broken && d.controller.ring.sequence == 0u16);
 }
 
 machine read_boot_sector()

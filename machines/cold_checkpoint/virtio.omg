@@ -6,7 +6,7 @@ use {osemu_ata}/ata.omg;
 use {osemu_ata}/sparse.omg;
 use {osemu_storage_state}/task_file.omg as pio;
 use {osemu_pc}/platform.omg as cold;
-use {osemu_pc}/physical.omg;
+use {osemu_pc}/virtio.omg as pci;
 
 public const SIZE: u64 = |transport|::SIZE;
 
@@ -35,9 +35,11 @@ public machine supported<'m>(
             c.command == 0u32 && c.features == 0u32 && c.line == 0u8 && c.selector == 0u16 && c.status == 0u8 && c.ring.pfn == 0u32 && c.ring.sequence == 0u16
                 && c.ring.isr == 0u8 && !c.ring.broken,
         false ->
-            !system.sata.present && !system.optical.present && !system.disk.master.present && ram <= |physical|::LOW_END && capacity <= 0x8000000u64
-                && |ata|::valid_media(capacity) && system.disk.drive.layout.mode in |sparse|::Mode::Raw && |transport|::valid(@c, false, ram)
-                && idle(@system.disk.drive, @primary)
+            !system.sata.present && !system.optical.present && !system.disk.master.present && capacity <= 0x8000000u64 && |ata|::valid_media(capacity)
+                && system.disk.drive.layout.mode in |sparse|::Mode::Raw && |transport|::valid_mapped(@c, false, ram, |pci|::banks()) && idle(
+                @system.disk.drive,
+                @primary
+            )
     };
     valid
 }
@@ -83,7 +85,7 @@ public machine restore<'d>(
         src.length == SIZE && task.length == 576u64 && (src[23] == 0u8 || src[23] == 2u8) -> {
             let adapter: |blk|::Controller = |transport|::decode(src);
             let primary: |pio|::State = |pio|::decode(disk, task);
-            let valid: bool8 = |transport|::valid(@adapter, false, ram) && idle(disk, @primary);
+            let valid: bool8 = |transport|::valid_mapped(@adapter, false, ram, |pci|::banks()) && idle(disk, @primary);
             match valid {
                 true -> {
                     $target = adapter;

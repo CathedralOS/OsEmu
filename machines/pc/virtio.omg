@@ -1,6 +1,8 @@
 // Legacy virtio-blk in the direct-entry PC. Guest physical addresses
 // used for DMA are offsets into the contiguous zero-based RAM bank.
 use {osemu_virtio_blk}/virtio_blk.omg as blk;
+use {osemu_virtio_blk}/ring.omg;
+use physical.omg;
 use {osemu_core}/memory.omg as mem;
 use {osemu_devices}/pic.omg;
 use {silicon_x86}/cpu.omg;
@@ -55,11 +57,18 @@ public machine dispatch<'d>(
 ) -> |pc|::Event
     reaches none
 {
-    let handled: bool8 = handle(board, ram, disk, reason);
+    let handled: bool8 = handle(board, ram, disk, reason, |ring|::Banks { .. });
     transition handled {
         true -> |pc|::Event::Continue,
         false -> |pc|::dispatch(board, reason)
     }
+}
+
+public machine banks(
+) -> |ring|::Banks
+    reaches none
+{
+    |ring|::Banks { low_end: |physical|::LOW_END, high: |physical|::HIGH, .. }
 }
 
 // Cold entry borrows the existing primary image only for this cycle.
@@ -75,7 +84,7 @@ public machine cold(
 {
     mutable drive: |blk|::Drive = |blk|::attach(media, false);
     drive.controller = $controller;
-    let handled: bool8 = handle(board, ram, @mutable drive, reason);
+    let handled: bool8 = handle(board, ram, @mutable drive, reason, banks());
     $controller = drive.controller;
     handled
 }
@@ -84,7 +93,8 @@ machine handle<'d>(
     board: @mutable |pc|::Pc,
     ram: @mutable [u8],
     disk: @mutable |blk|::Drive<'d>,
-    reason: |cpu|::Exit
+    reason: |cpu|::Exit,
+    memory: |ring|::Banks
 ) -> bool8
     reaches none
 {
@@ -109,7 +119,7 @@ machine handle<'d>(
         |cpu|::Exit::Out { port, width, value } ->
             match {
                 |piix|::selected(address, |blk|::CONFIG_ADDRESS, port, width) -> |blk|::config_write(disk, |piix|::offset(address, port), width, value),
-                |blk|::claims(disk, port, width) -> |blk|::write(disk, ram, port, width, value),
+                |blk|::claims(disk, port, width) -> |blk|::write_mapped(disk, ram, memory, port, width, value),
                 _ -> false
             },
         _ -> false

@@ -259,6 +259,19 @@ public machine write<'disk>(
 ) -> bool8
     reaches none
 {
+    write_mapped(drive, ram, |ring|::Banks { .. }, port, width, value)
+}
+
+public machine write_mapped<'disk>(
+    drive: @mutable Drive<'disk>,
+    ram: @mutable [u8],
+    banks: |ring|::Banks,
+    port: u16,
+    width: u8,
+    value: u32
+) -> bool8
+    reaches none
+{
     let handled: bool8 = claims(drive, port, width);
     let at: u32 = (port as u32) -% base(@drive.controller);
     let features: u32 = offered(drive.image.read_only);
@@ -275,14 +288,15 @@ public machine write<'disk>(
         },
         at == 8u32 && width == 4u8 && drive.controller.selector == 0u16 -> {
             drive.controller.ring = |queue|::State { pfn: value, .. };
-            match value != 0u32 && !|ring|::contains (ram.length, (value as u64) <<% 12u64, |ring|::BYTES) {
+            let offset: u64 = |ring|::packed(banks, (value as u64) <<% 12u64, |ring|::BYTES);
+            match value != 0u32 && !|ring|::contains (ram.length, offset, |ring|::BYTES) {
                 true -> |queue|::fail(@mutable drive.controller.ring),
                 false -> {}
             };
         },
         at == 16u32 && width == 2u8 && (value & 65535u32) == 0u32 && ready -> {
             let flush: bool8 = (drive.controller.features & 0x200u32) != 0u32;
-            |queue|::notify(@mutable drive.controller.ring, ram, @mutable drive.image, flush);
+            |queue|::notify_mapped(@mutable drive.controller.ring, ram, banks, @mutable drive.image, flush, false);
         },
         _ -> {}
     };

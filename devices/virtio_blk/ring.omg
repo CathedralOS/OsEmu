@@ -2,8 +2,35 @@
 // after the descriptors, the used ring at the next 4096-byte boundary.
 // The transport supplies a physical origin and a queue offset in RAM.
 // All validated addresses returned to the block engine are RAM offsets.
-public data Window [copy] {
+// The optional second bank is packed immediately after the first.
+// A descriptor, including a queue's own span, must fit in one bank.
+public data Banks [copy] {
     origin: u64;
+    low_end: u64;
+    high: u64;
+}
+
+public const INVALID: u64 = 0xffff_ffff_ffff_ffffu64;
+
+public machine packed(
+    banks: Banks,
+    address: u64,
+    bytes: u64
+) -> u64
+    reaches none
+{
+    transition {
+        address < banks.origin || bytes == 0u64 || bytes -% 1u64 > INVALID - address -> INVALID,
+        banks.high == 0u64 && banks.low_end == 0u64 -> address - banks.origin,
+        banks.low_end <= banks.origin || banks.high <= banks.low_end -> INVALID,
+        address >= banks.high -> (address - banks.high) +% (banks.low_end - banks.origin),
+        address < banks.low_end && bytes <= banks.low_end - address -> address - banks.origin,
+        _ -> INVALID
+    }
+}
+
+public data Window [copy] {
+    banks: Banks;
     offset: u64;
     large_reads: bool8;
 }
@@ -133,15 +160,12 @@ public machine mapped(
     reaches none
 {
     mutable d: Descriptor = descriptor(ram, base.offset, index);
-    // A below-bank address is structurally invalid, even if subtracting
-    // the origin would wrap back into a host-sized offset.
-    match d.address < base.origin {
+    d.address = packed(base.banks, d.address, d.length);
+    match d.address == INVALID {
         true -> {
             d.length = 0u64;
         },
-        false -> {
-            d.address = d.address -% base.origin;
-        }
+        false -> {}
     };
     d
 }

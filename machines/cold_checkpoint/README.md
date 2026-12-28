@@ -4,7 +4,7 @@ The Omega reset runner saves a running machine after the reset CPU has
 handed execution to the long-mode core. OSFC v1 supports 64 through
 4096 MiB of RAM, the reset runner's 16 MiB VGA card, PIIX and AHCI
 including MSI, raw disks and sparse primary storage. Legacy VirtIO
-block supports a raw primary and up to 3072 MiB of RAM. Use the same
+block supports a raw primary and both RAM banks. Use the same
 OsEmu and Silicon builds when comparing runs.
 The guest sees no special save or resume instructions.
 
@@ -196,8 +196,8 @@ Use `--virtio-blk` after the optional RAM and CPU selections with a raw
 primary disk of 4 or more sectors up to 128 MiB. PCI slot 00:03.0
 owns the disk and uses INTA on IRQ11. The PIIX primary appears empty.
 PIIX can still host a secondary disk or the boot CD. The transport
-needs contiguous DMA-visible RAM, so this profile refuses high RAM
-and sparse disks. Use `--load` without a controller option to resume.
+supports queues and buffers above 4 GiB. Sparse disks remain limited
+to ATA and AHCI. Use `--load` without a controller option to resume.
 
 This example uses the same APIC Alpine ISO and QEMU firmware paths
 as above. The smoke ROM serves as a disposable disk. The guest writes
@@ -220,6 +220,12 @@ sequence 3. A fresh process restored the transport, page tables, HPET
 and private disk. The guest dropped its cache, read `VIRTIO-42` and
 LF from sector 23, and powered off through ACPI S5. Queue sequence
 and the guest's IRQ11 count both advanced from 3 to 4.
+
+With `--ram=4096` on both invocations, Linux placed the queue at
+physical page frame `0x100a80`, byte address `0x100a80000` above the
+PCI hole. The 230,802,984-byte OSFC restored that exact queue, the
+read still returned `VIRTIO-42`, and sequence and IRQ count again
+advanced from 3 to 4 before ACPI shutdown.
 
 ## Record layout
 

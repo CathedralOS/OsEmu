@@ -27,6 +27,14 @@ An invalid length presents an absent function.
   for writes. The supplied contiguous RAM starts at physical address
   zero. DMA uses this slice directly, so the caller must supply only
   guest RAM and keep it disjoint from the disk.
+- For packed RAM banks, call `write_mapped` with a
+  [Banks](ring.omg) value. A zero `high` and `low_end` use the ordinary
+  single bank at `origin`. Otherwise the first physical interval runs
+  from `origin` up to `low_end`, followed in the backing by a second
+  physical interval starting at `high`. Every descriptor and the entire
+  queue must fit in a single bank. One request can use both banks
+  through separate descriptors. The [cold PC check](../../machines/cold_checkpoint/#cold-virtio-block)
+  resumes an Alpine queue above 4 GiB and verifies IRQ11 delivery.
 - Drive legacy INTA on IRQ11 from `interrupt(@drive)` after accesses.
   PCI command bit 10 masks the pin. Reading the ISR acknowledges pending
   requests. The interrupt-line byte is a programmable PCI routing hint.

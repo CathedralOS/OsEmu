@@ -36,6 +36,11 @@ and up to 64 pending key transitions. The decoder replays those
 transitions against the last report to check the held-key set before
 accepting a record. A tablet-only board rejects a two-device image.
 
+Bit 4 selects the optional [ACPI serial port table](../../devices/fw_cfg/#advertise-com1-for-serial-console-redirection).
+Restore applies the setting before checking the fw_cfg cursor because
+the table and linker streams are longer in this configuration. A guest
+reboot preserves the setting and resets the cursor.
+
 The checkpoint contains RAM, video memory, firmware CODE, writable VARS
 and, by default, private copies of all attached hard disks.
 The external primary option in the

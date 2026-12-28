@@ -288,6 +288,8 @@ use `--vars-out=NEW.fd --frame=STEPS --sparse=64,256 --disk-out=NEW.osad`.
 
 The [cold PC bus](machines/pc/platform.omg) routes xAPIC MMIO and a
 [PCI VGA adapter](devices/vga/) with 16 MiB of video memory at 00:02.0.
+To describe COM1 to the guest, add [`--spcr`](devices/fw_cfg/#advertise-com1-for-serial-console-redirection)
+after the optional `--net` and before VARS and clock options.
 For two processors on a cold boot, put [`--smp=2`](docs/smp.md) before
 `--progress` or `--steps`.
 The [I/O APIC](devices/ioapic/) sees the external ISA lines alongside

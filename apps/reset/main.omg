@@ -105,9 +105,16 @@ public machine main()
     mutable nic: [u8; 5];
     let nic_arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(network_index, @mutable nic[..]);
     let network: bool8 = nic_arg in |args|::ArgumentRead::Ok && nic_arg.length == 5u64 && |slice|::bytes_equal(@nic[..], "--net");
-    let output: u64 = match network {
+    let serial_index: u64 = match network {
         true -> network_index +% 1u64,
         false -> network_index
+    };
+    mutable table: [u8; 6];
+    let s: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(serial_index, @mutable table[..]);
+    let spcr: bool8 = s in |args|::ArgumentRead::Ok && s.length == 6u64 && |slice|::bytes_equal(@table[..], "--spcr");
+    let output: u64 = match spcr {
+        true -> serial_index +% 1u64,
+        false -> serial_index
     };
     mutable save: [u8; 4096];
     let kind: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(output, @mutable save[..]);
@@ -204,7 +211,7 @@ public machine main()
         false -> control
     };
     // Keep the full 4096-byte argument space for serial and frame input.
-    mutable flag: [u8; 4105];
+    mutable flag: [u8; 4106];
     |bytes|::store_u64_le(
         @mutable flag[..],
         0u64,
@@ -223,10 +230,14 @@ public machine main()
         false -> 0u8
     };
     flag[8] = priority | |choice|::cadence(progress) | kbd | usb | pair;
-    let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(first, @mutable flag[9..]);
-    let frame: bool8 = arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && |slice|::bytes_starts_with(@flag[9..9u64 + arg.length], "--frame=");
+    flag[9] = match spcr {
+        true -> 1u8,
+        false -> 0u8
+    };
+    let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(first, @mutable flag[10..]);
+    let frame: bool8 = arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && |slice|::bytes_starts_with(@flag[10..10u64 + arg.length], "--frame=");
     let action: |choice|::Action = match arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 {
-        true -> |choice|::action(@flag[9..9u64 + arg.length]),
+        true -> |choice|::action(@flag[10..10u64 + arg.length]),
         false -> |choice|::Action { .. }
     };
     let selected: bool8 = frame || action.save || action.skip != 0u64;
@@ -283,6 +294,10 @@ public machine main()
             |stderr|::ErrorConsole::write_line("expected --boot=cd, --boot=disk or --boot=cd-once on a fresh boot. --load restores the saved preference");
             2i32
         },
+        load && spcr -> {
+            |stderr|::ErrorConsole::write_line("--load restores the saved serial table. Omit --spcr");
+            2i32
+        },
         load && network -> {
             |stderr|::ErrorConsole::write_line("--load restores the saved network profile. Omit --net");
             2i32
@@ -295,11 +310,11 @@ public machine main()
             |stderr|::ErrorConsole::write_line("omit VARS export when saving, omit --steps with --save-at and let --load restore the controller");
             2i32
         },
-        load && selected && arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 -> blocks? resume_source(first +% 1u64, @flag[..9u64 + arg.length], mib),
-        load -> blocks? resume_source(first, @flag[..9], mib),
+        load && selected && arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 -> blocks? resume_source(first +% 1u64, @flag[..10u64 + arg.length], mib),
+        load -> blocks? resume_source(first, @flag[..10], mib),
         selected && arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 ->
-            blocks? select_media(first +% 1u64, @flag[..9u64 + arg.length], mib, controller, destination),
-        _ -> blocks? select_media(first, @flag[..9], mib, controller, destination)
+            blocks? select_media(first +% 1u64, @flag[..10u64 + arg.length], mib, controller, destination),
+        _ -> blocks? select_media(first, @flag[..10], mib, controller, destination)
     };
     |exit|::ProcessExit::exit_process(code);
 }
@@ -316,7 +331,7 @@ machine select_media(
     reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
 {
     mutable arg: [u8; 4096];
-    mutable profile: [u8; 4113];
+    mutable profile: [u8; 4114];
     let a: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(first, @mutable arg[..]);
     let output: bool8 = a in |args|::ArgumentRead::Ok && a.length <= 4096u64 && |slice|::bytes_starts_with(@arg[..a.length], "--sparse-out=");
     let sparse: bool8 = output || (a in |args|::ArgumentRead::Ok && a.length <= 4096u64 && |slice|::bytes_starts_with(@arg[..a.length], "--sparse="));
@@ -348,7 +363,7 @@ machine select_media(
         detached: kind.detached,
         limit: 0u64
     };
-    let saving: bool8 = flag.length >= 9u64 && |choice|::action(@flag[9..]).save;
+    let saving: bool8 = flag.length >= 10u64 && |choice|::action(@flag[10..]).save;
     let valid: bool8 = match named && sparse && !output && disk_path.length > 0u64 && !|slice|::bytes_equal(disk_path, destination) {
         true -> blocks? unused_path(disk_path),
         false -> !named
@@ -371,7 +386,7 @@ machine select_media(
             2i32
         },
         !sparse -> blocks? select_attachment(first, flag, mib, controller, @paths),
-        end > 0u64 && end <= 4113u64 -> {
+        end > 0u64 && end <= 4114u64 -> {
             blocks? select_attachment(media, @profile[..end], mib, controller, @paths)
         },
         _ -> {
@@ -444,18 +459,18 @@ machine resume_source(
     terminates?
     reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
 {
-    mutable options: [u8; 4109];
+    mutable options: [u8; 4110];
     let end: u64 = |choice|::board_header(@mutable options[..], flag, mib, false);
     mutable name: [u8; 4096];
     let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(first, @mutable name[..]);
     let bound: u64 = |snapshot|::MAX_IMAGE;
-    let saving: bool8 = flag.length >= 9u64 && |choice|::action(@flag[9..]).save;
+    let saving: bool8 = flag.length >= 10u64 && |choice|::action(@flag[10..]).save;
     let budget: |choice|::Budget = match arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 {
         true -> |choice|::budget(@name[..arg.length]),
         false -> |choice|::Budget { .. }
     };
     let result: i32 = match {
-        end < 13u64 || end > 4109u64 -> 2i32,
+        end < 14u64 || end > 4110u64 -> 2i32,
         arg in |args|::ArgumentRead::End -> blocks? |input|::checkpoint::<Resume>(@options[..end], bound),
         arg in |args|::ArgumentRead::Ok && arg.length > 12u64 && arg.length <= 4096u64 && |slice|::bytes_starts_with(@name[..arg.length], "--load-osad=") ->
             blocks? resume_external(first +% 1u64, @name[12..arg.length], budget, @options[..end], saving),
@@ -795,8 +810,8 @@ machine boot_media(
     profile.pit_shift = run.pit_shift;
     profile.days = run.days;
     profile.v2 = run.v2;
-    let options: @[u8] = match payload.length >= 9u64 {
-        true -> @payload[9..],
+    let options: @[u8] = match payload.length >= 10u64 {
+        true -> @payload[10..],
         false -> ""
     };
     let layout: |choice|::Layout = |choice|::split(options);
@@ -805,6 +820,7 @@ machine boot_media(
         false -> |choice|::Action { .. }
     };
     action.reboot = run.reboot;
+    action.spcr = payload.length >= 10u64 && (payload[9] & 1u8) != 0u8;
     action.dual = payload.length >= 9u64 && (payload[8] & 128u8) != 0u8;
     action.tablet = (payload.length >= 9u64 && (payload[8] & 64u8) != 0u8) || |snapshot|::header(image).tablet;
     action.keyboard = (payload.length >= 9u64 && (payload[8] & 32u8) != 0u8) || |snapshot|::header(image).keyboard;
@@ -1109,6 +1125,7 @@ machine start_system<'s>(
         attached && !profile.sata && !profile.virtio && !profile.nvme
     );
     board.config.boot = |order|::storage(action.boot, profile.sata, profile.optical, profile.virtio, profile.nvme);
+    board.config.spcr = action.spcr;
     let result: i32 = match {
         action.boot != 0u8 && (!attached || memory.disc.length == 0u64 || !|order|::valid(board.config.boot)) -> {
             |stderr|::ErrorConsole::write_line("--boot requires an optical image and a primary disk");

@@ -53,6 +53,50 @@ the firmware receives the original streams. The table advertises a
 console to guests that support it. Guest settings still control whether
 serial redirection is enabled.
 
+In `osemu_reset`, add `--spcr` after the optional `--net` and before
+VARS output or clock options. In the desktop app use `--boot --spcr`.
+On resume omit the option. `osfc --info` prints `spcr=1` for a saved
+machine that includes the table.
+
+To read back the linked table in Linux, use the [Alpine APIC ISO](#verify-both-cores-under-alpine-linux)
+and OVMF pair below.
+
+```
+build/reset/osemu_reset --ram=512 --cpu=x86-64-v2 --ahci-cd-msi --net --spcr \
+  --smp=2 --tablet --usb-kbd --progress --steps=12000000000 \
+  '--save-shell=b=/bin/busybox; $b mkdir -p /sys /proc; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b hexdump -C /sys/firmware/acpi/tables/SPCR; $b cat /sys/devices/system/cpu/online; $b cat /proc/tty/driver/serial; echo TABLE-$((7*6))' \
+  --sparse=64,128 --map-iso build/apic.iso "$VARS" <"$CODE" >build/spcr.osfc 2>build/spcr.log
+build/reset/osemu_reset --ram=512 --load --steps=100000000 \
+  '--shell=$b cksum /sys/firmware/acpi/tables/SPCR; echo RESUMED-$((6*11))' \
+  --map-iso build/apic.iso <build/spcr.osfc
+```
+
+Linux reported `ACPI: SPCR: console: uart,io,0x3f8,115200`, CPUs `0-1`
+and a 16550A on IRQ4. The resumed guest reported checksum 1197070233
+for the 108-byte table. The desktop and reset runners produced identical
+checkpoints at 1,300,000,000 steps on this hardware. Windows EMS still
+needs a Windows guest test.
+
+For an independent discovery check, replace just the GRUB configuration
+on the Alpine virt ISO as in the [serial boot lab](../../docs/reset-frame.md).
+
+```
+linux /boot/vmlinuz-virt earlycon nokaslr rdinit=/bin/sh
+initrd /boot/initramfs-virt
+boot
+```
+
+Run the following with the resulting ISO. Linux printed the expected
+marker without an explicit console address. This checks
+[early console discovery](https://docs.kernel.org/admin-guide/kernel-parameters.html)
+before the transition to a full console driver.
+
+```
+build/reset/osemu_reset --ram=512 --spcr --steps=5000000000 \
+  '--dialog=ACPI: SPCR: console: uart,io,0x3f8,115200' \
+  --map-iso build/early.iso "$VARS" <"$CODE"
+```
+
 ## Describe two cores
 
 Set `device.dual = true` after `reset` or `split_ram` and before

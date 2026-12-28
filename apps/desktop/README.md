@@ -44,7 +44,10 @@ The default is a 256 MiB PC with legacy IDE. Choose one of `--piix-dma`,
 the optical drive on SATA.
 The [NVMe profile](../../devices/nvme/) requires a primary disk and
 leaves the installer CD on the IDE secondary channel. `--net` connects a
-[private Ethernet peer](../../docs/net.md). `--rtc=YYYY-MM-DD` sets a
+[private Ethernet peer](../../docs/net.md). `--spcr` publishes an
+[ACPI serial console table](../../devices/fw_cfg/#advertise-com1-for-serial-console-redirection).
+Choose `--serial` separately to show COM1 in the host window.
+`--rtc=YYYY-MM-DD` sets a
 start date. The two raw disk options each accept up to 128 MiB. A secondary
 disk requires IDE and takes the place of a CD. Optical media can be up to
 8 GiB when copied or [16 GiB when mapped](#map-large-optical-images).

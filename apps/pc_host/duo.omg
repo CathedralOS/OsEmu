@@ -1,0 +1,214 @@
+// Deterministic interleaving on one physical bus. Each active guest
+// attempt advances both TSCs and both LAPIC timers by one clock. A blocked
+// processor gives its remaining quantum to its partner.
+use boot.omg;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {system}/console/stderr.omg;
+use {osemu_pc}/pc.omg;
+use {osemu_pc}/platform.omg as cold;
+use {osemu_devices}/ports.omg;
+use {osemu_rtc}/rtc.omg;
+use {osemu_lapic}/lapic.omg;
+use {osemu_lapic}/cluster.omg;
+use {osemu_diagnostics}/stop.omg as diag;
+use {silicon_x86}/cpu.omg;
+use {silicon_x86}/code_cache.omg;
+use {silicon_x86_reset}/reset.omg;
+
+const QUANTUM: u64 = 256u64;
+
+public data State {
+    ap: |pc|::Pc;
+    boot: |reset|::State;
+    clock: u64;
+    steps: u64;
+    remaining: u64;
+    turn: u8;
+    dispatched: u8;
+}
+
+public machine start<'m>(
+    pair: @mutable State,
+    bsp: @mutable |reset|::State,
+    board: @mutable |pc|::Pc,
+    memory: @mutable |cold|::System<'m>
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = !bsp.long_mode && |cpu|::set_dual(@mutable bsp.cpu, 0u8) && |cpu|::set_dual(@mutable board.processor, 0u8) && |reset|::prepare_ap(
+        @mutable pair.boot,
+        @bsp.cpu
+    );
+    match ok {
+        true -> {
+            board.config.dual = true;
+            |rtc|::set_dual(@mutable board.devices.clock, true);
+            memory.cores = |cluster|::create();
+            memory.io.id = 0x02000000u32;
+            pair.remaining = QUANTUM;
+            pair.clock = 0u64;
+            pair.steps = 0u64;
+            pair.turn = 0u8;
+            pair.dispatched = 0u8;
+        },
+        false -> {}
+    };
+    ok
+}
+
+// Keep CPU and decode storage stationary. Publish only the shared I/O
+// state when the AP owns a slice, including the fractional PIT phase.
+machine share(
+    source: @|pc|::Pc,
+    target: @mutable |pc|::Pc
+)
+    reaches none
+{
+    target.devices = source.devices;
+    target.pci = source.pci;
+    target.config = source.config;
+    target.phase = source.phase;
+}
+
+machine runnable(
+    boot: @|reset|::State,
+    board: @|pc|::Pc,
+    local: @|lapic|::Local,
+    pic: bool8
+) -> bool8
+    reaches none
+{
+    let wake: bool8 = boot.long_mode && board.processor.halted && |cpu|::interrupt_ready(@board.processor) && (pic || |lapic|::pending(local));
+    transition {
+        boot.wait_for_sipi -> false,
+        !boot.long_mode -> !boot.cpu.halted,
+        _ -> !board.processor.halted || wake
+    }
+}
+
+machine sync(
+    boot: @mutable |reset|::State,
+    board: @mutable |pc|::Pc,
+    ticks: u64
+)
+    reaches none
+{
+    match boot.long_mode {
+        true -> {
+            board.processor.tsc_offset = ticks -% board.processor.retired;
+        },
+        false -> {
+            boot.cpu.tsc_offset = ticks -% boot.cpu.retired;
+        }
+    };
+}
+
+machine signal(
+    pair: @mutable State,
+    event: |cluster|::Signal
+)
+    reaches |process|::StandardError
+{
+    match event {
+        |cluster|::Signal::Init -> {
+            match pair.boot.long_mode {
+                true -> {
+                    pair.boot.cpu = pair.ap.processor;
+                },
+                false -> {}
+            };
+            _ = |reset|::init_ap(@mutable pair.boot);
+            |stderr|::ErrorConsole::write_line("AP1 INIT");
+        },
+        |cluster|::Signal::Startup { vector } -> {
+            let started: bool8 = |reset|::sipi(@mutable pair.boot, vector);
+            match started {
+                true -> {
+                    |stderr|::ErrorConsole::write("AP1 SIPI at ");
+                    |diag|::number(pair.boot.cs_base);
+                    |stderr|::ErrorConsole::write_line("");
+                },
+                false -> {}
+            };
+        },
+        _ -> {}
+    };
+}
+
+public machine issue<'m>(
+    pair: @mutable State,
+    bsp: @mutable |reset|::State,
+    board: @mutable |pc|::Pc,
+    memory: @mutable |cold|::System<'m>,
+    limit: u64,
+    extra: @mutable [|code_cache|::Entry]
+) -> |pc|::Advance
+    requires limit > 0u64
+    reaches |process|::StandardError
+{
+    match bsp.long_mode && board.processor.halted && (pair.boot.wait_for_sipi || (pair.boot.long_mode && pair.ap.processor.halted)) {
+        true -> |cold|::synchronize(@$board, memory),
+        false -> {}
+    };
+    let pic: bool8 = |ports|::interrupt(@board.devices);
+    let first: bool8 = match memory.cores.active == 0u8 {
+        true -> runnable(@$bsp, @$board, @memory.local, pic),
+        false -> runnable(@$bsp, @$board, @memory.cores.peer, pic)
+    };
+    let second: bool8 = match memory.cores.active == 1u8 {
+        true -> runnable(@pair.boot, @pair.ap, @memory.local, false),
+        false -> runnable(@pair.boot, @pair.ap, @memory.cores.peer, false)
+    };
+    let id: u8 = match second && (!first || pair.turn == 1u8) {
+        true -> 1u8,
+        false -> 0u8
+    };
+    let selected: bool8 = |cluster|::select_cpu(@mutable memory.cores, @mutable memory.local, id);
+    pair.dispatched = id;
+    let budget: u64 = match pair.turn == id && pair.remaining != 0u64 {
+        true -> pair.remaining,
+        false -> QUANTUM
+    };
+    let count: u64 = match limit < budget {
+        true -> limit,
+        false -> budget
+    };
+    let result: |pc|::Advance = match {
+        !selected -> |pc|::Advance {
+                event: |pc|::Event::Stop { reason: |cpu|::Exit::GeneralProtection },
+                steps: 0u64
+            },
+        !first && !second -> {
+            let clocks: u64 = |cold|::idle_slice(board, memory, limit);
+            |pc|::Advance { event: |pc|::Event::Continue, steps: clocks }
+        },
+        id == 0u8 -> |boot|::issue(bsp, board, memory, count, extra),
+        _ -> {
+            share(@$board, @mutable pair.ap);
+            let issued: |pc|::Advance = |boot|::issue(@mutable pair.boot, @mutable pair.ap, memory, count, extra);
+            share(@pair.ap, board);
+            pair.steps = pair.steps +% issued.steps;
+            issued
+        }
+    };
+    |lapic|::tick(@mutable memory.cores.peer, result.steps);
+    pair.clock = pair.clock +% result.steps;
+    sync(bsp, board, pair.clock);
+    sync(@mutable pair.boot, @mutable pair.ap, pair.clock);
+    let action: |cluster|::Signal = |cluster|::take(@mutable memory.cores, @mutable memory.local);
+    signal(pair, action);
+    let halted: bool8 = result.event in |pc|::Event::Stop && result.event.reason in |cpu|::Exit::Halted;
+    let change: bool8 = result.steps >= budget || halted || !(action in |cluster|::Signal::None);
+    pair.remaining = match change {
+        true -> QUANTUM,
+        false -> budget -% result.steps
+    };
+    pair.turn = match change {
+        true -> id ^ 1u8,
+        false -> id
+    };
+    transition halted {
+        true -> |pc|::Advance { event: |pc|::Event::Continue, steps: result.steps },
+        false -> result
+    }
+}

@@ -9,6 +9,8 @@ OVMF from a GPT disk. A [separately linked Cathedral user
 program](docs/bundle.md) also runs and returns zero. The full Cathedral
 desktop reaches its user picker through [OVMF](docs/bundle.md#cold-boot-the-desktop)
 and synthetic UEFI. Both 1024×768 frames matched QEMU byte for byte.
+The [two-core PC](docs/smp.md) starts both CPUs through OVMF and
+passes the Cathedral kernel checks on the bootstrap processor.
 The [native desktop app](apps/desktop/) boots firmware or resumes a checkpoint
 with live VGA or an [interactive COM1 console](apps/desktop/#use-a-serial-console),
 [input recording and replay](apps/desktop/#record-and-verify-input), save on close and
@@ -47,7 +49,7 @@ an x86 Linux guest against an in-memory ARP and ICMP peer.
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `63d67f9` or newer for the processors and checkpoints.
+directories. Use Silicon `a748c53` or newer for the processors and checkpoints.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```
@@ -278,6 +280,8 @@ use `--vars-out=NEW.fd --frame=STEPS --sparse=64,256 --disk-out=NEW.osad`.
 
 The [cold PC bus](machines/pc/platform.omg) routes xAPIC MMIO and a
 [PCI VGA adapter](devices/vga/) with 16 MiB of video memory at 00:02.0.
+For two processors on a cold boot, put [`--smp=2`](docs/smp.md) before
+`--progress` or `--steps`.
 The [I/O APIC](devices/ioapic/) sees the external ISA lines alongside
 the legacy PIC, with IRQ0 on GSI2. The local APIC shares its priority
 with CR8 and accepts level and edge events. HLT compares the local

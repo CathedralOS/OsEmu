@@ -134,6 +134,8 @@ build/osad/osad_raw --check-alpine build/system.osad
 build/osad/osad_raw --check-uefi-arm64 build/arm64/edk/installed8.osad
 build/osad/osad_raw --check-alpine-arm64 build/arm64/edk/installed8.osad
 build/osad/osad_raw --check-ubuntu-lvm build/arm64/edk/install.osad
+build/osad/osad_raw --check-ubuntu-efi x86-install.osad
+build/osad/osad_raw --check-ubuntu-efi-arm64 arm-install.osad
 ```
 
 `--check-gpt` checks the protective MBR entry and the primary and
@@ -200,6 +202,33 @@ The on-disk checks follow the LVM2 [label header](https://github.com/lvmteam/lvm
 [physical volume and metadata layouts](https://github.com/lvmteam/lvm2/blob/main/lib/format_text/layout.h),
 [single-stripe mapping](https://github.com/lvmteam/lvm2/blob/main/lib/striped/striped.c)
 and [CRC seed](https://github.com/lvmteam/lvm2/blob/main/lib/misc/crc.h).
+
+### Ubuntu firmware boot files
+
+Use `--check-ubuntu-efi` for the x86-64 vendor boot path or
+`--check-ubuntu-efi-arm64` for AArch64. This checks the installed
+`EFI/ubuntu` directory independently of the removable-media fallback
+and LVM. The [VARS inspector](../uefi-vars/) lists file paths in
+saved boot entries and the firmware preference order.
+
+| Files under `EFI/ubuntu` | x86-64 | AArch64 |
+| --- | --- | --- |
+| First-stage loader | `shimx64.efi` | `shimaa64.efi` |
+| GRUB | `grubx64.efi` | `grubaa64.efi` |
+| Configuration redirect | `grub.cfg` | `grub.cfg` |
+
+The probe checks the GPT and FAT32 layout, walks each file chain and
+checks the PE32+ application headers for the selected machine. The
+configuration must fit in one 512-byte sector and contain an ordered
+`search.fs_uuid` command setting `root`, a prefix under `/grub` or
+`/boot/grub` and a `configfile` redirect to the main GRUB configuration.
+The probe checks the UUID syntax. It does not locate that filesystem,
+execute GRUB commands or validate signatures.
+
+Test fixtures used the EFI applications on the Ubuntu 24.04.4 amd64 and
+24.04.5 arm64 live server ISOs in synthetic vendor directories. Both
+profiles rejected the opposite architecture. A mixed image with an
+AArch64 shim and x86-64 GRUB also failed at the GRUB check.
 
 ## Tests
 

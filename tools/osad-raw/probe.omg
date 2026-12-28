@@ -29,6 +29,9 @@ public data Status [copy] {
     case Metadata;
     case Group;
     case Logical;
+    case Shim;
+    case Grub;
+    case Handoff;
 }
 
 machine lookup(
@@ -199,6 +202,27 @@ machine chain(
     }
 }
 
+machine image(
+    d: Disk,
+    v: |fat|::Volume,
+    c: @mutable Cache,
+    app: |fat|::Entry,
+    arm64: bool8
+) -> bool8
+    blocks?
+    reaches |access|::FilesystemContentRead
+{
+    let at: u64 = |fat|::sector(v, app.cluster);
+    let unit: u64 = v.unit <<% 9u64;
+    mutable bytes: [u8; 512];
+    let ok: bool8 = at != 0u64 && unit > 0u64 && app.size > 0u64 && app.size <= 67108864u64 && blocks? read(d, at, @mutable bytes[..]) && |fat|::application(
+        @bytes[..],
+        app.size,
+        arm64
+    ) && blocks? chain(d, v, c, app.cluster, ((app.size - 1u64) / unit) +% 1u64);
+    ok
+}
+
 machine loader(
     d: Disk,
     v: |fat|::Volume,
@@ -215,15 +239,41 @@ machine loader(
         false -> "BOOTX64 EFI"
     };
     let app: |fat|::Entry = blocks? directory(d, v, @mutable c, boot.cluster, 0u64, name, false, 128u64);
-    let at: u64 = |fat|::sector(v, app.cluster);
-    let unit: u64 = v.unit <<% 9u64;
+    blocks? image(d, v, @mutable c, app, arm64)
+}
+
+machine vendor(
+    d: Disk,
+    v: |fat|::Volume,
+    arm64: bool8
+) -> Status
+    blocks?
+    reaches |access|::FilesystemContentRead
+{
+    mutable c: Cache = Cache { .. };
+    let efi: |fat|::Entry = blocks? directory(d, v, @mutable c, v.root, 0u64, "EFI        ", true, 128u64);
+    let dir: |fat|::Entry = blocks? directory(d, v, @mutable c, efi.cluster, 0u64, "UBUNTU     ", true, 128u64);
+    let shim_name: @[u8] = match arm64 {
+        true -> "SHIMAA64EFI",
+        false -> "SHIMX64 EFI"
+    };
+    let grub_name: @[u8] = match arm64 {
+        true -> "GRUBAA64EFI",
+        false -> "GRUBX64 EFI"
+    };
+    let shim: |fat|::Entry = blocks? directory(d, v, @mutable c, dir.cluster, 0u64, shim_name, false, 128u64);
+    let grub: |fat|::Entry = blocks? directory(d, v, @mutable c, dir.cluster, 0u64, grub_name, false, 128u64);
+    let cfg: |fat|::Entry = blocks? directory(d, v, @mutable c, dir.cluster, 0u64, "GRUB    CFG", false, 128u64);
+    let first: u64 = |fat|::sector(v, cfg.cluster);
     mutable bytes: [u8; 512];
-    let ok: bool8 = at != 0u64 && unit > 0u64 && app.size > 0u64 && app.size <= 67108864u64 && blocks? read(d, at, @mutable bytes[..]) && |fat|::application(
-        @bytes[..],
-        app.size,
-        arm64
-    ) && blocks? chain(d, v, @mutable c, app.cluster, ((app.size - 1u64) / unit) +% 1u64);
-    ok
+    let result: Status = match {
+        !blocks? image(d, v, @mutable c, shim, arm64) -> Status::Shim,
+        shim.cluster == grub.cluster || !blocks? image(d, v, @mutable c, grub, arm64) -> Status::Grub,
+        first != 0u64 && cfg.size > 0u64 && cfg.size <= 512u64 && cfg.cluster != shim.cluster && cfg.cluster != grub.cluster && blocks? chain(d, v, @mutable c, cfg.cluster, 1u64) && blocks? read(d, first, @mutable bytes[..]) && |fat|::handoff(@bytes[..cfg.size]) ->
+            Status::Ok,
+        _ -> Status::Handoff
+    };
+    result
 }
 
 machine ubuntu(
@@ -285,6 +335,7 @@ public machine check(
         options.gpt_only -> Status::Ok,
         !boot || v.unit == 0u64 -> Status::Fat,
         options.ubuntu -> blocks? ubuntu(d, layout),
+        options.ubuntu_efi -> blocks? vendor(d, v, options.arm64),
         !blocks? loader(d, v, options.arm64) -> Status::Loader,
         options.alpine && (layout.root_length < 3u64 || !blocks? read(d, layout.root +% 2u64, @mutable bytes[..])) -> Status::Root,
         options.alpine && options.arm64 && !|gpt|::ext4(@bytes[..], layout) -> Status::Root,

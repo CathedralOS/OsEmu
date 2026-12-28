@@ -113,8 +113,15 @@ the high register bank during setup and the high-order byte selector
 in device control. Earlier OSST records decode with the extended flag
 clear and zero high registers. Restore checks the complete remaining
 range and rejects an extended flag on an idle or IDENTIFY task.
-Slot byte 56 preserves PIIX standby. Only an idle or identifying
-PIO disk can be in standby. The SATA profile uses its port state.
+Slot byte 56 preserves PIIX standby. A parked PIO disk can be idle
+or transferring IDENTIFY or SMART data. SATA stores standby in its port.
+
+ATA slot byte 58 holds three [SMART](../ata/#smart-health-data) flags.
+Bit 0 means present, bit 1 means enabled and bit 2 records autosave.
+Zero preserves the original disk profile in older records. Phase 4
+represents a partial SMART page read. Restore checks the signature,
+feature, cursor and enable state before regenerating the exact page.
+The raw image and OSAD format are unchanged.
 
 ## SATA recovery
 

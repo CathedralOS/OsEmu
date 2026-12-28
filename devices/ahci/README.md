@@ -127,7 +127,7 @@ Only aligned 32-bit register accesses are supported.
 The [command engine](command.omg) executes requests
 synchronously, in ascending slot order. It supports all 32 slots,
 soft reset, COMRESET, IDENTIFY, transfer mode selection, CHECK POWER
-MODE, FLUSH CACHE, TRIM and ordinary or extended READ/WRITE SECTORS and
+MODE, [SMART](../ata/#smart-health-data), FLUSH CACHE, TRIM and ordinary or extended READ/WRITE SECTORS and
 READ/WRITE DMA. Each issued command updates the transferred-byte
 count and reports completion through the port registers and received
 FIS area. A failed command latches a task file or host bus error.
@@ -148,6 +148,25 @@ controller uses borrowed guest RAM and an [ATA drive](../ata/) with
 either raw or sparse backing. Extended requests still fit within the
 existing drive geometry. Sparse writes check the whole page budget
 before committing the first sector.
+
+### Check SMART through Linux
+
+The SMART data and threshold commands require a read list of exactly
+512 bytes. They set PSS and complete with a register FIS. The transferred
+byte count includes the page, while disk read statistics exclude it.
+Non-data SMART commands require an empty list. RETURN STATUS writes
+4Fh and C2h to the LBA mid and high bytes of the register FIS.
+
+An Omega probe inside cold Alpine 3.22.2 used ATA PASS-THROUGH(16)
+on a disposable 256 GiB OSAD disk under `--ram=512 --ahci-cd-msi`.
+It checked IDENTIFY, RETURN STATUS, the attribute IDs and both page
+checksums, enabled autosave, disabled SMART and checked IDENTIFY
+again. A 157,216,696-byte OSFC restored with SMART disabled. The
+probe re-enabled SMART, repeated the checks and saw the enabled
+bit in IDENTIFY. The guest powered down through S5 with 21 SATA
+commands, zero errors and zero disk writes. Both passes also worked
+in one cold `--piix-dma` boot. Linux warned that the probe's SCSI
+ioctl was deprecated. These checks have not run under Windows.
 
 ### Verify and force unit access
 

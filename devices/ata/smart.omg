@@ -1,0 +1,125 @@
+// SMART describes the emulated medium. The virtual disk has no bad
+// sectors, physical link noise, host sensors or background tasks.
+use {omega}/language/core/collections/slice.omg;
+
+// Keep zero as the legacy profile for old controller checkpoints.
+const PRESENT: u8 = 1u8;
+const ENABLED: u8 = 2u8;
+const AUTOSAVE: u8 = 4u8;
+public const FRESH: u8 = 3u8;
+public const SIGNATURE: u32 = 0x00c24f00u32;
+
+public machine valid(
+    mode: u8
+) -> bool8
+    reaches none
+{
+    mode == 0u8 || (mode & 0xf9u8) == PRESENT
+}
+
+public machine identify(
+    index: u64,
+    word: u16,
+    mode: u8
+) -> u16
+    reaches none
+{
+    transition {
+        (mode & PRESENT) == 0u8 -> word,
+        index == 82u64 || (index == 85u64 && (mode & ENABLED) != 0u8) -> word | 1u16,
+        index == 87u64 -> word | 0x4000u16,
+        _ -> word
+    }
+}
+
+public data Decision [copy] {
+    accepted: bool8;
+    input: bool8;
+    mode: u8;
+}
+
+// T13/1321D section 8.41. No state is committed until the transport
+// validates the command direction and, on AHCI, the descriptor list.
+public machine request(
+    mode: u8,
+    feature: u8,
+    count: u8,
+    low: u32
+) -> Decision
+    reaches none
+{
+    let active: bool8 = (mode & ENABLED) != 0u8;
+    let input: bool8 = feature == 0xd0u8 || feature == 0xd1u8;
+    let next: u8 = match {
+        feature == 0xd8u8 -> mode | ENABLED,
+        !active -> 0u8,
+        feature == 0xd9u8 -> mode & 0xfdu8,
+        feature == 0xd2u8 && count == 0xf1u8 -> mode | AUTOSAVE,
+        feature == 0xd2u8 && count == 0u8 -> mode & 0xfbu8,
+        feature == 0xdau8 || input -> mode,
+        _ -> 0u8
+    };
+    let accepted: bool8 = valid(mode) && mode != 0u8 && next != 0u8 && (low & 0x00ffff00u32) == SIGNATURE;
+    Decision { accepted: accepted, input: input && accepted, mode: next }
+}
+
+machine checksum(
+    block: @[u8],
+    sum: u8
+) -> u8
+    terminates by block.length
+    reaches none
+{
+    transition block.length == 0u64 {
+        true -> 0u8 -% sum,
+        false -> checksum(@block[1..], sum +% block[0])
+    }
+}
+
+machine attribute(
+    row: @mutable [u8],
+    id: u8,
+    thresholds: bool8
+)
+    requires row.length == 12u64
+    reaches none
+{
+    row[0] = id;
+    match thresholds {
+        true -> {
+            row[1] = 1u8;
+        },
+        false -> {
+            row[1] = match id == 5u8 {
+                true -> 3u8,
+                false -> 2u8
+            };
+            row[3] = 100u8;
+            row[4] = 100u8;
+        }
+    };
+}
+
+public machine page(
+    block: @mutable [u8; 512],
+    feature: u8
+)
+    reaches none
+{
+    let thresholds: bool8 = feature == 0xd1u8;
+    |slice|::fill_bytes(@mutable block[..], 0u8);
+    block[0] = 1u8;
+    // Reallocated sectors, pending sectors, uncorrectable sectors
+    // and interface CRC errors. All raw counters stay at zero.
+    attribute(@mutable block[2..14], 5u8, thresholds);
+    attribute(@mutable block[14..26], 197u8, thresholds);
+    attribute(@mutable block[26..38], 198u8, thresholds);
+    attribute(@mutable block[38..50], 199u8, thresholds);
+    match thresholds {
+        true -> {},
+        false -> {
+            block[368] = 3u8; // Power-mode and event autosave support
+        }
+    };
+    block[511] = checksum(@block[..511], 0u8);
+}

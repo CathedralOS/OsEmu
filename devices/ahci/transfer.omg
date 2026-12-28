@@ -3,6 +3,7 @@
 use {osemu_ata}/ata.omg;
 use {osemu_ata}/sparse.omg;
 use {osemu_ata}/identify.omg;
+use {osemu_ata}/smart.omg;
 use {omega}/language/core/collections/slice.omg;
 use {omega}/language/core/collections/byte_observation.omg as b;
 
@@ -288,13 +289,14 @@ machine identify_word(
 machine identify_page(
     sector: @mutable [u8],
     sectors: u64,
+    mode: u8,
     pos: u64
 )
     requires pos <= 256u64 && sector.length == 512u64
     terminates by 256u64 - pos
     reaches none
 {
-    let word: u16 = identify_word(pos, sectors);
+    let word: u16 = |smart|::identify(pos, identify_word(pos, sectors), mode);
     let at: u64 = pos *% 2u64;
     let next: u64 = at +% 1u64;
     match at < 512u64 && next < 512u64 {
@@ -305,7 +307,7 @@ machine identify_page(
         false -> {}
     };
     transition pos < 256u64 {
-        true -> identify_page(sector, sectors, pos + 1u64),
+        true -> identify_page(sector, sectors, mode, pos + 1u64),
         false -> {}
     }
 }
@@ -388,7 +390,7 @@ public machine execute<'d, const Map: Translate>(
     match identify {
         true -> {
             let sectors: u64 = |ata|::sectors(disk);
-            identify_page(@mutable sector[..], sectors, 0u64);
+            identify_page(@mutable sector[..], sectors, disk.controller.smart, 0u64);
         },
         false -> {}
     };

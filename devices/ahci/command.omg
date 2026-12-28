@@ -4,6 +4,7 @@ use transfer.omg as dma;
 use ncq.omg;
 use {osemu_ata}/ata.omg;
 use {osemu_ata}/trim.omg;
+use {osemu_ata}/smart.omg;
 
 public const DHRS: u32 = 1u32;
 public const PSS: u32 = 2u32;
@@ -178,7 +179,7 @@ machine dispatch<'d, const Map: |dma|::Translate>(
     };
     let lba: u64 = ((low & 0xffffffu32) as u64) | (upper <<% 24u64);
     let n: u64 = match {
-        id || log -> 1u64,
+        id || log || cmd == 0xb0u8 -> 1u64,
         queued && amount == 0u32 -> 65536u64,
         queued -> amount as u64,
         ext && (end & 65535u32) != 0u32 -> (end & 65535u32) as u64,
@@ -212,6 +213,32 @@ machine dispatch<'d, const Map: |dma|::Translate>(
         (first & 0x8000u32) == 0u32 -> failure(cmd, 4u32, TFES),
         (queued && !tagged) || (!queued && active != 0u32) -> failure(cmd, 4u32, TFES),
         (set || power || flush || immediate) && !write_flag && list.count == 0u64 -> Result { tfd: 0x50u32, cause: DHRS, opcode: cmd, power: power, .. },
+        cmd == 0xb0u8 -> {
+            let decision: |smart|::Decision = |smart|::request(disk.controller.smart, (features & 255u32) as u8, (mode & 255u32) as u8, low);
+            match {
+                !decision.accepted || write_flag || (!decision.input && list.count != 0u64) -> failure(cmd, 4u32, TFES),
+                !decision.input -> {
+                    disk.controller.smart = decision.mode;
+                    Result { tfd: 0x50u32, cause: DHRS, opcode: cmd, .. }
+                },
+                !io.valid -> failure(cmd, 4u32, HBFS),
+                _ -> {
+                    mutable block: [u8; 512];
+                    |smart|::page(@mutable block, (features & 255u32) as u8);
+                    match |dma|::packet_input::<Map>(ram, list, @block[..], 0u64, 512u64).valid {
+                        true -> Result {
+                                tfd: 0x50u32,
+                                cause: interrupt | PSS,
+                                opcode: cmd,
+                                bytes: 512u64,
+                                high: io.high,
+                                ..
+                            },
+                        false -> failure(cmd, 4u32, HBFS)
+                    }
+                }
+            }
+        },
         log -> {
             mutable block: [u8; 512];
             let directory: bool8 = log_page == 0u32;

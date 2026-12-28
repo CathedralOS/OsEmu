@@ -209,6 +209,51 @@ machine sparse_read()
     check(target.drive.controller.cursor == 2u64);
 }
 
+machine smart_restore()
+    satisfies StorageStateTests::run
+{
+    mutable media: [u8; 2048];
+    mutable disk: |ide|::Controller = |ide|::attach(@mutable media[..]);
+    mutable sata: |ahci|::Controller = |ahci|::reset(false);
+    mutable optical: |ahci|::Controller = |pair|::optical(false);
+    mutable saved: [u8; 2048];
+    mutable again: [u8; 2048];
+    disk.fixed_ports = true;
+    // Old OSST records keep their original IDENTIFY and SMART behavior.
+    check(|record|::save(@disk, @sata, @optical, 0u64, @mutable saved[..]) && saved[314] == 3u8);
+    saved[314] = 0u8;
+    check(|record|::restore(@mutable disk, @mutable sata, @mutable optical, 0u64, @saved[..]));
+    check(disk.drive.controller.smart == 0u8 && |record|::save(@disk, @sata, @optical, 0u64, @mutable again[..]));
+    check(|slice|::bytes_equal(@saved[..], @again[..]));
+    saved[314] = 7u8;
+    check(|record|::restore(@mutable disk, @mutable sata, @mutable optical, 0u64, @saved[..]));
+    check(|ide|::write(@mutable disk, 0x1f1u16, 1u8, 0xd0u32));
+    check(|ide|::write(@mutable disk, 0x1f4u16, 1u8, 0x4fu32));
+    check(|ide|::write(@mutable disk, 0x1f5u16, 1u8, 0xc2u32));
+    check(|ide|::write(@mutable disk, 0x1f7u16, 1u8, 0xb0u32));
+    check(|ide|::read(@mutable disk, 0x1f0u16, 2u8).value == 1u32);
+    check(|record|::save(@disk, @sata, @optical, 0u64, @mutable saved[..]));
+    check(saved[257] == 4u8 && saved[314] == 7u8 && |stream|::zeros(@saved[320..832], 0u64));
+    // Metadata is regenerated from the validated feature and signature.
+    disk.drive.controller.staging[2] = 99u8;
+    check(!|record|::save(@disk, @sata, @optical, 0u64, @mutable again[..]));
+    |ide|::restart(@mutable disk);
+    saved[314] = 5u8;
+    check(!|record|::restore(@mutable disk, @mutable sata, @mutable optical, 0u64, @saved[..]));
+    saved[314] = 2u8;
+    check(!|record|::restore(@mutable disk, @mutable sata, @mutable optical, 0u64, @saved[..]));
+    saved[314] = 7u8;
+    saved[274] = 0u8;
+    check(!|record|::restore(@mutable disk, @mutable sata, @mutable optical, 0u64, @saved[..]));
+    saved[274] = 0xc2u8;
+    saved[259] = 0xdau8;
+    check(!|record|::restore(@mutable disk, @mutable sata, @mutable optical, 0u64, @saved[..]));
+    saved[259] = 0xd0u8;
+    check(disk.drive.controller.cursor == 0u64 && |record|::restore(@mutable disk, @mutable sata, @mutable optical, 0u64, @saved[..]));
+    check(|record|::save(@disk, @sata, @optical, 0u64, @mutable again[..]) && |slice|::bytes_equal(@saved[..], @again[..]));
+    check(|ide|::read(@mutable disk, 0x1f0u16, 2u8).value == 0x305u32);
+}
+
 machine extended_task_file()
     satisfies StorageStateTests::run
 {

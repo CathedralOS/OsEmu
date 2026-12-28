@@ -1,6 +1,7 @@
 // ATA PIO commands resume at a word boundary. Only a write in progress
 // owns data that cannot be recovered from the bound medium.
 use {osemu_ata}/ata.omg;
+use {osemu_ata}/smart.omg;
 use {osemu_ata}/sparse.omg;
 use {omega}/language/core/collections/byte_observation.omg as b;
 use {omega}/language/core/collections/slice.omg;
@@ -65,6 +66,11 @@ machine transfer<'d>(
             t.cursor == 0u64 && ((t.status == 0x50u8 && t.error <= 1u8) || (t.status == 0x51u8 && (t.error == 4u8 || t.error == 16u8))),
         !active -> false,
         t.phase == |ata|::Phase::Identify -> true,
+        t.phase == |ata|::Phase::Smart -> {
+            let action: |smart|::Decision = |smart|::request(t.smart, t.features, t.count, (t.lba & 0xffffffu64) as u32);
+            |smart|::page(@mutable bytes, t.features);
+            action.input && |slice|::bytes_equal(@bytes[..], @t.staging[..])
+        },
         !pio || t.standby -> false,
         !paged -> true,
         t.phase == |ata|::Phase::WriteSectors -> |sparse|::room(@d.media[..], d.layout, lba, count),
@@ -93,8 +99,8 @@ machine valid<'d>(
     let media: bool8 = t.phase == |ata|::Phase::ReadSectors || t.phase == |ata|::Phase::WriteSectors;
     let mode: bool8 = |ata|::mode(t.transfer, d.bus_master) && (!t.dma || (media && d.bus_master && !t.irq && t.cursor == 0u64));
     let banks: bool8 = t.lba <= |sparse|::LBA28_SECTORS && t.lba_high <= 0xffffffu32 && (!t.extended || media);
-    state.valid && geometry && total > 0u64 && banks && (t.head & 15u8) == 0u8 && mode && (!attached_to_sata || (ready(@t) && !t.standby && t.control == 0u8))
-        && transfer(d, @t, total)
+    state.valid && geometry && total > 0u64 && banks && |smart|::valid(t.smart) && (t.head & 15u8) == 0u8 && mode && (!attached_to_sata || (ready(@t)
+        && !t.standby && t.control == 0u8)) && transfer(d, @t, total)
 }
 
 public machine encode<'d>(
@@ -119,7 +125,8 @@ public machine encode<'d>(
         |ata|::Phase::Idle -> 0u8,
         |ata|::Phase::Identify -> 1u8,
         |ata|::Phase::ReadSectors -> 2u8,
-        |ata|::Phase::WriteSectors -> 3u8
+        |ata|::Phase::WriteSectors -> 3u8,
+        |ata|::Phase::Smart -> 4u8
     };
     out[2] = t.control;
     out[3] = t.features;
@@ -159,6 +166,7 @@ public machine encode<'d>(
         true -> 1u8,
         false -> 0u8
     };
+    out[58] = t.smart;
     valid(d, state, attached_to_sata) && (n == 0u64 || |slice|::copy_bytes_range(@t.staging[..], out, 0u64, 64u64, n))
 }
 
@@ -173,6 +181,7 @@ public machine decode<'d>(
         1u8 -> |ata|::Phase::Identify,
         2u8 -> |ata|::Phase::ReadSectors,
         3u8 -> |ata|::Phase::WriteSectors,
+        4u8 -> |ata|::Phase::Smart,
         _ -> |ata|::Phase::Idle
     };
     mutable t: |ata|::Controller = |ata|::Controller {
@@ -188,6 +197,7 @@ public machine decode<'d>(
         extended: src[11] == 1u8,
         standby: src[56] == 1u8,
         dma: src[57] == 1u8,
+        smart: src[58],
         count_high: src[12],
         lba_high: (src[13] as u32) | ((src[14] as u32) <<% 8u32) | ((src[15] as u32) <<% 16u32),
         lba: |b|::load_u64_le(src, 16u64),
@@ -196,6 +206,10 @@ public machine decode<'d>(
     };
     let ok: bool8 = match {
         t.cursor >= 256u64 -> false,
+        phase == |ata|::Phase::Smart -> {
+            |smart|::page(@mutable t.staging, t.features);
+            true
+        },
         t.cursor == 0u64 -> true,
         phase == |ata|::Phase::WriteSectors -> |slice|::copy_bytes_range(src, @mutable t.staging[..], 64u64, 0u64, t.cursor <<% 1u64),
         phase == |ata|::Phase::ReadSectors && d.layout.mode in |sparse|::Mode::Sparse ->

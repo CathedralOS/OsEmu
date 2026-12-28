@@ -3,6 +3,7 @@
 // Both RAM and drive storage belong to the caller. Commands complete at
 // the deterministic issue boundary. Unavailable features are not offered.
 use {osemu_ata}/ata.omg;
+use {osemu_ata}/smart.omg;
 use {osemu_msi}/msi.omg;
 use transfer.omg as dma;
 use command.omg;
@@ -334,6 +335,7 @@ machine receive<const Map: |dma|::Translate>(
     let value: u32 = match {
         signature && c.optical.enabled -> 0xeb1401u32,
         signature -> 1u32,
+        !c.optical.enabled && c.last == 0xb0u8 && c.tfd == 0x50u32 -> |smart|::SIGNATURE,
         _ -> 0u32
     };
     let amount: u32 = match {
@@ -350,7 +352,7 @@ machine receive<const Map: |dma|::Translate>(
             match pio {
                 true -> {
                     |dma|::put(ram, base +% 32u64, 0x0058605fu32);
-                    |dma|::put(ram, base +% 36u64, 0u32);
+                    |dma|::put(ram, base +% 36u64, value);
                     |dma|::put(ram, base +% 40u64, 0u32);
                     |dma|::put(ram, base +% 44u64, 0x50000000u32);
                     |dma|::put(ram, base +% 48u64, 512u32);
@@ -405,6 +407,7 @@ machine issue<'d, const Map: |dma|::Translate>(
                         result.opcode == 0xe0u8 -> {
                             c.standby = true;
                         },
+                        result.opcode == 0xb0u8 -> {},
                         result.opcode == 0xe1u8 || |ata|::verify_opcode(result.opcode) || (result.bytes != 0u64 && result.opcode != 0xecu8 && result.opcode != 0x2fu8) -> {
                             c.standby = false;
                         },
@@ -447,8 +450,8 @@ machine issue<'d, const Map: |dma|::Translate>(
                         false -> {}
                     };
                     match {
-                        // DSM descriptors and error logs only count toward PRDBC.
-                        result.opcode == 6u8 || result.opcode == 0x2fu8 -> {},
+                        // DSM descriptors, SMART and error logs only count toward PRDBC.
+                        result.opcode == 6u8 || result.opcode == 0x2fu8 || result.opcode == 0xb0u8 -> {},
                         result.write -> {
                             c.written_bytes = c.written_bytes +% result.bytes;
                         },

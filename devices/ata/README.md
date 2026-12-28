@@ -40,11 +40,42 @@ reports 00h in the sector count while parked and FFh otherwise.
 IDENTIFY, flush, software reset and a rejected range or capacity
 check preserve the power state. There is no synthetic spin-up delay.
 
+## SMART health data
+
+Fresh disks support SMART on both PIO channels and [AHCI](../ahci/).
+Bit 0 of IDENTIFY word 82 reports support. The same bit in word 85
+shows whether SMART is enabled. Issue command B0h with cylinder
+bytes 4Fh and C2h and select the operation in the features register.
+
+| Feature | Operation |
+| --- | --- |
+| D0h | Read one 512-byte SMART data page |
+| D1h | Read one 512-byte attribute threshold page |
+| D2h | Enable autosave with sector count F1h or disable with 00h |
+| D8h, D9h | Enable or disable SMART |
+| DAh | Return 4Fh and C2h for a healthy disk |
+
+The [shared implementation](smart.omg) follows
+[T13/1321D sections 6.14 and 8.41](https://www.seagate.com/support/disc/manuals/ata/d1153r17.pdf#page=206)
+and uses [QEMU's SMART handler](https://github.com/qemu/qemu/blob/v11.0.0/hw/ide/core.c#L1790-L1888)
+as a reference for the attribute pages. Each page has a zero byte sum
+modulo 256. The virtual disk has zero reallocated, pending and
+uncorrectable sectors and zero interface CRC errors. These fixed values
+describe only the emulated disk. No host sensors are read. Error logs,
+self-tests and offline data collection are unavailable. Unsupported
+subcommands, invalid signatures and requests other than ENABLE while
+disabled return ABRT.
+
+SMART starts enabled with autosave off. Both settings survive controller
+resets and [OSST checkpoints](../storage_state/). A fresh attachment of
+a raw or OSAD image starts a new drive with default settings. SMART
+operations preserve standby and never write the backing.
+
 ## Extended addressing
 
 READ SECTORS EXT (24h), WRITE SECTORS EXT (34h) and FLUSH CACHE EXT
 (EAh) are available on either backing. Smaller disks keep the Cathedral
-IDENTIFY response. Disks with more than 268,435,455 sectors advertise
+serial and LBA28 capacity. Disks with more than 268,435,455 sectors advertise
 the ATA-6 48-bit addressing feature set, saturate words 60–61 at
 `0x0fffffff` and return the full size in words 100–103.
 

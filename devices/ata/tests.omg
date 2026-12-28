@@ -406,6 +406,90 @@ machine read_identify<'disk>(
     }
 }
 
+machine smart_sector<'disk>(
+    drive: @mutable |ata|::Drive<'disk>,
+    feature: u32,
+    threshold: bool8
+)
+    crashes? Trap
+{
+    mutable words: [u32; 256];
+    let lba: u64 = drive.controller.lba;
+    put(drive, 0x171u16, feature);
+    put(drive, 0x177u16, 0xb0u32);
+    check(|ata|::interrupt(drive) && get(drive, 0x177u16) == 0x58u32);
+    read_identify(drive, @mutable words, 256u64);
+    check(!|ata|::interrupt(drive) && get(drive, 0x177u16) == 0x50u32 && drive.controller.lba == lba && drive.controller.count == 1u8);
+    check(words[0] == 1u32 && (words[7] & 255u32) == 197u32 && (words[13] & 255u32) == 198u32 && (words[19] & 255u32) == 199u32);
+    check(sum(@words, 0u64, 0u32) == 0u32);
+    match threshold {
+        true -> check(words[1] == 0x105u32 && words[2] == 0u32 && words[184] == 0u32),
+        false -> check(words[1] == 0x305u32 && words[2] == 0x6400u32 && words[184] == 3u32)
+    };
+
+    machine sum(
+        src: @[u32; 256],
+        i: u64,
+        total: u32
+    ) -> u32
+        requires i <= 256u64
+        terminates by 256u64 - i
+        reaches none
+    {
+        transition i == 256u64 {
+            true -> total & 255u32,
+            false -> sum(src, i + 1u64, total +% src[i] +% (src[i] >> 8u32))
+        }
+    }
+}
+
+machine smart_commands()
+    satisfies AtaTests::run
+{
+    mutable media: [u8; 2048];
+    mutable d: |ata|::Drive = |ata|::attach(@mutable media[..]);
+    mutable words: [u32; 256];
+    put(@mutable d, 0x171u16, 0xd0u32);
+    put(@mutable d, 0x177u16, 0xb0u32);
+    check(get(@mutable d, 0x177u16) == 0x51u32 && get(@mutable d, 0x171u16) == 4u32);
+    put(@mutable d, 0x174u16, 0x4fu32);
+    put(@mutable d, 0x175u16, 0xc2u32);
+    smart_sector(@mutable d, 0xd0u32, false);
+    smart_sector(@mutable d, 0xd1u32, true);
+    put(@mutable d, 0x171u16, 0xdau32);
+    put(@mutable d, 0x177u16, 0xb0u32);
+    check(get(@mutable d, 0x177u16) == 0x50u32 && get(@mutable d, 0x174u16) == 0x4fu32 && get(@mutable d, 0x175u16) == 0xc2u32);
+    put(@mutable d, 0x171u16, 0xd2u32);
+    put(@mutable d, 0x177u16, 0xb0u32);
+    check(get(@mutable d, 0x177u16) == 0x51u32 && d.controller.smart == 3u8);
+    put(@mutable d, 0x172u16, 0xf1u32);
+    put(@mutable d, 0x177u16, 0xb0u32);
+    check(get(@mutable d, 0x177u16) == 0x50u32 && d.controller.smart == 7u8);
+    put(@mutable d, 0x171u16, 0xd9u32);
+    put(@mutable d, 0x177u16, 0xb0u32);
+    put(@mutable d, 0x376u16, 4u32);
+    put(@mutable d, 0x376u16, 0u32);
+    check(d.controller.smart == 5u8);
+    put(@mutable d, 0x177u16, 0xecu32);
+    read_identify(@mutable d, @mutable words, 256u64);
+    check(words[82] == 1u32 && words[85] == 0u32 && words[87] == 0x4000u32);
+    put(@mutable d, 0x174u16, 0x4fu32);
+    put(@mutable d, 0x175u16, 0xc2u32);
+    put(@mutable d, 0x171u16, 0xdau32);
+    put(@mutable d, 0x177u16, 0xb0u32);
+    check(get(@mutable d, 0x177u16) == 0x51u32);
+    put(@mutable d, 0x171u16, 0xd8u32);
+    put(@mutable d, 0x177u16, 0xb0u32);
+    check(get(@mutable d, 0x177u16) == 0x50u32 && d.controller.smart == 7u8);
+    put(@mutable d, 0x171u16, 0xd2u32);
+    put(@mutable d, 0x172u16, 0u32);
+    put(@mutable d, 0x177u16, 0xb0u32);
+    check(get(@mutable d, 0x177u16) == 0x50u32 && d.controller.smart == 3u8);
+    put(@mutable d, 0x171u16, 0xd4u32);
+    put(@mutable d, 0x177u16, 0xb0u32);
+    check(get(@mutable d, 0x177u16) == 0x51u32);
+}
+
 machine test_cathedral_identify()
     satisfies AtaTests::run
 {
@@ -429,6 +513,7 @@ machine test_cathedral_identify()
     check((words[49u64] & 0xA00u32) == 0xA00u32);
     check(words[53] == 2u32 && words[64] == 3u32 && words[80] == 0x10u32);
     check((words[83u64] & 0x1000u32) != 0u32);
+    check(words[82] == 1u32 && words[85] == 1u32 && words[87] == 0x4000u32);
     check(words[60u64] == 16u32 && words[61u64] == 0u32);
 }
 

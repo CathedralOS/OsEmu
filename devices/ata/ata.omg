@@ -3,6 +3,7 @@
 // at a time. There is no write cache between this controller and its image.
 use {omega}/language/core/collections/slice.omg;
 use identify.omg;
+use smart.omg;
 use sparse.omg;
 
 public const DATA: u16 = 0x170u16;
@@ -18,6 +19,7 @@ public data Phase [copy] {
     case Identify;
     case ReadSectors;
     case WriteSectors;
+    case Smart;
 }
 
 public data Controller [copy] {
@@ -33,6 +35,7 @@ public data Controller [copy] {
     lba_high: u32;
     extended: bool8;
     standby: bool8;
+    smart: u8;
     dma: bool8;
     status: u8;
     error: u8;
@@ -84,6 +87,7 @@ public machine reset(
         lba_high: 0u32,
         extended: false,
         standby: false,
+        smart: |smart|::FRESH,
         dma: false,
         status: status,
         error: 1u8,
@@ -92,6 +96,18 @@ public machine reset(
         cursor: 0u64,
         staging: buffer
     }
+}
+
+// The SMART enable and autosave settings belong to the attached drive.
+public machine restart(
+    task: @mutable Controller,
+    control: u8
+)
+    reaches none
+{
+    let mode: u8 = task.smart;
+    $task = reset(control);
+    task.smart = mode;
 }
 
 // Invalid media presents an empty channel. The slice remains in the caller's
@@ -246,6 +262,21 @@ machine begin(
             task.phase = Phase::Identify;
             task.status = DATA_READY;
         },
+        command == 0xb0u8 -> {
+            let decision: |smart|::Decision = |smart|::request(task.smart, task.features, task.count, (task.lba & 0xffffffu64) as u32);
+            match {
+                !decision.accepted -> abort(task, ABORT),
+                decision.input -> {
+                    |smart|::page(@mutable task.staging, task.features);
+                    task.phase = Phase::Smart;
+                    task.status = DATA_READY;
+                },
+                _ -> {
+                    task.smart = decision.mode;
+                    task.status = READY;
+                }
+            };
+        },
         command == 0xE7u8 || command == 0xeau8 -> {
             task.phase = Phase::Idle;
             task.status = READY;
@@ -350,8 +381,9 @@ machine advance(
     match task.cursor == 256u64 {
         true -> {
             task.cursor = 0u64;
-            let done: bool8 = task.phase == Phase::Identify || remaining(task) == 1u64;
-            match task.phase != Phase::Identify {
+            let metadata: bool8 = task.phase == Phase::Identify || task.phase == Phase::Smart;
+            let done: bool8 = metadata || remaining(task) == 1u64;
+            match !metadata {
                 true -> {
                     let next: u64 = address(task) +% 1u64;
                     move_address(task, next);
@@ -400,7 +432,14 @@ machine receive_word<'disk>(
                 false -> |identify|::word(cursor, total)
             };
             advance(@mutable drive.controller);
-            result
+            |smart|::identify(cursor, result, drive.controller.smart)
+        },
+        drive.controller.phase == Phase::Smart -> {
+            let pos: u64 = cursor * 2u64;
+            let lo: u16 = drive.controller.staging[pos] as u16;
+            let hi: u16 = drive.controller.staging[pos + 1u64] as u16;
+            advance(@mutable drive.controller);
+            lo | (hi <<% 8u16)
         },
         drive.controller.phase == Phase::ReadSectors && drive.layout.mode in |sparse|::Mode::Sparse -> sparse_word(drive, lba, cursor),
         drive.controller.phase == Phase::ReadSectors && lba < total && offset < drive.media.length && high < drive.media.length -> {
@@ -525,7 +564,7 @@ machine register_write(
             match ((task.control ^ value) & 4u8) != 0u8 {
                 true -> {
                     let standby: bool8 = task.standby;
-                    $task = reset(value);
+                    restart(task, value);
                     task.standby = standby;
                 },
                 false -> {

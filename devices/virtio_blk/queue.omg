@@ -1,5 +1,7 @@
 use {omega}/language/core/collections/slice.omg;
 use media.omg;
+use sparse_io.omg;
+use {osemu_ata}/sparse.omg;
 use ring.omg;
 
 public data State [copy] {
@@ -51,6 +53,7 @@ machine result(
 // every payload was checked to exclude the entire queue metadata region.
 machine copy<'disk>(
     image: @mutable |media|::Image<'disk>,
+    layout: @mutable |sparse|::Layout,
     ram: @mutable [u8],
     base: |ring|::Window,
     op: u64,
@@ -63,11 +66,12 @@ machine copy<'disk>(
 {
     transition remaining == 0u64 {
         true -> true,
-        false -> segment(image, ram, base, op, index, offset, remaining)
+        false -> segment(image, layout, ram, base, op, index, offset, remaining)
     }
 
     machine segment<'a>(
         image: @mutable |media|::Image<'a>,
+        layout: @mutable |sparse|::Layout,
         ram: @mutable [u8],
         base: |ring|::Window,
         op: u64,
@@ -80,12 +84,13 @@ machine copy<'disk>(
         reaches none
     {
         let d: |ring|::Descriptor = |ring|::mapped(ram, base, index);
-        let ok: bool8 = match op == 8u64 {
-            true -> |slice|::copy_bytes_range("OSEMU-VIRTIO-BLK-001", ram, offset, d.address, d.length),
-            false -> |media|::transfer(image, ram, op == 1u64, offset, d.address, d.length)
+        let ok: bool8 = match {
+            op == 8u64 -> |slice|::copy_bytes_range("OSEMU-VIRTIO-BLK-001", ram, offset, d.address, d.length),
+            layout.mode in |sparse|::Mode::Sparse -> |sparse_io|::transfer(image, layout, ram, op == 1u64, offset, d.address, d.length),
+            _ -> |media|::transfer(image, ram, op == 1u64, offset, d.address, d.length)
         };
         transition ok {
-            true -> copy(image, ram, base, op, d.next, offset +% d.length, remaining - 1u64),
+            true -> copy(image, layout, ram, base, op, d.next, offset +% d.length, remaining - 1u64),
             false -> false
         }
     }
@@ -124,7 +129,8 @@ public machine notify_profile<'disk>(
 )
     reaches none
 {
-    notify_mapped(q, ram, |ring|::Banks { origin: origin,.. }, image, flush, firmware)
+    mutable layout: |sparse|::Layout = |sparse|::Layout { mode: |sparse|::Mode::Raw, .. };
+    notify_mapped(q, ram, |ring|::Banks { origin: origin,.. }, image, @mutable layout, flush, firmware)
 }
 
 public machine notify_mapped<'disk>(
@@ -132,6 +138,7 @@ public machine notify_mapped<'disk>(
     ram: @mutable [u8],
     banks: |ring|::Banks,
     image: @mutable |media|::Image<'disk>,
+    layout: @mutable |sparse|::Layout,
     flush: bool8,
     firmware: bool8
 )
@@ -147,13 +154,14 @@ public machine notify_mapped<'disk>(
     transition {
         q.broken || q.pfn == 0u32 -> {},
         !valid -> fail(q),
-        _ -> available(q, ram, image, base, flush)
+        _ -> available(q, ram, image, layout, base, flush)
     }
 
     machine available<'a>(
         q: @mutable State,
         ram: @mutable [u8],
         image: @mutable |media|::Image<'a>,
+        layout: @mutable |sparse|::Layout,
         base: |ring|::Window,
         flush: bool8
     )
@@ -166,7 +174,7 @@ public machine notify_mapped<'disk>(
         |slice|::fill_bytes(@mutable seen[..], 0u8);
         transition count > |ring|::SIZE {
             true -> fail(q),
-            false -> service(q, ram, image, base, flush, (flags & 1u64) == 0u64, count, @mutable seen)
+            false -> service(q, ram, image, layout, base, flush, (flags & 1u64) == 0u64, count, @mutable seen)
         }
     }
 
@@ -174,6 +182,7 @@ public machine notify_mapped<'disk>(
         q: @mutable State,
         ram: @mutable [u8],
         image: @mutable |media|::Image<'a>,
+        layout: @mutable |sparse|::Layout,
         base: |ring|::Window,
         flush: bool8,
         interrupt: bool8,
@@ -185,7 +194,7 @@ public machine notify_mapped<'disk>(
     {
         transition left == 0u64 || q.broken {
             true -> {},
-            false -> issue(q, ram, image, base, flush, interrupt, left, seen)
+            false -> issue(q, ram, image, layout, base, flush, interrupt, left, seen)
         }
     }
 
@@ -193,6 +202,7 @@ public machine notify_mapped<'disk>(
         q: @mutable State,
         ram: @mutable [u8],
         image: @mutable |media|::Image<'a>,
+        layout: @mutable |sparse|::Layout,
         base: |ring|::Window,
         flush: bool8,
         interrupt: bool8,
@@ -206,12 +216,17 @@ public machine notify_mapped<'disk>(
         let slot: u64 = ((q.sequence as u64) & 127u64) <<% 1u64;
         let head: u64 = |ring|::word(ram, base.offset +% |ring|::AVAIL +% 4u64 +% slot);
         let request: |ring|::Request = |ring|::inspect(ram, base, head, seen);
-        let status: u8 = result(request, image.storage.length >> 9u64, image.read_only, flush);
+        let status_code: u8 = result(request, |sparse_io|::sectors(image.storage.length, $layout), image.read_only, flush);
+        let check: bool8 = request.valid && status_code == OK && request.operation <= 1u64;
+        let status: u8 = match check && !|sparse_io|::ready(@image.storage[..], layout, request.operation == 1u64, request.sector, request.length) {
+            true -> IO_ERROR,
+            false -> status_code
+        };
         let offset: u64 = match request.operation == 8u64 {
             true -> 0u64,
             false -> request.sector <<% 9u64
         };
-        let done: bool8 = request.valid && (status != OK || copy(image, ram, base, request.operation, request.first, offset, request.segments));
+        let done: bool8 = request.valid && (status != OK || copy(image, layout, ram, base, request.operation, request.first, offset, request.segments));
         match done {
             true -> {
                 let written: u64 = match status == OK && (request.operation == 0u64 || request.operation == 8u64) {
@@ -229,6 +244,6 @@ public machine notify_mapped<'disk>(
             },
             false -> fail(q)
         };
-        service(q, ram, image, base, flush, interrupt, left - 1u64, seen)
+        service(q, ram, image, layout, base, flush, interrupt, left - 1u64, seen)
     }
 }

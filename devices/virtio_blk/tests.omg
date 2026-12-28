@@ -1,5 +1,6 @@
 use media.omg;
 use ring.omg;
+use {osemu_ata}/sparse.omg;
 use state.omg as transport;
 use mmio.omg;
 use virtio_blk.omg as blk;
@@ -185,6 +186,66 @@ machine split_bank_refusal()
     // The descriptor table fits. Its used ring would land in the gap.
     check(|blk|::write_mapped(@mutable d, @mutable ram[..], banks, 0xc008u16, 4u8, 3u32));
     check(d.controller.ring.broken && d.controller.ring.sequence == 0u16);
+}
+
+machine sparse_scatter()
+    satisfies VirtioBlkTests::run
+{
+    // A non-sector-sized prefix and a second descriptor that crosses
+    // the 64 KiB page boundary share the same logical sector.
+    mutable arena: [u8; 131080];
+    mutable ram: [u8; 32768];
+    let layout: |sparse|::Layout = |sparse|::create(@mutable arena[..], 256u64);
+    mutable d: |blk|::Drive = |blk|::attach(@mutable arena[..], false);
+    d.layout = layout;
+    setup(@mutable d, @mutable ram[..]);
+    check(!|blk|::raw(@d) && get(@mutable d, 20u16, 4u8) == 256u32);
+    request(@mutable ram[..], 1u32, 127u64, 1024u32, 0u32);
+    desc(@mutable ram[..], 1u64, 0x4000u64, 301u32, 1u32, 3u32);
+    desc(@mutable ram[..], 3u64, 0x5000u64, 723u32, 1u32, 2u32);
+    ram[0x4000] = 0x42u8;
+    ram[0x412c] = 0xaau8;
+    ram[0x5000] = 0x11u8;
+    ram[0x50d2] = 0x12u8;
+    ram[0x50d3] = 0x13u8;
+    ram[0x52d2] = 0xfcu8;
+    put(@mutable d, @mutable ram[..], 16u16, 2u8, 0u32);
+    check(ram[0x3100] == 0u8 && d.layout.allocated == 2u64 && !d.layout.exhausted);
+    request(@mutable ram[..], 0u32, 127u64, 1024u32, 2u32);
+    ram[0x1802] = 2u8;
+    |slice|::fill_bytes(@mutable ram[0x4000..0x4400], 0u8);
+    put(@mutable d, @mutable ram[..], 16u16, 2u8, 0u32);
+    check(ram[0x4000] == 0x42u8 && ram[0x412c] == 0xaau8 && ram[0x412d] == 0x11u8);
+    check(ram[0x41ff] == 0x12u8 && ram[0x4200] == 0x13u8 && ram[0x43ff] == 0xfcu8);
+    check(d.controller.ring.sequence == 2u16 && !d.controller.ring.broken);
+    // The first nonexistent sector must not reach the slot table.
+    request(@mutable ram[..], 0u32, 256u64, 512u32, 2u32);
+    ram[0x1802] = 3u8;
+    put(@mutable d, @mutable ram[..], 16u16, 2u8, 0u32);
+    check(ram[0x3100] == 1u8 && ram[0x4000] == 0x42u8 && !d.controller.ring.broken);
+}
+
+machine sparse_slot_limit()
+    satisfies VirtioBlkTests::run
+{
+    mutable arena: [u8; 65544];
+    mutable ram: [u8; 32768];
+    let layout: |sparse|::Layout = |sparse|::create(@mutable arena[..], 256u64);
+    mutable d: |blk|::Drive = |blk|::attach(@mutable arena[..], false);
+    d.layout = layout;
+    setup(@mutable d, @mutable ram[..]);
+    request(@mutable ram[..], 1u32, 127u64, 1024u32, 0u32);
+    ram[0x4000] = 0x33u8;
+    put(@mutable d, @mutable ram[..], 16u16, 2u8, 0u32);
+    check(ram[0x3100] == 1u8 && d.layout.exhausted && d.layout.allocated == 0u64);
+    check(!d.controller.ring.broken && d.image.storage.length >= 8u64 && |b|::load_u64_le(@d.image.storage[..], 0u64) == 0u64);
+    request(@mutable ram[..], 0u32, 127u64, 1024u32, 2u32);
+    ram[0x1802] = 2u8;
+    ram[0x43ff] = 0x44u8;
+    put(@mutable d, @mutable ram[..], 16u16, 2u8, 0u32);
+    check(ram[0x3100] == 0u8 && ram[0x4000] == 0u8 && ram[0x43ff] == 0u8 && d.layout.allocated == 0u64);
+    d.layout.table = 0u64;
+    check(|blk|::sectors(@d) == 0u64 && !|blk|::claims(@d, 0xc000u16, 4u8));
 }
 
 machine read_boot_sector()

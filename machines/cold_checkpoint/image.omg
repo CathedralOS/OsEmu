@@ -120,7 +120,8 @@ public machine topology(
         true -> |payload|::header(@src[STORAGE..FIXED]),
         false -> |payload|::Layout { .. }
     };
-    let valid: bool8 = !h.virtio || (!layout.sata && !layout.sata_cd && !layout.dma && !layout.first.sparse && layout.first.bytes >= 2048u64 && layout.first.bytes <= 0x8000000u64);
+    let raw: bool8 = layout.first.bytes >= 2048u64 && layout.first.bytes <= 0x8000000u64;
+    let valid: bool8 = !h.virtio || (!layout.sata && !layout.sata_cd && !layout.dma && (layout.first.sparse || raw));
     transition layout.valid && valid && layout.size == src.length -% h.disk_start {
         true -> layout,
         false -> |payload|::Layout { .. }
@@ -145,7 +146,7 @@ machine supported<'m>(
 ) -> bool8
     reaches none
 {
-    |virtio|::supported(system) && system.memory.ram.base == 0u64 && system.memory.rom.legacy && system.memory.rom.ignore_code_writes && |flash|::layout(
+    system.memory.ram.base == 0u64 && system.memory.rom.legacy && system.memory.rom.ignore_code_writes && |flash|::layout(
         system.memory.rom.code.length,
         system.memory.rom.vars.length
     ).valid && system.video.capacity == system.vram.length && system.disk.fixed_ports && (system.optical.present || system.disk.cd.media.length == system.disc.length)
@@ -160,7 +161,8 @@ public machine measure<'m>(
     let vram: u64 = |pages|::measure(@system.vram[..]);
     let disks: u64 = |payload|::measure(@system.disk);
     let total: u64 = FIXED +% system.memory.rom.code.length +% system.memory.rom.vars.length +% |hp|::measure(@system.timer) +% |virtio|::measure(@system.virtio) +% ram +% vram +% disks;
-    let ok: bool8 = supported(system) && ram != |pages|::INVALID && vram != |pages|::INVALID && disks <= MAX_IMAGE && total <= MAX_IMAGE;
+    let ok: bool8 = supported(system) && |virtio|::supported(system) && ram != |pages|::INVALID && vram != |pages|::INVALID && disks <= MAX_IMAGE
+        && total <= MAX_IMAGE;
     transition ok {
         true -> total,
         false -> 0u64
@@ -225,8 +227,8 @@ public machine save_serial<'m>(
         system.memory.rom.errors,
         system.memory.rom.cleared
     );
-    let ready: bool8 = supported(system) && flash_ok && |fw_cfg|::valid_cursor(@board.config) && board.phase < 64u8 && system.pit_shift <= 4u8
-        && (system.pit_group as u64) < (1u64 <<% (system.pit_shift as u64));
+    let ready: bool8 = supported(system) && |virtio|::supported(system) && flash_ok && |fw_cfg|::valid_cursor(@board.config) && board.phase < 64u8
+        && system.pit_shift <= 4u8 && (system.pit_group as u64) < (1u64 <<% (system.pit_shift as u64));
     let result: Status = match {
         !ready -> Status::Machine,
         out.length < FIXED || out.length > MAX_IMAGE || disks > out.length -> Status::Format,
@@ -337,9 +339,11 @@ public machine restore_fresh<'m>(
             let status: Status = match {
                 !ready -> Status::Pages,
                 !|hp|::restore(@mutable timer, @src[timers..h.transport_start]) -> Status::Interrupts,
-                !|virtio|::restore(@mutable adapter, @system.disk.drive, h.ram, @src[STORAGE + 256u64..STORAGE + 832u64], @src[h.transport_start..h.ram_start]) ->
-                    Status::Storage,
+                !|virtio|::restore(@mutable adapter, h.ram, @src[h.transport_start..h.ram_start]) -> Status::Storage,
                 !|payload|::restore(@mutable system.disk, @src[STORAGE..FIXED], @src[h.disk_start..]) -> Status::Storage,
+                // A fresh OSAD arena gains its logical geometry during payload restore.
+                !|virtio|::supported(@$system) || (h.virtio && !|virtio|::valid_task(@system.disk.drive, @src[STORAGE + 256u64..STORAGE + 832u64])) ->
+                    Status::Storage,
                 _ -> registers(board, system, @src[..FIXED])
             };
             match status in Status::Ok {

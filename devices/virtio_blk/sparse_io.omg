@@ -1,0 +1,104 @@
+// The legacy PCI adapter can borrow the same sparse arena as PIIX or
+// AHCI. It exposes logical sectors only, never the slot table.
+use {osemu_ata}/sparse.omg;
+use {omega}/language/core/collections/slice.omg;
+use media.omg;
+
+public machine sectors(
+    bytes: u64,
+    layout: |sparse|::Layout
+) -> u64
+    reaches none
+{
+    let capacity: u64 = match {
+        layout.mode in |sparse|::Mode::Raw && |media|::valid(bytes) -> bytes >> 9u64,
+        layout.mode in |sparse|::Mode::Sparse && bytes != 0u64 && |sparse|::required(layout.sectors, layout.capacity) == bytes && layout.table == |sparse|::pages(layout.sectors) *% 4u64 && layout.allocated <= layout.capacity ->
+            layout.sectors,
+        _ -> 0u64
+    };
+    capacity
+}
+
+// Preflight every touched page before a sector or DMA byte changes.
+// A full arena is an I/O error, independent of the queue's validity.
+public machine ready(
+    backing: @[u8],
+    layout: @mutable |sparse|::Layout,
+    write: bool8,
+    first: u64,
+    bytes: u64
+) -> bool8
+    reaches none
+{
+    let count: u64 = bytes >> 9u64;
+    let end: u64 = first +% count;
+    let pages: u64 = ((end -% 1u64) >> 7u64) -% (first >> 7u64) +% 1u64;
+    let ok: bool8 = match {
+        layout.mode in |sparse|::Mode::Raw -> true,
+        first >= end || end > layout.sectors || pages > 513u64 || count > 65536u64 -> false,
+        !readable(backing, $layout, first >> 7u64, pages) -> false,
+        write && !|sparse|::room(backing, $layout, first, count) -> {
+            layout.exhausted = true;
+            false
+        },
+        _ -> true
+    };
+    ok
+
+    machine readable(
+        src: @[u8],
+        layout: |sparse|::Layout,
+        page: u64,
+        left: u64
+    ) -> bool8
+        terminates by left
+        reaches none
+    {
+        let n: u64 = |sparse|::slot(src, layout, page);
+        transition {
+            n > layout.allocated -> false,
+            left <= 1u64 -> true,
+            _ -> readable(src, layout, page +% 1u64, left - 1u64)
+        }
+    }
+}
+
+// A request is sector-aligned, but its scatter/gather list can split
+// any sector. Preserve the untouched bytes at a partial boundary.
+public machine transfer<'d>(
+    image: @mutable |media|::Image<'d>,
+    layout: @mutable |sparse|::Layout,
+    ram: @mutable [u8],
+    write: bool8,
+    offset: u64,
+    guest: u64,
+    left: u64
+) -> bool8
+    terminates by left
+    reaches none
+{
+    mutable data: [u8; 512];
+    let lba: u64 = offset >> 9u64;
+    let start: u64 = offset & 511u64;
+    let room: u64 = 512u64 -% start;
+    let n: u64 = match room < left {
+        true -> room,
+        false -> left
+    };
+    let loaded: bool8 = n > 0u64 && (!write || !image.read_only) && ((write && n == 512u64) || |sparse|::read(
+        @image.storage[..],
+        $layout,
+        lba,
+        @mutable data[..]
+    ));
+    let done: bool8 = match {
+        !loaded -> false,
+        write -> |slice|::copy_bytes_range(@ram[..], @mutable data[..], guest, start, n) && |sparse|::write(image.storage, layout, lba, @data[..]),
+        _ -> |slice|::copy_bytes_range(@data[..], ram, start, guest, n)
+    };
+    transition {
+        !done || n == 0u64 || n > left -> false,
+        n == left -> true,
+        _ -> transfer(image, layout, ram, write, offset +% n, guest +% n, left - n)
+    }
+}

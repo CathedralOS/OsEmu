@@ -1,6 +1,8 @@
 // Legacy PCI transport, no MSI-X capability. A single synchronous split
 // queue uses guest physical byte addresses. The caller owns RAM and disk.
 use media.omg;
+use sparse_io.omg;
+use {osemu_ata}/sparse.omg;
 use queue.omg;
 use ring.omg;
 
@@ -22,6 +24,7 @@ public data Controller [copy] {
 
 public data Drive<'disk> {
     controller: Controller;
+    layout: |sparse|::Layout;
     image: |media|::Image<'disk>;
 }
 
@@ -46,8 +49,25 @@ public machine attach<'disk>(
 {
     Drive {
         controller: Controller { bar: (BASE as u32) | 1u32, line: IRQ, .. },
+        layout: |sparse|::Layout { mode: |sparse|::Mode::Raw, .. },
         image: |media|::Image { storage: disk, read_only: read_only }
     }
+}
+
+public machine raw<'disk>(
+    drive: @Drive<'disk>
+) -> bool8
+    reaches none
+{
+    drive.layout.mode in |sparse|::Mode::Raw
+}
+
+public machine sectors<'disk>(
+    drive: @Drive<'disk>
+) -> u64
+    reaches none
+{
+    |sparse_io|::sectors(drive.image.storage.length, drive.layout)
 }
 
 public machine interrupt<'disk>(
@@ -107,7 +127,7 @@ public machine config_read<'disk>(
 ) -> u32
     reaches none
 {
-    let valid: bool8 = valid_media(drive.image.storage.length) && lane(offset, width);
+    let valid: bool8 = sectors(drive) > 0u64 && lane(offset, width);
     let shift: u32 = ((offset as u32) & 3u32) <<% 3u32;
     let bits: u32 = mask(width);
     let value: u32 = header(@drive.controller, offset & 252u8);
@@ -125,7 +145,7 @@ public machine config_write<'disk>(
 ) -> bool8
     reaches none
 {
-    let valid: bool8 = valid_media(drive.image.storage.length) && lane(offset, width);
+    let valid: bool8 = sectors(@$drive) > 0u64 && lane(offset, width);
     let field: u8 = offset & 252u8;
     let shift: u32 = ((offset as u32) & 3u32) <<% 3u32;
     let bits: u32 = mask(width) <<% shift;
@@ -164,10 +184,7 @@ public machine claims<'disk>(
 {
     let start: u32 = base(@drive.controller);
     let offset: u32 = (port as u32) -% start;
-    valid_media(drive.image.storage.length) && (drive.controller.command & 1u32) != 0u32 && start != 0u32 && offset < 64u32 && lane(
-        (offset & 63u32) as u8,
-        width
-    )
+    (drive.controller.command & 1u32) != 0u32 && start != 0u32 && offset < 64u32 && sectors(drive) > 0u64 && lane((offset & 63u32) as u8, width)
 }
 
 public machine offered(
@@ -218,7 +235,7 @@ public machine read<'disk>(
     let handled: bool8 = claims(drive, port, width);
     let at: u8 = (((port as u32) -% base(@drive.controller)) & 63u32) as u8;
     let features: u32 = offered(drive.image.read_only);
-    let value: u32 = reg(@drive.controller, features, drive.image.storage.length >> 9u64, at & 252u8);
+    let value: u32 = reg(@drive.controller, features, sectors(@$drive), at & 252u8);
     let shift: u32 = ((at as u32) & 3u32) <<% 3u32;
     let result: u32 = (value >>(shift & 31u32)) & mask(width);
     match handled && at <= 19u8 && at +% width > 19u8 {
@@ -296,7 +313,7 @@ public machine write_mapped<'disk>(
         },
         at == 16u32 && width == 2u8 && (value & 65535u32) == 0u32 && ready -> {
             let flush: bool8 = (drive.controller.features & 0x200u32) != 0u32;
-            |queue|::notify_mapped(@mutable drive.controller.ring, ram, banks, @mutable drive.image, flush, false);
+            |queue|::notify_mapped(@mutable drive.controller.ring, ram, banks, @mutable drive.image, @mutable drive.layout, flush, false);
         },
         _ -> {}
     };

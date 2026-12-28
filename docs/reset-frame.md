@@ -111,6 +111,14 @@ X and Y range from 0 to 32767, increasing right and down. Button bits
 to 127, positive up. Leave at least one guest poll between press and
 release. A point event without a tablet stops with status 2.
 
+Add `--usb-kbd` immediately after `--tablet` to enable port 2.
+Send `STEP:hid:USAGE:DOWN` using a decimal USB keyboard usage from
+4 through 101 or 224 through 231. For example,
+`--save-at=50000000,0:hid:40:1,20000000:hid:40:0` presses and
+releases Enter. Each edge occupies a slot until the guest polls the
+keyboard. A missing keyboard or full 64-edge queue refuses input.
+The existing `key` form continues to use PS/2.
+
 The limit counts runner steps from reset, including firmware execution
 and interrupt handling. Set a limit of 1 to 1,000,000,000,000 and append
 up to 64 comma-separated events. The step indices start at zero, must

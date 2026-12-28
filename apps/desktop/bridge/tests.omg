@@ -57,6 +57,29 @@ machine pop(
     |ports|::read(dev, 0x60u16).value
 }
 
+machine usb_edges()
+    satisfies BridgeTests::run
+{
+    mutable buf: [u8; 88];
+    mutable log: |inputs|::Log = |inputs|::Log { recording: true, buffer: @mutable buf[..], .. };
+    mutable dev: |ports|::Devices = |ports|::reset();
+    mutable usb: |uhci|::Device = |uhci|::pair(true, true);
+    mutable k: |keyboard|::Keys;
+    check(!|keyboard|::deliver(@mutable log, @mutable k, @mutable dev, @mutable usb, 180u64, true));
+    check(|keyboard|::deliver(@mutable log, @mutable k, @mutable dev, @mutable usb, 225u64, true));
+    check(|keyboard|::deliver(@mutable log, @mutable k, @mutable dev, @mutable usb, 225u64, true));
+    check(log.cursor == 1u64 && k.held[225] && usb.host.keys.count == 1u64 && dev.input.queue.count == 0u64);
+    usb.host.keys.count = 64u64;
+    |keyboard|::flush(@mutable log, @mutable k, @mutable dev, @mutable usb, true);
+    check(k.pending && k.held[225] && log.cursor == 1u64);
+    usb.host.keys.count = 1u64;
+    log.step = 5u64;
+    |keyboard|::flush(@mutable log, @mutable k, @mutable dev, @mutable usb, false);
+    check(!k.pending && !k.held[225] && log.cursor == 2u64 && !log.failed);
+    check(|wire|::same(|wire|::get(@log.buffer[..], 0u64), |wire|::hid(0u64, 225u8, true)));
+    check(|wire|::same(|wire|::get(@log.buffer[..], 1u64), |wire|::hid(5u64, 225u8, false)));
+}
+
 machine key_bytes()
     satisfies BridgeTests::run
 {

@@ -169,9 +169,16 @@ public machine main()
     mutable device: [u8; 8];
     let hid: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(pointer, @mutable device[..]);
     let tablet: bool8 = hid in |args|::ArgumentRead::Ok && hid.length == 8u64 && |slice|::bytes_equal(@device[..], "--tablet");
-    let observation: u64 = match tablet {
+    let keys: u64 = match tablet {
         true -> pointer +% 1u64,
         false -> pointer
+    };
+    mutable input_arg: [u8; 9];
+    let input_kind: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(keys, @mutable input_arg[..]);
+    let keyboard: bool8 = input_kind in |args|::ArgumentRead::Ok && input_kind.length == 9u64 && |slice|::bytes_equal(@input_arg[..], "--usb-kbd");
+    let observation: u64 = match keyboard {
+        true -> keys +% 1u64,
+        false -> keys
     };
     mutable cadence: [u8; 4096];
     let option: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(observation, @mutable cadence[..]);
@@ -209,7 +216,11 @@ public machine main()
         true -> 64u8,
         false -> 0u8
     };
-    flag[8] = priority | (progress <<% 2u8) | usb | pair;
+    let kbd: u8 = match keyboard {
+        true -> 32u8,
+        false -> 0u8
+    };
+    flag[8] = priority | |choice|::cadence(progress) | kbd | usb | pair;
     let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(first, @mutable flag[9..]);
     let frame: bool8 = arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && |slice|::bytes_starts_with(@flag[9..9u64 + arg.length], "--frame=");
     let action: |choice|::Action = match arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 {
@@ -248,6 +259,10 @@ public machine main()
         },
         smp && (!dual || load) -> {
             |stderr|::ErrorConsole::write_line("expected --smp=2 on a fresh boot. --load restores the CPU count");
+            2i32
+        },
+        keyboard && !tablet -> {
+            |stderr|::ErrorConsole::write_line("use --usb-kbd immediately after --tablet on a fresh boot");
             2i32
         },
         tablet && load -> {
@@ -704,8 +719,9 @@ machine boot_media(
     action.reboot = run.reboot;
     action.dual = payload.length >= 9u64 && (payload[8] & 128u8) != 0u8;
     action.tablet = (payload.length >= 9u64 && (payload[8] & 64u8) != 0u8) || |snapshot|::header(image).tablet;
+    action.keyboard = (payload.length >= 9u64 && (payload[8] & 32u8) != 0u8) || |snapshot|::header(image).keyboard;
     action.progress = match payload.length >= 9u64 {
-        true -> |choice|::interval((payload[8] >> 2u8) & 15u8),
+        true -> |choice|::period(payload[8]),
         false -> 0u64
     };
     action.boot = match payload.length >= 9u64 {
@@ -968,6 +984,7 @@ machine start_system<'s>(
     let config: |assembly|::Profile = |assembly|::Profile {
         network: action.network,
         tablet: action.tablet,
+        keyboard: action.keyboard,
         sata: profile.sata,
         optical: profile.optical,
         msi: profile.msi,

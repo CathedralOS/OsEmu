@@ -307,7 +307,7 @@ Use `--boot --tablet` to attach the [USB HID tablet](../../devices/uhci/).
 A checkpoint restores this setting automatically. The live pointer then
 maps the top left and bottom right of the client to (0, 0) and
 (32767, 32767), including after resizing. Left, right and middle
-buttons and the vertical wheel go to USB. Keyboard events still use
+buttons and the vertical wheel go to USB. Keyboard events default to
 PS/2. Focus loss releases the buttons held by live input. The guest
 needs working UHCI and HID drivers. Until then use keyboard navigation.
 
@@ -331,6 +331,30 @@ cmp build/live.osfc build/replay.osfc
 With the `--ipi-tick` ROM all three runs matched at step 47,001. This
 checks pending device state. The Linux test in the controller guide
 also checks the actual bytes read by the guest driver.
+
+### USB keyboard
+
+Use `--boot --tablet --usb-kbd` for a second USB device on port 2.
+The VGA window routes physical keyboard usages to the boot keyboard.
+The serial window still sends text to COM1. Unmapped keys and repeated
+host key-down events are ignored. The keyboard holds up to 64 transitions.
+When full, new presses can be dropped and releases retry as the guest
+polls. The desktop refuses a save with outstanding host releases.
+Scheduled `hid` events specify a USB usage and a 0 or 1 release or
+press value. A scheduled `key` event always selects the PS/2 keyboard.
+
+On Alpine, the following sequence made four eight-byte reports appear
+on `/dev/hidraw1` for left Shift and A. The recorded desktop run, OSIN
+replay and headless save all produced identical checkpoints.
+
+```
+PLAN='120000000,20000000:hid:225:1,40000000:hid:4:1,60000000:hid:4:0,80000000:hid:225:0'
+build/desktop/osemu_desktop --hidden --save --schedule="$PLAN" \
+  --record=build/key.osin build/kbd.osfc build/apic.iso >build/key.osfc
+build/desktop/osemu_desktop --hidden --save --replay=build/key.osin \
+  build/kbd.osfc build/apic.iso >build/key-replay.osfc
+cmp build/key.osfc build/key-replay.osfc
+```
 
 ## Check determinism
 

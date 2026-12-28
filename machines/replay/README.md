@@ -147,6 +147,12 @@ delta from −127 to 127 biased by 2³¹. Use `deliver_cold` with the
 machine's UHCI controller. An absent controller refuses the event.
 Cold schedules accept `STEP:point:X:Y:BUTTONS[:WHEEL]`.
 
+OSIN kind 10 carries a USB keyboard usage in the tag and a press (1)
+or release (0) in detail. The argument and RIP are zero. Supported
+usages are 4 through 101 and modifiers 224 through 231. Use
+`STEP:hid:USAGE:DOWN` for a USB edge. Existing `key` inputs always
+target PS/2, including on a PC with both keyboards.
+
 Call `inspect` with the initial checksum and an independent step ceiling
 before playback. On each boundary, `deliver` applies due inputs and
 `budget` bounds the next execution slice. A refusal leaves the cursor

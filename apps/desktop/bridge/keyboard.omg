@@ -3,6 +3,7 @@
 use {osemu_devices}/ports.omg;
 use {osemu_replay}/inputs.omg;
 use {osemu_replay}/wire.omg;
+use {osemu_uhci}/uhci.omg;
 
 const USAGES: [u16; 104] = [
     0, 0, 0, 0, 0x1c, 0x32, 0x21, 0x23, 0x24, 0x2b, 0x34, 0x33, 0x43, 0x3b, 0x42, 0x4b, 0x3a, 0x31, 0x44, 0x4d, 0x15, 0x2d, 0x1b, 0x2c, 0x3c, 0x2a, 0x1d, 0x22,
@@ -39,15 +40,42 @@ public machine key(
 ) -> bool8
     reaches none
 {
+    mutable absent: |uhci|::Device;
+    deliver(log, keys, devices, @mutable absent, usage, down)
+}
+
+public machine deliver(
+    log: @mutable |inputs|::Log,
+    keys: @mutable Keys,
+    devices: @mutable |ports|::Devices,
+    usb: @mutable |uhci|::Device,
+    usage: u64,
+    down: bool8
+) -> bool8
+    reaches none
+{
     let code: u16 = scan(usage);
+    let hid: bool8 = usb.host.keyboard;
+    let supported: bool8 = match hid {
+        true -> (usage >= 4u64 && usage <= 101u64) || (usage >= 224u64 && usage <= 231u64),
+        false -> code != 0u16
+    };
     let ok: bool8 = match {
-        usage >= 232u64 || code == 0u16 -> false,
+        usage >= 232u64 || !supported -> false,
         !down && !keys.held[usage] -> false,
+        hid && down && keys.held[usage] -> true,
         _ -> {
-            let sent: bool8 = |ports|::key(devices, (code & 255u16) as u8, code >= 256u16, down);
+            let sent: bool8 = match hid {
+                true -> |uhci|::hid(usb, usage as u8, down),
+                false -> |ports|::key(devices, (code & 255u16) as u8, code >= 256u16, down)
+            };
             match {
                 sent -> {
-                    |inputs|::append(log, |wire|::key(0u64, (code & 255u16) as u8, code >= 256u16, down));
+                    let e: |wire|::Event = match hid {
+                        true -> |wire|::hid(0u64, usage as u8, down),
+                        false -> |wire|::key(0u64, (code & 255u16) as u8, code >= 256u16, down)
+                    };
+                    |inputs|::append(log, e);
                     keys.held[usage] = down;
                     keys.releasing[usage] = false;
                 },
@@ -72,11 +100,24 @@ public machine release(
 )
     reaches none
 {
+    mutable absent: |uhci|::Device;
+    flush(log, keys, devices, @mutable absent, all)
+}
+
+public machine flush(
+    log: @mutable |inputs|::Log,
+    keys: @mutable Keys,
+    devices: @mutable |ports|::Devices,
+    usb: @mutable |uhci|::Device,
+    all: bool8
+)
+    reaches none
+{
     match all || keys.pending {
         false -> {},
         true -> {
             keys.pending = false;
-            walk(log, keys, devices, all, 232u64);
+            walk(log, keys, devices, usb, all, 232u64);
         }
     };
 
@@ -84,6 +125,7 @@ public machine release(
         log: @mutable |inputs|::Log,
         keys: @mutable Keys,
         devices: @mutable |ports|::Devices,
+        usb: @mutable |uhci|::Device,
         all: bool8,
         left: u64
     )
@@ -96,14 +138,14 @@ public machine release(
                 let usage: u64 = left - 1u64;
                 match usage < 232u64 && keys.held[usage] && (all || keys.releasing[usage]) {
                     true -> {
-                        _ = key(log, keys, devices, usage, false);
+                        _ = deliver(log, keys, devices, usb, usage, false);
                     },
                     false -> {}
                 };
             }
         };
         transition left > 1u64 {
-            true -> walk(log, keys, devices, all, left - 1u64),
+            true -> walk(log, keys, devices, usb, all, left - 1u64),
             false -> {}
         }
     }

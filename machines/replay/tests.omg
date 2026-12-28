@@ -52,6 +52,28 @@ machine journal()
     expect(|inputs|::deliver(@mutable log, @mutable board, 9u64) && log.cursor == 3u64 && board.devices.input.queue.count == 7u64);
 }
 
+machine usb_keys()
+    satisfies ReplayTests::run
+{
+    mutable buf: [u8; 120];
+    mutable log: |inputs|::Log = |inputs|::Log { buffer: @mutable buf[..], recording: true, step: 1u64, .. };
+    |inputs|::append(@mutable log, |wire|::hid(0u64, 4u8, true));
+    |inputs|::append(@mutable log, |wire|::hid(0u64, 4u8, false));
+    let plan: |inputs|::Plan = |inputs|::Plan { limit: 2u64, count: 2u64, .. };
+    expect(!log.failed && |inputs|::seal(log.buffer, plan) == 120u64);
+    log.plan = |inputs|::inspect(@log.buffer[..], 0u64, 2u64);
+    expect(log.plan.valid);
+    log.recording = false;
+    log.cursor = 0u64;
+    mutable board: |pc|::Pc = |pc|::power_on();
+    mutable usb: |uhci|::Device = |uhci|::pair(true, true);
+    expect(!|inputs|::deliver(@mutable log, @mutable board, 1u64) && log.cursor == 0u64);
+    expect(|inputs|::deliver_cold(@mutable log, @mutable board, @mutable usb, 1u64) && log.cursor == 2u64);
+    expect(usb.host.keys.count == 2u64 && board.devices.input.queue.count == 0u64);
+    expect(!|wire|::valid(|wire|::Event { kind: |wire|::HID, tag: 4u8, detail: 2u32,.. }));
+    expect(!|wire|::valid(|wire|::Event { kind: |wire|::HID, tag: 4u8, arg: 1u64,.. }));
+}
+
 machine tablet_journal()
     satisfies ReplayTests::run
 {

@@ -28,6 +28,7 @@ use {system}/virtual_memory/pages.omg;
 use {osemu_pc}/pc.omg;
 use {osemu_flash}/flash.omg;
 use {osemu_diagnostics}/stop.omg as diag;
+use {osemu_inspect}/window.omg;
 use {silicon_x86}/cpu.omg;
 use {silicon_x86_reset}/reset.omg;
 use {system}/console/console.omg;
@@ -1064,7 +1065,7 @@ machine execute<'m, 's>(
         left == 0u64 && stop.saving && session.command.length == 0u64 && state.long_mode -> 3i32,
         event in |pc|::Event::Reset -> |diag|::reset(),
         event in |pc|::Event::PowerOff -> power_off(board.processor.retired, session),
-        event in |pc|::Event::Stop && !wake -> stopped(state, board, event.reason, @memory.memory.ram.data_bytes[..]),
+        event in |pc|::Event::Stop && !wake -> stopped(state, board, event.reason, @memory.memory.ram),
         session.done && stop.saving && state.long_mode -> 3i32,
         session.done -> 0i32,
         steps > 0u64 && steps <= left -> execute(state, board, memory, plan, capture, session, left - steps, stop),
@@ -1137,11 +1138,11 @@ machine bootstrap<'m>(
     event
 }
 
-machine stopped(
+machine stopped<'a>(
     state: @|reset|::State,
     board: @|pc|::Pc,
     reason: |cpu|::Exit,
-    ram: @[u8]
+    ram: @|mem|::Ram<'a>
 ) -> i32
     reaches |process|::StandardError
 {
@@ -1157,15 +1158,17 @@ machine stopped(
         |cpu|::Exit::Out { port, width, value } -> port == 244u16 && (width == 1u8 || width == 4u8) && value == 16u32,
         _ -> false
     };
-    // Diagnostic only. RAM may not be identity mapped. Avoid reading
-    // through the guest bus and inadvertently consuming MMIO state.
+    // Translate long-mode RIP using a private RAM-only page walk.
+    // Reset code uses its already linearized address.
     let at: u64 = |physical|::packed(rip, 16u64);
-    match reason in |cpu|::Exit::Unsupported && at <= ram.length && ram.length - at >= 16u64 {
-        true -> {
+    match {
+        state.long_mode && reason in |cpu|::Exit::Unsupported ->
+            |diag|::instruction(|window|::split(@board.processor, ram, |physical|::LOW_END, |physical|::HIGH)),
+        reason in |cpu|::Exit::Unsupported && at <= ram.data_bytes.length && ram.data_bytes.length - at >= 16u64 -> {
             |stderr|::ErrorConsole::write("physical RAM at RIP (little-endian words) ");
-            window(@ram[at..at + 16u64]);
+            raw_words(@ram.data_bytes[at..at + 16u64]);
         },
-        false -> {}
+        _ -> {}
     };
     transition {
         debug -> passed(retired),
@@ -1173,7 +1176,7 @@ machine stopped(
         _ -> |diag|::stopped(reason, @state.cpu, rip)
     }
 
-    machine window(
+    machine raw_words(
         data_bytes: @[u8]
     )
         requires data_bytes.length == 16u64

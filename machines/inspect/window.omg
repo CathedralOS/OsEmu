@@ -40,6 +40,25 @@ public data Window [copy] {
 // the machine's bus. No write can reach guest RAM, including A/D updates.
 data View<'a, 'm> {
     memory: @'a |mem|::Ram<'m>;
+    low_end: u64;
+    high_start: u64;
+}
+
+// The byte store is contiguous even when a board leaves a physical
+// hole between its RAM banks. Table reads and fetches use the same map.
+machine packed<'a, 'm>(
+    view: @View<'a, 'm>,
+    physical: u64,
+    size: u64
+) -> u64
+    reaches none
+{
+    transition {
+        view.low_end > view.high_start -> 0xFFFFFFFFFFFFFFFFu64,
+        physical >= view.high_start -> physical -% (view.high_start -% view.low_end),
+        physical < view.low_end && size <= view.low_end - physical -> physical,
+        _ -> 0xFFFFFFFFFFFFFFFFu64
+    }
 }
 
 ReadOnly<'a, 'm> satisfies |bus|::HardwareBus64<View<'a, 'm>> {
@@ -49,7 +68,9 @@ ReadOnly<'a, 'm> satisfies |bus|::HardwareBus64<View<'a, 'm>> {
     ) -> |bus|::BusReadResult64
         reaches none
     {
-        |mem|::read(board.memory, access)
+        mutable mapped: |bus|::BusAccess64 = access;
+        mapped.address = packed(@$board, access.address, 8u64);
+        |mem|::read(board.memory, mapped)
     }
 
     machine write64(
@@ -98,8 +119,9 @@ machine collect<'a, 'm>(
         true -> |paging|::Translation { status: |paging|::TranslationStatus::NonCanonical, .. },
         false -> address(state, view, linear)
     };
-    let pos: u64 = t.physical -% view.memory.base;
-    let ok: bool8 = t.physical >= view.memory.base && pos < view.memory.data_bytes.length;
+    let at: u64 = packed(@$view, t.physical, 1u64);
+    let pos: u64 = at -% view.memory.base;
+    let ok: bool8 = at >= view.memory.base && pos < view.memory.data_bytes.length;
     let status: Status = match {
         linear < state.rip -> Status::Wrapped,
         t.status in |paging|::TranslationStatus::NonCanonical -> Status::NonCanonical,
@@ -144,7 +166,18 @@ public machine instruction<'m>(
 ) -> Window
     reaches none
 {
-    mutable view: View = View { memory: ram };
+    split(state, ram, 0u64, 0u64)
+}
+
+public machine split<'m>(
+    state: @|cpu|::Cpu,
+    ram: @|mem|::Ram<'m>,
+    low_end: u64,
+    high_start: u64
+) -> Window
+    reaches none
+{
+    mutable view: View = View { memory: ram, low_end: low_end, high_start: high_start };
     mutable result: Window = Window { status: Status::Complete, .. };
     collect(state, @mutable view, @mutable result, 0u64);
     result

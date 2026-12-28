@@ -190,6 +190,8 @@ data Mode {
     case High;
     case Loop;
     case Smbus;
+    case Bnd;
+    case BadRip;
 }
 
 public machine main()
@@ -209,8 +211,12 @@ public machine main()
             emit(Mode::Loop),
         kind in |args|::ArgumentRead::Ok && kind.length == 7u64 && |slice|::bytes_equal(@flag[..7], "--smbus") && end in |args|::ArgumentRead::End ->
             emit(Mode::Smbus),
+        kind in |args|::ArgumentRead::Ok && kind.length == 5u64 && |slice|::bytes_equal(@flag[..5], "--bnd") && end in |args|::ArgumentRead::End ->
+            emit(Mode::Bnd),
+        kind in |args|::ArgumentRead::Ok && kind.length == 9u64 && |slice|::bytes_equal(@flag[..9], "--bad-rip") && end in |args|::ArgumentRead::End ->
+            emit(Mode::BadRip),
         _ -> {
-            |stderr|::ErrorConsole::write_line("usage: smoke_rom [--ata-bulk|--high-ram|--high-cpu|--smbus]");
+            |stderr|::ErrorConsole::write_line("usage: smoke_rom [--ata-bulk|--high-ram|--high-cpu|--smbus|--bnd|--bad-rip]");
             2i32
         }
     };
@@ -578,6 +584,97 @@ machine smbus(
     _ = |slice|::copy_bytes_range(@test[..], rom, 0u64, 0xd200u64, test.length);
 }
 
+// Run a PLT-style stub at linear 2 MiB backed by physical 4 GiB.
+// The negative variant deliberately stops after ENDBR64.
+machine linkage(
+    rom: @mutable [u8],
+    bad: bool8
+)
+    requires rom.length == 65536u64
+    reaches none
+{
+    |bytes|::store_u64_le(rom, 0x9008u64, 0x100000083u64);
+    let entry: [u8; 35] = [
+        // Copy the stub and target, then BND CALL RAX.
+        0xbe,
+        0x40,
+        0xd2,
+        0,
+        0,
+        0xbf,
+        0,
+        0,
+        0x20,
+        0,
+        0xb9,
+        28,
+        0,
+        0,
+        0,
+        0xf3,
+        0xa4,
+        0xb8,
+        0,
+        0,
+        0x20,
+        0,
+        0xf2,
+        0xff,
+        0xd0,
+        // Send AL to COM1 and issue the debug exit.
+        0xba,
+        0xf8,
+        3,
+        0,
+        0,
+        0xee,
+        0xb0,
+        0x10,
+        0xe6,
+        0xf4
+    ];
+    let stub: [u8; 28] = [
+        // ENDBR64, BND JMP [RIP+5], padding, pointer, MOV AL,'B', BND RET.
+        0xf3,
+        0x0f,
+        0x1e,
+        0xfa,
+        0xf2,
+        0xff,
+        0x25,
+        5,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0x18,
+        0,
+        0x20,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0xb0,
+        0x42,
+        0xf2,
+        0xc3
+    ];
+    _ = |slice|::copy_bytes_range(@entry[..], rom, 0u64, 0xd200u64, entry.length);
+    _ = |slice|::copy_bytes_range(@stub[..], rom, 0u64, 0xd240u64, stub.length);
+    match bad {
+        true -> {
+            rom[0xd244] = 0x0fu8;
+            rom[0xd246] = 0xc0u8;
+        },
+        false -> {}
+    };
+}
+
 machine emit(
     mode: Mode
 ) -> i32
@@ -591,6 +688,8 @@ machine emit(
         Mode::High -> high_ram(@mutable rom.image[..]),
         Mode::Loop -> high_cpu(@mutable rom.image[..]),
         Mode::Smbus -> smbus(@mutable rom.image[..]),
+        Mode::Bnd -> linkage(@mutable rom.image[..], false),
+        Mode::BadRip -> linkage(@mutable rom.image[..], true),
         Mode::Default -> {}
     };
     let result: |fs|::IoResult = |console|::Console::write_stdout_bytes(@rom.image[..]);

@@ -42,6 +42,29 @@ tables even when the CPU has a cached translation. The RAM backing must
 represent the physical region being inspected. No device, firmware or
 MMIO overlay is consulted.
 
+The reset runner calls `window::split` on an unsupported long-mode
+instruction. It supplies the exclusive low bank end and the start of
+high memory. The same translation applies to page-table entries and
+instruction bytes. The reported address is the guest physical address
+before packing. A firmware or MMIO address in the gap remains unreadable.
+
+### Check high RAM diagnostics
+
+```
+omega build --build-dir build/reset apps/reset/build.omg
+omega run --target windows_x86_64 tools/smoke-rom/build.omg -- --bad-rip > build/bad.rom
+build/reset/osemu_reset --ram=3074 < build/bad.rom
+```
+
+The fixture copies a linkage stub to linear 2 MiB backed by physical
+4 GiB. After ENDBR64 the deliberately unsupported instruction stops
+with status 1 at RIP 0x200004. The diagnostic starts with
+`instruction physical=0x0000000100000004 bytes=0f ff c0`.
+The `--bnd` variant exercises BND CALL, an indirect RIP-relative BND
+JMP and BND RET. It emitted `B` on OsEmu and QEMU with
+`-machine pc,max-ram-below-4g=3G -m 3074M` and the
+[debug exit device](../../devices/fw_cfg/#high-memory).
+
 Run `omega build --compare-tests machines/inspect/build.omg` from OsEmu.
 Tests exercise unpaged windows, noncanonical and wrapped addresses,
 high-half page crossings, 2 MiB and 1 GiB mappings, NX and absent pages,

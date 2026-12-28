@@ -74,6 +74,36 @@ machine test_canonical_and_wrap()
     expect(high.count == 1u64 && high.status in |window|::Status::Wrapped && high.fault_address == 0u64);
 }
 
+machine test_split_banks()
+    satisfies InspectTests::run
+{
+    // Small low bank with CR3 and the instruction page above 4 GiB.
+    mutable data_bytes: [u8; 24576];
+    |slice|::fill_bytes(@mutable data_bytes[..], 0u8);
+    |bytes|::store_u64_le(@mutable data_bytes[..], 0x4000u64, 0x1007u64);
+    |bytes|::store_u64_le(@mutable data_bytes[..], 0x1000u64, 0x2007u64);
+    |bytes|::store_u64_le(@mutable data_bytes[..], 0x2000u64, 0x3007u64);
+    |bytes|::store_u64_le(@mutable data_bytes[..], 0x3000u64, 0x100001007u64);
+    data_bytes[0x5054] = 0xF2u8;
+    data_bytes[0x5055] = 0xFFu8;
+    data_bytes[0x5056] = 0x25u8;
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable data_bytes[..] };
+    mutable state: |cpu|::Cpu = |cpu|::create(0x54u64);
+    state.paged = true;
+    state.cr3 = 0x100000000u64;
+    state.cpl = 3u8;
+    let w: |window|::Window = |window|::split(@state, @ram, 0x4000u64, 0x100000000u64);
+    expect(w.status in |window|::Status::Complete && w.physical == 0x100001054u64 && w.count == 15u64);
+    expect(w.bytes[0] == 0xF2u8 && w.bytes[1] == 0xFFu8 && w.bytes[2] == 0x25u8);
+    expect(|bytes|::load_u64_le(@ram.data_bytes[..], 0x4000u64) == 0x1007u64);
+    |bytes|::store_u64_le(ram.data_bytes, 0x3000u64, 0x5007u64);
+    let hole: |window|::Window = |window|::split(@state, @ram, 0x4000u64, 0x100000000u64);
+    expect(hole.status in |window|::Status::OutsideRam && hole.fault_address == 0x5054u64 && hole.count == 0u64);
+    state.cr3 = 0x4000u64;
+    let blocked: |window|::Window = |window|::split(@state, @ram, 0x4000u64, 0x100000000u64);
+    expect(blocked.status in |window|::Status::TableOutsideRam && blocked.fault_address == 0x4000u64);
+}
+
 machine test_high_half_disjoint_pages()
     satisfies InspectTests::run
 {

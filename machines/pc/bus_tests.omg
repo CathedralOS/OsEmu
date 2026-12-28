@@ -1028,6 +1028,37 @@ machine test_isolated_network_with_block()
     expect((system.io.asserted & 0xc00u32) == 0u32);
 }
 
+machine test_e1000_power_and_irq()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    system.network = |net|::profile(true, true);
+    system.network.wired.command = 7u32;
+    let base: u64 = system.network.wired.bar as u64;
+    mutable reg: |bus|::BusAccess64 = transaction(base +% 8u64, |bus|::BusWidth::Word32);
+    reg.kind = |bus|::BusAccessKind::DataRead;
+    write_mmio(@mutable system, base +% 0xd0u64, 0x80u64);
+    write_mmio(@mutable system, base +% 0xc8u64, 0x80u64);
+    expect(|cold|::read(@mutable system, reg).value == 0x83u64);
+    send(@mutable board, @mutable system, 0xcf8u16, 4u8, 0x800020e0u32);
+    |cold|::synchronize(@board, @mutable system);
+    expect((system.io.asserted & 0x400u32) != 0u32);
+    send(@mutable board, @mutable system, 0xcfcu16, 1u8, 3u32);
+    |cold|::synchronize(@board, @mutable system);
+    expect((system.io.asserted & 0x400u32) == 0u32 && system.network.wired.pmcsr == 3u32);
+    expect(|cold|::read(@mutable system, reg).fault_kind != |fault|::HardwareFaultKind::None);
+    send(@mutable board, @mutable system, 0xcfcu16, 1u8, 0u32);
+    expect(system.network.wired.command == 0u32 && system.network.wired.mask == 0u32);
+    send(@mutable board, @mutable system, 0xcf8u16, 4u8, 0x80002004u32);
+    send(@mutable board, @mutable system, 0xcfcu16, 1u8, 7u32);
+    expect(|cold|::read(@mutable system, reg).value == 0x83u64);
+    system.network.wired.pm_present = false;
+    expect(|reboot|::restart(@mutable board, @mutable system, 256u64));
+    expect(system.network.wired.present && !system.network.wired.pm_present);
+}
+
 machine test_e1000_interrupt_boundaries()
     satisfies BusTests::run
 {

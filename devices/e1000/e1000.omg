@@ -25,9 +25,29 @@ machine config(
         true -> 0x80000u32,
         false -> 0u32
     };
+    let status: u32 = match d.pm_present {
+        true -> high | 0x00100000u32,
+        false -> high
+    };
+    transition {
+        offset == 52u8 && d.pm_present -> 0xdcu32,
+        // PM 1.1, device-specific initialization, no wake sources.
+        offset == 0xdcu8 && d.pm_present -> 0x00220001u32,
+        offset == 0xe0u8 -> d.pmcsr,
+        _ -> header(d, offset, status)
+    }
+}
+
+machine header(
+    d: @|s|::Device,
+    offset: u8,
+    status: u32
+) -> u32
+    reaches none
+{
     transition offset {
         0u8 -> 0x100e8086u32,
-        4u8 -> d.command | high,
+        4u8 -> d.command | status,
         8u8 -> 0x02000003u32,
         16u8 -> d.bar,
         20u8 -> d.io,
@@ -52,6 +72,36 @@ public machine config_read(
     (word >>% shift) & lanes(offset, width)
 }
 
+machine power(
+    d: @mutable |s|::Device,
+    value: u32
+)
+    reaches none
+{
+    let was_d3: bool8 = |s|::suspended(@$d);
+    let state: u32 = match value & 3u32 {
+        0u32 -> 0u32,
+        3u32 -> 3u32,
+        _ -> d.pmcsr & 3u32
+    };
+    // Data_Select is writable. No auxiliary supply, wake filters or
+    // power measurements are advertised. Ignore attempts to set PME.
+    d.pmcsr = state | (value & 0x1e00u32);
+    match {
+        state == 3u32 -> {
+            d.command = d.command & 0x404u32;
+        },
+        was_d3 -> {
+            // Return to D0 uninitialized. Keep the PCI resources, but
+            // never resume a pre-suspend DMA ring or interrupt.
+            d.command = 0u32;
+            d.selected = 0u32;
+            |s|::reset(d);
+        },
+        _ -> {}
+    };
+}
+
 public machine config_write(
     d: @mutable |s|::Device,
     offset: u8,
@@ -67,6 +117,10 @@ public machine config_write(
     let valid: bool8 = d.present && mask != 0u32;
     match {
         !valid -> {},
+        field == 0xe0u8 && d.pm_present -> power(d, next),
+        field == 4u8 && |s|::suspended(@$d) -> {
+            d.command = next & 0x404u32;
+        },
         field == 4u8 -> {
             d.command = next & 0x407u32;
         },
@@ -90,7 +144,7 @@ public machine claims(
 ) -> bool8
     reaches none
 {
-    d.present && (d.command & 2u32) != 0u32 && d.bar != 0u32 && address -% (d.bar as u64) < 131072u64 && (address & 3u64) == 0u64
+    d.present && (d.command & 2u32) != 0u32 && !|s|::suspended(d) && d.bar != 0u32 && address -% (d.bar as u64) < 131072u64 && (address & 3u64) == 0u64
 }
 
 public machine ports(
@@ -101,7 +155,7 @@ public machine ports(
     reaches none
 {
     let base: u32 = d.io & 0xffffffc0u32;
-    d.present && (d.command & 1u32) != 0u32 && base != 0u32 && width == 4u8 && (port & 3u16) == 0u16 && (port as u32) -% base < 8u32
+    d.present && (d.command & 1u32) != 0u32 && !|s|::suspended(d) && base != 0u32 && width == 4u8 && (port & 3u16) == 0u16 && (port as u32) -% base < 8u32
 }
 
 public machine port_read(

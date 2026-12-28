@@ -48,6 +48,71 @@ machine pci_reset()
     check(d.mask == 0u32 && d.command == 7u32 && |n|::port_read(@mutable d, 0xc104u16) == 0x241u32);
 }
 
+machine power_cycle()
+    satisfies EthernetTests::run
+{
+    mutable d: |s|::Device = |s|::attach();
+    mutable ram: [u8; 32768];
+    mutable packet: [u8; 1518];
+    mutable record: [u8; 896];
+    check(|n|::config_read(@d, 6u8, 2u8) == 16u32 && |n|::config_read(@d, 52u8, 1u8) == 0xdcu32);
+    check(|n|::config_write(@mutable d, 0xdcu8, 4u8, 0xffffffffu32));
+    check(|n|::config_read(@d, 0xdcu8, 4u8) == 0x00220001u32 && |n|::config_read(@d, 0xe0u8, 4u8) == 0u32);
+    check(|n|::config_write(@mutable d, 4u8, 2u8, 7u32));
+    check(|n|::config_write(@mutable d, 0xe0u8, 1u8, 1u32) && d.pmcsr == 0u32 && d.command == 7u32);
+    d.tx = |s|::Ring { base: 0x1000u64, bytes: 128u32, tail: 1u32, .. };
+    d.rx = |s|::Ring { base: 0x3000u64, bytes: 128u32, tail: 7u32, .. };
+    d.rctl = 2u32;
+    d.tctl = 2u32;
+    d.mask = 4u32;
+    d.cause = 4u32;
+    |b|::store_u64_le(@mutable ram[..], 0x1000u64, 0x2000u64);
+    |b|::store_u32_le(@mutable ram[..], 0x1008u64, 0x0b00003cu32);
+    |b|::store_u64_le(@mutable ram[..], 0x3000u64, 0x4000u64);
+    check(|s|::interrupt(@d) && |s|::dma_enabled(@d));
+    check(|n|::config_write(@mutable d, 0xe0u8, 2u8, 0xfffbu32));
+    check(d.command == 4u32 && d.pmcsr == 0x1e03u32 && !|s|::interrupt(@d));
+    check(|n|::config_write(@mutable d, 0xe0u8, 1u8, 2u32) && |n|::config_read(@d, 0xe0u8, 4u8) == 0x1e03u32);
+    check(|n|::config_write(@mutable d, 4u8, 2u8, 7u32) && d.command == 4u32);
+    check(!|n|::claims(@d, 0xfebc0000u64) && !|n|::ports(@d, 0xc104u16, 4u8) && !|s|::dma_enabled(@d));
+    check(|checkpoint|::save::<|dma|::flat>(@d, ram.length, @mutable record[..]));
+    d = |s|::attach();
+    check(|checkpoint|::restore::<|dma|::flat>(@mutable d, ram.length, @record[..]) && d.pmcsr == 0x1e03u32);
+    check(|tx|::drain::<|dma|::flat>(@mutable d, @mutable ram[..], @mutable packet[..]) in |tx|::Result::Idle);
+    packet[0] = 2u8;
+    packet[5] = 1u8;
+    check(|rx|::inject::<|dma|::flat>(@mutable d, @mutable ram[..], @packet[..60]) in |rx|::Delivery::Disabled);
+    check(d.tx.head == 0u32 && d.rx.head == 0u32 && ram[0x100c] == 0u8 && ram[0x300c] == 0u8);
+    check(|n|::config_write(@mutable d, 0xe1u8, 1u8, 0u32) && d.pmcsr == 3u32);
+    check(|n|::config_write(@mutable d, 0xe0u8, 1u8, 0u32) && d.pmcsr == 0u32);
+    check(d.command == 0u32 && d.bar == |s|::MMIO && d.io == |s|::PORTS && d.tx.bytes == 0u32 && d.rx.bytes == 0u32);
+    check(d.pm_present && d.cause == 0u32 && d.mask == 0u32 && d.phy[1] == 0x796du16);
+    check(|n|::config_write(@mutable d, 4u8, 1u8, 7u32) && |n|::claims(@d, 0xfebc0000u64) && |n|::ports(@d, 0xc104u16, 4u8));
+}
+
+machine power_record()
+    satisfies EthernetTests::run
+{
+    mutable d: |s|::Device = |s|::attach();
+    mutable record: [u8; 896];
+    check(|checkpoint|::save::<|dma|::flat>(@d, 32768u64, @mutable record[..]));
+    record[21] = 2u8;
+    check(!|checkpoint|::restore::<|dma|::flat>(@mutable d, 32768u64, @record[..]));
+    record[21] = 1u8;
+    record[22] = 2u8;
+    check(!|checkpoint|::restore::<|dma|::flat>(@mutable d, 32768u64, @record[..]));
+    record[22] = 3u8;
+    record[8] = 2u8;
+    check(!|checkpoint|::restore::<|dma|::flat>(@mutable d, 32768u64, @record[..]));
+    record[21] = 0u8;
+    record[8] = 0u8;
+    check(!|checkpoint|::restore::<|dma|::flat>(@mutable d, 32768u64, @record[..]) && d.pm_present && d.pmcsr == 0u32);
+    record[22] = 0u8;
+    check(|checkpoint|::restore::<|dma|::flat>(@mutable d, 32768u64, @record[..]) && !d.pm_present);
+    check(|n|::config_read(@d, 6u8, 2u8) == 0u32 && |n|::config_read(@d, 52u8, 1u8) == 0u32);
+    check(|n|::config_write(@mutable d, 0xe0u8, 1u8, 3u32) && !|s|::suspended(@d) && |n|::config_read(@d, 0xdcu8, 4u8) == 0u32);
+}
+
 machine checkpoint_roundtrip()
     satisfies EthernetTests::run
 {

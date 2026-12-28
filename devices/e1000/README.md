@@ -48,6 +48,37 @@ omega build --compare-tests devices/e1000/build.omg
   separately. Restore validates register constraints and active ring
   geometry against the supplied map before replacing the device.
 
+## PCI power states
+
+New adapters expose PCI Power Management 1.1 at offset `DCh`. The
+[Intel controller manual](https://www.intel.com/content/dam/doc/manual/pci-pci-x-family-gbe-controllers-software-dev-manual.pdf#page=146)
+describes the D0 and D3 state transitions in section 6.3.1 and the
+capability fields in section 6.3.3.
+
+The two low bits of PMCSR at `E0h` accept D0 (0) and D3hot (3).
+The device ignores D1 and D2. D3hot clears I/O and memory decode.
+PCI configuration remains accessible, but interrupts go low and
+TX and RX cannot touch the guest's descriptors or packet buffers.
+This also applies if the guest leaves bus mastering enabled.
+Returning to D0 reinitializes the PHY and controller, clears the PCI
+command word and retains the BAR assignments. The driver must set up
+new rings. Power measurement, D3cold and PME are unavailable.
+
+OSEN byte 21 records whether this capability exists. Bytes 22–23
+hold PMCSR, including Data Select. All three bytes were zero in
+earlier records. Those restore and reboot with the original PCI
+configuration layout.
+
+The [Alpine live guest](../../docs/net.md#exercise-the-intel-driver)
+obtained `192.0.2.2/24` by DHCP and pinged the isolated peer twice.
+After taking eth0 down and unbinding `e1000`, the guest wrote byte 3
+at offset 224 of `/sys/bus/pci/devices/0000:00:04.0/config`.
+PMCSR read back as `0003h`. A 182,867,232-byte OSFC preserved that
+value. On resume the guest wrote byte 0 at the same offset, checked
+`0000h`, rebound the driver and brought eth0 back up. It obtained the
+same address by DHCP and received two more replies. Totals across
+the two runs were 22 TX, 10 RX and zero missed frames or DMA errors.
+
 ## Scope and references
 
 The design follows the [Intel PCI/PCI-X Gigabit Ethernet controller

@@ -24,6 +24,8 @@ public data Microwire [copy] {
 
 public data Device [copy] {
     present: bool8;
+    pm_present: bool8;
+    pmcsr: u32;
     command: u32;
     bar: u32;
     io: u32;
@@ -53,12 +55,20 @@ public data Device [copy] {
     unsupported: u64;
 }
 
+public machine suspended(
+    d: @Device
+) -> bool8
+    reaches none
+{
+    (d.pmcsr & 3u32) == 3u32
+}
+
 public machine interrupt(
     d: @Device
 ) -> bool8
     reaches none
 {
-    d.present && (d.command & 0x400u32) == 0u32 && (d.cause & d.mask) != 0u32
+    d.present && !suspended(d) && (d.command & 0x400u32) == 0u32 && (d.cause & d.mask) != 0u32
 }
 
 public machine powered(
@@ -69,11 +79,26 @@ public machine powered(
     d.present && (d.phy[0] & 0x0800u16) == 0u16
 }
 
+public machine dma_enabled(
+    d: @Device
+) -> bool8
+    reaches none
+{
+    powered(d) && !suspended(d) && (d.command & 4u32) != 0u32
+}
+
 public machine attach(
 ) -> Device
     reaches none
 {
-    mutable d: Device = Device { present: true, bar: MMIO, io: PORTS, line: IRQ, .. };
+    mutable d: Device = Device {
+        present: true,
+        pm_present: true,
+        bar: MMIO,
+        io: PORTS,
+        line: IRQ,
+        ..
+    };
     reset(@mutable d);
     d
 }
@@ -85,6 +110,8 @@ public machine reset(
 {
     let pci: Device = Device {
         present: d.present,
+        pm_present: d.pm_present,
+        pmcsr: d.pmcsr,
         command: d.command,
         bar: d.bar,
         io: d.io,

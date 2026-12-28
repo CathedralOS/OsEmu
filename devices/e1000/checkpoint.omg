@@ -44,7 +44,11 @@ public machine valid<const Map: |dma|::Translate>(
     let rx: |dma|::Window = |dma|::window::<Map>(ram, d.rx);
     let active: bool8 = (d.command & 4u32) != 0u32;
     let phy: |s|::Device = |s|::attach();
-    d.present && (d.command & 0x407u32) == d.command && (d.bar & 0x1ffffu32) == 0u32 && (d.io & 63u32) == 1u32 && (d.ctrl & 0x04000000u32) == 0u32
+    let pm: bool8 = match d.pm_present {
+        true -> (d.pmcsr & 0x1e03u32) == d.pmcsr && ((d.pmcsr & 3u32) == 0u32 || (|s|::suspended(d) && (d.command & 3u32) == 0u32)),
+        false -> d.pmcsr == 0u32
+    };
+    d.present && pm && (d.command & 0x407u32) == d.command && (d.bar & 0x1ffffu32) == 0u32 && (d.io & 63u32) == 1u32 && (d.ctrl & 0x04000000u32) == 0u32
         && (d.mdic == 0u32 || (d.mdic & 0x90000000u32) == 0x10000000u32) && d.misc[23] == 0u32 && (d.phy[0] & 0x7dc0u16) == d.phy[0] && fixed(d, @phy, 0u32)
         && serial_valid(d.eeprom) && ring_valid(d.tx, tx, active && (d.tctl & 2u32) != 0u32) && ring_valid(d.rx, rx, active && (d.rctl & 2u32) != 0u32)
         && |dma|::disjoint(tx, rx)
@@ -156,7 +160,11 @@ public machine save<const Map: |dma|::Translate>(
             |b|::store_u32_le(out, 8u64, d.command);
             |b|::store_u32_le(out, 12u64, d.bar);
             |b|::store_u32_le(out, 16u64, d.io);
-            |b|::store_u32_le(out, 20u64, d.line as u32);
+            let pm: u32 = match d.pm_present {
+                true -> 0x100u32 | (d.pmcsr <<% 16u32),
+                false -> 0u32
+            };
+            |b|::store_u32_le(out, 20u64, (d.line as u32) | pm);
             |b|::store_u32_le(out, 24u64, d.selected);
             |b|::store_u32_le(out, 28u64, d.ctrl);
             |b|::store_u32_le(out, 32u64, d.cause);
@@ -197,7 +205,7 @@ public machine restore<const Map: |dma|::Translate>(
 ) -> bool8
     reaches none
 {
-    let ok: bool8 = match src.length == SIZE && |b|::load_u32_le(src, 0u64) == MAGIC && |b|::load_u32_le(src, 4u64) == 1u32 && |b|::load_u32_le(src, 20u64) < 256u32
+    let ok: bool8 = match src.length == SIZE && |b|::load_u32_le(src, 0u64) == MAGIC && |b|::load_u32_le(src, 4u64) == 1u32 && src[21] <= 1u8
             && |b|::load_u32_le(src, 156u64) < 65536u32 {
         true -> {
             mutable r: |s|::Device = |s|::attach();
@@ -205,6 +213,8 @@ public machine restore<const Map: |dma|::Translate>(
             r.bar = |b|::load_u32_le(src, 12u64);
             r.io = |b|::load_u32_le(src, 16u64);
             r.line = src[20];
+            r.pm_present = src[21] == 1u8;
+            r.pmcsr = |b|::load_u32_le(src, 20u64) >> 16u32;
             r.selected = |b|::load_u32_le(src, 24u64);
             r.ctrl = |b|::load_u32_le(src, 28u64);
             r.cause = |b|::load_u32_le(src, 32u64);

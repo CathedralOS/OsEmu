@@ -19,7 +19,8 @@ MMIO root disk and runs a PL011 serial shell with GICv2 interrupts.
 [ARM64 checkpoints](docs/arm64.md#save-and-resume) let a new process
 continue at an instruction boundary or at a shell prompt.
 The [Ubuntu arm64 netboot lab](firmware/arm64/) reaches the installer
-initramfs shell. The [isolated network lab](docs/net.md) runs
+initramfs shell and [Ubuntu Base on disk](docs/arm64.md#ubuntu-base-on-arm64)
+runs dash as PID 1. The [isolated network lab](docs/net.md) runs
 an x86 Linux guest against an in-memory ARP and ICMP peer.
 
 ## Develop

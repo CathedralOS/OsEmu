@@ -193,3 +193,49 @@ holds the descriptors themselves. Sizes and scalar fields use
 little-endian encoding. Restore checks the geometry, checksums, device
 fields and page offsets before changing the live board. Use trusted
 local checkpoints. They contain guest memory and disk data.
+
+## Ubuntu Base on ARM64
+
+Use the [Ubuntu 24.04.5 netboot kernel and initrd](../firmware/arm64/)
+and Canonical's [arm64 Base archive](https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz).
+Keep the Base archive and [checksum list](https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/SHA256SUMS)
+in `build/arm64/base`. From `build/arm64`, use the same binaries as in
+the Alpine lab.
+
+```
+cd base
+grep 'ubuntu-base-24.04.5-base-arm64.tar.gz' SHA256SUMS | shasum -a 256 -c -
+gzip -dc ubuntu-base-24.04.5-base-arm64.tar.gz > ubuntu.tar
+../rootfs/osemu_rootfs < ubuntu.tar > ubuntu.squashfs
+cd ..
+bin/osemu_arm64 --save-local-at=5800000000 ubuntu/initrd base/ubuntu.squashfs < ubuntu/Image > base/local.osav
+bin/osemu_arm64 --resave-at=7000000000 < base/local.osav > base/7.osav
+bin/osemu_arm64 --resave-prompt < base/7.osav > base/ready.osav
+bin/osemu_arm64 '--load-shell=uname -mr; readlink /proc/1/exe; grep " / " /proc/mounts; cat /etc/lsb-release; dpkg-query -W bash; echo LOCAL-$((6*7))' < base/ready.osav
+```
+
+The 101,011,456-byte SquashFS had SHA-256
+`47d3ce959931b94082ffc113ac88180406cc18ae742e5aac24f1d203e158a6bc`.
+The local profile sets `boot=local root=/dev/vda rootfstype=squashfs ro init=/bin/sh`.
+It runs the stock initramfs, including multipathd, systemd-udevd and the
+RAID6 benchmarks. The installer scripts warn about missing Casper overlays,
+read-only directories and missing target kernel modules. QEMU also showed
+these warnings. Both reached Ubuntu's dash on the Base filesystem.
+This exercise omits the installer UI and systemd as PID 1.
+
+The prompt checkpoint was 410,730,696 bytes at step `0x1d1c35cfd`.
+Resuming that checkpoint and sending the command directly from the
+earlier 5.8 billion step checkpoint both produced the following results
+and stopped at `0x1d33b3854` retired instructions.
+
+```text
+7.0.0-31-generic aarch64
+/usr/bin/dash
+/dev/vda / squashfs ro,relatime,errors=continue,threads=single 0 0
+DISTRIB_ID=Ubuntu
+DISTRIB_RELEASE=24.04
+DISTRIB_CODENAME=noble
+DISTRIB_DESCRIPTION="Ubuntu 24.04.5 LTS"
+bash    5.2.21-2ubuntu4
+LOCAL-42
+```

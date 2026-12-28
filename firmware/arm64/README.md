@@ -22,6 +22,70 @@ The independent initramfs limit is 128 MiB. The raw binary mode retains
 the 64 MiB input limit. `--dtb` emits the DTB for the supplied Image and
 initramfs without starting the CPU.
 
+## Alpine live boot through getty
+
+`--live-login` runs Alpine's normal initramfs, BusyBox init, OpenRC and
+serial getty. It stops at the first `localhost login: ` prompt and sends
+no credentials. The kernel and initramfs come from the same ISO that the
+guest reads as a whole, read-only VirtIO block device. The matching
+release netboot initramfs lacks the ISO filesystem module required here.
+This path starts at the Linux entry point and bypasses the ISO's EFI loader.
+
+Use the [Alpine 3.22.2 aarch64 virt ISO](https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/aarch64/alpine-virt-3.22.2-aarch64.iso)
+and [checksum](https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/aarch64/alpine-virt-3.22.2-aarch64.iso.sha256).
+Place both in `build/arm64/live/`. Start in the OsEmu checkout. The
+extraction commands use libarchive tar, available as `tar` on macOS
+and `bsdtar` on many Linux systems.
+
+```
+omega build --compare-tests apps/arm64/build.omg
+omega build --build-dir build/arm64/live/app apps/arm64/build.omg
+cd build/arm64/live
+shasum -a 256 -c alpine-virt-3.22.2-aarch64.iso.sha256
+tar xOf alpine-virt-3.22.2-aarch64.iso boot/vmlinuz-virt >vmlinuz-virt
+tar xOf alpine-virt-3.22.2-aarch64.iso boot/initramfs-virt >initramfs-virt
+app/osemu_arm64 --gzip-payload <vmlinuz-virt >Image.gz
+gzip -dc Image.gz >Image
+app/osemu_arm64 --live-login initramfs-virt alpine-virt-3.22.2-aarch64.iso <Image
+```
+
+The 256 MiB guest found `vda` with 156,744 sectors, installed 28
+packages in RAM, started OpenRC 0.62.6 and verified the modloop. The
+serial banner identified Alpine Linux 3.22 with kernel 6.12.51-0-virt
+on aarch64 at `/dev/ttyAMA0`. OpenRC reported clock skew in both
+OsEmu and QEMU. With the files above, OsEmu reached the prompt at
+PC `0xffff8000808426b4` after `0x1f0b69964` retired instructions.
+
+Use `--live-dialog=PLAN` to wait for a different literal or to drive
+a serial conversation. A plan alternates nonempty output substrings
+(up to 128 bytes each) and input lines separated by LF. It ends with
+a wait. Each input line gains a carriage return on the PL011. A
+single wait sends no input. Keep secrets out of command arguments.
+
+To checkpoint before login, use an absolute step in the range 1 through
+10,000,000,000. The OSAV contains the read-only disk. The saved-step
+run writes guest output to stderr. A new dialog watches only bytes
+emitted after the checkpoint.
+
+```
+app/osemu_arm64 --save-live-at=6000000000 initramfs-virt alpine-virt-3.22.2-aarch64.iso <Image >openrc.osav
+app/osemu_arm64 '--load-dialog=localhost login: ' <openrc.osav
+```
+
+For a reference run with the same DTB and first VirtIO MMIO slot,
+use these commands in the same directory. At the login prompt,
+Ctrl-A then X quits QEMU.
+
+```
+app/osemu_arm64 --live-dtb initramfs-virt alpine-virt-3.22.2-aarch64.iso <Image >live.dtb
+qemu-system-aarch64 -machine virt,accel=tcg,gic-version=2 -cpu cortex-a53 -smp 1 -m 256M -nodefaults -display none -serial mon:stdio -kernel Image -initrd initramfs-virt -dtb live.dtb -drive if=none,file=alpine-virt-3.22.2-aarch64.iso,readonly=on,format=raw,id=disk -device virtio-blk-device,drive=disk,bus=virtio-mmio-bus.0 -append 'earlycon=pl011,0x09000000 console=ttyAMA0 nokaslr modules=virtio_mmio,virtio_blk,loop,squashfs,isofs'
+```
+
+The last 104 serial bytes from QEMU 11.0.2 and OsEmu matched through
+the trailing space of the login prompt. Their SHA-256 was
+`f2d982f512acaea15af12b3f6061a4a9b0c84bc39a0d7c30e410224c6c145fd7`.
+Earlier messages include timestamps that differ between machines.
+
 ## Ubuntu 24.04.5 netboot example
 
 Use the [official arm64 netboot tarball](https://cdimage.ubuntu.com/ubuntu/releases/24.04/release/ubuntu-24.04.5-netboot-arm64.tar.gz)

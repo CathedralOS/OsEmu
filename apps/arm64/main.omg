@@ -15,11 +15,12 @@ use {osemu_virt}/snapshot.omg;
 use {osemu_arm64_boot}/loader.omg;
 use {silicon_arm64}/cpu.omg;
 use {osemu_serial}/shell.omg;
+use {osemu_serial}/dialog.omg;
 
 const BUDGET: u64 = 10000000000u64;
 const PROMPT: u64 = 0xFFFFFFFFFFFFFFFFu64;
 
-machine target(
+public machine target(
     mode: @[u8]
 ) -> u64
     reaches none
@@ -28,6 +29,7 @@ machine target(
         |slice|::bytes_starts_with(mode, "--save-at=") -> 10u64,
         |slice|::bytes_starts_with(mode, "--save-local-at=") -> 16u64,
         |slice|::bytes_starts_with(mode, "--save-root-at=") -> 15u64,
+        |slice|::bytes_starts_with(mode, "--save-live-at=") -> 15u64,
         |slice|::bytes_starts_with(mode, "--resave-at=") -> 12u64,
         _ -> 0u64
     };
@@ -59,7 +61,7 @@ machine target(
     }
 }
 
-machine loading(
+public machine loading(
     mode: @[u8]
 ) -> bool8
     reaches none
@@ -67,7 +69,26 @@ machine loading(
     |slice|::bytes_equal(mode, "--resume") || |slice|::bytes_equal(mode, "--resave-prompt") || (mode.length > 13u64 && |slice|::bytes_starts_with(
         mode,
         "--load-shell="
-    )) || (|slice|::bytes_starts_with(mode, "--resave-at=") && target (mode) != 0u64)
+    )) || |slice|::bytes_starts_with(mode, "--load-dialog=") || (|slice|::bytes_starts_with(mode, "--resave-at=") && target (mode) != 0u64)
+}
+
+public machine live(
+    mode: @[u8]
+) -> bool8
+    reaches none
+{
+    let step: u64 = target (mode);
+    |slice|::bytes_equal(mode, "--live-login") || |slice|::bytes_equal(mode, "--live-dtb") || |slice|::bytes_starts_with(mode, "--live-dialog=")
+        || (|slice|::bytes_starts_with(mode, "--save-live-at=") && step > 0u64 && step <= BUDGET)
+}
+
+public machine invalid_dialog(
+    mode: @[u8]
+) -> bool8
+    reaches none
+{
+    let requested: bool8 = |slice|::bytes_starts_with(mode, "--live-dialog=") || |slice|::bytes_starts_with(mode, "--load-dialog=");
+    requested && (mode.length <= 14u64 || !|dialog|::valid(@mode[14u64..]))
 }
 
 public machine main()
@@ -83,6 +104,7 @@ public machine main()
     };
     let step: u64 = target (mode);
     let code: i32 = match {
+        invalid_dialog(mode) -> fail("expected alternating serial waits and input lines, ending with a wait"),
         loading(mode) -> {
             mutable extra: [u8; 1];
             let end: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2u64, @mutable extra[..]);
@@ -91,7 +113,7 @@ public machine main()
                 false -> fail("the ARM64 checkpoint includes its disk, supply only stdin")
             }
         },
-        step == PROMPT || (step != 0u64 && step <= BUDGET) -> blocks? |input|::configured_limit::<Virt>(true, 2u64, mode, |loader|::MAX_IMAGE),
+        live(mode) || step == PROMPT || (step != 0u64 && step <= BUDGET) -> blocks? |input|::configured_limit::<Virt>(true, 2u64, mode, |loader|::MAX_IMAGE),
         mode.length == 0u64 -> blocks? |input|::configured_limit::<Virt>(true, 1u64, mode, |loader|::MAX_IMAGE),
         |slice|::bytes_equal(mode, "--raw") -> blocks? |input|::configured::<Virt>(false, 2u64, mode),
         |slice|::bytes_equal(mode, "--dtb") || (mode.length > 8u64 && |slice|::bytes_starts_with(mode, "--shell=")) || (mode.length > 13u64 && |slice|::bytes_starts_with(mode, "--root-shell=")) || (mode.length > 14u64 && |slice|::bytes_starts_with(mode, "--local-shell=")) ->
@@ -99,7 +121,7 @@ public machine main()
         |slice|::bytes_equal(mode, "--gzip-payload") || |slice|::bytes_equal(mode, "--zstd-payload") ->
             blocks? |input|::configured_limit::<Virt>(false, 2u64, mode, |loader|::MAX_IMAGE),
         _ ->
-            fail("usage: osemu_arm64 [--dtb|--shell=COMMAND|--root-shell=COMMAND|--local-shell=COMMAND|--save-[root-|local-]at=STEP|--save-[root-|local-]prompt] [initrd [disk]] < Image\n       osemu_arm64 --resume|--load-shell=COMMAND|--resave-at=STEP|--resave-prompt < checkpoint.osav\n       osemu_arm64 --gzip-payload|--zstd-payload < vmlinuz, or --raw < binary")
+            fail("usage: osemu_arm64 [--dtb|--shell=COMMAND|--root-shell=COMMAND|--local-shell=COMMAND|--save-[root-|local-]at=STEP|--save-[root-|local-]prompt] [initrd [disk]] < Image\n       osemu_arm64 --live-login|--live-dialog=PLAN|--live-dtb|--save-live-at=STEP initrd disk.iso < Image\n       osemu_arm64 --resume|--load-shell=COMMAND|--load-dialog=PLAN|--resave-at=STEP|--resave-prompt < checkpoint.osav\n       osemu_arm64 --gzip-payload|--zstd-payload < vmlinuz, or --raw < binary")
     };
     |exit|::ProcessExit::exit_process(code);
 }
@@ -133,6 +155,7 @@ Virt satisfies |input|::Guest {
         let root: bool8 = |slice|::bytes_starts_with(options, "--root-shell=") || |slice|::bytes_starts_with(options, "--save-root-");
         let local: bool8 = |slice|::bytes_starts_with(options, "--local-shell=") || |slice|::bytes_starts_with(options, "--save-local-");
         let save: u64 = target (options);
+        let media_boot: bool8 = live(options);
         let code: i32 = match {
             loading(options) -> resume(primary, ram, options, save),
             |slice|::bytes_equal(options, "--gzip-payload") || zstd -> {
@@ -148,14 +171,16 @@ Virt satisfies |input|::Guest {
             |slice|::bytes_equal(options, "--raw") -> {
                 mutable b: |board|::Board = |board|::create(ram);
                 match secondary.length == 0u64 && |mem|::load(@mutable b.ram, |board|::ENTRY, primary) {
-                    true -> boot(@mutable b, |board|::ENTRY, 0u64, "", 0u64),
+                    true -> boot(@mutable b, |board|::ENTRY, 0u64, "", 0u64, false),
                     false -> fail("expected a raw payload without an initrd")
                 }
             },
             size > ram.length -> fail("insufficient memory for arm64 guest"),
+            media_boot && (secondary.length == 0u64 || media.length == 0u64) -> fail("expected Alpine live initramfs and ISO image"),
             (root || local) && media.length == 0u64 -> fail("expected initrd and VirtIO SquashFS root disk"),
             _ -> {
                 let line: @[u8] = match {
+                    media_boot -> "earlycon=pl011,0x09000000 console=ttyAMA0 nokaslr modules=virtio_mmio,virtio_blk,loop,squashfs,isofs",
                     local -> "earlycon=pl011,0x09000000 console=ttyAMA0 nokaslr boot=local root=/dev/vda rootfstype=squashfs ro init=/bin/sh",
                     root ->
                         "earlycon=pl011,0x09000000 console=ttyAMA0 nokaslr modules=virtio_mmio,virtio_blk,squashfs root=/dev/vda rootfstype=squashfs ro init=/bin/sh",
@@ -167,17 +192,19 @@ Virt satisfies |input|::Guest {
                     image.status in |loader|::Status::Header -> fail("expected an uncompressed arm64 Linux Image"),
                     image.status in |loader|::Status::Unsupported -> fail("unsupported arm64 Image flags"),
                     !(image.status in |loader|::Status::Ready) || image.dtb_size > ram.length -> fail("cannot place Image, device tree and initrd in RAM"),
-                    |slice|::bytes_equal(options, "--dtb") -> output(@ram[0..image.dtb_size]),
+                    |slice|::bytes_equal(options, "--dtb") || |slice|::bytes_equal(options, "--live-dtb") -> output(@ram[0..image.dtb_size]),
                     _ -> {
                         mutable b: |board|::Board = |board|::disk(@mutable ram[0..size], media, true);
                         let command: @[u8] = match {
                             save != 0u64 -> "",
+                            |slice|::bytes_equal(options, "--live-login") -> "localhost login: ",
+                            media_boot && options.length > 14u64 -> @options[14u64..],
                             local && options.length > 14u64 -> @options[14u64..],
                             root && options.length > 13u64 -> @options[13u64..],
                             options.length > 8u64 -> @options[8u64..],
                             _ -> ""
                         };
-                        boot(@mutable b, image.pc, image.dtb, command, save)
+                        boot(@mutable b, image.pc, image.dtb, command, save, media_boot && save == 0u64)
                     }
                 }
             }
@@ -263,12 +290,14 @@ machine resume(
                         true -> {
                             mutable b: |board|::Board = |board|::disk(@mutable ram[..info.ram], @mutable disk[..info.disk], true);
                             mutable state: |cpu|::Cpu = |cpu|::create(0u64);
-                            let command: @[u8] = match save == 0u64 && options.length > 13u64 {
-                                true -> @options[13..],
-                                false -> ""
+                            let dialog: bool8 = |slice|::bytes_starts_with(options, "--load-dialog=");
+                            let command: @[u8] = match {
+                                dialog && options.length > 14u64 -> @options[14u64..],
+                                save == 0u64 && options.length > 13u64 -> @options[13..],
+                                _ -> ""
                             };
                             match |snapshot|::restore(@mutable state, @mutable b, src) {
-                                true -> run(@mutable state, @mutable b, command, save, info.step, info.recent),
+                                true -> run(@mutable state, @mutable b, command, save, info.step, info.recent, dialog),
                                 false -> fail("damaged ARM64 checkpoint")
                             }
                         },
@@ -312,7 +341,8 @@ machine boot<'a>(
     pc: u64,
     dtb: u64,
     command: @[u8],
-    save: u64
+    save: u64,
+    dialog: bool8
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
@@ -320,7 +350,7 @@ machine boot<'a>(
     state.x[0] = dtb;
     state.deliver_exceptions = dtb != 0u64;
     |cpu|::set_tlb(@mutable state, true);
-    run(@mutable state, b, command, save, 0u64, 0u64)
+    run(@mutable state, b, command, save, 0u64, 0u64, dialog)
 }
 
 machine run<'a>(
@@ -329,7 +359,8 @@ machine run<'a>(
     command: @[u8],
     save: u64,
     start: u64,
-    recent: u64
+    recent: u64,
+    dialog: bool8
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
@@ -337,8 +368,14 @@ machine run<'a>(
     mutable session: |shell|::Session = |shell|::Session {
         command: command,
         recent: recent,
-        active: ready && command.length > 0u64,
+        active: !dialog && ready && command.length > 0u64,
         ..
+    };
+    match dialog {
+        true -> {
+            _ = |shell|::start_dialog(@mutable session);
+        },
+        false -> {}
     };
     match session.active {
         true -> |shell|::feed_pl011(@mutable session, @mutable b.uart),
@@ -371,6 +408,7 @@ machine run<'a>(
                 |cpu|::Exit::Waiting -> |stderr|::ErrorConsole::write(" waiting for interrupt"),
                 _ -> |stderr|::ErrorConsole::write(" CPU stop")
             },
+        session.done && dialog -> |stderr|::ErrorConsole::write(" serial dialog matched"),
         session.done -> |stderr|::ErrorConsole::write(" shell prompt returned"),
         saving -> field(" saving step=0x", step),
         event in |board|::Event::Continue -> |stderr|::ErrorConsole::write(" budget exhausted"),

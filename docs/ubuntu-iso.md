@@ -57,6 +57,15 @@ the same kernel and initrd, a read-only IDE CD at index 2 and
 Check for an overlay mounted on `/`, Ubuntu's release label and the
 calculated marker. An initramfs fallback prompt alone is insufficient.
 
+With kernel `6.17.0-14-generic`, OsEmu completed Casper's live user
+setup, imported the disc's package lists and started `/usr/bin/dash`
+as PID 1. The guest reported a writable root overlay at `/`, four
+SquashFS lower layers, `/cow/upper`, Ubuntu 24.04.4 LTS and `LIVE-42`.
+The 654 bytes from the first prompt through the next prompt matched
+QEMU 11.0.2 exactly, including the command echo. The boot logs and
+guest clock values differed. This exercises the live root without
+launching systemd as PID 1 or running Subiquity.
+
 ## Resume a live boot
 
 The [OSCD record](../machines/checkpoint/README.md#optical-checkpoints)

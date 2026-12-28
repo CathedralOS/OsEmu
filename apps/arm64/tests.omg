@@ -1,0 +1,77 @@
+use main.omg as app;
+use {osemu_serial}/shell.omg;
+
+public trait ArmLaunchTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine live_flags()
+    satisfies ArmLaunchTests::run
+{
+    check(|app|::live("--live-login") && |app|::live("--live-dtb"));
+    check(|app|::live("--live-dialog=login: ") && !|app|::loading("--live-login"));
+    check(!|app|::live("--dtb") && !|app|::live("--root-shell=uname") && !|app|::live("--local-shell=uname"));
+    check(!|app|::live("--live-login=") && !|app|::live("--live") && !|app|::live(""));
+    check(|app|::loading("--load-dialog=login: ") && !|app|::live("--load-dialog=login: "));
+    check(|app|::loading("--load-shell=true") && |app|::loading("--resume"));
+}
+
+machine saved_steps()
+    satisfies ArmLaunchTests::run
+{
+    check(|app|::live("--save-live-at=1") && |app|::target ("--save-live-at=6000000000") == 6000000000u64);
+    check(!|app|::live("--save-live-at=") && !|app|::live("--save-live-at=0"));
+    check(!|app|::live("--save-live-at=10000000001") && !|app|::live("--save-live-at=17x"));
+    check(!|app|::live("--save-local-at=8") && |app|::target ("--save-local-at=8") == 8u64);
+    check(|app|::target ("--save-root-at=9") == 9u64 && |app|::target ("--save-at=10") == 10u64);
+}
+
+machine dialog_validation()
+    satisfies ArmLaunchTests::run
+{
+    check(|app|::invalid_dialog("--live-dialog=") && |app|::invalid_dialog("--load-dialog="));
+    check(|app|::invalid_dialog("--live-dialog=wait\ninput") && |app|::invalid_dialog("--load-dialog=wait\n"));
+    check(!|app|::invalid_dialog("--live-dialog=localhost login: ") && !|app|::invalid_dialog("--load-dialog=wait\n\nagain"));
+    check(!|app|::invalid_dialog("--root-shell=echo hi"));
+    mutable session: |shell|::Session = |shell|::Session { command: "localhost login: ", .. };
+    check(|shell|::start_dialog(@mutable session));
+    observe(@mutable session, "login: \r\nlocalhost login:");
+    check(!session.done && !session.active);
+    |shell|::observe(@mutable session, 32u8);
+    check(session.done && !session.active && !session.submitted);
+
+    machine observe<'a>(
+        session: @mutable |shell|::Session<'a>,
+        bytes: @[u8]
+    )
+        terminates by bytes.length
+        reaches none
+    {
+        match bytes.length > 0u64 {
+            true -> |shell|::observe(session, bytes[0]),
+            false -> {}
+        };
+        transition bytes.length > 0u64 {
+            true -> observe(session, @bytes[1u64..]),
+            false -> {}
+        }
+    }
+}

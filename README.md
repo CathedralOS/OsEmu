@@ -12,10 +12,14 @@ and synthetic UEFI. Both 1024×768 frames matched QEMU byte for byte.
 The [Alpine live CD](docs/reset-frame.md#exercise-the-live-system) boots
 through OVMF and GRUB, starts OpenRC and accepts a serial login.
 Direct Linux boots also reached shells with Alpine and Ubuntu Base on
-VirtIO root disks.
+VirtIO root disks. [Ubuntu Server 24.04.4](docs/ubuntu-iso.md) ran
+Casper from a stock amd64 ISO and opened a shell on its live overlay.
 
 The [ARM64 virt lab](docs/arm64.md) boots Alpine Linux from a VirtIO
 MMIO root disk and runs a PL011 serial shell with GICv2 interrupts.
+[Alpine's ARM64 live image](firmware/arm64/#alpine-live-boot-through-getty)
+reaches the OpenRC login prompt. The [Debian 13 installer](firmware/arm64/#debian-13-netboot-and-serial-check)
+boots to an initramfs shell.
 [ARM64 checkpoints](docs/arm64.md#save-and-resume) let a new process
 continue at an instruction boundary or at a shell prompt.
 The [Ubuntu arm64 netboot lab](firmware/arm64/) reaches the installer
@@ -26,7 +30,7 @@ an x86 Linux guest against an in-memory ARP and ICMP peer.
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `567007b` or newer for the processors and checkpoints.
+directories. Use Silicon `7f650c0` or newer for the processors and checkpoints.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```

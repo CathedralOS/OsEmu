@@ -48,6 +48,9 @@ primary ATA channel has no disk. The read-only ISO stays external.
 This supports [direct Casper entry](../../docs/ubuntu-iso.md#resume-a-live-boot).
 Cold OVMF, SATA and writable primary disks have additional machine state
 outside this format.
+For byte-identical replay, pin the runner as well as the disc. The
+format stores guest state and leaves subsequent instruction and device
+behavior to the running build. See the [two Ubuntu comparisons](../../docs/ubuntu-iso.md#resume-a-live-boot).
 
 | Byte offset | Little-endian field |
 | --- | --- |

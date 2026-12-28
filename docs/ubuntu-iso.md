@@ -88,3 +88,23 @@ number. The entire boot has a 100 billion attempt limit across restores.
 for the prompt when necessary and sends the command through COM1.
 When saving, serial and diagnostics go to stderr and stdout carries
 only the binary checkpoint. On a command run stdout carries serial data.
+
+For reproducible replay, use the same executable for capture, resume
+and the uninterrupted control. Compare the full checkpoint with `cmp`.
+
+```
+build/linux-app/osemu_linux --save-casper amd64/initrd ubuntu-24.04.4-live-server-amd64.iso < amd64/linux > control.oscd
+cmp control.oscd prompt.oscd
+```
+
+Two tested builds each reproduced the uninterrupted control exactly.
+The first resumed at 7,100,000,000 attempts and produced a 301,080,688-byte
+prompt checkpoint. The second resumed at 7,100,100,000 and produced
+301,876,864 bytes. Each restored prompt returned the same 652 bytes as
+the live root test above, excluding the prompt already printed. A
+same-size disc with a GRUB edit was rejected with status 2 and no stdout.
+
+The builds differed in optical command handling. Restoring the first
+build's intermediate image on the second build still reached the shell,
+but took 40,320 additional attempts. These sizes and counts describe
+the tested revisions. Device changes can affect later builds.

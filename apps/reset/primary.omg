@@ -7,15 +7,14 @@ use {omega}/language/core/collections/byte_observation.omg as bytes;
 use {system}/virtual_memory/pages.omg;
 use {system}/virtual_memory/virtual_memory.omg as vm;
 use {system}/console/stderr.omg;
-use {system}/filesystem/filesystem.omg as fs;
-use {system}/filesystem/filesystem_host.omg as paths;
 use {system}/arguments/arguments.omg as args;
 use {osemu_images}/input.omg;
 use {osemu_reset_scanout}/options.omg;
 use {osemu_ata_stream}/stream.omg;
 use {osemu_ata_stream}/paged.omg;
 use {osemu_ata}/sparse.omg;
-use disk.omg as export_disk;
+use {osemu_pc_host}/disk.omg as export_disk;
+use {osemu_pc_host}/arena.omg;
 
 public data Outputs<'p> {
     vars: @'p [u8];
@@ -71,27 +70,14 @@ machine select<const Engine: |input|::Guest>(
         true -> |stream|::MAX_SLOTS,
         false -> request.mib *% 16u64
     };
-    let blank: Source = Source {
-        cursor: |paged|::Cursor {
-            status: |stream|::Status::Ok,
-            layout: |sparse|::Layout {
-                mode: |sparse|::Mode::Sparse,
-                sectors: sectors,
-                capacity: slots,
-                table: |sparse|::pages(sectors) *% 4u64,
-                ..
-            },
-            ..
-        },
-        ..
-    };
+    let blank: |arena|::Source = |arena|::blank(sectors, slots);
     let result: i32 = match {
         request.mib > 65536u64 || |sparse|::required(sectors, slots) == 0u64 -> fail("invalid sparse ATA budget"),
         a in |args|::ArgumentRead::End -> blocks? reserve::<Engine>("", flag, blank, destination),
         a in |args|::ArgumentRead::Ok && a.length > 0u64 && a.length <= 4096u64 && b in |args|::ArgumentRead::End ->
             blocks? reserve::<Engine>(@vars[..a.length], flag, blank, destination),
         a in |args|::ArgumentRead::Ok && a.length > 0u64 && a.length <= 4096u64 && b in |args|::ArgumentRead::Ok && b.length > 0u64 && b.length <= 4096u64 && extra in |args|::ArgumentRead::End -> {
-            let source: Source = blocks? open(@disk[..b.length], sectors, slots, request.mib != 0u64);
+            let source: |arena|::Source = blocks? |arena|::open(@disk[..b.length], sectors, slots, request.mib != 0u64);
             blocks? reserve::<Engine>(@vars[..a.length], flag, source, destination)
         },
         _ -> fail("expected [VARS.fd [PRIMARY.osad]] after sparse ATA options")
@@ -99,90 +85,10 @@ machine select<const Engine: |input|::Guest>(
     result
 }
 
-data Source [copy] {
-    opened: bool8;
-    file: |fs|::File;
-    cursor: |paged|::Cursor;
-}
-
-machine open(
-    path: @[u8],
-    sectors: u64,
-    slots: u64,
-    expand: bool8
-) -> Source
-    blocks?
-    reaches |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
-{
-    mutable header: [u8; 2048];
-    let bad: |paged|::Cursor = |paged|::Cursor { status: |stream|::Status::Size, .. };
-    let regular: bool8 = match |bytes|::no_nul(path) {
-        true ->
-            match blocks? |fs|::Filesystem::metadata_path(path as + |paths|::Path) {
-                |fs|::MetadataResult::Ok { meta } -> |fs|::metadata_is_file(@meta),
-                _ -> false
-            },
-        false -> false
-    };
-    let source: Source = match regular && |bytes|::no_nul(path) {
-        true ->
-            match blocks? |fs|::Filesystem::open(path as + |paths|::Path) {
-                |fs|::OpenResult::Ok { file } -> {
-                    let size: u64 = match blocks? |fs|::Filesystem::metadata(file) {
-                        |fs|::MetadataResult::Ok { meta } ->
-                            match |fs|::metadata_is_file(@meta) && meta.length > 0 {
-                                true -> meta.length as u64,
-                                false -> 0u64
-                            },
-                        _ -> 0u64
-                    };
-                    let ok: bool8 = match size >= 2048u64 {
-                        true -> blocks? read_exact(file, @mutable header[..], 0u64),
-                        false -> false
-                    };
-                    let cursor: |paged|::Cursor = match ok {
-                        true -> |paged|::begin(@header[..], size, sectors, slots, expand),
-                        false -> bad
-                    };
-                    Source { opened: true, file: file, cursor: cursor }
-                },
-                _ -> Source { cursor: bad, .. }
-            },
-        false -> Source { cursor: bad, .. }
-    };
-    source
-}
-
-machine read_exact(
-    file: |fs|::File,
-    buf: @mutable [u8],
-    pos: u64
-) -> bool8
-    blocks?
-    requires pos <= buf.length
-    terminates by buf.length - pos
-    reaches |access|::FilesystemContentRead
-{
-    let left: u64 = buf.length - pos;
-    let n: u64 = match left > 0u64 {
-        true ->
-            match blocks? |fs|::Filesystem::read(file, @mutable buf[pos..], left) {
-                |fs|::IoResult::Ok { count } -> count,
-                _ -> 0u64
-            },
-        false -> 0u64
-    };
-    transition {
-        n == left -> true,
-        n == 0u64 || n > left -> false,
-        _ -> blocks? read_exact(file, buf, pos + n)
-    }
-}
-
 machine reserve<const Engine: |input|::Guest>(
     vars: @[u8],
     flag: @[u8],
-    source: Source,
+    source: |arena|::Source,
     destination: @Outputs
 ) -> i32
     blocks?
@@ -194,7 +100,7 @@ machine reserve<const Engine: |input|::Guest>(
     let size: u64 = need +% 8u64;
     let result: i32 = match {
         !(source.cursor.status in |stream|::Status::Ok) -> {
-            blocks? close(source);
+            blocks? |arena|::close(source);
             let message: @[u8] = match source.opened {
                 true -> |stream|::message(source.cursor.status),
                 false -> "expected readable regular sparse ATA image"
@@ -202,13 +108,13 @@ machine reserve<const Engine: |input|::Guest>(
             fail(message)
         },
         need == 0u64 || d.capacity > |stream|::MAX_PAGED_SLOTS -> {
-            blocks? close(source);
+            blocks? |arena|::close(source);
             fail(|stream|::message(|stream|::Status::Capacity))
         },
         _ ->
             match |pages|::allocate_bytes(size) {
                 |pages|::ZeroedAllocation::<u8>::Failed -> {
-                    blocks? close(source);
+                    blocks? |arena|::close(source);
                     fail("cannot reserve sparse ATA arena")
                 },
                 |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
@@ -218,7 +124,7 @@ machine reserve<const Engine: |input|::Guest>(
                         true -> blocks? load(source, @mutable data[..size]),
                         false -> |stream|::Status::Capacity
                     };
-                    blocks? close(source);
+                    blocks? |arena|::close(source);
                     let code: i32 = match status in |stream|::Status::Ok && size <= data.length {
                         true -> blocks? |input|::prepared_export::<Engine>(vars, @mutable data[..size], flag, destination.vars),
                         false -> fail(|stream|::message(status))
@@ -240,89 +146,18 @@ machine reserve<const Engine: |input|::Guest>(
     result
 }
 
-machine close(
-    source: Source
-)
-    blocks?
-    reaches none
-{
-    transition source.opened {
-        true -> blocks? release(source.file),
-        false -> {}
-    }
-
-    machine release(
-        file: |fs|::File
-    )
-        blocks?
-        reaches none
-    {
-        _ = blocks? |fs|::Filesystem::close(file);
-    }
-}
-
 // The first eight bytes convey the validated capacity and committed
 // record count to the board. No private prefix is placed on the wire.
 machine load(
-    source: Source,
+    source: |arena|::Source,
     data: @mutable [u8]
 ) -> |stream|::Status
     blocks?
     requires data.length >= 8u64
     reaches |access|::FilesystemContentRead
 {
-    mutable c: |paged|::Cursor = source.cursor;
-    let status: |stream|::Status = match source.opened {
-        true -> {
-            mutable buf: [u8; 65544];
-            let count: u64 = c.records;
-            let result: |stream|::Status = blocks? records(source.file, @mutable c, @mutable data[8..], @mutable buf[..], count);
-            result
-        },
-        false -> |stream|::Status::Ok
-    };
+    let c: |paged|::Cursor = blocks? |arena|::load(source, @mutable data[8..]);
     |bytes|::store_u32_le(data, 0u64, (c.layout.capacity & 0x1fffffu64) as u32);
     |bytes|::store_u32_le(data, 4u64, (c.layout.allocated & 0x1fffffu64) as u32);
-    status
-}
-
-machine records(
-    file: |fs|::File,
-    c: @mutable |paged|::Cursor,
-    data: @mutable [u8],
-    buf: @mutable [u8],
-    left: u64
-) -> |stream|::Status
-    blocks?
-    terminates by left
-    reaches |access|::FilesystemContentRead
-{
-    let n: u64 = match left > 0u64 {
-        true -> |stream|::RECORD,
-        false -> |paged|::padding(c.records)
-    };
-    let read: bool8 = match n <= buf.length {
-        true -> blocks? read_exact(file, @mutable buf[..n], 0u64),
-        false -> false
-    };
-    let done: |stream|::Status = match {
-        !read || n > buf.length -> |stream|::Status::Size,
-        left == 0u64 -> {
-            mutable extra: [u8; 1];
-            let eof: bool8 = match blocks? |fs|::Filesystem::read(file, @mutable extra[..], 1u64) {
-                |fs|::IoResult::Ok { count } -> count == 0u64,
-                _ -> false
-            };
-            match eof {
-                true -> |paged|::finish(c, @buf[..n]),
-                false -> |stream|::Status::Size
-            }
-        },
-        |paged|::accept(c, data, @buf[..n]) -> |stream|::Status::Ok,
-        _ -> c.status
-    };
-    transition {
-        left == 0u64 || !(done in |stream|::Status::Ok) -> done,
-        _ -> blocks? records(file, c, data, buf, left - 1u64)
-    }
+    c.status
 }

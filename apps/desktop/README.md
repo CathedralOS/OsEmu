@@ -40,6 +40,24 @@ disk requires IDE and takes the place of a CD. Optical media can be up to
 8 GiB. `--sparse=GiB,MiB` replaces the raw primary with a blank sparse
 disk. [Checkpoint size limits](../../machines/cold_checkpoint/) still apply.
 
+### Boot a saved disk
+
+Add `--osad=FILE` to start from a [sparse disk](../../devices/ata_stream/)
+exported by the headless runner or the [osfc tool](../../tools/osfc/).
+Use the original logical size and an equal or larger write budget.
+The desktop reads one record at a time into a private disk. It checks the
+geometry, capacity, record layout and checksum before starting the CPU.
+
+```
+build/desktop/osemu_desktop --boot --ahci-msi --sparse=64,1024 \
+  --osad=build/system.osad "$CODE" build/system-vars.fd
+```
+
+This starts at the firmware reset vector with no optical drive attached.
+Use the matching firmware variables to preserve boot entries. A fresh
+boot requires a bootable disk. To continue an installer in RAM, resume
+its checkpoint instead.
+
 ## Resume a session
 
 ```

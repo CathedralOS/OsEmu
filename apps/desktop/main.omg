@@ -22,7 +22,9 @@ use {osemu_storage_state}/payload.omg as drives;
 use {osemu_images}/input.omg;
 use config.omg;
 use {osemu_flash}/flash.omg;
-use {osemu_ata}/sparse.omg;
+use {osemu_pc_host}/arena.omg;
+use {osemu_ata_stream}/paged.omg;
+use {osemu_ata_stream}/stream.omg;
 use {osemu_pc}/assembly.omg;
 use {osemu_cold_checkpoint}/image.omg;
 
@@ -31,7 +33,7 @@ machine usage(
     reaches |streams|::StandardError
 {
     |stderr|::ErrorConsole::write_line("usage: osemu_desktop [--hidden] [--steps=N] [--save] [--reboot] [--cpu=x86-64-v2] CHECKPOINT.osfc [ORIGINAL.iso]");
-    |stderr|::ErrorConsole::write_line("  or: osemu_desktop --boot [options] [--disk=FILE | --sparse=GiB,MiB] [--cdrom=FILE | --secondary=FILE] CODE.fd VARS.fd");
+    |stderr|::ErrorConsole::write_line("  or: osemu_desktop --boot [options] [--disk=FILE | --sparse=GiB,MiB [--osad=FILE]] [--cdrom=FILE | --secondary=FILE] CODE.fd VARS.fd");
     2i32
 }
 
@@ -308,6 +310,33 @@ machine memory(
     result
 }
 
+machine sparse_disk(
+    run: |config|::Run,
+    media: @mutable [u8]
+) -> |paged|::Cursor
+    blocks?
+    reaches |streams|::ProcessArguments + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::FilesystemNamespaceMutation
+{
+    mutable path: [u8; 4096];
+    let file: |config|::File = run.osad;
+    let arg: |args|::ArgumentRead = match file.index != 0u64 {
+        true -> |args|::ProcessArgumentReader::read_argument(file.index, @mutable path[..]),
+        false -> |args|::ArgumentRead::End
+    };
+    let result: |paged|::Cursor = match {
+        run.sectors == 0u64 -> |paged|::Cursor { status: |stream|::Status::Ok, .. },
+        file.index == 0u64 -> |arena|::blank(run.sectors, run.slots).cursor,
+        arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && file.offset < arg.length -> {
+            let source: |arena|::Source = blocks? |arena|::open(@path[file.offset..arg.length], run.sectors, run.slots, true);
+            let c: |paged|::Cursor = blocks? |arena|::load(source, media);
+            blocks? |arena|::close(source);
+            c
+        },
+        _ -> |paged|::Cursor { status: |stream|::Status::Size, .. }
+    };
+    result
+}
+
 machine disks(
     src: @[u8],
     disc: @[u8],
@@ -335,19 +364,15 @@ machine disks(
                     let loaded: bool8 = blocks? read(run.vars, vars);
                     let a: bool8 = blocks? read(run.disk, primary);
                     let b: bool8 = blocks? read(run.secondary, secondary);
+                    let c: |paged|::Cursor = blocks? sparse_disk(run, primary);
                     let rc: i32 = match {
                         !loaded || !a || !b -> fail("could not load VARS or disk image"),
+                        !(c.status in |stream|::Status::Ok) -> fail(|stream|::message(c.status)),
                         end >= h.start && end <= src.length -> {
                             mutable system: |cold|::System = |assembly|::bind(h.profile, @src[h.start..end], vars, ram, vram, primary, disc, secondary);
                             match run.sectors != 0u64 {
                                 true -> {
-                                    system.disk.drive.layout = |sparse|::Layout {
-                                        mode: |sparse|::Mode::Sparse,
-                                        sectors: run.sectors,
-                                        capacity: run.slots,
-                                        table: |sparse|::pages(run.sectors) *% 4u64,
-                                        ..
-                                    };
+                                    system.disk.drive.layout = c.layout;
                                 },
                                 false -> {}
                             };

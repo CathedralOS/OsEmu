@@ -5,6 +5,8 @@ use {omega}/language/core/process/process_exit.omg as exit;
 use {omega}/language/core/collections/byte_observation.omg as bytes;
 use {omega}/language/core/collections/slice.omg;
 use {system}/console/console.omg;
+use {system}/arguments/arguments.omg as args;
+use {system}/console/stderr.omg;
 use {system}/filesystem/filesystem.omg as fs;
 use {osemu_pc}/smoke.omg;
 
@@ -183,15 +185,135 @@ machine bootstrap(
 }
 
 public machine main()
-    reaches |process|::StandardOutput + |exit|::ProcessExit
+    reaches |process|::ProcessArguments + |process|::StandardOutput + |process|::StandardError + |exit|::ProcessExit
+{
+    mutable flag: [u8; 10];
+    mutable extra: [u8; 1];
+    let kind: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable flag[..]);
+    let end: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2u64, @mutable extra[..]);
+    let status: i32 = match {
+        kind in |args|::ArgumentRead::End -> emit(false),
+        kind in |args|::ArgumentRead::Ok && kind.length == 10u64 && |slice|::bytes_equal(@flag[..], "--ata-bulk") && end in |args|::ArgumentRead::End ->
+            emit(true),
+        _ -> {
+            |stderr|::ErrorConsole::write_line("usage: smoke_rom [--ata-bulk]");
+            2i32
+        }
+    };
+    |exit|::ProcessExit::exit_process(status);
+}
+
+// The OsEmu PIO controller completes synchronously. Write one sector
+// per distinct 64 KiB page, including a final page beyond 128 MiB.
+// This test must only run against a disposable guest disk.
+machine ata_bulk(
+    rom: @mutable [u8]
+)
+    requires rom.length == 65536u64
+    reaches none
+{
+    let bulk: [u8; 76] = [
+        // EBX = LBA. Select the primary master and one sector.
+        0x31,
+        0xdb,
+        0xba,
+        0xf6,
+        1,
+        0,
+        0,
+        0xb0,
+        0xe0,
+        0xee,
+        0xb2,
+        0xf2,
+        0xb0,
+        1,
+        0xee,
+        // Send LBA bytes to 1F3h, 1F4h, 1F5h, then WRITE SECTORS.
+        0x89,
+        0xd8,
+        0xb2,
+        0xf3,
+        0xee,
+        0xc1,
+        0xe8,
+        8,
+        0xb2,
+        0xf4,
+        0xee,
+        0xc1,
+        0xe8,
+        8,
+        0xb2,
+        0xf5,
+        0xee,
+        0xb2,
+        0xf7,
+        0xb0,
+        0x30,
+        0xee,
+        // Repeat the low word of the LBA 256 times through 1F0h.
+        0xb2,
+        0xf0,
+        0x89,
+        0xd8,
+        0xb9,
+        0,
+        1,
+        0,
+        0,
+        0x66,
+        0xef,
+        0xff,
+        0xc9,
+        0x75,
+        0xfa,
+        // Increment EBX by 128 sectors. Stop after 2,049 pages.
+        0x81,
+        0xc3,
+        0x80,
+        0,
+        0,
+        0,
+        0x81,
+        0xfb,
+        0x80,
+        0,
+        4,
+        0,
+        0x72,
+        0xc0,
+        // FLUSH CACHE and debug exit.
+        0xb2,
+        0xf7,
+        0xb0,
+        0xe7,
+        0xee,
+        0xb0,
+        0x10,
+        0xe6,
+        0xf4,
+        0xf4
+    ];
+    _ = |slice|::copy_bytes_range(@bulk[..], rom, 0u64, 0xd200u64, bulk.length);
+}
+
+machine emit(
+    bulk: bool8
+) -> i32
+    reaches |process|::StandardOutput
 {
     mutable rom: Rom = Rom { .. };
     _ = |smoke|::prepare(@mutable rom.image[..]);
     bootstrap(@mutable rom.image[..]);
+    match bulk {
+        true -> ata_bulk(@mutable rom.image[..]),
+        false -> {}
+    };
     let result: |fs|::IoResult = |console|::Console::write_stdout_bytes(@rom.image[..]);
     let status: i32 = match result in |fs|::IoResult::Ok && result.count == 65536u64 {
         true -> 0i32,
         false -> 1i32
     };
-    |exit|::ProcessExit::exit_process(status);
+    status
 }

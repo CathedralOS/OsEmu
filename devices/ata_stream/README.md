@@ -43,6 +43,29 @@ a different output path. A successful export preserves the guest stop
 status, including status 1 for a step limit or guest fault. Check the
 stop reason and discard incomplete output on status 2.
 
+## Test a large round trip
+
+The optional [smoke ROM](../../tools/smoke-rom/) mode `--ata-bulk`
+writes a sector in each of 2,049 pages using synchronous PIO, then
+flushes the disk. Only run it inside OsEmu with a disposable disk.
+The ordinary smoke ROM does no disk I/O. Use a firmware VARS template
+as `$VARS` for the import step.
+
+```
+omega build --build-dir build/reset apps/reset/build.omg
+omega run --target windows_x86_64 tools/smoke-rom/build.omg -- --ata-bulk > build/bulk.rom
+omega run --target windows_x86_64 tools/smoke-rom/build.omg > build/smoke.rom
+build/reset/osemu_reset --sparse-out=64,256 < build/bulk.rom > build/bulk.osad
+build/reset/osemu_reset --sparse-out=64,256 "$VARS" build/bulk.osad \
+  < build/smoke.rom > build/reloaded.osad
+cmp build/bulk.osad build/reloaded.osad
+```
+
+Both outputs measured 134,302,208 bytes. SHA-256 was
+`7efd28b9f2c6e7dac6f486218ee4602b68c90db28a5cb7131c197708f2ff4dd4`.
+Repeating the bulk write with `--sparse-out=64` exhausted the default
+2,047 slots, returned status 2 and wrote zero bytes to stdout.
+
 ## Reproduce a high-LBA write
 
 Use the Alpine ISO, firmware pair and GRUB tool from the

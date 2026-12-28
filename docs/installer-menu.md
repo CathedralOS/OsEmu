@@ -161,7 +161,8 @@ image and refused a file one optical sector over the limit.
 
 ## Other installers
 
-For a local x64 Windows ISO, try the [EFI media check](../tools/boot-media/)
+For a local x64 Windows ISO, run the [EFI media check](../tools/boot-media/)
+and the [UDF installer check](../tools/boot-media/#check-a-windows-installer-on-udf)
 first. Measure new step counts with that image. If a prompt asks for a
 key, save there and send Return from that checkpoint. For example,
 `--frame=450000000,10000000:key:90:0:1,14000000:key:90:0:0` from the

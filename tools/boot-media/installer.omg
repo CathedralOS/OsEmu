@@ -1,0 +1,147 @@
+// Installer inspection follows only two directories and two file headers.
+// No mount, decompressor, writes or allocation proportional to disc size.
+use {omega}/language/core/authority/filesystem_authority.omg as access;
+use {system}/filesystem/filesystem.omg as fs;
+use catalog.omg;
+use reader.omg;
+use udf.omg;
+
+public data Report [copy] {
+    volume: |udf|::Volume;
+    root: bool8;
+    names: |udf|::Names;
+    boot: |udf|::Images;
+    install: |udf|::Images;
+}
+
+machine sequence(
+    file: |fs|::File,
+    blocks: u64,
+    lba: u64,
+    left: u64,
+    volume: @mutable |udf|::Volume,
+    block: @mutable [u8; 2048]
+) -> bool8
+    blocks?
+    terminates by left
+    reaches |access|::FilesystemContentRead
+{
+    let good: bool8 = left > 0u64 && lba < blocks && blocks? |reader|::read(file, lba *% |udf|::BLOCK, @mutable block[..]) && |udf|::observe(
+        @block[..],
+        lba,
+        blocks,
+        volume
+    );
+    transition {
+        !good || left == 0u64 -> false,
+        volume.complete -> true,
+        _ -> blocks? sequence(file, blocks, lba +% 1u64, left - 1u64, volume, block)
+    }
+}
+
+machine item(
+    file: |fs|::File,
+    v: |udf|::Volume,
+    id: u64,
+    directory: bool8
+) -> |udf|::Extent
+    blocks?
+    reaches |access|::FilesystemContentRead
+{
+    mutable block: [u8; 2048];
+    let address: u64 = (v.start +% id) *% |udf|::BLOCK;
+    let found: |udf|::Extent = match v.complete && id < v.count && blocks? |reader|::read(file, address, @mutable block[..]) {
+        true -> |udf|::entry(@block[..], id, v.count, directory),
+        false -> |udf|::Extent { .. }
+    };
+    found
+}
+
+machine directory(
+    file: |fs|::File,
+    v: |udf|::Volume,
+    id: u64,
+    root: bool8
+) -> |udf|::Names
+    blocks?
+    reaches |access|::FilesystemContentRead
+{
+    mutable buffer: [u8; 262144];
+    let extent: |udf|::Extent = blocks? item(file, v, id, true);
+    let address: u64 = (v.start +% extent.start) *% |udf|::BLOCK +% extent.offset;
+    let names: |udf|::Names = match extent.bytes > 0u64 && extent.bytes <= buffer.length && blocks? |reader|::read(
+            file,
+            address,
+            @mutable buffer[..extent.bytes]
+        ) {
+        true -> |udf|::names(@buffer[..extent.bytes], extent.start, v.count, root),
+        false -> |udf|::Names { .. }
+    };
+    names
+}
+
+machine header(
+    file: |fs|::File,
+    v: |udf|::Volume,
+    id: u64,
+    bootable: bool8
+) -> |udf|::Images
+    blocks?
+    reaches |access|::FilesystemContentRead
+{
+    mutable buffer: [u8; 208];
+    let extent: |udf|::Extent = blocks? item(file, v, id, false);
+    let address: u64 = (v.start +% extent.start) *% |udf|::BLOCK +% extent.offset;
+    let images: |udf|::Images = match extent.bytes >= 208u64 && blocks? |reader|::read(file, address, @mutable buffer[..]) {
+        true -> |udf|::wim(@buffer[..], extent.bytes, bootable),
+        false -> |udf|::Images { .. }
+    };
+    images
+}
+
+public machine inspect(
+    file: |fs|::File,
+    size: u64
+) -> Report
+    blocks?
+    reaches |access|::FilesystemContentRead
+{
+    mutable report: Report = Report { .. };
+    mutable block: [u8; 2048];
+    mutable recognition: [u8; 65536];
+    let count: u64 = size / |udf|::BLOCK;
+    report.volume.nsr = match size <= |catalog|::MAX_BYTES && count > 256u64 && size % |udf|::BLOCK == 0u64 && blocks? |reader|::read(
+            file,
+            32768u64,
+            @mutable recognition[..]
+        ) {
+        true -> |udf|::recognition(@recognition[..]),
+        false -> 0u8
+    };
+    let seq: |udf|::Extent = match report.volume.nsr != 0u8 && blocks? |reader|::read(file, 524288u64, @mutable block[..]) {
+        true -> |udf|::anchor(@block[..], count),
+        false -> |udf|::Extent { .. }
+    };
+    let ok: bool8 = blocks? sequence(file, count, seq.start, seq.bytes / |udf|::BLOCK, @mutable report.volume, @mutable block);
+    let v: |udf|::Volume = report.volume;
+    let root: u64 = match ok && blocks? |reader|::read(file, (v.start +% v.files) *% |udf|::BLOCK, @mutable block[..]) {
+        true -> |udf|::root(@block[..], v),
+        false -> |udf|::INVALID
+    };
+    let top: |udf|::Names = blocks? directory(file, v, root, true);
+    report.root = top.valid && top.sources != |udf|::INVALID;
+    match report.root {
+        true -> {
+            report.names = blocks? directory(file, v, top.sources, false);
+            match report.names.valid {
+                true -> {
+                    report.boot = blocks? header(file, v, report.names.boot, true);
+                    report.install = blocks? header(file, v, report.names.install, false);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    report
+}

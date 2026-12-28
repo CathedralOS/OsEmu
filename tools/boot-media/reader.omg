@@ -1,0 +1,51 @@
+use {omega}/language/core/authority/filesystem_authority.omg as access;
+use {omega}/language/core/collections/slice.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use catalog.omg;
+
+public machine read(
+    file: |fs|::File,
+    offset: u64,
+    dst: @mutable [u8]
+) -> bool8
+    blocks?
+    reaches |access|::FilesystemContentRead
+{
+    // Psi host file calls can write to a local buffer. Copy the bytes
+    // into the private image or directory buffer after each successful read.
+    mutable scratch: [u8; 65536];
+    blocks? fill(file, offset, dst, @mutable scratch[..])
+}
+
+machine fill(
+    file: |fs|::File,
+    offset: u64,
+    dst: @mutable [u8],
+    scratch: @mutable [u8]
+) -> bool8
+    blocks?
+    terminates by dst.length
+    reaches |access|::FilesystemContentRead
+{
+    let amount: u64 = match dst.length < scratch.length {
+        true -> dst.length,
+        false -> scratch.length
+    };
+    let n: u64 = match amount > 0u64 && amount <= scratch.length && offset < |catalog|::MAX_BYTES && dst.length <= |catalog|::MAX_BYTES - offset {
+        true ->
+            match blocks? |fs|::Filesystem::read_at(file, @mutable scratch[..amount], amount, offset as i64) {
+                |fs|::IoResult::Ok { count } ->
+                    match count <= amount && |slice|::copy_bytes_range(@scratch[..], dst, 0u64, 0u64, count) {
+                        true -> count,
+                        false -> 0u64
+                    },
+                _ -> 0u64
+            },
+        false -> 0u64
+    };
+    transition {
+        n == dst.length -> true,
+        n == 0u64 || n > dst.length -> false,
+        _ -> blocks? fill(file, offset +% n, @mutable dst[n..], scratch)
+    }
+}

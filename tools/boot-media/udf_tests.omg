@@ -1,0 +1,259 @@
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/collections/byte_observation.omg as b;
+use udf.omg;
+
+public trait UdfTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine seal(
+    bytes: @mutable [u8],
+    kind: u16,
+    lba: u32
+)
+    requires bytes.length >= 16u64 && bytes.length <= 2048u64
+    reaches none
+{
+    |b|::store_u32_le(bytes, 0u64, 0x20000u32 | (kind as u32));
+    let crc: u16 = |udf|::crc(@bytes[16..], 0u16);
+    let count: u32 = ((bytes.length - 16u64) & 65535u64) as u32;
+    |b|::store_u32_le(bytes, 8u64, (count <<% 16u32) | (crc as u32));
+    |b|::store_u32_le(bytes, 12u64, lba);
+    bytes[4] = |udf|::sum(@bytes[..], 0u64, 0u8);
+}
+
+machine volume_recognition()
+    satisfies UdfTests::run
+{
+    let example: [u8; 3] = [112, 106, 119];
+    check(|udf|::crc(@example[..], 0u16) == 0x3299u16);
+    mutable src: [u8; 8192];
+    _ = |slice|::copy_bytes_range("CD001", @mutable src[..], 0u64, 1u64, 5u64);
+    _ = |slice|::copy_bytes_range("BEA01", @mutable src[..], 0u64, 2049u64, 5u64);
+    _ = |slice|::copy_bytes_range("NSR02", @mutable src[..], 0u64, 4097u64, 5u64);
+    _ = |slice|::copy_bytes_range("TEA01", @mutable src[..], 0u64, 6145u64, 5u64);
+    src[2054] = 1u8;
+    src[4102] = 1u8;
+    src[6150] = 1u8;
+    check(|udf|::recognition(@src[..]) == 50u8);
+    src[4101] = 51u8;
+    check(|udf|::recognition(@src[..]) == 51u8);
+    check(|udf|::recognition(@src[..8191]) == 0u8);
+    src[6145] = 0u8;
+    check(|udf|::recognition(@src[..]) == 0u8);
+}
+
+machine anchor_bounds_and_checksums()
+    satisfies UdfTests::run
+{
+    mutable src: [u8; 2048];
+    |b|::store_u32_le(@mutable src[..], 16u64, 32768u32);
+    |b|::store_u32_le(@mutable src[..], 20u64, 300u32);
+    seal(@mutable src[..512], 2u16, 256u32);
+    let seq: |udf|::Extent = |udf|::anchor(@src[..], 316u64);
+    check(seq.start == 300u64 && seq.bytes == 32768u64);
+    check(|udf|::anchor(@src[..], 315u64).bytes == 0u64);
+    src[4] = src[4] ^ 1u8;
+    check(|udf|::anchor(@src[..], 316u64).bytes == 0u64);
+    seal(@mutable src[..512], 2u16, 256u32);
+    src[21] = 0u8;
+    check(|udf|::anchor(@src[..], 316u64).bytes == 0u64);
+    seal(@mutable src[..512], 2u16, 257u32);
+    check(|udf|::anchor(@src[..], 316u64).bytes == 0u64);
+    seal(@mutable src[..32], 2u16, 256u32);
+    check(|udf|::anchor(@src[..], 316u64).bytes == 0u64);
+}
+
+machine physical_partition_and_root()
+    satisfies UdfTests::run
+{
+    mutable src: [u8; 2048];
+    mutable v: |udf|::Volume = |udf|::Volume { nsr: 50u8, .. };
+    src[20] = 1u8;
+    src[22] = 9u8;
+    _ = |slice|::copy_bytes_range("+NSR02", @mutable src[..], 0u64, 25u64, 6u64);
+    |b|::store_u32_le(@mutable src[..], 188u64, 272u32);
+    |b|::store_u32_le(@mutable src[..], 192u64, 300u32);
+    seal(@mutable src[..512], 5u16, 22u32);
+    mutable bad: |udf|::Volume = v;
+    check(!|udf|::observe(@src[..], 22u64, 571u64, @mutable bad));
+    check(|udf|::observe(@src[..], 22u64, 572u64, @mutable v));
+    check(!|udf|::observe(@src[..], 22u64, 572u64, @mutable v));
+    |slice|::fill_bytes(@mutable src[..], 0u8);
+    src[213] = 8u8;
+    _ = |slice|::copy_bytes_range("*OSTA UDF Compliant", @mutable src[..], 0u64, 217u64, 19u64);
+    src[240] = 2u8;
+    src[241] = 1u8;
+    src[249] = 16u8;
+    src[264] = 6u8;
+    src[268] = 1u8;
+    src[440] = 1u8;
+    src[441] = 6u8;
+    src[442] = 1u8;
+    src[444] = 9u8;
+    seal(@mutable src[..446], 6u16, 23u32);
+    check(|udf|::observe(@src[..], 23u64, 572u64, @mutable v));
+    check(!v.complete);
+    |slice|::fill_bytes(@mutable src[..], 0u8);
+    seal(@mutable src[..512], 8u16, 24u32);
+    bad = v;
+    bad.map = 8u64;
+    check(!|udf|::observe(@src[..], 24u64, 572u64, @mutable bad));
+    bad = v;
+    bad.files = 299u64;
+    check(!|udf|::observe(@src[..], 24u64, 572u64, @mutable bad));
+    check(|udf|::observe(@src[..], 24u64, 572u64, @mutable v) && v.complete);
+    src[401] = 8u8;
+    src[404] = 2u8;
+    seal(@mutable src[..512], 256u16, 0u32);
+    check(|udf|::root(@src[..], v) == 2u64);
+    src[408] = 1u8;
+    seal(@mutable src[..512], 256u16, 0u32);
+    check(|udf|::root(@src[..], v) == |udf|::INVALID);
+}
+
+machine extended_and_inline_directories()
+    satisfies UdfTests::run
+{
+    mutable src: [u8; 2048];
+    src[20] = 4u8;
+    src[27] = 4u8;
+    src[34] = 1u8;
+    src[56] = 48u8;
+    src[208] = 4u8;
+    src[212] = 16u8;
+    src[220] = 48u8;
+    src[224] = 12u8;
+    seal(@mutable src[..236], 266u16, 5u32);
+    let long: |udf|::Extent = |udf|::entry(@src[..], 5u64, 20u64, true);
+    check(long.start == 12u64 && long.offset == 0u64 && long.bytes == 48u64);
+    src[228] = 1u8;
+    seal(@mutable src[..236], 266u16, 5u32);
+    check(|udf|::entry(@src[..], 5u64, 20u64, true).bytes == 0u64);
+    src[34] = 3u8;
+    src[212] = 48u8;
+    |slice|::fill_bytes(@mutable src[220..], 0u8);
+    src[238] = 2u8;
+    src[239] = 8u8;
+    src[241] = 8u8;
+    src[244] = 7u8;
+    src[258] = 8u8;
+    _ = |slice|::copy_bytes_range("SoUrcES", @mutable src[..], 0u64, 259u64, 7u64);
+    seal(@mutable src[220..268], 257u16, 5u32);
+    seal(@mutable src[..268], 266u16, 5u32);
+    let inline: |udf|::Extent = |udf|::entry(@src[..], 5u64, 20u64, true);
+    check(inline.start == 5u64 && inline.offset == 220u64 && inline.bytes == 48u64);
+    let dirs: |udf|::Names = |udf|::names(@src[220..268], inline.start, 20u64, true);
+    check(dirs.valid && dirs.sources == 7u64);
+    check(!|udf|::names(@src[220..267], inline.start, 20u64, true).valid);
+    check(!|udf|::names(@src[220..268], inline.start, 7u64, true).valid);
+}
+
+machine installer_names()
+    satisfies UdfTests::run
+{
+    mutable src: [u8; 160];
+    // UDF compression ID 16 is big endian even on a little endian disc.
+    let wide: [u8; 17] = [16, 0, 66, 0, 79, 0, 79, 0, 84, 0, 46, 0, 87, 0, 73, 0, 77];
+    src[19] = 17u8;
+    src[21] = 8u8;
+    src[24] = 10u8;
+    _ = |slice|::copy_bytes_range(@wide[..], @mutable src[..], 0u64, 38u64, 17u64);
+    seal(@mutable src[..56], 257u16, 6u32);
+    src[75] = 12u8;
+    src[77] = 8u8;
+    src[80] = 11u8;
+    src[94] = 8u8;
+    _ = |slice|::copy_bytes_range("install.esd", @mutable src[..], 0u64, 95u64, 11u64);
+    seal(@mutable src[56..108], 257u16, 6u32);
+    let list: |udf|::Names = |udf|::names(@src[..108], 6u64, 12u64, false);
+    check(list.valid && list.boot == 10u64 && list.install == 11u64 && list.esd);
+    check(!|udf|::names(@src[..108], 7u64, 12u64, false).valid);
+    _ = |slice|::copy_bytes_range("install.wim", @mutable src[..], 0u64, 95u64, 11u64);
+    check(!|udf|::names(@src[..108], 6u64, 12u64, false).valid);
+    seal(@mutable src[56..108], 257u16, 6u32);
+    let wim: |udf|::Names = |udf|::names(@src[..108], 6u64, 12u64, false);
+    check(wim.valid && wim.install == 11u64 && !wim.esd);
+    src[127] = 12u8;
+    src[129] = 8u8;
+    src[132] = 9u8;
+    src[146] = 8u8;
+    _ = |slice|::copy_bytes_range("install.esd", @mutable src[..], 0u64, 147u64, 11u64);
+    seal(@mutable src[108..], 257u16, 6u32);
+    check(!|udf|::names(@src[..], 6u64, 12u64, false).valid);
+    src[126] = 4u8;
+    seal(@mutable src[108..], 257u16, 6u32);
+    check(|udf|::names(@src[..], 6u64, 12u64, false).valid);
+}
+
+machine image_count_and_boot_index()
+    satisfies UdfTests::run
+{
+    mutable header: [u8; 208];
+    _ = |slice|::copy_bytes_range("MSWIM", @mutable header[..], 0u64, 0u64, 5u64);
+    header[8] = 208u8;
+    header[40] = 1u8;
+    header[42] = 1u8;
+    header[44] = 2u8;
+    check(|udf|::wim(@header[..], 6000000000u64, false).count == 2u64);
+    check(|udf|::wim(@header[..], 6000000000u64, true).count == 0u64);
+    header[120] = 3u8;
+    check(|udf|::wim(@header[..], 6000000000u64, true).count == 0u64);
+    header[120] = 2u8;
+    check(|udf|::wim(@header[..], 6000000000u64, true).boot == 2u64);
+    check(|udf|::wim(@header[..], 207u64, true).count == 0u64);
+    header[42] = 2u8;
+    check(|udf|::wim(@header[..], 6000000000u64, true).count == 0u64);
+    header[42] = 1u8;
+    header[7] = 1u8;
+    check(|udf|::wim(@header[..], 6000000000u64, true).count == 0u64);
+}
+
+machine file_over_four_gib()
+    satisfies UdfTests::run
+{
+    mutable src: [u8; 2048];
+    src[20] = 4u8;
+    src[27] = 5u8;
+    |b|::store_u64_le(@mutable src[..], 56u64, 0x1_0000_2000u64);
+    src[172] = 40u8;
+    |b|::store_u64_le(@mutable src[..], 176u64, 0x1000_3fff_f800u64);
+    |b|::store_u64_le(@mutable src[..], 184u64, 0x81000_3fff_f800u64);
+    |b|::store_u64_le(@mutable src[..], 192u64, 0x101000_3fff_f800u64);
+    |b|::store_u64_le(@mutable src[..], 200u64, 0x181000_3fff_f800u64);
+    |b|::store_u64_le(@mutable src[..], 208u64, 0x201000_0000_4000u64);
+    seal(@mutable src[..216], 261u16, 18u32);
+    let f: |udf|::Extent = |udf|::entry(@src[..], 18u64, 0x201008u64, false);
+    check(f.start == 4096u64 && f.bytes == 0x1_0000_2000u64);
+    check(|udf|::entry(@src[..], 18u64, 0x201007u64, false).bytes == 0u64);
+    check(|udf|::entry(@src[..], 18u64, 0x201008u64, true).bytes == 0u64);
+    src[56] = 1u8;
+    seal(@mutable src[..216], 261u16, 18u32);
+    check(|udf|::entry(@src[..], 18u64, 0x201008u64, false).bytes == 0u64);
+    src[56] = 0u8;
+    src[211] = 128u8;
+    seal(@mutable src[..216], 261u16, 18u32);
+    check(|udf|::entry(@src[..], 18u64, 0x201008u64, false).bytes == 0u64);
+    src[211] = 0u8;
+    src[214] = 0u8;
+    seal(@mutable src[..216], 261u16, 18u32);
+    check(|udf|::entry(@src[..], 18u64, 0x201008u64, false).bytes == 0u64);
+}

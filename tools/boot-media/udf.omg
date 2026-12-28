@@ -1,0 +1,424 @@
+// Read-only installer subset of ECMA-167, parts 3 and 4.
+// Volume descriptor addresses use disc sectors. All file and directory
+// references are logical blocks relative to a single physical partition.
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+use catalog.omg as c;
+
+public const BLOCK: u64 = 2048u64;
+public const INVALID: u64 = 0xffff_ffff_ffff_ffffu64;
+public const DIRECTORY_LIMIT: u64 = 262144u64;
+
+public data Volume [copy] {
+    start: u64;
+    count: u64;
+    number: u64;
+    map: u64;
+    revision: u64;
+    files: u64;
+    file_blocks: u64;
+    nsr: u8;
+    complete: bool8;
+}
+
+public data Extent [copy] {
+    start: u64;
+    offset: u64;
+    bytes: u64;
+}
+
+// A preceding ISO 9660 descriptor sequence is common on hybrid media.
+public machine recognition(
+    src: @[u8]
+) -> u8
+    terminates by src.length
+    reaches none
+{
+    let found: bool8 = src.length >= 6144u64 && src[0] == 0u8 && src[6] == 1u8 && |slice|::bytes_equal(@src[1..6], "BEA01") && src[2048] == 0u8
+        && src[2054] == 1u8 && |slice|::bytes_equal(@src[2049..2053], "NSR0") && src[4096] == 0u8 && src[4102] == 1u8 && |slice|::bytes_equal(
+        @src[4097..4102],
+        "TEA01"
+    );
+    transition {
+        src.length < 6144u64 -> 0u8,
+        found && (src[2053] == 50u8 || src[2053] == 51u8) -> src[2053],
+        _ -> recognition(@src[2048..])
+    }
+}
+
+public machine crc(
+    src: @[u8],
+    value: u16
+) -> u16
+    terminates by src.length
+    reaches none
+{
+    // CRC-ITU-T, polynomial 1021h. Fold all eight bits of each octet.
+    let byte: u16 = match src.length > 0u64 {
+        true -> (value >> 8u16) ^ (src[0] as u16),
+        false -> 0u16
+    };
+    let x: u16 = byte ^ (byte >> 4u16);
+    let next: u16 = (value <<% 8u16) ^ (x <<% 12u16) ^ (x <<% 5u16) ^ x;
+    transition src.length == 0u64 {
+        true -> value,
+        false -> crc(@src[1..], next)
+    }
+}
+
+public machine sum(
+    src: @[u8],
+    i: u64,
+    value: u8
+) -> u8
+    requires src.length >= 16u64
+    requires i <= 16u64
+    terminates by 16u64 - i
+    reaches none
+{
+    let byte: u8 = match i != 4u64 && i < 16u64 {
+        true -> src[i],
+        false -> 0u8
+    };
+    transition i == 16u64 {
+        true -> value,
+        false -> sum(src, i + 1u64, value +% byte)
+    }
+}
+
+// Require a checked body covering every field consumed by the caller.
+machine tag(
+    src: @[u8],
+    id: u64,
+    lba: u64,
+    minimum: u64
+) -> bool8
+    reaches none
+{
+    let end: u64 = match src.length >= 16u64 {
+        true -> 16u64 +% |c|::word(src, 10u64),
+        false -> 0u64
+    };
+    src.length >= 16u64 && end >= 16u64 && end >= minimum && end <= src.length && |c|::word(src, 0u64) == id && (src[2] == 2u8 || src[2] == 3u8)
+        && src[3] == 0u8 && src[5] == 0u8 && (|b|::load_u32_le(src, 12u64) as u64) == lba && sum(src, 0u64, 0u8) == src[4] && (crc(@src[16..end], 0u16) as u64) == |c|::word(
+        src,
+        8u64
+    )
+}
+
+public machine anchor(
+    src: @[u8],
+    blocks: u64
+) -> Extent
+    requires src.length == 2048u64
+    reaches none
+{
+    let bytes: u64 = |b|::load_u32_le(src, 16u64) as u64;
+    let start: u64 = |b|::load_u32_le(src, 20u64) as u64;
+    let valid: bool8 = blocks > 256u64 && tag(src, 2u64, 256u64, 512u64) && start >= 16u64 && bytes >= BLOCK && bytes <= 64u64 * BLOCK && bytes % BLOCK == 0u64
+        && start +% (bytes / BLOCK) <= blocks;
+    transition valid {
+        true -> Extent { start: start, bytes: bytes, .. },
+        false -> Extent { .. }
+    }
+}
+
+// Only a type 1 partition map is supported. The partition number in
+// this map must agree with the partition descriptor, in either order.
+public machine observe(
+    src: @[u8],
+    lba: u64,
+    blocks: u64,
+    result: @mutable Volume
+) -> bool8
+    requires src.length == 2048u64
+    reaches none
+{
+    let id: u64 = |c|::word(src, 0u64);
+    let ok: bool8 = match {
+        id == 1u64 || id == 4u64 || id == 7u64 -> tag(src, id, lba, 24u64),
+        id == 5u64 && result.count == 0u64 && tag(src, id, lba, 512u64) -> {
+            let start: u64 = |b|::load_u32_le(src, 188u64) as u64;
+            let count: u64 = |b|::load_u32_le(src, 192u64) as u64;
+            let allocated: bool8 = count > 0u64 && start +% count <= blocks && (src[20] & 1u8) != 0u8;
+            match allocated && |slice|::bytes_equal(@src[25..30], "+NSR0") && src[30] == result.nsr {
+                true -> {
+                    result.start = start;
+                    result.count = count;
+                    result.number = |c|::word(src, 22u64);
+                    true
+                },
+                false -> false
+            }
+        },
+        id == 6u64 && result.revision == 0u64 && tag(src, id, lba, 446u64) -> {
+            let revision: u64 = |c|::word(src, 240u64);
+            let supported: bool8 = revision == 0x102u64 || revision == 0x150u64 || revision == 0x200u64 || revision == 0x201u64;
+            let length: u64 = |b|::load_u32_le(src, 248u64) as u64;
+            let recorded: bool8 = length >= BLOCK && length < 0x40000000u64 && length % BLOCK == 0u64 && |c|::word(src, 256u64) == 0u64;
+            let physical: bool8 = |b|::load_u32_le(src, 264u64) == 6u32 && |b|::load_u32_le(src, 268u64) == 1u32 && src[440] == 1u8 && src[441] == 6u8
+                && |c|::word(src, 442u64) == 1u64;
+            let conforming: bool8 = |b|::load_u32_le(src, 212u64) == 2048u32 && |slice|::bytes_equal(@src[217..236], "*OSTA UDF Compliant");
+            match supported && recorded && physical && conforming {
+                true -> {
+                    result.revision = revision;
+                    result.files = |b|::load_u32_le(src, 252u64) as u64;
+                    result.file_blocks = length / BLOCK;
+                    result.map = |c|::word(src, 444u64);
+                    true
+                },
+                false -> false
+            }
+        },
+        id == 8u64 && tag(src, id, lba, 512u64) && result.revision != 0u64 && result.number == result.map && result.files < result.count && result.file_blocks <= result.count - result.files -> {
+            result.complete = true;
+            true
+        },
+        _ -> false
+    };
+    ok
+}
+
+machine pointer(
+    src: @[u8],
+    blocks: u64
+) -> u64
+    requires src.length == 16u64
+    reaches none
+{
+    let id: u64 = |b|::load_u32_le(src, 4u64) as u64;
+    let valid: bool8 = |b|::load_u32_le(src, 0u64) == 2048u32 && |c|::word(src, 8u64) == 0u64 && id < blocks;
+    transition valid {
+        true -> id,
+        false -> INVALID
+    }
+}
+
+public machine root(
+    src: @[u8],
+    volume: Volume
+) -> u64
+    requires src.length == 2048u64
+    reaches none
+{
+    let valid: bool8 = volume.complete && tag(src, 256u64, volume.files, 512u64);
+    transition valid {
+        true -> pointer(@src[400..416], volume.count),
+        false -> INVALID
+    }
+}
+
+// Walk all recorded extents, including the successive allocation
+// descriptors required for files larger than the 30-bit length field.
+machine extents(
+    src: @[u8],
+    width: u64,
+    blocks: u64,
+    remaining: u64,
+    floor: u64
+) -> bool8
+    requires width == 8u64 || width == 16u64
+    terminates by src.length
+    reaches none
+{
+    let bytes: u64 = match src.length >= 8u64 {
+        true -> |b|::load_u32_le(src, 0u64) as u64,
+        false -> 0u64
+    };
+    let start: u64 = match src.length >= 8u64 {
+        true -> |b|::load_u32_le(src, 4u64) as u64,
+        false -> 0u64
+    };
+    let end: u64 = start +% ((bytes +% 2047u64) / BLOCK);
+    let outside: bool8 = width == 16u64 && src.length >= 16u64 && |c|::word(src, 8u64) != 0u64;
+    transition {
+        src.length < width || bytes == 0u64 || bytes >= 0x40000000u64 || start < floor || end > blocks -> false,
+        outside -> false,
+        src.length == width -> bytes == remaining,
+        bytes >= remaining || bytes % BLOCK != 0u64 -> false,
+        _ -> extents(@src[width..], width, blocks, remaining - bytes, end)
+    }
+}
+
+public machine entry(
+    src: @[u8],
+    id: u64,
+    blocks: u64,
+    directory: bool8
+) -> Extent
+    requires src.length == 2048u64
+    reaches none
+{
+    let kind: u64 = |c|::word(src, 0u64);
+    let header: u64 = match kind == 266u64 {
+        true -> 216u64,
+        false -> 176u64
+    };
+    let extra: u64 = match kind == 266u64 {
+        true -> |b|::load_u32_le(src, 208u64) as u64,
+        false -> |b|::load_u32_le(src, 168u64) as u64
+    };
+    let size: u64 = match kind == 266u64 {
+        true -> |b|::load_u32_le(src, 212u64) as u64,
+        false -> |b|::load_u32_le(src, 172u64) as u64
+    };
+    let mode: u8 = src[34] & 7u8;
+    let width: u64 = match mode == 0u8 {
+        true -> 8u64,
+        false -> 16u64
+    };
+    let start: u64 = header +% extra;
+    let end: u64 = start +% size;
+    let bytes: u64 = |b|::load_u64_le(src, 56u64);
+    let valid: bool8 = id < blocks && (kind == 261u64 || kind == 266u64) && |c|::word(src, 20u64) == 4u64 && tag(src, kind, id, end) && bytes > 0u64
+        && ((directory && src[27] == 4u8 && bytes <= DIRECTORY_LIMIT) || (!directory && src[27] == 5u8));
+    let found: Extent = match {
+        !valid -> Extent { .. },
+        mode == 3u8 && bytes == size -> Extent { start: id, offset: start, bytes: bytes },
+        mode <= 1u8 && (!directory || size == width) && start <= end && end <= src.length && start <= 2040u64 && extents(@src[start..end], width, blocks, bytes, 0u64) ->
+            Extent {
+                start: |b|::load_u32_le(src, start + 4u64) as u64,
+                bytes: bytes,
+                ..
+            },
+        _ -> Extent { .. }
+    };
+    found
+}
+
+// OSTA compressed Unicode encodings 8 and 16. Match only the ASCII
+// components needed for the installer, case-insensitively.
+machine equal(
+    src: @[u8],
+    lower: @[u8],
+    wide: bool8
+) -> bool8
+    terminates by lower.length
+    reaches none
+{
+    let step: u64 = match wide {
+        true -> 2u64,
+        false -> 1u64
+    };
+    let code: u8 = match {
+        wide && src.length >= 2u64 && src[0] == 0u8 -> src[1],
+        !wide && src.length > 0u64 -> src[0],
+        _ -> 0u8
+    };
+    let byte: u8 = match code >= 65u8 && code <= 90u8 {
+        true -> code | 32u8,
+        false -> code
+    };
+    transition {
+        lower.length == 0u64 -> src.length == 0u64,
+        src.length < step || lower[0] != byte -> false,
+        _ -> equal(@src[step..], @lower[1..], wide)
+    }
+}
+
+public data Names [copy] {
+    sources: u64;
+    boot: u64;
+    install: u64;
+    esd: bool8;
+    valid: bool8;
+}
+
+public machine names(
+    src: @[u8],
+    first: u64,
+    blocks: u64,
+    root_dir: bool8
+) -> Names
+    reaches none
+{
+    scan(src, 0u64, first, blocks, root_dir, Names { sources: INVALID, boot: INVALID, install: INVALID,.. })
+}
+
+machine scan(
+    src: @[u8],
+    at: u64,
+    first: u64,
+    blocks: u64,
+    root_dir: bool8,
+    state: Names
+) -> Names
+    terminates by src.length
+    reaches none
+{
+    let implementation: u64 = match src.length >= 38u64 {
+        true -> |c|::word(src, 36u64),
+        false -> 0u64
+    };
+    let begin: u64 = 38u64 +% implementation;
+    let end: u64 = match src.length >= 38u64 {
+        true -> begin +% (src[19] as u64),
+        false -> 0u64
+    };
+    let size: u64 = (end +% 3u64) & 0xffff_fffcu64;
+    mutable next: Names = state;
+    let ok: bool8 = match {
+        src.length == 0u64 -> {
+            next.valid = true;
+            true
+        },
+        src.length < 38u64 || size > src.length || end > size || size > BLOCK || size < 40u64 || implementation % 4u64 != 0u64 -> false,
+        !tag(@src[..size], 257u64, first +% at / BLOCK, size) -> false,
+        (src[18] & 12u8) != 0u8 -> true, // deleted or parent
+        begin < end && end <= src.length && begin < src.length && begin +% 1u64 <= end && (src[begin] == 8u8 || src[begin] == 16u8) -> {
+            let name: @[u8] = @src[begin +% 1u64..end];
+            let wide: bool8 = src[begin] == 16u8;
+            let id: u64 = pointer(@src[20..36], blocks);
+            let dir: bool8 = (src[18] & 2u8) != 0u8;
+            let esd: bool8 = equal(name, "install.esd", wide);
+            match {
+                root_dir && equal(name, "sources", wide) -> {
+                    next.sources = id;
+                    dir && state.sources == INVALID && id != INVALID
+                },
+                !root_dir && equal(name, "boot.wim", wide) -> {
+                    next.boot = id;
+                    !dir && state.boot == INVALID && id != INVALID
+                },
+                !root_dir && (esd || equal(name, "install.wim", wide)) -> {
+                    next.install = id;
+                    next.esd = esd;
+                    !dir && state.install == INVALID && id != INVALID
+                },
+                _ -> true
+            }
+        },
+        _ -> false
+    };
+    transition {
+        !ok -> Names { .. },
+        src.length == 0u64 -> next,
+        size > 0u64 && size <= src.length -> scan(@src[size..], at +% size, first, blocks, root_dir, next),
+        _ -> Names { .. }
+    }
+}
+
+public data Images [copy] {
+    bytes: u64;
+    count: u64;
+    boot: u64;
+}
+
+public machine wim(
+    src: @[u8],
+    bytes: u64,
+    bootable: bool8
+) -> Images
+    requires src.length == 208u64
+    reaches none
+{
+    let magic: [u8; 8] = [77, 83, 87, 73, 77, 0, 0, 0];
+    let count: u64 = |b|::load_u32_le(src, 44u64) as u64;
+    let boot: u64 = |b|::load_u32_le(src, 120u64) as u64;
+    let valid: bool8 = bytes >= 208u64 && |slice|::bytes_equal(@src[..8], @magic[..]) && |b|::load_u32_le(src, 8u64) == 208u32 && |c|::word(src, 40u64) == 1u64
+        && |c|::word(src, 42u64) == 1u64 && count != 0u64 && boot <= count && (!bootable || boot != 0u64);
+    transition valid {
+        true -> Images { bytes: bytes, count: count, boot: boot },
+        false -> Images { .. }
+    }
+}

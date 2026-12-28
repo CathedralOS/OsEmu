@@ -136,6 +136,32 @@ Alpine reported `pni ssse3 cx16 sse4_1 sse4_2 popcnt lahf_lm` and
 and `NEXT-72`. Requesting v2 for the default-profile SATA image was
 rejected with status 2 before any disk commands.
 
+## Split an input schedule across checkpoints
+
+Append the same [PS/2 events](../../docs/reset-frame.md#send-ps2-input)
+as in a frame run to a single `--save-at` boundary. The runner refuses
+multiple frame times, events outside the interval and input rejected
+by the guest controller. The next invocation starts with an empty host
+schedule and the saved device FIFOs.
+
+This comparison used a 4096 MiB Ubuntu Server 24.04.4 guest with the
+v2 CPU, SATA MSI and a 64 GiB sparse disk. We saved `mouse.osfc` at
+the serial match `as /devices/platform/i8042/serio1/input` during
+initialization of the Explorer mouse. Supply the same ISO on each run.
+
+```
+build/reset/osemu_reset --ram=4096 --cpu=x86-64-v2 --load '--save-at=22000000,10000000:wheel:-1:24,13000000:wheel:1:0' --cdrom system.iso <mouse.osfc >whole.osfc
+build/reset/osemu_reset --ram=4096 --cpu=x86-64-v2 --load '--save-at=10000001,10000000:wheel:-1:24' --cdrom system.iso <mouse.osfc >split.osfc
+build/reset/osemu_reset --ram=4096 --cpu=x86-64-v2 --load '--save-at=11999999,2999999:wheel:1:0' --cdrom system.iso <split.osfc >resume.osfc
+cmp whole.osfc resume.osfc
+```
+
+The split came one step after the first event. Both runs reached step
+0x1947ce19e with identical 462,336,336-byte images, SHA-256
+`b1f106555ef9a694b5d80bd4efc7dc147253c7e047f3f152c7c2e4ec33334322`.
+A separate Alpine guest without wheel negotiation rejected a scroll at
+step zero, returned 2 and emitted no image.
+
 ## Record layout
 
 Integers are little endian. The 128-byte header contains the checksum

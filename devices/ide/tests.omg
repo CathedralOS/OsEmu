@@ -201,6 +201,78 @@ machine command<'a>(
     put(ctl, 0x1F7u16, op);
 }
 
+machine independent_ata_channels()
+    satisfies IdeTests::run
+{
+    mutable first: [u8; 2048];
+    mutable second: [u8; 2048];
+    first[0] = 0xFAu8;
+    second[0] = 0x55u8;
+    second[3] = 0xAAu8;
+    mutable ctl: |ide|::Controller = |ide|::attach_pair(@mutable first[..], @mutable second[..]);
+    enable(@mutable ctl);
+    command(@mutable ctl, 0u32, 0x20u32);
+    put(@mutable ctl, 0x176u16, 0xE0u32);
+    put(@mutable ctl, 0x172u16, 1u32);
+    put(@mutable ctl, 0x173u16, 0u32);
+    put(@mutable ctl, 0x177u16, 0x20u32);
+    check(|ide|::interrupt(@ctl) && |ide|::secondary_interrupt(@ctl) && !|ide|::cd_interrupt(@ctl));
+    check(get(@mutable ctl, 0x376u16) == 0x58u32 && |ide|::secondary_interrupt(@ctl));
+    check(get(@mutable ctl, 0x177u16) == 0x58u32 && !|ide|::secondary_interrupt(@ctl));
+    check(|ide|::interrupt(@ctl));
+    check(|ide|::read(@mutable ctl, 0x170u16, 4u8).value == 0xAA00_0055u32);
+    check(|ide|::read(@mutable ctl, 0x1F0u16, 2u8).value == 0xFAu32);
+    put(@mutable ctl, 0x376u16, 4u32);
+    check(get(@mutable ctl, 0x376u16) == 0x80u32 && get(@mutable ctl, 0x3F6u16) == 0x58u32);
+    check(|ide|::config_write(@mutable ctl, 0x43u8, 1u8, 0u32));
+    check(!|ide|::claims(@ctl, 0x177u16, 1u8) && |ide|::interrupt(@ctl));
+}
+
+machine secondary_write_commits_one_sector()
+    satisfies IdeTests::run
+{
+    mutable first: [u8; 2048];
+    mutable second: [u8; 2048];
+    mutable ctl: |ide|::Controller = |ide|::attach_pair(@mutable first[..], @mutable second[..]);
+    ctl.fixed_ports = true;
+    start(@mutable ctl, 0x30u32);
+    fill(@mutable ctl, 128u64);
+    check(|ide|::secondary_interrupt(@ctl) && !|ide|::interrupt(@ctl));
+    check(get(@mutable ctl, 0x177u16) == 0x50u32);
+    start(@mutable ctl, 0x20u32);
+    check(|ide|::read(@mutable ctl, 0x170u16, 4u8).value == 0xABCD_0080u32);
+    command(@mutable ctl, 3u32, 0x20u32);
+    check(|ide|::read(@mutable ctl, 0x1F0u16, 4u8).value == 0u32);
+
+    machine start<'a>(
+        ctl: @mutable |ide|::Controller<'a>,
+        op: u32
+    )
+        crashes? Trap
+    {
+        put(ctl, 0x176u16, 0xE0u32);
+        put(ctl, 0x172u16, 1u32);
+        put(ctl, 0x173u16, 3u32);
+        put(ctl, 0x177u16, op);
+    }
+
+    machine fill<'a>(
+        ctl: @mutable |ide|::Controller<'a>,
+        left: u64
+    )
+        requires left <= 128u64
+        terminates by left
+        crashes? Trap
+    {
+        check(!|ide|::secondary_interrupt(ctl));
+        check(|ide|::write(ctl, 0x170u16, 4u8, 0xABCD_0000u32 | (left as u32)));
+        transition left > 1u64 {
+            true -> fill(ctl, left - 1u64),
+            false -> {}
+        }
+    }
+}
+
 machine test_read_boot_sector()
     satisfies IdeTests::run
 {

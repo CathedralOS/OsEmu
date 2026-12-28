@@ -1,17 +1,24 @@
 // PIIX4 IDE function 00:01.1, compatibility mode PIO. The existing ATA
-// task file supplies the primary master. ATAPI is optional on IRQ15.
+// task file supplies the primary master. IRQ15 serves ATA or ATAPI.
 use {osemu_ata}/ata.omg;
 use {osemu_atapi}/atapi.omg;
 
 public const CONFIG_ADDRESS: u32 = 0x8000_0900u32;
 public const IRQ: u8 = 14u8;
 public const CD_IRQ: u8 = 15u8;
+public const SECONDARY_IRQ: u8 = 15u8;
 public const DATA: u16 = 0x1F0u16;
 public const STATUS: u16 = 0x1F7u16;
 public const ALT_STATUS: u16 = 0x3F6u16;
 
+public data Secondary<'disk> {
+    case Absent;
+    case Disk(data: |ata|::Drive<'disk>);
+}
+
 public data Controller<'disk> {
     drive: |ata|::Drive<'disk>;
+    second: Secondary<'disk>;
     cd: |atapi|::Drive<'disk>;
     has_cd: bool8;
     fixed_ports: bool8;
@@ -32,6 +39,25 @@ public machine attach<'disk>(
 {
     Controller {
         drive: |ata|::attach(media),
+        second: Secondary::Absent,
+        cd: |atapi|::attach(""),
+        has_cd: false,
+        fixed_ports: false,
+        command: 0u32,
+        timing: 0u32,
+        slave_timing: 0u32
+    }
+}
+
+public machine attach_pair<'disk>(
+    primary: @'disk mutable [u8],
+    secondary: @'disk mutable [u8]
+) -> Controller<'disk>
+    reaches none
+{
+    Controller {
+        drive: |ata|::attach(primary),
+        second: Secondary::Disk { data: |ata|::attach(secondary) },
         cd: |atapi|::attach(""),
         has_cd: false,
         fixed_ports: false,
@@ -51,6 +77,7 @@ public machine attach_cd<'disk>(
 {
     Controller {
         drive: |ata|::attach(disk),
+        second: Secondary::Absent,
         cd: |atapi|::attach(cd),
         has_cd: true,
         fixed_ports: false,
@@ -175,9 +202,23 @@ public machine cd_interrupt<'disk>(
     ctl.has_cd && enabled(ctl, SECONDARY_ENABLE) && |atapi|::interrupt(@ctl.cd)
 }
 
+public machine secondary_interrupt<'disk>(
+    ctl: @Controller<'disk>
+) -> bool8
+    reaches none
+{
+    let active: bool8 = enabled(ctl, SECONDARY_ENABLE);
+    transition {
+        !active -> false,
+        ctl.second in Secondary::Disk -> |ata|::interrupt(@ctl.second.data),
+        _ -> cd_interrupt(ctl)
+    }
+}
+
 data Target [copy] {
     case Unclaimed;
     case Empty;
+    case Second;
     case Optical;
     case Pair;
     case Single(translated: u16);
@@ -200,6 +241,7 @@ machine decode<'disk>(
     let second: bool8 = secondary && enabled(ctl, SECONDARY_ENABLE);
     transition {
         !data && !task -> Target::Unclaimed,
+        second && ctl.second in Secondary::Disk -> Target::Second,
         second && ctl.has_cd -> Target::Optical,
         second -> Target::Empty,
         !first -> Target::Unclaimed,
@@ -230,18 +272,37 @@ public machine read<'disk>(
     let reply: Read = match decode(ctl, port, width) {
         Target::Unclaimed -> Read { .. },
         Target::Empty -> Read { handled: true, value: 0u32 },
+        Target::Second ->
+            match ctl.second in Secondary::Disk {
+                true -> disk_read(@mutable ctl.second.data, port, width),
+                false -> Read { .. }
+            },
         Target::Optical -> {
             let data: |atapi|::Read = |atapi|::read(@mutable ctl.cd, port, width);
             Read { handled: data.handled, value: data.value }
         },
-        Target::Pair -> {
-            // PIIX4 converts a dword into two consecutive ATA data cycles.
-            let lo: |ata|::Read = |ata|::read(@mutable ctl.drive, |ata|::DATA, 2u8);
-            let hi: |ata|::Read = |ata|::read(@mutable ctl.drive, |ata|::DATA, 2u8);
+        Target::Pair -> disk_read(@mutable ctl.drive, |ata|::DATA, 4u8),
+        Target::Single { translated } -> disk_read(@mutable ctl.drive, translated, width)
+    };
+    reply
+}
+
+// PIIX4 converts a dword into two consecutive ATA data cycles.
+machine disk_read<'d>(
+    drive: @mutable |ata|::Drive<'d>,
+    port: u16,
+    width: u8
+) -> Read
+    reaches none
+{
+    let reply: Read = match width == 4u8 {
+        true -> {
+            let lo: |ata|::Read = |ata|::read(drive, |ata|::DATA, 2u8);
+            let hi: |ata|::Read = |ata|::read(drive, |ata|::DATA, 2u8);
             Read { handled: true, value: lo.value | (hi.value <<% 16u32) }
         },
-        Target::Single { translated } -> {
-            let data: |ata|::Read = |ata|::read(@mutable ctl.drive, translated, width);
+        false -> {
+            let data: |ata|::Read = |ata|::read(drive, port, width);
             Read { handled: data.handled, value: data.value }
         }
     };
@@ -259,12 +320,32 @@ public machine write<'disk>(
     let handled: bool8 = match decode(ctl, port, width) {
         Target::Unclaimed -> false,
         Target::Empty -> true,
+        Target::Second ->
+            match ctl.second in Secondary::Disk {
+                true -> disk_write(@mutable ctl.second.data, port, width, value),
+                false -> false
+            },
         Target::Optical -> |atapi|::write(@mutable ctl.cd, port, width, value),
-        Target::Pair -> {
-            _ = |ata|::write(@mutable ctl.drive, |ata|::DATA, 2u8, value & 65535u32);
-            |ata|::write(@mutable ctl.drive, |ata|::DATA, 2u8, value >> 16u32)
-        },
-        Target::Single { translated } -> |ata|::write(@mutable ctl.drive, translated, width, value)
+        Target::Pair -> disk_write(@mutable ctl.drive, |ata|::DATA, 4u8, value),
+        Target::Single { translated } -> disk_write(@mutable ctl.drive, translated, width, value)
     };
     handled
+}
+
+machine disk_write<'d>(
+    drive: @mutable |ata|::Drive<'d>,
+    port: u16,
+    width: u8,
+    value: u32
+) -> bool8
+    reaches none
+{
+    let done: bool8 = match width == 4u8 {
+        true -> {
+            _ = |ata|::write(drive, |ata|::DATA, 2u8, value & 65535u32);
+            |ata|::write(drive, |ata|::DATA, 2u8, value >> 16u32)
+        },
+        false -> |ata|::write(drive, port, width, value)
+    };
+    done
 }

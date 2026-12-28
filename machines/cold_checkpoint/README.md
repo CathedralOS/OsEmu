@@ -3,7 +3,8 @@
 The Omega reset runner saves a running machine after the reset CPU has
 handed execution to the long-mode core. OSFC v1 supports 64 through
 4096 MiB of RAM, the reset runner's 16 MiB VGA card, PIIX and AHCI
-including MSI, raw disks and sparse primary storage. Use the same
+including MSI, raw disks and sparse primary storage. Legacy VirtIO
+block supports a raw primary and up to 3072 MiB of RAM. Use the same
 OsEmu and Silicon builds when comparing runs.
 The guest sees no special save or resume instructions.
 
@@ -37,8 +38,10 @@ A stop before the requested step or before long mode returns status 2.
 
 `--load` follows the RAM option and takes the checkpoint on stdin.
 It restores the PIT ratio and clock phase. A programmed HPET adds 64
-bytes between VARS and the RAM pages. The length at header offset 100
-is zero for reset state and for older images. The caller can choose a fresh
+bytes between VARS and the RAM pages. The 16-bit length at header offset
+100 is zero for reset state and for older images. The 16-bit length
+at offset 102 is 24 for a VirtIO block adapter and zero otherwise.
+The caller can choose a fresh
 `--shell`, `--dialog` or `--frame` plan. Host input schedules, partial
 dialog matches and output destinations are outside the record. Time
 offsets in a new plan are relative to the resume point.
@@ -164,6 +167,37 @@ The split came one step after the first event. Both runs reached step
 A separate Alpine guest without wheel negotiation rejected a scroll at
 step zero, returned 2 and emitted no image.
 
+## Cold VirtIO block
+
+Use `--virtio-blk` after the optional RAM and CPU selections with a raw
+primary disk of 4 or more sectors up to 128 MiB. PCI slot 00:03.0
+owns the disk and uses INTA on IRQ11. The PIIX primary appears empty.
+PIIX can still host a secondary disk or the boot CD. The transport
+needs contiguous DMA-visible RAM, so this profile refuses high RAM
+and sparse disks. Use `--load` without a controller option to resume.
+
+This example uses the same APIC Alpine ISO and QEMU firmware paths
+as above. The smoke ROM serves as a disposable disk. The guest writes
+only to its private copy. Keep the checkpoint to preserve that copy.
+
+```
+omega run --target windows_x86_64 tools/smoke-rom/build.omg > build/smoke.rom
+build/reset/osemu_reset --ram=512 --virtio-blk \
+  '--save-shell=b=/bin/busybox; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b mount -t devtmpfs devtmpfs /dev; $b modprobe virtio_blk; $b cat /proc/partitions; if [ -b /dev/vda ]; then echo VIRTIO-$((7*6)) | $b dd of=/dev/vda bs=512 seek=23; $b sync; fi; $b cat /proc/interrupts' \
+  --cdrom build/apic.iso /opt/homebrew/share/qemu/edk2-i386-vars.fd build/smoke.rom \
+  </opt/homebrew/share/qemu/edk2-x86_64-code.fd >build/virtio.osfc 2>build/virtio-save.log
+build/reset/osemu_reset --ram=512 --load \
+  '--shell=b=/bin/busybox; echo 3 > /proc/sys/vm/drop_caches; $b dd if=/dev/vda bs=512 skip=23 count=1 | $b hexdump -C; $b cat /proc/interrupts; $b poweroff -fn' \
+  --cdrom build/apic.iso <build/virtio.osfc >build/virtio.serial 2>build/virtio-resume.log
+```
+
+OVMF found PCI device `1af4:1001` and reported `VirtioBlkInit` with
+128 blocks of 512 bytes. Alpine attached `vda` and saved at queue
+sequence 3. A fresh process restored the transport, page tables, HPET
+and private disk. The guest dropped its cache, read `VIRTIO-42` and
+LF from sector 23, and powered off through ACPI S5. Queue sequence
+and the guest's IRQ11 count both advanced from 3 to 4.
+
 ## Record layout
 
 Integers are little endian. The 128-byte header contains the checksum
@@ -181,7 +215,10 @@ tail. Records follow in this order.
 | 304 | Local APIC and I/O APIC including timer divider, pins and remote IRR |
 | 1144 | VGA PCI, DISPI and legacy registers, latches and palette |
 | 2048 | [OSST storage controllers](../../devices/storage_state/) |
-| Variable | Firmware CODE, then VARS, then sparse RAM and VRAM page streams |
+| Variable | Firmware CODE, then VARS |
+| 0 or 64 | [HPET](../../devices/hpet/checkpoint.omg) |
+| 0 or 24 | [VirtIO PCI transport](../../devices/virtio_blk/state.omg), shared with OSVB bytes 32–55 |
+| Variable | Sparse RAM and VRAM page streams |
 | Variable | Raw or OSAD primary followed by any raw secondary disk |
 
 The next active slice recomputes the fetch aperture, A20 and PAM

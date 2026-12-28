@@ -15,11 +15,14 @@ use {osemu_ahci}/pair.omg;
 use {osemu_devices}/pic.omg;
 use pc.omg;
 use piix.omg;
+use virtio.omg;
+use {osemu_virtio_blk}/virtio_blk.omg as blk;
 use physical.omg;
 use {osemu_core}/memory.omg as mem;
 use {osemu_flash}/flash.omg;
 
 public data System<'mem> {
+    virtio: |blk|::Controller;
     disk: |ide|::Controller<'mem>;
     sata: |ahci|::Controller;
     optical: |ahci|::Controller;
@@ -476,7 +479,20 @@ public SystemBus<'m> satisfies |bus|::HardwareBus64<System<'m>> {
     }
 }
 
-// A SATA disk has a single guest owner. PIIX still exposes its
+// BAR0 always has the I/O space bit set on an attached adapter.
+// Zero denotes the ordinary PC profile with no VirtIO function.
+public machine block_adapter(
+    present: bool8
+) -> |blk|::Controller
+    reaches none
+{
+    transition present {
+        true -> |blk|::Controller { bar: (|blk|::BASE as u32) | 1u32, line: |blk|::IRQ, .. },
+        false -> |blk|::Controller { .. }
+    }
+}
+
+// The primary disk has a single guest owner. PIIX still exposes its
 // secondary channel, including the installation CD.
 machine primary_port(
     port: u16
@@ -487,6 +503,21 @@ machine primary_port(
 }
 
 public machine dispatch<'m>(
+    board: @mutable |pc|::Pc,
+    system: @mutable System<'m>,
+    reason: |cpu|::Exit
+) -> |pc|::Event
+    reaches none
+{
+    let attached: bool8 = system.virtio.bar != 0u32 && system.memory.ram.base == 0u64 && system.memory.ram.data_bytes.length <= |physical|::LOW_END;
+    let handled: bool8 = attached && |virtio|::cold(board, system.memory.ram.data_bytes, system.disk.drive.media, @mutable system.virtio, reason);
+    transition handled {
+        true -> |pc|::Event::Continue,
+        false -> legacy(board, system, reason)
+    }
+}
+
+machine legacy<'m>(
     board: @mutable |pc|::Pc,
     system: @mutable System<'m>,
     reason: |cpu|::Exit
@@ -512,7 +543,8 @@ public machine dispatch<'m>(
                         handled: true,
                         value: |ahci|::config_read(@system.sata, |piix|::offset(address, port), width)
                     },
-                system.sata.present && primary_port(port) && |ide|::claims(@system.disk, port, width) -> |vga|::Read { handled: true, value: 0u32 },
+                (system.sata.present || system.virtio.bar != 0u32) && primary_port(port) && |ide|::claims(@system.disk, port, width) ->
+                    |vga|::Read { handled: true, value: 0u32 },
                 |piix|::selected(address, 0x80001000u32, port, width) ->
                     |vga|::Read {
                         handled: true,
@@ -534,7 +566,7 @@ public machine dispatch<'m>(
                     system.sata_dirty = true;
                     |ahci|::config_write(@mutable system.sata, |piix|::offset(address, port), width, value)
                 },
-                system.sata.present && primary_port(port) && |ide|::claims(@system.disk, port, width) -> true,
+                (system.sata.present || system.virtio.bar != 0u32) && primary_port(port) && |ide|::claims(@system.disk, port, width) -> true,
                 |piix|::selected(address, 0x80001000u32, port, width) -> |vga|::config_write(@mutable system.video, |piix|::offset(address, port), width, value),
                 _ -> |vga|::write(@mutable system.video, system.vram, port, width, value)
             };

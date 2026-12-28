@@ -107,6 +107,80 @@ machine test_writable_pair()
         && system.disk.second.data.media.length == 4096u64 && system.disk.second.data.media[0] == 22u8);
 }
 
+machine test_virtio_resume()
+    satisfies ColdTests::run
+{
+    mutable ram: [u8; 12288];
+    mutable video: [u8; 262144];
+    mutable vars: [u8; 4096];
+    mutable code: [u8; 4096];
+    mutable media: [u8; 2048];
+    mutable bytes: [u8; 16688];
+    media[2047] = 42u8;
+    mutable board: |pc|::Pc = |pc|::power_on();
+    mutable system: |cold|::System = |cold|::System {
+        disk: |ide|::attach(@mutable media[..]),
+        sata: |ahci|::reset(false),
+        optical: |ahci|::reset(false),
+        virtio: |cold|::block_adapter(true),
+        disc: "",
+        local: |lapic|::reset(),
+        io: |ioapic|::reset(),
+        video: |vga|::reset(262144u64),
+        vram: @mutable video[..],
+        timer: |hpet|::Hpet { enabled: true, counter: 18u64, .. },
+        memory: |physical|::Map {
+            ram: |mem|::Ram { base: 0u64, data_bytes: @mutable ram[..] },
+            rom: |flash|::Flash {
+                code: @code[..],
+                vars: @mutable vars[..],
+                legacy: true,
+                ignore_code_writes: true,
+                ..
+            },
+            ..
+        },
+        ..
+    };
+    system.disk.fixed_ports = true;
+    system.virtio.command = 5u32;
+    system.virtio.bar = 0x9081u32;
+    system.virtio.status = 7u8;
+    system.virtio.ring.pfn = 1u32;
+    system.virtio.ring.sequence = 65535u16;
+    system.virtio.ring.isr = 1u8;
+    expect(|image|::measure(@system) == bytes.length);
+    expect(|image|::save(@board, @system, 100u64, @mutable bytes[..]) in |image|::Status::Ok);
+    expect(|image|::header(@bytes[..]).virtio && |image|::header(@bytes[..]).transport_start == 14616u64);
+    expect(|image|::header(@bytes[..]).disk_start == 14640u64 && |image|::topology(@bytes[..]).first.bytes == 2048u64);
+    system.virtio = |cold|::block_adapter(false);
+    system.timer = |hpet|::Hpet { .. };
+    expect(|image|::restore_fresh(@mutable board, @mutable system, @bytes[..]) in |image|::Status::Storage);
+    system.virtio = |cold|::block_adapter(true);
+    match system.disk.drive.media.length == 2048u64 {
+        true -> {
+            system.disk.drive.media[2047] = 0u8;
+        },
+        false -> expect(false)
+    };
+    bytes[102] = 23u8;
+    expect(!|image|::header(@bytes[..]).valid);
+    bytes[102] = 24u8;
+    bytes[14628] = 2u8;
+    let wrong: u64 = |codec|::fnv1a_hash_bytes(@bytes[8..]);
+    |b|::store_u64_le(@mutable bytes[..], 0u64, wrong);
+    expect(|image|::restore_fresh(@mutable board, @mutable system, @bytes[..]) in |image|::Status::Storage);
+    expect(system.disk.drive.media.length == 2048u64 && system.disk.drive.media[2047] == 0u8 && system.virtio.command == 0u32 && !system.timer.enabled);
+    bytes[14628] = 1u8;
+    let right: u64 = |codec|::fnv1a_hash_bytes(@bytes[8..]);
+    |b|::store_u64_le(@mutable bytes[..], 0u64, right);
+    expect(|image|::restore_fresh(@mutable board, @mutable system, @bytes[..]) in |image|::Status::Ok);
+    expect(system.virtio.command == 5u32 && system.virtio.bar == 0x9081u32 && system.virtio.ring.isr == 1u8 && system.virtio.ring.sequence == 65535u16);
+    expect(system.disk.drive.media.length == 2048u64 && system.disk.drive.media[2047] == 42u8 && system.timer.enabled && system.timer.counter == 18u64);
+    |ide|::offer_dma(@mutable system.disk);
+    expect(|image|::measure(@system) == 0u64);
+}
+
 machine test_resume()
     satisfies ColdTests::run
 {
@@ -130,6 +204,7 @@ machine test_resume()
         optical: |ahci|::reset(false),
         disc: "",
         sata_dirty: false,
+        virtio: |cold|::block_adapter(false),
         pit_edge: true,
         pit_shift: 4u8,
         pit_group: 11u8,

@@ -237,6 +237,7 @@ public machine ram_header(
 public data Bus [copy] {
     case Piix;
     case PiixDma;
+    case Virtio;
     case Sata;
     case SataCd;
     case SataMsi;
@@ -250,11 +251,13 @@ public machine bus(
 {
     let disk: bool8 = |slice|::bytes_equal(flag, "--ahci");
     let dma: bool8 = |slice|::bytes_equal(flag, "--piix-dma");
+    let virtio: bool8 = |slice|::bytes_equal(flag, "--virtio-blk");
     let optical: bool8 = |slice|::bytes_equal(flag, "--ahci-cd");
     let msi: bool8 = |slice|::bytes_equal(flag, "--ahci-msi");
     let optical_msi: bool8 = |slice|::bytes_equal(flag, "--ahci-cd-msi");
     transition {
         dma -> Bus::PiixDma,
+        virtio -> Bus::Virtio,
         disk -> Bus::Sata,
         optical -> Bus::SataCd,
         msi -> Bus::SataMsi,
@@ -280,7 +283,7 @@ public machine board_header(
 
 // RM keeps PIIX, RB enables PIIX DMA, RS moves the primary to SATA, RC moves the disc
 // and optional primary to SATA. RA and RD are RS and RC with MSI.
-// Each preserves the following SP prefix.
+// RV exposes a raw VirtIO disk. Each preserves the following prefix.
 public machine storage_header(
     out: @mutable [u8],
     flag: @[u8],
@@ -299,6 +302,7 @@ public machine storage_header(
                 Bus::SataCdMsi -> 68u8,
                 Bus::SataMsi -> 65u8,
                 Bus::PiixDma -> 66u8,
+                Bus::Virtio -> 86u8,
                 Bus::Piix -> 77u8
             };
             out[2] = (mib & 255u64) as u8;
@@ -321,7 +325,7 @@ public machine installed(
         true -> data_bytes[1],
         false -> 0u8
     };
-    let known: bool8 = kind == 77u8 || kind == 66u8 || kind == 83u8 || kind == 67u8 || kind == 65u8 || kind == 68u8;
+    let known: bool8 = kind == 77u8 || kind == 66u8 || kind == 86u8 || kind == 83u8 || kind == 67u8 || kind == 65u8 || kind == 68u8;
     let mib: u64 = match data_bytes.length >= 4u64 && data_bytes[0] == 82u8 && known {
         true -> (data_bytes[2] as u64) | ((data_bytes[3] as u64) <<% 8u64),
         false -> 0u64
@@ -337,7 +341,15 @@ public machine sata(
 ) -> bool8
     reaches none
 {
-    data_bytes.length >= 4u64 && data_bytes[1] != 77u8 && data_bytes[1] != 66u8 && installed(data_bytes) != 0u64
+    data_bytes.length >= 4u64 && data_bytes[1] != 77u8 && data_bytes[1] != 66u8 && data_bytes[1] != 86u8 && installed(data_bytes) != 0u64
+}
+
+public machine virtio(
+    data_bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    data_bytes.length >= 4u64 && data_bytes[1] == 86u8 && installed(data_bytes) != 0u64
 }
 
 public machine piix_dma(

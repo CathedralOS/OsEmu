@@ -5,8 +5,7 @@ use {osemu_core}/pages.omg;
 use {osemu_core}/memory.omg as mem;
 use {osemu_pc}/pc.omg;
 use {osemu_virtio_blk}/virtio_blk.omg as blk;
-use {osemu_virtio_blk}/queue.omg;
-use {osemu_virtio_blk}/ring.omg;
+use {osemu_virtio_blk}/state.omg as transport;
 use {omega}/language/core/collections/byte_observation.omg as bytes;
 use {omega}/language/core/collections/slice.omg;
 use {silicon_core}/binary_codec.omg as codec;
@@ -47,31 +46,6 @@ machine valid_media(
     length <= MAX_MEDIA && |blk|::valid_media(length)
 }
 
-// Reflect writable PCI and transport bits, including the queued config
-// interrupt after a failed PFN write. Once broken, the queue cannot DMA
-// again until reset, and a read of ISR may already have cleared both bits.
-machine valid(
-    c: @|blk|::Controller,
-    ro: bool8,
-    ram_size: u64
-) -> bool8
-    reaches none
-{
-    let features: u32 = match ro {
-        true -> 0x266u32,
-        false -> 0x246u32
-    };
-    let fits: bool8 = |ring|::contains (ram_size, (c.ring.pfn as u64) <<% 12u64, |ring|::BYTES);
-    transition {
-        (c.command & 0x405u32) != c.command || (c.bar & 63u32) != 1u32 -> false,
-        (c.features & features) != c.features || (c.status & 0x30u8) != 0u8 -> false,
-        c.ring.isr > 3u8 || c.ring.broken != ((c.status & 0x40u8) != 0u8) -> false,
-        c.ring.pfn == 0u32 -> !c.ring.broken && c.ring.isr == 0u8 && c.ring.sequence == 0u16,
-        c.ring.broken -> true,
-        _ -> fits && (c.ring.isr & 2u8) == 0u8
-    }
-}
-
 public machine limit(
     ram_size: u64
 ) -> u64
@@ -91,7 +65,7 @@ public machine measure<'r, 'd>(
     reaches none
 {
     let size: u64 = drive.image.storage.length;
-    let machine_size: u64 = match ram.base == 0u64 && valid_media(size) && valid(@drive.controller, drive.image.read_only, ram.data_bytes.length) {
+    let machine_size: u64 = match ram.base == 0u64 && valid_media(size) && |transport|::valid(@drive.controller, drive.image.read_only, ram.data_bytes.length) {
         true -> |pc_record|::measure(ram),
         false -> 0u64
     };
@@ -115,25 +89,7 @@ machine write_header(
     |bytes|::store_u64_le(out, 8u64, MAGIC);
     |bytes|::store_u64_le(out, 16u64, inner);
     |bytes|::store_u64_le(out, 24u64, media_bytes);
-    |bytes|::store_u32_le(out, 32u64, c.command);
-    |bytes|::store_u32_le(out, 36u64, c.bar);
-    |bytes|::store_u32_le(out, 40u64, c.features);
-    |bytes|::store_u32_le(out, 44u64, c.ring.pfn);
-    |bytes|::store_u32_le(out, 48u64, (c.selector as u32) | ((c.ring.sequence as u32) <<% 16u32));
-    out[52] = c.line;
-    out[53] = c.status;
-    out[54] = c.ring.isr;
-    out[55] = (
-        match ro {
-            true -> 1u8,
-            false -> 0u8
-        }
-    ) | (
-        match c.ring.broken {
-            true -> 2u8,
-            false -> 0u8
-        }
-    );
+    |transport|::encode(@mutable out[32..56], c, ro);
     |bytes|::store_u64_le(out, 56u64, ram_bytes);
 }
 
@@ -143,21 +99,7 @@ machine read_controller(
     requires src.length >= HEADER
     reaches none
 {
-    let pair: u32 = |bytes|::load_u32_le(src, 48u64);
-    |blk|::Controller {
-        command: |bytes|::load_u32_le(src, 32u64),
-        bar: |bytes|::load_u32_le(src, 36u64),
-        features: |bytes|::load_u32_le(src, 40u64),
-        selector: (pair & 0xFFFFu32) as u16,
-        line: src[52],
-        status: src[53],
-        ring: |queue|::State {
-            pfn: |bytes|::load_u32_le(src, 44u64),
-            sequence: (pair >> 16u32) as u16,
-            isr: src[54],
-            broken: (src[55] & 2u8) != 0u8
-        }
-    }
+    |transport|::decode(@src[32..56])
 }
 
 public machine save<'r, 'd>(
@@ -173,7 +115,7 @@ public machine save<'r, 'd>(
     let at: u64 = HEADER +% size;
     let supported: bool8 = valid_media(size);
     let geometry: bool8 = ram.base == 0u64 && |pages|::supported(ram.data_bytes.length);
-    let acceptable: bool8 = valid(@drive.controller, drive.image.read_only, ram.data_bytes.length);
+    let acceptable: bool8 = |transport|::valid(@drive.controller, drive.image.read_only, ram.data_bytes.length);
     transition {
         !supported -> Status::Media,
         !geometry -> Status::Memory,
@@ -246,7 +188,7 @@ public machine inspect(
             (inner - |pc_record|::FIXED) % |pages|::RECORD != 0u64 || (inner - |pc_record|::FIXED) / |pages|::RECORD > ram / |pages|::PAGE -> Status::Size,
             end < 8u64 || end > src.length -> Status::Size,
             |bytes|::load_u64_le(src, 0u64) != |codec|::fnv1a_hash_bytes(@src[8u64..end]) -> Status::Checksum,
-            !valid(@c, ro, ram) -> Status::Controller,
+            !|transport|::valid(@c, ro, ram) -> Status::Controller,
             _ -> Status::Ok
         };
         transition status in Status::Ok {

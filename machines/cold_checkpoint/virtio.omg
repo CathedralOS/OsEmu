@@ -1,0 +1,98 @@
+// A cold VirtIO disk replaces the visible PIIX primary. Its raw bytes
+// remain the first OSST payload. The task file must stay at power-on.
+use {osemu_virtio_blk}/virtio_blk.omg as blk;
+use {osemu_virtio_blk}/state.omg as transport;
+use {osemu_ata}/ata.omg;
+use {osemu_ata}/sparse.omg;
+use {osemu_storage_state}/task_file.omg as pio;
+use {osemu_pc}/platform.omg as cold;
+use {osemu_pc}/physical.omg;
+
+public const SIZE: u64 = |transport|::SIZE;
+
+public machine measure(
+    c: @|blk|::Controller
+) -> u64
+    reaches none
+{
+    transition c.bar != 0u32 {
+        true -> SIZE,
+        false -> 0u64
+    }
+}
+
+public machine supported<'m>(
+    system: @|cold|::System<'m>
+) -> bool8
+    reaches none
+{
+    let c: |blk|::Controller = system.virtio;
+    let capacity: u64 = system.disk.drive.media.length;
+    let ram: u64 = system.memory.ram.data_bytes.length;
+    let primary: |pio|::State = |pio|::capture(@system.disk.drive);
+    let valid: bool8 = match c.bar == 0u32 {
+        true ->
+            c.command == 0u32 && c.features == 0u32 && c.line == 0u8 && c.selector == 0u16 && c.status == 0u8 && c.ring.pfn == 0u32 && c.ring.sequence == 0u16
+                && c.ring.isr == 0u8 && !c.ring.broken,
+        false ->
+            !system.sata.present && !system.optical.present && !system.disk.master.present && ram <= |physical|::LOW_END && capacity <= 0x8000000u64
+                && |ata|::valid_media(capacity) && system.disk.drive.layout.mode in |sparse|::Mode::Raw && |transport|::valid(@c, false, ram)
+                && idle(@system.disk.drive, @primary)
+    };
+    valid
+}
+
+machine idle<'d>(
+    disk: @|ata|::Drive<'d>,
+    task: @|pio|::State
+) -> bool8
+    reaches none
+{
+    mutable bytes: [u8; 576];
+    |pio|::encode(disk, task, true, @mutable bytes[..])
+}
+
+public machine save(
+    c: @|blk|::Controller,
+    out: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match {
+        c.bar == 0u32 -> out.length == 0u64,
+        out.length == SIZE -> {
+            |transport|::encode(out, c, false);
+            true
+        },
+        _ -> false
+    };
+    ok
+}
+
+public machine restore<'d>(
+    target: @mutable |blk|::Controller,
+    disk: @|ata|::Drive<'d>,
+    ram: u64,
+    task: @[u8],
+    src: @[u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match {
+        target.bar == 0u32 -> src.length == 0u64,
+        src.length == SIZE && task.length == 576u64 && (src[23] == 0u8 || src[23] == 2u8) -> {
+            let adapter: |blk|::Controller = |transport|::decode(src);
+            let primary: |pio|::State = |pio|::decode(disk, task);
+            let valid: bool8 = |transport|::valid(@adapter, false, ram) && idle(disk, @primary);
+            match valid {
+                true -> {
+                    $target = adapter;
+                },
+                false -> {}
+            };
+            valid
+        },
+        _ -> false
+    };
+    ok
+}

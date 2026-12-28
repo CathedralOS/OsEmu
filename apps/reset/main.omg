@@ -241,6 +241,10 @@ machine select_media(
         false -> next
     };
     let result: i32 = match {
+        controller in |choice|::Bus::Virtio && (sparse || mib > 3072u64) -> {
+            |stderr|::ErrorConsole::write_line("--virtio-blk needs a raw primary disk and at most 3072 MiB RAM");
+            2i32
+        },
         !valid -> {
             |stderr|::ErrorConsole::write_line("--disk-out=NEW.osad needs a separate new path immediately after --sparse=GIB[,MIB]");
             2i32
@@ -421,6 +425,7 @@ Cold satisfies |input|::Guest {
         let optical: bool8 = |choice|::sata_cd(options);
         let msi: bool8 = |choice|::sata_msi(options);
         let dma: bool8 = |choice|::piix_dma(options);
+        let virtio: bool8 = |choice|::virtio(options);
         let code: i32 = match |pages|::allocate_bytes(|vga|::DEFAULT_BYTES) {
             |pages|::ZeroedAllocation::<u8>::Failed -> {
                 |stderr|::ErrorConsole::write_line("cannot allocate video RAM");
@@ -434,9 +439,25 @@ Cold satisfies |input|::Guest {
                         |stderr|::ErrorConsole::write_line("--ahci or --ahci-msi requires a primary raw disk or --sparse profile");
                         2i32
                     },
+                    virtio && media.length < 2048u64 -> {
+                        |stderr|::ErrorConsole::write_line("--virtio-blk requires a raw primary disk of at least four sectors");
+                        2i32
+                    },
                     secondary.length == 0u64 ->
-                        boot(primary, @mutable erased[..], ram, |pages|::as_mut_slice::<u8>(@mutable buffer), media, @options[4u64..], sata, optical, msi, dma),
-                    _ -> boot(primary, secondary, ram, |pages|::as_mut_slice::<u8>(@mutable buffer), media, @options[4u64..], sata, optical, msi, dma)
+                        boot(
+                            primary,
+                            @mutable erased[..],
+                            ram,
+                            |pages|::as_mut_slice::<u8>(@mutable buffer),
+                            media,
+                            @options[4u64..],
+                            sata,
+                            optical,
+                            msi,
+                            dma,
+                            virtio
+                        ),
+                    _ -> boot(primary, secondary, ram, |pages|::as_mut_slice::<u8>(@mutable buffer), media, @options[4u64..], sata, optical, msi, dma, virtio)
                 };
                 |pages|::release_plain::<u8>(move buffer);
                 status
@@ -456,7 +477,8 @@ machine boot(
     sata: bool8,
     optical: bool8,
     msi: bool8,
-    dma: bool8
+    dma: bool8,
+    virtio: bool8
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
@@ -465,6 +487,7 @@ machine boot(
         request.gib == 0u64 -> {
             mutable raw: |disk|::Profile = |disk|::Profile {
                 sata: sata && media.length != 0u64,
+                virtio: virtio,
                 dma: dma,
                 msi: msi,
                 optical: optical,
@@ -697,6 +720,7 @@ machine resume_pair<'s>(
 {
     mutable profile: |disk|::Profile = |disk|::Profile {
         sata: layout.sata,
+        virtio: |snapshot|::header(image).virtio,
         dma: layout.dma,
         optical: layout.sata_cd,
         msi: layout.msi,
@@ -756,6 +780,7 @@ machine start_system<'s>(
         optical: |pair|::optical(profile.optical),
         disc: disc,
         sata_dirty: false,
+        virtio: |cold|::block_adapter(profile.virtio),
         disk: match {
             secondary.length > 0u64 -> |ide|::attach_pair(media, secondary),
             !profile.optical && disc.length > 0u64 -> |ide|::attach_cd(media, disc),
@@ -809,7 +834,7 @@ machine start_system<'s>(
         true -> |ahci|::offer_msi(@mutable memory.sata),
         false -> {}
     };
-    match attached && !profile.sata {
+    match attached && !profile.sata && !profile.virtio {
         true -> {
             |ports|::primary_lba(@mutable board.devices);
         },
@@ -866,6 +891,18 @@ machine start_system<'s>(
             let status: i32 = match session.command.length > 0u64 && !session.done && result == 0i32 {
                 true -> 1i32,
                 false -> result
+            };
+            match profile.virtio {
+                true -> {
+                    |stderr|::ErrorConsole::write("VirtIO block status=");
+                    |diag|::number(memory.virtio.status as u64);
+                    |stderr|::ErrorConsole::write(" queue=");
+                    |diag|::number(memory.virtio.ring.pfn as u64);
+                    |stderr|::ErrorConsole::write(" sequence=");
+                    |diag|::number(memory.virtio.ring.sequence as u64);
+                    |stderr|::ErrorConsole::write_line("");
+                },
+                false -> {}
             };
             match profile.dma {
                 true -> {

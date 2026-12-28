@@ -55,6 +55,39 @@ public machine dispatch<'d>(
 ) -> |pc|::Event
     reaches none
 {
+    let handled: bool8 = handle(board, ram, disk, reason);
+    transition handled {
+        true -> |pc|::Event::Continue,
+        false -> |pc|::dispatch(board, reason)
+    }
+}
+
+// Cold entry borrows the existing primary image only for this cycle.
+// Unclaimed operations continue through the other PCI and ISA devices.
+public machine cold(
+    board: @mutable |pc|::Pc,
+    ram: @mutable [u8],
+    media: @mutable [u8],
+    controller: @mutable |blk|::Controller,
+    reason: |cpu|::Exit
+) -> bool8
+    reaches none
+{
+    mutable drive: |blk|::Drive = |blk|::attach(media, false);
+    drive.controller = $controller;
+    let handled: bool8 = handle(board, ram, @mutable drive, reason);
+    $controller = drive.controller;
+    handled
+}
+
+machine handle<'d>(
+    board: @mutable |pc|::Pc,
+    ram: @mutable [u8],
+    disk: @mutable |blk|::Drive<'d>,
+    reason: |cpu|::Exit
+) -> bool8
+    reaches none
+{
     let address: u32 = board.pci.address;
     let handled: bool8 = match reason {
         |cpu|::Exit::In { port, width } -> {
@@ -88,8 +121,5 @@ public machine dispatch<'d>(
         },
         false -> {}
     };
-    transition handled {
-        true -> |pc|::Event::Continue,
-        false -> |pc|::dispatch(board, reason)
-    }
+    handled
 }

@@ -1,0 +1,77 @@
+// The 24 bytes at OSVB offsets 32..55 are also the optional OSFC
+// transport record. Queue descriptors and disk data live in the image.
+use virtio_blk.omg as blk;
+use queue.omg;
+use ring.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+
+public const SIZE: u64 = 24u64;
+
+// A rejected queue address remains observable while NEEDS_RESET is set.
+// Reading ISR may already have cleared the configuration interrupt.
+public machine valid(
+    c: @|blk|::Controller,
+    ro: bool8,
+    ram_size: u64
+) -> bool8
+    reaches none
+{
+    let features: u32 = |blk|::offered(ro);
+    let fits: bool8 = |ring|::contains (ram_size, (c.ring.pfn as u64) <<% 12u64, |ring|::BYTES);
+    transition {
+        (c.command & 0x405u32) != c.command || (c.bar & 63u32) != 1u32 -> false,
+        (c.features & features) != c.features || (c.status & 0x30u8) != 0u8 -> false,
+        c.ring.isr > 3u8 || c.ring.broken != ((c.status & 0x40u8) != 0u8) -> false,
+        c.ring.pfn == 0u32 -> !c.ring.broken && c.ring.isr == 0u8 && c.ring.sequence == 0u16,
+        c.ring.broken -> true,
+        _ -> fits && (c.ring.isr & 2u8) == 0u8
+    }
+}
+
+public machine encode(
+    out: @mutable [u8],
+    c: @|blk|::Controller,
+    ro: bool8
+)
+    requires out.length == SIZE
+    reaches none
+{
+    |bytes|::store_u32_le(out, 0u64, c.command);
+    |bytes|::store_u32_le(out, 4u64, c.bar);
+    |bytes|::store_u32_le(out, 8u64, c.features);
+    |bytes|::store_u32_le(out, 12u64, c.ring.pfn);
+    |bytes|::store_u32_le(out, 16u64, (c.selector as u32) | ((c.ring.sequence as u32) <<% 16u32));
+    out[20] = c.line;
+    out[21] = c.status;
+    out[22] = c.ring.isr;
+    out[23] = match ro {
+        true -> 1u8,
+        false -> 0u8
+    } | match c.ring.broken {
+        true -> 2u8,
+        false -> 0u8
+    };
+}
+
+public machine decode(
+    src: @[u8]
+) -> |blk|::Controller
+    requires src.length == SIZE
+    reaches none
+{
+    let pair: u32 = |bytes|::load_u32_le(src, 16u64);
+    |blk|::Controller {
+        command: |bytes|::load_u32_le(src, 0u64),
+        bar: |bytes|::load_u32_le(src, 4u64),
+        features: |bytes|::load_u32_le(src, 8u64),
+        selector: (pair & 0xFFFFu32) as u16,
+        line: src[20],
+        status: src[21],
+        ring: |queue|::State {
+            pfn: |bytes|::load_u32_le(src, 12u64),
+            sequence: (pair >> 16u32) as u16,
+            isr: src[22],
+            broken: (src[23] & 2u8) != 0u8
+        }
+    }
+}

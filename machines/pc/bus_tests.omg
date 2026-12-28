@@ -206,6 +206,7 @@ machine fixture<'f>(
         optical: |ahci|::reset(false),
         disc: "",
         sata_dirty: false,
+        virtio: |cold|::block_adapter(false),
         local: |lapic|::reset(),
         timer: |hpet|::Hpet { .. },
         io: |ioapic|::reset(),
@@ -719,6 +720,35 @@ machine test_cold_primary_pio_to_guest_ram()
     expect(|cold|::step(@mutable board, @mutable system) in |pc|::Event::Continue);
     expect(board.processor.gpr[7] == 1028u64 && board.processor.rip == 1u64);
     expect(|cold|::read(@mutable system, transaction(1024u64, |bus|::BusWidth::Word32)).value == 0xF4C031FAu64);
+}
+
+machine test_cold_virtio_pci_irq()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    system.disk.fixed_ports = true;
+    system.virtio = |cold|::block_adapter(true);
+    send(@mutable board, @mutable system, 0xcf8u16, 4u8, 0x80001800u32);
+    let pci: |pc|::Event = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::In { port: 0xcfcu16, width: 4u8 });
+    expect(pci in |pc|::Event::Continue && board.processor.gpr[0] == 0x10011af4u64);
+    send(@mutable board, @mutable system, 0xcf8u16, 4u8, 0x80001804u32);
+    send(@mutable board, @mutable system, 0xcfcu16, 2u8, 5u32);
+    send(@mutable board, @mutable system, 0xcf8u16, 4u8, 0x80001810u32);
+    send(@mutable board, @mutable system, 0xcfcu16, 4u8, 0x8081u32);
+    send(@mutable board, @mutable system, 0x1f7u16, 1u8, 0xecu32);
+    _ = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::In { port: 0x1f7u16, width: 1u8 });
+    expect((board.processor.gpr[0] & 255u64) == 0u64 && !|ide|::interrupt(@system.disk));
+    _ = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::In { port: 0x8094u16, width: 4u8 });
+    expect(board.processor.gpr[0] == 4u64);
+    // A queue at 4096 needs more than the 8192 bytes in the fixture.
+    send(@mutable board, @mutable system, 0x8088u16, 4u8, 1u32);
+    |cold|::synchronize(@board, @mutable system);
+    expect((system.io.asserted & 0x800u32) != 0u32 && system.virtio.ring.broken);
+    _ = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::In { port: 0x8093u16, width: 1u8 });
+    |cold|::synchronize(@board, @mutable system);
+    expect((system.io.asserted & 0x800u32) == 0u32 && (board.processor.gpr[0] & 255u64) == 2u64);
 }
 
 machine test_cold_sata_pci_dma_irq()

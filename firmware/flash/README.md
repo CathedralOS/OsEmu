@@ -25,8 +25,8 @@ build/reset/osemu_reset --vars-out build/first.fd build/boot.raw < "$CODE" > bui
 The output contains the raw variable array at the stop boundary.
 It excludes command mode, guest RAM, CPU and disks. Without a template
 the runner starts with one erased 4 KiB sector. Keep a matching
-template for OVMF. Use one of `--vars-out`, `--frame` or
-`--sparse-out` when exporting VARS. Status 1 can include a complete
+template for OVMF. The bare `--vars-out` option needs stdout to itself.
+Status 1 can include a complete
 store after a step limit or fault. Check the stop reason before using
 it. Discard incomplete output on status 2.
 
@@ -44,3 +44,30 @@ QEMU also booted Cathedral using a disposable copy of the first output
 and exited with status 33. Use `bootindex=1` for its IDE disk. With
 the default device identity and no explicit boot priority, this store
 selected the EFI shell on QEMU.
+
+## Save variables with a disk
+
+Use `--vars-out=NEW.fd` after the memory and controller options, before
+any step limit, frame or serial input. Supply a VARS template as usual.
+The runner checks for an existing destination before boot and creates
+the file exclusively at the end. A failed open or write returns status
+2. The two files are independent writes. Discard both outputs on error.
+
+For a disposable test, use the [Alpine APIC ISO](../../devices/fw_cfg/#check-the-pci-interrupt-route-under-linux)
+as `$ISO`. The first boot writes the final sector of a new 64 GiB disk.
+The second boot restores both files, boots the same disc, and reads
+that sector without a guest write.
+
+```
+build/reset/osemu_reset --ram=4096 --ahci-cd --vars-out=build/a.fd \
+  '--shell=b=/bin/busybox; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b mount -t devtmpfs devtmpfs /dev; $b modprobe sd_mod; echo PAIRED-$((7*6)) | $b dd of=/dev/sda bs=512 seek=134217727; $b sync' \
+  --sparse-out=64,256 --cdrom "$ISO" "$VARS" < "$CODE" > build/a.osad 2> build/a.log
+build/reset/osemu_reset --ram=4096 --ahci-cd --vars-out=build/b.fd \
+  '--shell=b=/bin/busybox; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b mount -t devtmpfs devtmpfs /dev; $b modprobe sd_mod; $b dd if=/dev/sda bs=512 skip=134217727 count=1 | $b hexdump -C' \
+  --sparse-out=64,256 --cdrom "$ISO" build/a.fd build/a.osad < "$CODE" > build/b.osad 2> build/b.log
+cmp build/a.osad build/b.osad
+```
+
+Both runs returned 0. The second log contained `PAIRED-42` and zero
+bytes written on the disk port. The 68,096-byte OSAD files matched.
+Each VARS output contained 540,672 bytes and changed across the reboot.

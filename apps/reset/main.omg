@@ -26,6 +26,7 @@ use {silicon_x86}/cpu.omg;
 use {silicon_x86_reset}/reset.omg;
 use {system}/console/console.omg;
 use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
 use {system}/console/stderr.omg;
 use {system}/arguments/arguments.omg as args;
 use attachment.omg;
@@ -33,6 +34,24 @@ use frame.omg;
 use {osemu_timeline}/schedule.omg;
 use {osemu_serial}/shell.omg;
 use {osemu_reset_scanout}/options.omg as choice;
+
+machine unused_path(
+    path: @[u8]
+) -> bool8
+    blocks?
+    reaches |access|::FilesystemMetadataQuery
+{
+    let valid: bool8 = |bytes|::no_nul(path);
+    let free: bool8 = match valid && path.length > 0u64 {
+        true ->
+            match blocks? |fs|::Filesystem::try_exists(path as + |paths|::Path) {
+                |fs|::ExistsResult::No -> true,
+                _ -> false
+            },
+        false -> false
+    };
+    free
+}
 
 public machine main()
     blocks?
@@ -60,10 +79,21 @@ public machine main()
         true -> storage,
         false -> storage +% 1u64
     };
-    mutable save: [u8; 16];
+    mutable save: [u8; 4096];
     let kind: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(output, @mutable save[..]);
     let vars_out: bool8 = kind in |args|::ArgumentRead::Ok && kind.length == 10u64 && |slice|::bytes_equal(@save[..10], "--vars-out");
-    let control: u64 = match vars_out {
+    let named: bool8 = kind in |args|::ArgumentRead::Ok && kind.length <= 4096u64 && |slice|::bytes_starts_with(@save[..kind.length], "--vars-out=");
+    let destination: @[u8] = match named && kind in |args|::ArgumentRead::Ok && kind.length > 11u64 && kind.length <= 4096u64 {
+        true -> @save[11..kind.length],
+        false -> ""
+    };
+    // Preflight the name before a potentially long guest run. Creation
+    // after the stop still uses create_new so an intervening file wins.
+    let available: bool8 = match named {
+        true -> blocks? unused_path(destination),
+        false -> true
+    };
+    let control: u64 = match vars_out || named {
         true -> output +% 1u64,
         false -> output
     };
@@ -88,6 +118,10 @@ public machine main()
             |stderr|::ErrorConsole::write_line("expected --ram=MIB from 64 to 16384 before other options");
             2i32
         },
+        !available -> {
+            |stderr|::ErrorConsole::write_line("--vars-out=PATH requires a new file, separate from the input template");
+            2i32
+        },
         vars_out && frame -> {
             |stderr|::ErrorConsole::write_line("--vars-out and --frame both require stdout");
             2i32
@@ -97,8 +131,8 @@ public machine main()
             2i32
         },
         arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && (frame || |slice|::bytes_starts_with(@flag[8..8u64 + arg.length], "--shell=") || |slice|::bytes_starts_with(@flag[8..8u64 + arg.length], "--dialog=")) ->
-            blocks? select_media(first +% 1u64, @flag[..8u64 + arg.length], mib, controller),
-        _ -> blocks? select_media(first, @flag[..8], mib, controller)
+            blocks? select_media(first +% 1u64, @flag[..8u64 + arg.length], mib, controller, destination),
+        _ -> blocks? select_media(first, @flag[..8], mib, controller, destination)
     };
     |exit|::ProcessExit::exit_process(code);
 }
@@ -107,7 +141,8 @@ machine select_media(
     first: u64,
     flag: @[u8],
     mib: u64,
-    controller: |choice|::Bus
+    controller: |choice|::Bus,
+    destination: @[u8]
 ) -> i32
     blocks?
     terminates?
@@ -129,9 +164,9 @@ machine select_media(
             |stderr|::ErrorConsole::write_line("--vars-out and --sparse-out both require stdout");
             2i32
         },
-        !sparse -> blocks? select_attachment(first, flag, mib, controller),
+        !sparse -> blocks? select_attachment(first, flag, mib, controller, destination),
         end > 0u64 && end <= 4112u64 -> {
-            blocks? select_attachment(first +% 1u64, @profile[..end], mib, controller)
+            blocks? select_attachment(first +% 1u64, @profile[..end], mib, controller, destination)
         },
         _ -> {
             |stderr|::ErrorConsole::write_line("expected --sparse=GIB[,MIB] or --sparse-out=GIB[,MIB], 1..127 GiB and optional 1..65536 MiB within disk size");
@@ -145,7 +180,8 @@ machine select_attachment(
     first: u64,
     options: @[u8],
     mib: u64,
-    controller: |choice|::Bus
+    controller: |choice|::Bus,
+    destination: @[u8]
 ) -> i32
     blocks?
     terminates?
@@ -162,14 +198,14 @@ machine select_attachment(
     let code: i32 = match {
         flag.length == 0u64 -> 2i32,
         arg in |args|::ArgumentRead::Ok && arg.length == 7u64 && |slice|::bytes_equal(@option[0..7], "--cdrom") ->
-            blocks? |attachment|::run::<Cold>(first +% 1u64, |choice|::CD, flag),
+            blocks? |attachment|::run::<Cold>(first +% 1u64, |choice|::CD, flag, destination),
         controller in |choice|::Bus::SataCd -> {
             |stderr|::ErrorConsole::write_line("--ahci-cd requires --cdrom IMAGE.iso");
             2i32
         },
         arg in |args|::ArgumentRead::Ok && arg.length == 11u64 && |slice|::bytes_equal(@option[0..11], "--secondary") ->
-            blocks? |attachment|::run::<Cold>(first +% 1u64, |choice|::DISK, flag),
-        _ -> blocks? |primary|::run::<Cold>(first, flag)
+            blocks? |attachment|::run::<Cold>(first +% 1u64, |choice|::DISK, flag, destination),
+        _ -> blocks? |primary|::run::<Cold>(first, flag, destination)
     };
     code
 }

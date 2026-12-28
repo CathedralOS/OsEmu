@@ -27,7 +27,8 @@ machine fail(
 
 public machine run<const Engine: |input|::Guest>(
     first: u64,
-    flag: @[u8]
+    flag: @[u8],
+    destination: @[u8]
 ) -> i32
     blocks?
     terminates?
@@ -38,15 +39,16 @@ public machine run<const Engine: |input|::Guest>(
         false -> |options|::Budget { .. }
     };
     transition request.gib != 0u8 {
-        true -> blocks? select::<Engine>(first, flag, request),
-        false -> blocks? |input|::configured::<Engine>(true, first, flag)
+        true -> blocks? select::<Engine>(first, flag, request, destination),
+        false -> blocks? |input|::configured_export::<Engine>(true, first, flag, |input|::LIMIT, destination)
     }
 }
 
 machine select<const Engine: |input|::Guest>(
     first: u64,
     flag: @[u8],
-    request: |options|::Budget
+    request: |options|::Budget,
+    destination: @[u8]
 ) -> i32
     blocks?
     terminates?
@@ -79,12 +81,12 @@ machine select<const Engine: |input|::Guest>(
     };
     let result: i32 = match {
         request.mib > 65536u64 || |sparse|::required(sectors, slots) == 0u64 -> fail("invalid sparse ATA budget"),
-        a in |args|::ArgumentRead::End -> blocks? reserve::<Engine>("", flag, blank),
+        a in |args|::ArgumentRead::End -> blocks? reserve::<Engine>("", flag, blank, destination),
         a in |args|::ArgumentRead::Ok && a.length > 0u64 && a.length <= 4096u64 && b in |args|::ArgumentRead::End ->
-            blocks? reserve::<Engine>(@vars[..a.length], flag, blank),
+            blocks? reserve::<Engine>(@vars[..a.length], flag, blank, destination),
         a in |args|::ArgumentRead::Ok && a.length > 0u64 && a.length <= 4096u64 && b in |args|::ArgumentRead::Ok && b.length > 0u64 && b.length <= 4096u64 && extra in |args|::ArgumentRead::End -> {
             let source: Source = blocks? open(@disk[..b.length], sectors, slots, request.mib != 0u64);
-            blocks? reserve::<Engine>(@vars[..a.length], flag, source)
+            blocks? reserve::<Engine>(@vars[..a.length], flag, source, destination)
         },
         _ -> fail("expected [VARS.fd [PRIMARY.osad]] after sparse ATA options")
     };
@@ -174,7 +176,8 @@ machine read_exact(
 machine reserve<const Engine: |input|::Guest>(
     vars: @[u8],
     flag: @[u8],
-    source: Source
+    source: Source,
+    destination: @[u8]
 ) -> i32
     blocks?
     terminates?
@@ -211,7 +214,7 @@ machine reserve<const Engine: |input|::Guest>(
                     };
                     blocks? close(source);
                     let code: i32 = match status in |stream|::Status::Ok && size <= data.length {
-                        true -> blocks? |input|::prepared::<Engine>(vars, @mutable data[..size], flag),
+                        true -> blocks? |input|::prepared_export::<Engine>(vars, @mutable data[..size], flag, destination),
                         false -> fail(|stream|::message(status))
                     };
                     |pages|::release_plain::<u8>(move buffer);

@@ -25,7 +25,8 @@ machine fail(
 public machine run<const Engine: |input|::Guest>(
     file_index: u64,
     tag: u8,
-    flag: @[u8]
+    flag: @[u8],
+    destination: @[u8]
 ) -> i32
     blocks?
     terminates?
@@ -34,7 +35,7 @@ public machine run<const Engine: |input|::Guest>(
     mutable name: [u8; 4096];
     let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(file_index, @mutable name[..]);
     transition arg in |args|::ArgumentRead::Ok && arg.length != 0u64 && arg.length <= 4096u64 {
-        true -> blocks? open::<Engine>(@name[0..arg.length], flag, tag, file_index +% 1u64),
+        true -> blocks? open::<Engine>(@name[0..arg.length], flag, tag, file_index +% 1u64, destination),
         false -> fail("expected --cdrom IMAGE.iso or --secondary DATA.raw before [VARS.fd [DISK.raw]]")
     }
 }
@@ -43,7 +44,8 @@ machine open<const Engine: |input|::Guest>(
     path: @[u8],
     flag: @[u8],
     tag: u8,
-    first: u64
+    first: u64,
+    destination: @[u8]
 ) -> i32
     blocks?
     terminates?
@@ -64,7 +66,7 @@ machine open<const Engine: |input|::Guest>(
     };
     let fits: bool8 = |options|::fits(tag, size);
     transition {
-        fits && size <= 0x2_0000_0000u64 -> blocks? load::<Engine>(path, flag, tag, first, size, size + 8192u64),
+        fits && size <= 0x2_0000_0000u64 -> blocks? load::<Engine>(path, flag, tag, first, size, size + 8192u64, destination),
         tag == |options|::DISK -> fail("expected a raw secondary disk with 4 to 262144 whole 512-byte sectors"),
         _ -> fail("expected a regular optical image of whole 2048-byte sectors up to 8 GiB")
     }
@@ -76,7 +78,8 @@ machine load<const Engine: |input|::Guest>(
     tag: u8,
     first: u64,
     size: u64,
-    capacity: u64
+    capacity: u64,
+    destination: @[u8]
 ) -> i32
     blocks?
     terminates?
@@ -94,7 +97,7 @@ machine load<const Engine: |input|::Guest>(
                 false -> false
             };
             let status: i32 = match complete && end <= out.length {
-                true -> blocks? |primary|::run::<Engine>(first, @out[0..end]),
+                true -> blocks? |primary|::run::<Engine>(first, @out[0..end], destination),
                 false -> fail("could not read entire secondary image")
             };
             |pages|::release_plain::<u8>(move buffer);

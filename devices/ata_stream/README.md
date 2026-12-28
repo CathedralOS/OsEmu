@@ -42,6 +42,8 @@ in-flight words, the secondary disk, VARS, CPU and RAM. Always use
 a different output path. A successful export preserves the guest stop
 status, including status 1 for a step limit or guest fault. Check the
 stop reason and discard incomplete output on status 2.
+To preserve the firmware store too, combine `--vars-out=NEW.fd` with
+`--sparse-out` as in the [two-boot example](../../firmware/flash/#save-variables-with-a-disk).
 
 ## Test a large round trip
 

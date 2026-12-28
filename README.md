@@ -198,6 +198,9 @@ To retain [UEFI variables](firmware/flash/) across cold boots, use
 `--vars-out` after optional `--ram` and `--ahci` and before `--steps`
 or serial options. It writes a raw VARS image on stdout and sends COM1
 to stderr. Use a separate output file and keep the original template.
+Use `--vars-out=NEW.fd` in the same position to leave stdout available
+for serial, frames or a [sparse disk](devices/ata_stream/). This form
+requires an input VARS template and refuses an existing destination.
 
 The [cold PC bus](machines/pc/platform.omg) routes xAPIC MMIO and a
 [PCI VGA adapter](devices/vga/) with 16 MiB of video memory at 00:02.0.

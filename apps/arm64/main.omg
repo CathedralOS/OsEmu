@@ -24,6 +24,7 @@ use {osemu_arm64_boot}/tree.omg;
 use {silicon_arm64}/cpu.omg;
 use {osemu_serial}/shell.omg;
 use {osemu_serial}/dialog.omg;
+use {osemu_serial}/pause.omg;
 use frame.omg;
 use target.omg as drive;
 use controls.omg;
@@ -434,12 +435,13 @@ public machine valid_controls(
 ) -> bool8
     reaches none
 {
-    let execution: bool8 = policy.reboot || policy.progress != 0u64 || policy.steps != 0u64 || policy.on_budget || policy.target_mib != 0u64;
+    let execution: bool8 = policy.reboot || policy.progress != 0u64 || policy.steps != 0u64 || policy.pause.enabled || policy.target_mib != 0u64;
     let save: u64 = target (mode);
     let absolute: bool8 = save != 0u64 && save != DIALOG && save != STOP;
     let firmware: bool8 = uefi(mode) || uefi_load(mode);
-    (!policy.acpi || uefi(mode)) && (!policy.view || firmware) && (!execution || (firmware && !|slice|::bytes_equal(mode, "--uefi-dtb"))) && (!policy.on_budget
-        || save == DIALOG || save == STOP) && (policy.steps == 0u64 || !absolute)
+    let continuation: bool8 = !policy.pause.resume || (uefi_load(mode) && dialog_offset(mode) != 0u64);
+    continuation && (!policy.acpi || uefi(mode)) && (!policy.view || firmware) && (!execution || (firmware && !|slice|::bytes_equal(mode, "--uefi-dtb")))
+        && (!policy.pause.enabled || save == DIALOG || save == STOP) && (policy.steps == 0u64 || !absolute)
 }
 
 public machine main()
@@ -570,6 +572,7 @@ machine usage(
     |stderr|::ErrorConsole::write_line("       --acpi after any --reboot and before --map-iso enables ACPI for a fresh UEFI boot");
     |stderr|::ErrorConsole::write_line("       --steps=N sets a UEFI run budget, --progress[=N] reports progress every 100M steps by default");
     |stderr|::ErrorConsole::write_line("       --save-on-budget also saves on exhaustion with a UEFI dialog capture or -stop");
+    |stderr|::ErrorConsole::write_line("       --save-on-budget=OFFSET,PREFIX resumes a pending wait using the original plan");
     |stderr|::ErrorConsole::write_line("       osemu_arm64 [--rtc] --fb-dtb|--fb-shell=COMMAND initrd [disk] < Image");
     |stderr|::ErrorConsole::write_line("       osemu_arm64 --fb-ppm < frame.xrgb > frame.ppm");
     |stderr|::ErrorConsole::write_line("       osemu_arm64 [--rtc] --live-login|--live-dialog=PLAN|--live-dtb|--save-live-at=STEP initrd disk.iso < Image");
@@ -717,7 +720,13 @@ machine staged(
                 store: media[24],
                 reboot: media[25] == 1u8,
                 acpi: media[26] == 1u8,
-                on_budget: media[27] == 1u8,
+                pause: |pause|::Pause {
+                    enabled: media[27] != 0u8,
+                    resume: media[27] == 2u8,
+                    offset: |bytes|::load_u32_le(@media[..], 48u64) as u64,
+                    prefix: media[52] as u64,
+                    ..
+                },
                 steps: |bytes|::load_u64_le(@media[..], 32u64),
                 progress: |bytes|::load_u64_le(@media[..], 40u64),
                 ..
@@ -1277,7 +1286,6 @@ machine run<'a>(
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
     let ready: bool8 = |shell|::at_prompt(recent);
-    let vars_stdout: bool8 = policy.store == |drive|::STDOUT;
     let dialog: bool8 = !(serial in Start::Shell);
     mutable session: |shell|::Session = |shell|::Session {
         command: command,
@@ -1300,8 +1308,30 @@ machine run<'a>(
         },
         Start::Shell -> {}
     };
+    let accepted: bool8 = !policy.pause.resume || |shell|::resume_wait(@mutable session, policy.pause.offset, policy.pause.prefix);
+    transition accepted {
+        true -> run_session(state, b, @mutable session, save, start, limit, scanout, policy),
+        false -> fail("expected a wait start and an incomplete matching prefix in the original dialog")
+    }
+}
+
+machine run_session<'a, 's>(
+    state: @mutable |cpu|::Cpu,
+    b: @mutable |board|::Board<'a>,
+    session: @mutable |shell|::Session<'s>,
+    save: u64,
+    start: u64,
+    limit: u64,
+    scanout: bool8,
+    policy: |drive|::Policy
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+{
+    let vars_stdout: bool8 = policy.store == |drive|::STDOUT;
+    let dialog: bool8 = session.dialog.enabled;
+    let ready: bool8 = |shell|::at_prompt(session.recent);
     match session.active {
-        true -> |shell|::feed_pl011(@mutable session, @mutable b.uart),
+        true -> |shell|::feed_pl011(session, @mutable b.uart),
         false -> {}
     };
     let budget: u64 = match save != PROMPT && save != DIALOG && save != STOP && save > start {
@@ -1314,12 +1344,12 @@ machine run<'a>(
     };
     let outcome: Outcome = match {
         save == PROMPT && ready -> Outcome { event: |board|::Event::Continue, remaining: budget, .. },
-        policy.progress != 0u64 -> reporting(state, b, @mutable session, start, budget, save, scanout || vars_stdout, policy),
-        _ -> execute(state, b, @mutable session, budget, save, scanout || vars_stdout, policy.reboot)
+        policy.progress != 0u64 -> reporting(state, b, session, start, budget, save, scanout || vars_stdout, policy),
+        _ -> execute(state, b, session, budget, save, scanout || vars_stdout, policy.reboot)
     };
     let event: |board|::Event = outcome.event;
     let step: u64 = start +% budget -% outcome.remaining;
-    let exhausted: bool8 = policy.on_budget && !session.done && outcome.remaining == 0u64 && event in |board|::Event::Continue;
+    let exhausted: bool8 = policy.pause.enabled && !session.done && outcome.remaining == 0u64 && event in |board|::Event::Continue;
     let paused: bool8 = exhausted && !session.active && (save == DIALOG || save == STOP);
     let saving: bool8 = paused || outcome.retry || (save != 0u64 && event in |board|::Event::Continue && (save != PROMPT || |shell|::at_prompt(session.recent))
         && ((save != DIALOG && save != STOP) || (dialog && session.done)));
@@ -1343,8 +1373,13 @@ machine run<'a>(
             |stderr|::ErrorConsole::write(" budget exhausted");
             match session.dialog.enabled {
                 true -> {
+                    let matched: u64 = |dialog|::matched_prefix(@session.dialog, session.command);
                     field(" wait_offset=0x", session.dialog.start);
-                    field(" matched=0x", |dialog|::matched_prefix(@session.dialog, session.command));
+                    field(" matched=0x", matched);
+                    |stderr|::ErrorConsole::write(" --save-on-budget=");
+                    decimal(session.dialog.start, 1000u64);
+                    |stderr|::ErrorConsole::write(",");
+                    decimal(matched, 100u64);
                 },
                 false -> {}
             };
@@ -1368,8 +1403,26 @@ machine run<'a>(
         vars_stdout && session.done && b.flash in |nor|::Socket::Pair -> output(@b.flash.variables[..]),
         vars_stdout -> 1i32,
         !frame_ready -> fail("incomplete framebuffer output"),
-        session.done || (save == 0u64 && command.length == 0u64 && event in |board|::Event::Off) -> 0i32,
+        session.done || (save == 0u64 && session.command.length == 0u64 && event in |board|::Event::Off) -> 0i32,
         _ -> 1i32
+    }
+
+    machine decimal(
+        n: u64,
+        unit: u64
+    )
+        requires unit > 0u64
+        terminates by unit
+        reaches |process|::StandardError
+    {
+        match unit == 1u64 || n >= unit {
+            true -> |stderr|::ErrorConsole::write_byte(48i32 + ((n / unit) % 10u64) as i32),
+            false -> {}
+        };
+        transition unit >= 10u64 {
+            true -> decimal(n, unit / 10u64),
+            false -> {}
+        }
     }
 }
 

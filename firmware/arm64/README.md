@@ -418,21 +418,30 @@ order alongside `--acpi`, `--map-iso` and `--reboot`.
   input line still prevents capture. When using a writable target,
   resume with the matching OSAD from the same run.
 
-OSAV stores guest state. The launcher reports the pending wait's
-zero-based byte offset in the original plan as `wait_offset` and the
-number of prefix bytes already seen as `matched`, both in hexadecimal.
-Continue with a fresh dialog beginning at their sum. For example,
-the following capture stopped after typing `ve` with `wait_offset=0xb`
-and `matched=0x9`. The next wait starts at byte 20 of the original plan.
+OSAV stores guest state. For a pending dialog the launcher also prints
+`--save-on-budget=OFFSET,PREFIX` on stderr. Reuse that decimal option
+with the **original plan** and its corresponding `--resave-uefi-` mode.
+The launcher skips completed inputs, restores the matching prefix
+and waits for new output. The offset must point to the first byte of a
+wait, and the prefix must be shorter than the wait. The snapshot does
+not contain a copy of the plan, so keep the plan alongside the log.
+
+In the example below EDK2 received `ve` before the budget expired.
+The next wait had started at byte 11 with 9 bytes already matched.
+The stop report included `wait_offset=0xb`, `matched=0x9` and the
+decimal continuation option shown below.
 
 ```
-app/osemu_arm64 --steps=750244642 --progress --save-on-budget $'--save-uefi-dialog-raw=Shell> \nve\n\x1b[06;09He\x1b[06;10H' "$VARS" <"$ROM" >pref.osav 2>pref.log
-app/osemu_arm64 --progress=1000000 $'--load-uefi-dialog-raw=\x1b[06;10H\nr\n\x1b[06;10Hr\n\r\nShell> ' "$ROM" <pref.osav >pref.resume
-tail -c 142 keydirect.serial | cmp - pref.resume
+PLAN=$'Shell> \nve\n\x1b[06;09He\x1b[06;10H\nr\n\x1b[06;10Hr\n\r\nShell> '
+app/osemu_arm64 --steps=750244642 --save-on-budget "--save-uefi-dialog-raw=$PLAN" "$VARS" <"$ROM" >partial.osav 2>partial.log
+app/osemu_arm64 --save-on-budget=11,9 "--resave-uefi-dialog-raw=$PLAN" "$ROM" <partial.osav >resumed.osav 2>resumed.log
+app/osemu_arm64 "--save-uefi-dialog-raw=$PLAN" "$VARS" <"$ROM" >uninterrupted.osav 2>uninterrupted.log
+test -s resumed.osav && cmp resumed.osav uninterrupted.osav
 ```
 
-The final 142 bytes matched the uninterrupted `ver` run from the
-raw input example. A separate ACPI boot of the Alpine virt ISO saved
+The final 142 serial bytes and the complete guest checkpoint matched
+the uninterrupted `ver` run. An offset of 12 returned status 2 without
+writing a checkpoint. A separate ACPI boot of the Alpine virt ISO saved
 at 22 million steps with progress every 10 million. The checkpoint
 matched `--save-uefi-at=22000000` byte for byte.
 

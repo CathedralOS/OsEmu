@@ -89,12 +89,12 @@ machine target_budget()
 machine target_extent()
     satisfies ArmLaunchTests::run
 {
-    mutable buf: [u8; 65592];
+    mutable buf: [u8; 65600];
     |bytes|::store_u64_le(@mutable buf[..], 0u64, 256u64);
     |bytes|::store_u64_le(@mutable buf[..], 8u64, 1u64);
     |bytes|::store_u64_le(@mutable buf[..], 16u64, 1u64);
     check(|drive|::describe(@buf[..]).sectors == 256u64);
-    check(|drive|::describe(@buf[..65591]).sectors == 0u64);
+    check(|drive|::describe(@buf[..65599]).sectors == 0u64);
     check(|drive|::describe(@buf[..23]).sectors == 0u64);
     buf[16] = 2u8;
     check(|drive|::describe(@buf[..]).sectors == 0u64);
@@ -192,16 +192,29 @@ machine firmware_controls()
     check(|controls|::option(@mutable c, "--save-on-budget"));
     check(|controls|::option(@mutable c, "--acpi") && |controls|::option(@mutable c, "--reboot"));
     check(!|controls|::option(@mutable c, "--save-uefi-stop") && !c.invalid);
-    check(c.policy.view && c.policy.acpi && c.policy.reboot && c.policy.on_budget && c.policy.steps == 999999999999u64 && c.policy.progress == 100000000u64);
+    check(c.policy.view && c.policy.acpi && c.policy.reboot && c.policy.pause.enabled && c.policy.steps == 999999999999u64 && c.policy.progress == 100000000u64);
     check(|app|::valid_controls(c.policy, "--save-uefi-stop") && |app|::valid_controls(c.policy, "--save-uefi-dialog=ready"));
     check(!|app|::valid_controls(c.policy, "--resave-uefi-stop") && !|app|::valid_controls(c.policy, "--uefi-shell"));
     c.policy.acpi = false;
     check(|app|::valid_controls(c.policy, "--resave-uefi-stop") && |app|::valid_controls(c.policy, "--resave-uefi-send-raw=x\n>"));
     check(!|app|::valid_controls(c.policy, "--save-uefi-at=4") && !|app|::valid_controls(c.policy, "--uefi-dtb"));
-    c.policy.on_budget = false;
+    c.policy.pause.enabled = false;
     check(!|app|::valid_controls(c.policy, "--resave-uefi-at=4") && !|app|::valid_controls(c.policy, "--raw"));
     check(|app|::valid_controls(c.policy, "--uefi-shell"));
     check(|controls|::option(@mutable c, "--progress=1000000") && c.invalid);
+}
+
+machine pending_dialog()
+    satisfies ArmLaunchTests::run
+{
+    mutable c: |controls|::Controls = |controls|::Controls { .. };
+    check(|controls|::option(@mutable c, "--save-on-budget=11,9") && !c.invalid && c.policy.pause.resume);
+    check(c.policy.pause.offset == 11u64 && c.policy.pause.prefix == 9u64);
+    check(!|app|::valid_controls(c.policy, "--save-uefi-dialog=wait"));
+    check(!|app|::valid_controls(c.policy, "--resave-uefi-stop"));
+    check(|app|::valid_controls(c.policy, "--resave-uefi-stop=Shell> \nve\nwaiting for output"));
+    check(|app|::valid_controls(c.policy, "--resave-uefi-send-raw=echo hello\nwaiting for output"));
+    check(|controls|::option(@mutable c, "--save-on-budget") && c.invalid);
 }
 
 machine firmware_control_bounds()
@@ -216,6 +229,8 @@ machine firmware_control_bounds()
     invalid("--target-budget=0");
     invalid("--target-budget=65537");
     invalid("--target-budget=1,2");
+    invalid("--save-on-budget=3,128");
+    invalid("--save-on-budget=1");
     invalid("--progress=1");
     invalid("--progress=");
     invalid("--progress=1500000");

@@ -18,10 +18,11 @@ use {osemu_disk_host}/disk.omg;
 use {osemu_ata}/sparse.omg;
 use {osemu_ata_stream}/paged.omg;
 use {osemu_ata_stream}/stream.omg;
+use {osemu_serial}/pause.omg;
 
 // Three u64 disk fields and a private run policy. No host paths
 // are exposed to the board or saved in guest snapshots.
-public const HEADER: u64 = 48u64;
+public const HEADER: u64 = 56u64;
 public const STDOUT: u8 = 1u8;
 public const NAMED: u8 = 2u8;
 public const INVALID: u8 = 255u8;
@@ -31,7 +32,7 @@ public data Policy [copy] {
     reboot: bool8;
     acpi: bool8;
     view: bool8;
-    on_budget: bool8;
+    pause: |pause|::Pause;
     steps: u64;
     progress: u64;
     target_mib: u64;
@@ -294,12 +295,15 @@ machine reserve<const Engine: |input|::Guest, const Reader: |mapped|::ReadOnlyGu
                                 true -> 1u8,
                                 false -> 0u8
                             };
-                            data[27] = match policy.on_budget {
-                                true -> 1u8,
-                                false -> 0u8
+                            data[27] = match {
+                                policy.pause.resume -> 2u8,
+                                policy.pause.enabled -> 1u8,
+                                _ -> 0u8
                             };
                             |bytes|::store_u64_le(data, 32u64, policy.steps);
                             |bytes|::store_u64_le(data, 40u64, policy.progress);
+                            |bytes|::store_u32_le(data, 48u64, (policy.pause.offset & 4095u64) as u32);
+                            data[52] = (policy.pause.prefix & 127u64) as u8;
                             let loaded: bool8 = match decoded.status in |stream|::Status::Ok && size > 0u64 {
                                 true -> blocks? |input|::read_image(boot, @mutable data[cut..total]),
                                 false -> size == 0u64

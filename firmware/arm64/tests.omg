@@ -1,0 +1,69 @@
+use loader.omg;
+use tree.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+
+public trait BootTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine header_and_reservation()
+    satisfies BootTests::run
+{
+    mutable out: [u8; 4096];
+    let size: u64 = |tree|::write(@mutable out[..], |loader|::SIZE, 0x4F000000u64, 0x4F100000u64, "console=ttyAMA0");
+    check(size > 1024u64 && size < 4096u64 && |bytes|::load_u32_le(@out[..], 0u64) == 0xEDFE0DD0u32);
+    check(out[11] == 56u8 && out[19] == 40u8 && out[23] == 17u8 && out[27] == 16u8);
+    check(|bytes|::load_u64_le(@out[..], 40u64) == 0u64 && |bytes|::load_u64_le(@out[..], 48u64) == 0u64);
+    check(out[59] == 1u8 && out[60] == 0u8);
+    out[0] = 33u8;
+    check(|tree|::write(@mutable out[0..128], |loader|::SIZE, 0u64, 0u64, "") == 0u64 && out[0] == 33u8);
+}
+
+machine reject_short_images()
+    satisfies BootTests::run
+{
+    mutable out: [u8; 512];
+    mutable header: [u8; 64];
+    out[0] = 99u8;
+    check(|loader|::load("kernel", "", "", @mutable out[..]).status == |loader|::Status::Header);
+    |bytes|::store_u32_le(@mutable header[..], 56u64, 0x644D5241u32);
+    check(|loader|::load(@header[..], "", "", @mutable out[..]).status == |loader|::Status::Range);
+    check(|loader|::load(@header[..], "", "a\0b", @mutable out[..]).status == |loader|::Status::Command);
+    check(out[0] == 99u8);
+}
+
+machine zboot_range()
+    satisfies BootTests::run
+{
+    mutable rom: [u8; 128];
+    |bytes|::store_u64_le(@mutable rom[..], 0u64, 0x676D697A00005A4Du64);
+    |bytes|::store_u32_le(@mutable rom[..], 8u64, 80u32);
+    |bytes|::store_u32_le(@mutable rom[..], 12u64, 24u32);
+    |bytes|::store_u64_le(@mutable rom[..], 24u64, 0x70697A67u64);
+    |bytes|::store_u32_le(@mutable rom[..], 80u64, 0x88B1Fu32);
+    check(|loader|::payload(@rom[..]).length == 24u64);
+    check(|loader|::payload(@rom[0..103]).length == 0u64);
+    rom[24] = 0u8;
+    check(|loader|::payload(@rom[..]).length == 0u64);
+    rom[24] = 103u8;
+    |bytes|::store_u32_le(@mutable rom[..], 8u64, 0xFFFFFFFFu32);
+    check(|loader|::payload(@rom[..]).length == 0u64);
+}

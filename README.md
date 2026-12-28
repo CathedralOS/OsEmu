@@ -13,6 +13,9 @@ Alpine runs shell commands from a [serial boot disc](docs/reset-frame.md#boot-th
 Direct Linux boots also reached shells with Alpine and Ubuntu Base on
 VirtIO root disks.
 
+The [ARM64 virt lab](docs/arm64.md) runs a bare-metal guest and loads
+Linux with an Omega-built device tree. ARM64 Linux bring-up is in progress.
+
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling

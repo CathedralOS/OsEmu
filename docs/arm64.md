@@ -1,0 +1,73 @@
+# ARM64 virt lab
+
+Use Silicon `6a09ca4` or later. The single-core board has a 256 MiB RAM
+bank at 0x40000000 and a PL011 UART at 0x09000000. Binary mode loads a
+flat guest at 0x40200000. Linux mode follows the
+[arm64 Image boot protocol](https://docs.kernel.org/arch/arm64/booting.html).
+The guest begins at EL1 with the MMU off, interrupts masked and x0 pointing
+to a [version 17 device tree](https://devicetree-specification.readthedocs.io/en/stable/flattened-format.html).
+The loader reserves the first 2 MiB for the tree and places the optional
+initrd near the top of RAM on a 2 MiB boundary. The tree describes the
+target board, including devices still under development.
+
+```
+omega build --compare-tests firmware/arm64/build.omg
+omega build --compare-tests machines/virt/build.omg
+omega build --build-dir build/arm64/bin apps/arm64/build.omg
+ARM=build/arm64/bin/osemu_arm64
+omega run --target windows_x86_64 ../Silicon/processors/arm64/reference/build.omg > build/arm64/smoke.bin
+"$ARM" --raw < build/arm64/smoke.bin
+```
+
+The 512-byte guest wrote `A64:*` to stdout and requested PSCI SYSTEM_OFF
+after 35 retired instructions. The runner returns 0 on poweroff, 1 on a
+machine stop or expired instruction budget, and 2 on input errors.
+Diagnostics use stderr.
+
+## Alpine Linux
+
+Use Alpine's [aarch64 netboot 3.22.2](https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/aarch64/netboot-3.22.2/)
+files in `build/arm64`. The Omega extractor checks the zboot header and
+range. Decompress the extracted member with gzip and check its exit status
+before using the resulting Image.
+
+```
+"$ARM" --gzip-payload < build/arm64/vmlinuz-virt > build/arm64/Image.gz
+gzip -dc build/arm64/Image.gz > build/arm64/Image
+"$ARM" --dtb build/arm64/initramfs-virt < build/arm64/Image > build/arm64/virt.dtb
+"$ARM" build/arm64/initramfs-virt < build/arm64/Image
+```
+
+| File | SHA-256 |
+| --- | --- |
+| vmlinuz-virt | `c8d8cdec004d425903745ffae5c94f62d1e0bad3c05cf7b1e411cf6a35224e8f` |
+| initramfs-virt | `9c2159e2518b69db041290f281c1a5e9df66af92731edde47c38bb5357b1ff12` |
+| Image | `a96131e456fda5da3dd8bd0d99a36de4143026250ea8b71fa96ebff672f4afab` |
+| virt.dtb | `3774ac219728e142ae0a48fb7cbfbec2b29b60ae71b4622e901c1cb209247d04` |
+
+With Silicon `6a09ca4`, OsEmu executed through MMU enable and stopped at
+`0x40de37b0`, unsupported word `0xdac00c84`, after `0xe24d0` retired
+instructions. Linux had yet to print its first line.
+
+## Independent tree check
+
+Run the same files on [QEMU virt](https://www.qemu.org/docs/master/system/arm/virt.html).
+QEMU can update the chosen node and relocate the initrd. This checks
+the board description independently of OsEmu's Image placement.
+
+```
+cd build/arm64
+dtc -I dtb -O dts virt.dtb > virt.dts
+qemu-system-aarch64 -machine virt,accel=tcg,gic-version=2 -cpu cortex-a53 \
+  -m 256M -smp 1 -nodefaults -nographic -serial stdio -monitor none -no-reboot \
+  -dtb virt.dtb -kernel Image -initrd initramfs-virt \
+  -append 'earlycon=pl011,0x09000000 console=ttyAMA0 nokaslr rdinit=/bin/sh'
+```
+
+Linux 6.12.51-0-virt printed `Machine model: OsEmu ARM64 virt` in QEMU,
+then ran /bin/sh. At that prompt the following command printed `aarch64`,
+`TREE-42` and powered down.
+
+```
+/bin/busybox uname -m; echo TREE-$((7*6)); /bin/busybox poweroff -f
+```

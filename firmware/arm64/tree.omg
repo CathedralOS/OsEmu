@@ -1,0 +1,242 @@
+// Flattened devicetree version 17. Big-endian wire words regardless of
+// guest endianness. Header and empty reservation map occupy 56 bytes.
+use {omega}/language/core/collections/slice.omg;
+
+data Builder {
+    body: [u8; 4096];
+    names: [u8; 1024];
+    pos: u64;
+    used: u64;
+    failed: bool8;
+}
+
+machine word(
+    b: @mutable Builder,
+    value: u64
+)
+    reaches none
+{
+    let at: u64 = b.pos;
+    match at <= 4092u64 && value <= 0xFFFF_FFFFu64 {
+        true -> {
+            b.body[at] = ((value >> 24u64) & 255u64) as u8;
+            b.body[at + 1u64] = ((value >> 16u64) & 255u64) as u8;
+            b.body[at + 2u64] = ((value >> 8u64) & 255u64) as u8;
+            b.body[at + 3u64] = (value & 255u64) as u8;
+            b.pos = at + 4u64;
+        },
+        false -> {
+            b.failed = true;
+        }
+    };
+}
+
+machine text(
+    b: @mutable Builder,
+    value: @[u8]
+)
+    reaches none
+{
+    let copied: bool8 = |slice|::copy_bytes_range(value, @mutable b.body[..], 0u64, b.pos, value.length);
+    // All unused bytes are zero. Include the terminator and round up.
+    b.pos = (b.pos +% value.length +% 4u64) & 0xFFFF_FFFCu64;
+    b.failed = b.failed || !copied || b.pos > 4096u64;
+}
+
+machine begin(
+    b: @mutable Builder,
+    name: @[u8]
+)
+    reaches none
+{
+    word(b, 1u64);
+    text(b, name)
+}
+
+machine prop(
+    b: @mutable Builder,
+    name: @[u8],
+    length: u64
+)
+    reaches none
+{
+    word(b, 3u64);
+    word(b, length);
+    let offset: u64 = b.used;
+    word(b, offset);
+    let copied: bool8 = |slice|::copy_bytes_range(name, @mutable b.names[..], 0u64, offset, name.length);
+    b.used = offset +% name.length +% 1u64;
+    b.failed = b.failed || !copied || b.used > 1024u64;
+}
+
+machine string_property(
+    b: @mutable Builder,
+    name: @[u8],
+    value: @[u8]
+)
+    reaches none
+{
+    prop(b, name, value.length +% 1u64);
+    text(b, value)
+}
+
+machine cell(
+    b: @mutable Builder,
+    name: @[u8],
+    value: u64
+)
+    reaches none
+{
+    prop(b, name, 4u64);
+    word(b, value)
+}
+
+machine wide(
+    b: @mutable Builder,
+    value: u64
+)
+    reaches none
+{
+    word(b, value >> 32u64);
+    word(b, value & 0xFFFF_FFFFu64)
+}
+
+machine timer_irq(
+    b: @mutable Builder,
+    line: u64
+)
+    reaches none
+{
+    word(b, 1u64);
+    word(b, line);
+    word(b, 0x104u64)
+}
+
+machine devices(
+    b: @mutable Builder
+)
+    reaches none
+{
+    begin(b, "intc@8000000");
+    string_property(b, "compatible", "arm,cortex-a15-gic");
+    cell(b, "#interrupt-cells", 3u64);
+    cell(b, "#address-cells", 0u64);
+    prop(b, "interrupt-controller", 0u64);
+    cell(b, "phandle", 1u64);
+    prop(b, "reg", 32u64);
+    wide(b, 0x08000000u64);
+    wide(b, 0x10000u64);
+    wide(b, 0x08010000u64);
+    wide(b, 0x10000u64);
+    word(b, 2u64);
+
+    begin(b, "timer");
+    string_property(b, "compatible", "arm,armv8-timer");
+    prop(b, "always-on", 0u64);
+    prop(b, "interrupts", 48u64);
+    timer_irq(b, 13u64);
+    timer_irq(b, 14u64);
+    timer_irq(b, 11u64);
+    timer_irq(b, 10u64);
+    word(b, 2u64);
+
+    begin(b, "apb-pclk");
+    string_property(b, "compatible", "fixed-clock");
+    cell(b, "phandle", 2u64);
+    cell(b, "#clock-cells", 0u64);
+    cell(b, "clock-frequency", 24000000u64);
+    word(b, 2u64);
+
+    begin(b, "pl011@9000000");
+    string_property(b, "compatible", "arm,pl011\0arm,primecell");
+    prop(b, "reg", 16u64);
+    wide(b, 0x09000000u64);
+    wide(b, 0x1000u64);
+    string_property(b, "clock-names", "uartclk\0apb_pclk");
+    prop(b, "clocks", 8u64);
+    word(b, 2u64);
+    word(b, 2u64);
+    prop(b, "interrupts", 12u64);
+    word(b, 0u64);
+    word(b, 1u64);
+    word(b, 4u64);
+    word(b, 2u64)
+}
+
+public machine write(
+    dst: @mutable [u8],
+    ram_size: u64,
+    initrd: u64,
+    end: u64,
+    command: @[u8]
+) -> u64
+    reaches none
+{
+    mutable b: Builder = Builder { pos: 56u64, .. };
+    begin(@mutable b, "");
+    string_property(@mutable b, "compatible", "linux,dummy-virt");
+    string_property(@mutable b, "model", "OsEmu ARM64 virt");
+    cell(@mutable b, "#address-cells", 2u64);
+    cell(@mutable b, "#size-cells", 2u64);
+    cell(@mutable b, "interrupt-parent", 1u64);
+    begin(@mutable b, "chosen");
+    string_property(@mutable b, "stdout-path", "/pl011@9000000");
+    string_property(@mutable b, "bootargs", command);
+    match end > initrd {
+        true -> {
+            prop(@mutable b, "linux,initrd-start", 8u64);
+            wide(@mutable b, initrd);
+            prop(@mutable b, "linux,initrd-end", 8u64);
+            wide(@mutable b, end);
+        },
+        false -> {}
+    };
+    word(@mutable b, 2u64);
+    begin(@mutable b, "memory@40000000");
+    string_property(@mutable b, "device_type", "memory");
+    prop(@mutable b, "reg", 16u64);
+    wide(@mutable b, 0x40000000u64);
+    wide(@mutable b, ram_size);
+    word(@mutable b, 2u64);
+    begin(@mutable b, "cpus");
+    cell(@mutable b, "#address-cells", 1u64);
+    cell(@mutable b, "#size-cells", 0u64);
+    begin(@mutable b, "cpu@0");
+    string_property(@mutable b, "device_type", "cpu");
+    string_property(@mutable b, "compatible", "arm,cortex-a53");
+    cell(@mutable b, "reg", 0u64);
+    word(@mutable b, 2u64);
+    word(@mutable b, 2u64);
+    begin(@mutable b, "psci");
+    string_property(@mutable b, "compatible", "arm,psci-0.2");
+    string_property(@mutable b, "method", "hvc");
+    word(@mutable b, 2u64);
+    devices(@mutable b);
+    word(@mutable b, 2u64);
+    word(@mutable b, 9u64);
+    let strings: u64 = b.pos;
+    let size: u64 = strings +% b.used;
+    let names: u64 = b.used;
+    b.pos = 0u64;
+    word(@mutable b, 0xD00DFEEDu64);
+    word(@mutable b, size);
+    word(@mutable b, 56u64);
+    word(@mutable b, strings);
+    word(@mutable b, 40u64);
+    word(@mutable b, 17u64);
+    word(@mutable b, 16u64);
+    word(@mutable b, 0u64);
+    word(@mutable b, names);
+    word(@mutable b, strings -% 56u64);
+    let ok: bool8 = !b.failed && size <= dst.length && |slice|::copy_bytes_range(@b.names[..], @mutable b.body[..], 0u64, strings, b.used) && |slice|::copy_bytes_range(
+        @b.body[..],
+        dst,
+        0u64,
+        0u64,
+        size
+    );
+    transition ok {
+        true -> size,
+        false -> 0u64
+    }
+}

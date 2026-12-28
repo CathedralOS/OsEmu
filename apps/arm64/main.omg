@@ -1,0 +1,192 @@
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/authority/filesystem_authority.omg as access;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {omega}/language/core/collections/slice.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/arguments/arguments.omg as args;
+use {osemu_images}/input.omg;
+use {osemu_core}/memory.omg as mem;
+use {osemu_virt}/board.omg;
+use {osemu_arm64_boot}/loader.omg;
+use {silicon_arm64}/cpu.omg;
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |exit|::ProcessExit
+{
+    mutable flag: [u8; 4096];
+    let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable flag[..]);
+    let mode: @[u8] = match arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && |slice|::bytes_starts_with(@flag[0..arg.length], "--") {
+        true -> @flag[0..arg.length],
+        false -> ""
+    };
+    let code: i32 = match {
+        mode.length == 0u64 -> blocks? |input|::run::<Virt>(),
+        |slice|::bytes_equal(mode, "--raw") || |slice|::bytes_equal(mode, "--dtb") || |slice|::bytes_equal(mode, "--gzip-payload") ->
+            blocks? |input|::configured::<Virt>(false, 2u64, mode),
+        _ -> fail("usage: osemu_arm64 [--dtb] [initrd] < Image, --gzip-payload < vmlinuz or --raw < binary")
+    };
+    |exit|::ProcessExit::exit_process(code);
+}
+
+Virt satisfies |input|::Guest {
+    machine ram_size(
+    ) -> u64
+        reaches none
+    {
+        |loader|::SIZE
+    }
+
+    machine start(
+        primary: @[u8],
+        secondary: @mutable [u8],
+        ram: @mutable [u8],
+        media: @mutable [u8],
+        options: @[u8]
+    ) -> i32
+        reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+    {
+        let code: i32 = match {
+            |slice|::bytes_equal(options, "--gzip-payload") -> {
+                let member: @[u8] = |loader|::payload(primary);
+                match secondary.length == 0u64 && member.length != 0u64 {
+                    true -> output(member),
+                    false -> fail("expected a gzip zboot image without an initrd")
+                }
+            },
+            |slice|::bytes_equal(options, "--raw") -> {
+                mutable b: |board|::Board = |board|::create(ram);
+                match secondary.length == 0u64 && |mem|::load(@mutable b.ram, |board|::ENTRY, primary) {
+                    true -> boot(@mutable b, |board|::ENTRY, 0u64),
+                    false -> fail("expected a raw payload without an initrd")
+                }
+            },
+            _ -> {
+                let image: |loader|::Image = |loader|::load(primary, @secondary[..], "earlycon=pl011,0x09000000 console=ttyAMA0 nokaslr rdinit=/bin/sh", ram);
+                match {
+                    image.status in |loader|::Status::Header -> fail("expected an uncompressed arm64 Linux Image"),
+                    image.status in |loader|::Status::Unsupported -> fail("unsupported arm64 Image flags"),
+                    !(image.status in |loader|::Status::Ready) || image.dtb_size > ram.length -> fail("cannot place Image, device tree and initrd in RAM"),
+                    |slice|::bytes_equal(options, "--dtb") -> output(@ram[0..image.dtb_size]),
+                    _ -> {
+                        mutable b: |board|::Board = |board|::create(ram);
+                        boot(@mutable b, image.pc, image.dtb)
+                    }
+                }
+            }
+        };
+        code
+    }
+}
+
+machine output(
+    data_bytes: @[u8]
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError
+{
+    let result: |fs|::IoResult = |console|::Console::write_stdout_bytes(data_bytes);
+    transition result in |fs|::IoResult::Ok && result.count == data_bytes.length {
+        true -> 0i32,
+        false -> fail("incomplete binary output")
+    }
+}
+
+machine fail(
+    message: @[u8]
+) -> i32
+    reaches |process|::StandardError
+{
+    |stderr|::ErrorConsole::write_line(message);
+    2i32
+}
+
+machine field(
+    label: @[u8],
+    value: u64
+)
+    reaches |process|::StandardError
+{
+    |stderr|::ErrorConsole::write(label);
+    emit("0123456789abcdef", value, 16u64)
+
+    machine emit(
+        digits: @[u8],
+        value: u64,
+        left: u64
+    )
+        requires digits.length == 16u64
+        terminates by left
+        reaches |process|::StandardError
+    {
+        let idx: u64 = value >> 60u64;
+        |stderr|::ErrorConsole::write(@digits[idx..idx + 1u64]);
+        transition left > 1u64 {
+            true -> emit(digits, value <<% 4u64, left - 1u64),
+            false -> {}
+        }
+    }
+}
+
+machine boot<'a>(
+    b: @mutable |board|::Board<'a>,
+    pc: u64,
+    dtb: u64
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError
+{
+    mutable state: |cpu|::Cpu = |cpu|::create(pc);
+    state.x[0] = dtb;
+    let event: |board|::Event = execute(@mutable state, b, 1000000000u64);
+    field("pc=0x", state.pc);
+    field(" retired=0x", state.retired);
+    match {
+        event in |board|::Event::Stop ->
+            match event.reason {
+                |cpu|::Exit::Unsupported { word } -> field(" unsupported=0x", word as u64),
+                |cpu|::Exit::Abort { virtual_address, esr } -> {
+                    field(" abort=0x", virtual_address);
+                    field(" esr=0x", esr)
+                },
+                |cpu|::Exit::BusFault { access, reason, value, completed } -> field(" bus fault=0x", access.address),
+                |cpu|::Exit::HypervisorCall { hvc } -> field(" HVC x0=0x", state.x[0]),
+                |cpu|::Exit::Alignment { address } -> field(" alignment=0x", address),
+                |cpu|::Exit::Waiting -> |stderr|::ErrorConsole::write(" waiting for interrupt"),
+                _ -> |stderr|::ErrorConsole::write(" CPU stop")
+            },
+        event in |board|::Event::Continue -> |stderr|::ErrorConsole::write(" budget exhausted"),
+        event in |board|::Event::Reset -> |stderr|::ErrorConsole::write(" system reset"),
+        _ -> |stderr|::ErrorConsole::write(" system off")
+    };
+    |stderr|::ErrorConsole::write_line("");
+    transition event in |board|::Event::Off {
+        true -> 0i32,
+        false -> 1i32
+    }
+}
+
+machine execute<'a>(
+    state: @mutable |cpu|::Cpu,
+    b: @mutable |board|::Board<'a>,
+    left: u64
+) -> |board|::Event
+    terminates by left
+    reaches |process|::StandardOutput
+{
+    let event: |board|::Event = |board|::step(state, b);
+    |cpu|::tick(state, 1u64);
+    match b.pending {
+        true -> {
+            |console|::Console::write_byte(b.byte as i32);
+            b.pending = false;
+        },
+        false -> {}
+    };
+    transition left > 1u64 && event in |board|::Event::Continue {
+        true -> execute(state, b, left - 1u64),
+        false -> event
+    }
+}

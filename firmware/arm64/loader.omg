@@ -1,0 +1,143 @@
+// Direct AArch64 entry with a caller-owned RAM bank. Leave the first
+// 2 MiB for a DTB, and place the initrd at the top on a 2 MiB boundary.
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+use tree.omg;
+
+public const BASE: u64 = 0x40000000u64;
+public const SIZE: u64 = 0x10000000u64;
+public const ENTRY: u64 = 0x200000u64;
+
+// A gzip-compressed Linux EFI zboot wrapper carries its payload range in
+// the DOS header. The caller still has to decompress and check the gzip.
+public machine payload(
+    image: @[u8]
+) -> @[u8]
+    reaches none
+{
+    let valid: bool8 = image.length >= 64u64 && |bytes|::load_u32_le(image, 0u64) == 0x5A4Du32 && |bytes|::load_u32_le(image, 4u64) == 0x676D697Au32
+        && |bytes|::load_u64_le(image, 24u64) == 0x70697A67u64;
+    let result: @[u8] = match valid && image.length >= 64u64 {
+        true -> extract(image, |bytes|::load_u32_le(image, 8u64) as u64, |bytes|::load_u32_le(image, 12u64) as u64),
+        false -> @image[0..0]
+    };
+    result
+
+    machine extract(
+        src: @[u8],
+        offset: u64,
+        size: u64
+    ) -> @[u8]
+        reaches none
+    {
+        transition offset >= 64u64 && offset <= 0xFFFFFFFFu64 && size >= 18u64 && size <= 0xFFFFFFFFu64 && offset + size <= src.length && offset < src.length
+                && offset + 1u64 < src.length && offset + 2u64 < src.length && src[offset] == 31u8 && src[offset + 1u64] == 139u8 && src[offset + 2u64] == 8u8 {
+            true -> @src[offset..offset + size],
+            false -> @src[0..0]
+        }
+    }
+}
+
+public data Status [copy] {
+    case Ready;
+    case Header;
+    case Unsupported;
+    case Range;
+    case Command;
+}
+
+public data Image [copy] {
+    status: Status;
+    pc: u64;
+    dtb: u64;
+    dtb_size: u64;
+    initrd: u64;
+}
+
+public machine load(
+    kernel: @[u8],
+    initrd: @[u8],
+    command: @[u8],
+    ram: @mutable [u8]
+) -> Image
+    reaches none
+{
+    let valid: bool8 = kernel.length >= 64u64 && |bytes|::load_u32_le(kernel, 56u64) == 0x644D5241u32;
+    let line: bool8 = command.length <= 1024u64 && |bytes|::no_nul(command);
+    transition {
+        !valid || kernel.length < 64u64 -> Image { status: Status::Header, .. },
+        !line -> Image { status: Status::Command, .. },
+        ram.length < 0x400000u64 || ram.length > SIZE || initrd.length > ram.length -> Image { status: Status::Range, .. },
+        _ -> layout(kernel, initrd, command, ram)
+    }
+
+    machine layout(
+        kernel: @[u8],
+        initrd: @[u8],
+        command: @[u8],
+        ram: @mutable [u8]
+    ) -> Image
+        requires kernel.length >= 64u64 && ram.length >= 0x400000u64 && ram.length <= SIZE && initrd.length <= ram.length
+        reaches none
+    {
+        let size: u64 = |bytes|::load_u64_le(kernel, 16u64);
+        let flags: u64 = |bytes|::load_u64_le(kernel, 24u64);
+        let offset: u64 = match size == 0u64 {
+            true -> 0x80000u64,
+            false -> |bytes|::load_u64_le(kernel, 8u64)
+        };
+        let first: u64 = ENTRY +% offset;
+        let stop: u64 = match initrd.length == 0u64 {
+            true -> ram.length,
+            false -> (ram.length - initrd.length) & 0xFFE0_0000u64
+        };
+        let span: u64 = match size > kernel.length {
+            true -> size,
+            false -> kernel.length
+        };
+        transition {
+            (flags & 1u64) != 0u64 || (offset & 3u64) != 0u64 -> Image { status: Status::Unsupported, .. },
+            first < ENTRY || first > stop || span > stop - first || stop > ram.length || initrd.length > ram.length - stop -> Image { status: Status::Range, .. },
+            _ -> install(kernel, initrd, command, ram, first, span, stop)
+        }
+    }
+
+    machine install(
+        kernel: @[u8],
+        initrd: @[u8],
+        command: @[u8],
+        ram: @mutable [u8],
+        first: u64,
+        span: u64,
+        stop: u64
+    ) -> Image
+        requires first >= ENTRY && first <= stop && stop <= ram.length && ram.length <= SIZE && span <= stop - first && initrd.length <= ram.length - stop
+        reaches none
+    {
+        let addr: u64 = BASE + stop;
+        let size: u64 = ram.length;
+        let dtb: u64 = |tree|::write(@mutable ram[0..4096], size, addr, addr + initrd.length, command);
+        match dtb > 0u64 && kernel.length <= span && first + span <= ram.length {
+            true -> {
+                _ = |slice|::copy_bytes_range(kernel, ram, 0u64, first, kernel.length);
+                |slice|::fill_bytes(@mutable ram[first + kernel.length..first + span], 0u8);
+                _ = |slice|::copy_bytes_range(initrd, ram, 0u64, stop, initrd.length);
+            },
+            false -> {}
+        };
+        let disk: u64 = match initrd.length > 0u64 {
+            true -> addr,
+            false -> 0u64
+        };
+        transition dtb > 0u64 && kernel.length <= span {
+            true -> Image {
+                    status: Status::Ready,
+                    pc: BASE + first,
+                    dtb: BASE,
+                    dtb_size: dtb,
+                    initrd: disk
+                },
+            false -> Image { status: Status::Range, .. }
+        }
+    }
+}

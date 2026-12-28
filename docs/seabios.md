@@ -196,6 +196,7 @@ ISOLINUX from HLT, allowing its default entry to load the kernel and
 initramfs. The instruction bytes at physical `0x10a73` matched the
 early FPU probe at offset `0xa73` of the disc's `boot/vmlinuz-virt`.
 The [OVMF route](reset-frame.md#exercise-the-live-system) uses GRUB.
-Legacy paging, privilege-changing protected gates and SMM remain outside
-this bootstrap profile. The two-core PC requires both CPUs in long mode
+The [non-PAE paging test](../tools/smoke-rom/#resume-with-32-bit-paging)
+also exercises the reset core. Privilege-changing protected gates and
+SMM remain outside this profile. The two-core PC requires both CPUs in long mode
 to save.

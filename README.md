@@ -60,7 +60,7 @@ an in-memory DHCPv4, DNS, ARP and ICMP peer. Cold PCs can use VirtIO
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `7bb92aa` or newer for the processors and checkpoints.
+directories. Use Silicon `484dbe7` or newer for the processors and checkpoints.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```
@@ -226,6 +226,8 @@ to stderr so the serial stream on stdout contains only guest UART data.
 The 64 KiB smoke ROM enters long mode at `0xfe100`, sends `SP` and writes
 the success byte to the debug-exit port after 71 instructions. QEMU runs
 the same ROM and emits the same bytes.
+The [32-bit paging ROM](tools/smoke-rom/#resume-with-32-bit-paging)
+tests an earlier checkpoint while the guest is still in protected mode.
 
 ### Follow guest resets
 

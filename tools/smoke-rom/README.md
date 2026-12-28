@@ -5,6 +5,31 @@ Without options it runs the [ring 3 smoke test](../../README.md)
 after the reset bootstrap. The separate `--vars` option emits a
 4 KiB blank variable store.
 
+## Resume with 32-bit paging
+
+The protected-mode ROM uses a 4 MiB identity mapping for code and
+a 4 KiB mapping from `0xc0005000` to physical `0x3000`. It writes
+through the high alias, reads a byte through each mapping and sends
+both to COM1. The save point follows the store and precedes the reads.
+
+```
+omega run --target windows_x86_64 tools/smoke-rom/build.omg -- --paging32 > build/page.rom
+omega build --build-dir build/reset apps/reset/build.omg
+build/reset/osemu_reset --steps=20000 <build/page.rom >build/cold.out
+build/reset/osemu_reset --save-at=14363 <build/page.rom >build/page.osfc
+build/reset/osemu_reset --load --steps=6 <build/page.osfc >build/resume.out
+qemu-system-x86_64 -machine pc -accel tcg -cpu max -m 256M \
+  -nodefaults -monitor none -display none -serial stdio -no-reboot \
+  -bios build/page.rom -device isa-debug-exit,iobase=0xf4,iosize=4 >build/qemu.out
+cmp build/cold.out build/resume.out
+cmp build/cold.out build/qemu.out
+```
+
+With Silicon `484dbe7` both OsEmu runs returned 0 after 34 retired
+instructions. The saved CPU had retired 28. QEMU returned 33 for
+the same debug exit. All three wrote `P4` without a newline.
+The native and Psi ROMs matched byte for byte.
+
 ## Start a second CPU
 
 Generate a ROM, start OsEmu at its reset vector, then run the same

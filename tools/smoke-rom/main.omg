@@ -193,6 +193,7 @@ machine bootstrap(
 
 data Mode {
     case Default;
+    case Paging32;
     case Ata;
     case High;
     case Loop;
@@ -217,6 +218,8 @@ public machine main()
     let end: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2u64, @mutable extra[..]);
     let status: i32 = match {
         kind in |args|::ArgumentRead::End -> emit(Mode::Default),
+        kind in |args|::ArgumentRead::Ok && kind.length == 10u64 && |slice|::bytes_equal(@flag[..10], "--paging32") && end in |args|::ArgumentRead::End ->
+            emit(Mode::Paging32),
         kind in |args|::ArgumentRead::Ok && kind.length == 10u64 && |slice|::bytes_equal(@flag[..10], "--ata-bulk") && end in |args|::ArgumentRead::End ->
             emit(Mode::Ata),
         kind in |args|::ArgumentRead::Ok && kind.length == 10u64 && |slice|::bytes_equal(@flag[..10], "--high-ram") && end in |args|::ArgumentRead::End ->
@@ -248,7 +251,7 @@ public machine main()
         kind in |args|::ArgumentRead::Ok && kind.length == 6u64 && |slice|::bytes_equal(@flag[..6], "--vars") && end in |args|::ArgumentRead::End ->
             emit(Mode::Vars),
         _ -> {
-            |stderr|::ErrorConsole::write_line("usage: smoke_rom [--ata-bulk|--high-ram|--high-cpu|--wide-cpu|--smbus|--edid|--dual|--ipi|--ipi-tick|--ipi-reset|--bnd|--bad-rip|--reset|--persist|--vars]");
+            |stderr|::ErrorConsole::write_line("usage: smoke_rom [--paging32|--ata-bulk|--high-ram|--high-cpu|--wide-cpu|--smbus|--edid|--dual|--ipi|--ipi-tick|--ipi-reset|--bnd|--bad-rip|--reset|--persist|--vars]");
             2i32
         }
     };
@@ -992,6 +995,83 @@ machine monitor(
     _ = |slice|::copy_bytes_range(@program[..], rom, 0u64, |smoke|::ENTRY, program.length);
 }
 
+machine paging32(
+    rom: @mutable [u8]
+)
+    requires rom.length == 65536u64
+    reaches none
+{
+    // The shared REP MOVSD copies these tables to RAM before enabling
+    // paging. One 4 MiB identity map keeps firmware executable and a
+    // 4 KiB alias at C0005000 points at physical 3000.
+    |bytes|::store_u32_le(rom, 0x1000u64, 0x83u32);
+    |bytes|::store_u32_le(rom, 0x1c00u64, 0x2003u32);
+    |bytes|::store_u32_le(rom, 0x2014u64, 0x3003u32);
+    let code: [u8; 58] = [
+        // CR4.PSE, CR3, CR0.PG | CR0.WP.
+        0xb8,
+        16,
+        0,
+        0,
+        0,
+        15,
+        0x22,
+        0xe0,
+        0xb8,
+        0,
+        16,
+        0,
+        0,
+        15,
+        0x22,
+        0xd8,
+        15,
+        0x20,
+        0xc0,
+        0x0d,
+        0,
+        0,
+        1,
+        0x80,
+        15,
+        0x22,
+        0xc0,
+        // Store through the high alias. Read back through both paths.
+        0xc7,
+        5,
+        0,
+        0x50,
+        0,
+        0xc0,
+        0x50,
+        0x34,
+        0,
+        0,
+        0xba,
+        0xf8,
+        3,
+        0,
+        0,
+        0xa0,
+        0,
+        0x30,
+        0,
+        0,
+        0xee,
+        0xa0,
+        1,
+        0x50,
+        0,
+        0xc0,
+        0xee,
+        0xb0,
+        0x10,
+        0xe6,
+        0xf4
+    ];
+    _ = |slice|::copy_bytes_range(@code[..], rom, 0u64, 0xe059u64, code.length);
+}
+
 machine emit(
     mode: Mode
 ) -> i32
@@ -1001,6 +1081,7 @@ machine emit(
     _ = |smoke|::prepare(@mutable rom.image[..]);
     bootstrap(@mutable rom.image[..], mode in Mode::Dual || mode in Mode::Ipi);
     match mode {
+        Mode::Paging32 -> paging32(@mutable rom.image[..]),
         Mode::Ata -> ata_bulk(@mutable rom.image[..]),
         Mode::High -> high_ram(@mutable rom.image[..]),
         Mode::Loop -> high_cpu(@mutable rom.image[..], false),

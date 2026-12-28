@@ -105,6 +105,20 @@ public machine active_step(
     }
 }
 
+public machine pic_deadline(
+    pc: @Pc
+) -> u64
+    reaches none
+{
+    let timer: u64 = |ports|::next_wake(@pc.devices);
+    let sci: u64 = |pci|::until_sci_pit(@pc.pci);
+    let visible: bool8 = |ports|::visible(pc.devices.pic, 9u8);
+    transition sci != 0u64 && (timer == 0u64 || sci < timer) && visible {
+        true -> sci,
+        false -> timer
+    }
+}
+
 // Advance no further than the next timer edge or the caller's deadline.
 // An unmasked pending IRQ is sampled before any subsequent instruction.
 public machine wait_for_timer(
@@ -115,12 +129,7 @@ public machine wait_for_timer(
 {
     let ready: bool8 = |cpu|::interrupt_ready(@pc.processor);
     let pending: bool8 = |ports|::interrupt(@pc.devices);
-    let timer: u64 = |ports|::next_wake(@pc.devices);
-    let sci: u64 = |pci|::until_sci_pit(@pc.pci);
-    let edge: u64 = match sci != 0u64 && (timer == 0u64 || sci < timer) && |ports|::visible(pc.devices.pic, 9u8) {
-        true -> sci,
-        false -> timer
-    };
+    let edge: u64 = pic_deadline(pc);
     let elapsed: u64 = match {
         !pc.processor.halted || !ready || pending || edge == 0u64 -> 0u64,
         edge > max_ticks -> max_ticks,

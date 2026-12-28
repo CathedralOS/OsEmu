@@ -8,6 +8,8 @@ use physical.omg;
 use platform.omg as cold;
 use pc.omg;
 use {osemu_lapic}/lapic.omg;
+use {osemu_ioapic}/ioapic.omg;
+use {osemu_devices}/pic.omg;
 use {osemu_vga}/vga.omg;
 use {osemu_ide}/ide.omg;
 
@@ -164,6 +166,8 @@ machine fixture<'f>(
     |cold|::System {
         disk: |ide|::attach(@mutable storage.disk[..]),
         local: |lapic|::reset(),
+        io: |ioapic|::reset(),
+        pit_edge: false,
         video: |vga|::reset(0x40000u64),
         vram: @mutable storage.video[..],
         memory: |physical|::Map {
@@ -300,4 +304,78 @@ machine test_cold_primary_pio_to_guest_ram()
     expect(|cold|::step(@mutable board, @mutable system) in |pc|::Event::Continue);
     expect(board.processor.gpr[7] == 1028u64 && board.processor.rip == 1u64);
     expect(|cold|::read(@mutable system, transaction(1024u64, |bus|::BusWidth::Word32)).value == 0xF4C031FAu64);
+}
+
+machine write_mmio<'m>(
+    system: @mutable |cold|::System<'m>,
+    address: u64,
+    value: u64
+)
+    crashes? Trap
+{
+    let result: |bus|::BusWriteResult = |cold|::write(system, transaction(address, |bus|::BusWidth::Word32), value);
+    expect(result.fault_kind == |fault|::HardwareFaultKind::None);
+}
+
+machine test_ioapic_wakes_masked_isa_timer()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    write_mmio(@mutable system, 0xFEE000F0u64, 0x1FFu64);
+    write_mmio(@mutable system, 0xFEC00000u64, 0x14u64);
+    write_mmio(@mutable system, 0xFEC00010u64, 0x41u64);
+    send(@mutable board, @mutable system, 0x43u16, 1u8, 0x30u32);
+    send(@mutable board, @mutable system, 0x40u16, 1u8, 3u32);
+    send(@mutable board, @mutable system, 0x40u16, 1u8, 0u32);
+    board.processor.rflags = 0x202u64;
+    board.processor.halted = true;
+    board.phase = 15u8;
+    expect(|pc|::pic_deadline(@board) == 0u64);
+    expect(|cold|::wake(@mutable board, @mutable system));
+    expect(board.phase == 0u8 && board.pci.chipset.timer == 11u32);
+    expect(|lapic|::acknowledge(@mutable system.local) == 0x41u8);
+    write_mmio(@mutable system, 0xFEE000B0u64, 0u64);
+    expect(!|cold|::wake(@mutable board, @mutable system));
+}
+
+machine test_ioapic_level_eoi()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    write_mmio(@mutable system, 0xFEE000F0u64, 0x1FFu64);
+    write_mmio(@mutable system, 0xFEC00000u64, 0x22u64);
+    write_mmio(@mutable system, 0xFEC00010u64, 0x8049u64);
+    expect(|pic|::set_irq(@mutable board.devices.pic, 9u8, true));
+    |cold|::synchronize(@board, @mutable system);
+    expect(|lapic|::acknowledge(@mutable system.local) == 0x49u8);
+    expect((system.io.route[9] & 0x4000u32) != 0u32);
+    write_mmio(@mutable system, 0xFEE000B0u64, 0u64);
+    |cold|::synchronize(@board, @mutable system);
+    expect(|lapic|::acknowledge(@mutable system.local) == 0x49u8);
+    expect(|pic|::set_irq(@mutable board.devices.pic, 9u8, false));
+    |cold|::synchronize(@board, @mutable system);
+    write_mmio(@mutable system, 0xFEE000B0u64, 0u64);
+    |cold|::synchronize(@board, @mutable system);
+    expect(!|lapic|::pending(@system.local) && (system.io.route[9] & 0x4000u32) == 0u32);
+}
+
+machine test_cr8_matches_mmio_priority()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    let code: [u8; 8] = [0x45, 0x0F, 0x22, 0xC2, 0x44, 0x0F, 0x20, 0xC0];
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    expect(|mem|::load(@mutable system.memory.ram, 0u64, @code[..]));
+    write_mmio(@mutable system, 0xFEE00080u64, 0x7Fu64);
+    board.processor.gpr[10] = 7u64;
+    expect(|cold|::step(@mutable board, @mutable system) in |pc|::Event::Continue);
+    expect(system.local.tpr == 0x70u8);
+    write_mmio(@mutable system, 0xFEE00080u64, 0x42u64);
+    expect(|cold|::step(@mutable board, @mutable system) in |pc|::Event::Continue);
+    expect(system.local.tpr == 0x42u8 && board.processor.gpr[0] == 4u64);
 }

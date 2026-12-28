@@ -4,13 +4,14 @@ An embeddable full-system emulator in [Omega](https://github.com/CathedralOS/Ome
 The first machine targets x86-64 PCs, starting with the hardware exercised by
 [Cathedral](https://github.com/CathedralOS/Cathedral). The [Cathedral kernel
 smoke run](docs/cathedral.md) passes 27 milestones through Ring-3 fault
-containment using synthetic UEFI. General PC firmware, desktop and distribution
-boots remain in development.
+containment using synthetic UEFI. A [separately linked Cathedral user
+program](docs/bundle.md) also runs and returns zero. General PC firmware,
+desktop and distribution boots remain in development.
 
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `72db699` or newer for the x86-64 interpreter and 64-bit bus.
+directories. Use Silicon `1b90a38` or newer for the x86-64 interpreter and 64-bit bus.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```
@@ -144,6 +145,10 @@ and processor count via [fw_cfg](devices/fw_cfg/).
 
 The [cold PC bus](machines/pc/platform.omg) routes xAPIC MMIO and a
 [PCI VGA adapter](devices/vga/) with 16 MiB of video memory at 00:02.0.
+The [I/O APIC](devices/ioapic/) sees the external ISA lines alongside
+the legacy PIC, with IRQ0 on GSI2. The local APIC shares its priority
+with CR8 and accepts level and edge events. HLT compares the local
+deadline with enabled PIT, RTC and ACPI timer interrupts.
 An optional [PIIX4 IDE disk](devices/ide/) at 00:01.1 takes a private
 copy of a raw image of 4 to 262144 sectors. Changes disappear on exit.
 The [ESP generator](tools/esp/) creates a 64 MiB GPT disk from an EFI
@@ -152,8 +157,8 @@ archived kernel alone passed all 27 checks in QEMU with OVMF on the
 primary IDE channel. This is an independent check of the disk image.
 The Homebrew QEMU 11.0.2 EDK2 x64 CODE and i386 VARS pair reached long
 mode at `0xfffff773`, decompressed its firmware volume and loaded
-`PlatformPei.efi`. The first unsupported instruction there was INSB at
-`0x8429f0` on fw_cfg port 511h. OVMF initialization and disk boot
+`PlatformPei.efi`. Repeated INSB reads on fw_cfg port 511h then let
+the firmware proceed to `CpuMpPei.efi`. OVMF initialization and disk boot
 remain in progress. This path has no synthetic EFI services.
 
 ## Run an x64 EFI application

@@ -16,6 +16,7 @@ public data Devices [copy] {
     clock: |rtc|::Rtc;
     fast_gate: bool8;
     fast_reset: bool8;
+    pit_edge: bool8;
     dma: |dma|::Pair;
 }
 
@@ -50,6 +51,7 @@ public machine with_ram(
         dma: |dma|::reset(),
         fast_gate: false,
         fast_reset: false,
+        pit_edge: false,
         clock: |rtc|::reset(memory_mib),
         pit: |pit|::reset()
     }
@@ -292,6 +294,14 @@ public machine acknowledge(
 
 // A masked PIT must not prevent a later RTC interrupt from waking HLT.
 // Probe a copy of the PIC to respect both masks and in-service priority.
+public machine rtc_deadline(
+    devices: @Devices
+) -> u64
+    reaches none
+{
+    |rtc|::until_irq8_pit(@devices.clock)
+}
+
 public machine next_wake(
     devices: @Devices
 ) -> u64
@@ -332,6 +342,7 @@ public machine tick(
     sync_rtc(devices);
     match pulse {
         true -> {
+            devices.pit_edge = !devices.pit_edge;
             _ = |pic|::set_irq(@mutable devices.pic, 0u8, true);
             _ = |pic|::set_irq(@mutable devices.pic, 0u8, false);
         },

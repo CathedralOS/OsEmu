@@ -6,6 +6,8 @@ use {silicon_x86}/cpu.omg;
 use {osemu_devices}/ports.omg;
 use {osemu_devices}/pci.omg;
 use {osemu_lapic}/lapic.omg;
+use {osemu_ioapic}/ioapic.omg;
+use {osemu_devices}/pit.omg;
 use {osemu_vga}/vga.omg;
 use {osemu_ide}/ide.omg;
 use {osemu_devices}/pic.omg;
@@ -18,6 +20,8 @@ public data System<'mem> {
     video: |vga|::Controller;
     vram: @'mem mutable [u8];
     local: |lapic|::Local;
+    io: |ioapic|::Controller;
+    pit_edge: bool8;
 }
 
 machine width_bytes(
@@ -33,13 +37,14 @@ machine width_bytes(
     }
 }
 
-machine touches_local(
+machine touches(
+    base: u64,
     address: u64,
     width: u8
 ) -> bool8
     reaches none
 {
-    address < |lapic|::BASE + 4096u64 && address +% (width as u64) > |lapic|::BASE
+    address < base +% 4096u64 && address +% (width as u64) > base
 }
 
 machine register(
@@ -59,7 +64,17 @@ public machine read<'m>(
     let size: u8 = width_bytes(access.width);
     let address: u64 = access.address;
     let result: |bus|::BusReadResult64 = match {
-        touches_local(address, size) -> {
+        touches(|ioapic|::BASE, address, size) -> {
+            let reply: |ioapic|::Read = match register(access) && access.kind == |bus|::BusAccessKind::DataRead {
+                true -> |ioapic|::read(@system.io, (address & 4095u64) as u16),
+                false -> |ioapic|::Read { .. }
+            };
+            match reply.handled {
+                true -> |bus|::ok_read64(reply.value as u64, 0u32),
+                false -> |bus|::fault_read64(|fault|::HardwareFaultKind::MmuPermissionViolation, 0u64, 0u32)
+            }
+        },
+        touches(|lapic|::BASE, address, size) -> {
             let reply: |lapic|::Read = match register(access) && access.kind == |bus|::BusAccessKind::DataRead {
                 true -> |lapic|::read(@system.local, (address & 4095u64) as u16),
                 false -> |lapic|::Read { .. }
@@ -94,12 +109,28 @@ public machine write<'m>(
     let size: u8 = width_bytes(access.width);
     let address: u64 = access.address;
     let result: |bus|::BusWriteResult = match {
-        touches_local(address, size) -> {
+        touches(|ioapic|::BASE, address, size) -> {
+            let accepted: bool8 = register(access) && access.kind == |bus|::BusAccessKind::DataWrite && |ioapic|::write(
+                @mutable system.io,
+                (address & 4095u64) as u16,
+                (value & 0xFFFFFFFFu64) as u32
+            );
+            match accepted {
+                true -> |bus|::ok_write(0u32),
+                false -> |bus|::fault_write(|fault|::HardwareFaultKind::MmuPermissionViolation, 0u32)
+            }
+        },
+        touches(|lapic|::BASE, address, size) -> {
+            let vector: u8 = system.local.servicing;
             let accepted: bool8 = register(access) && access.kind == |bus|::BusAccessKind::DataWrite && |lapic|::write(
                 @mutable system.local,
                 (address & 4095u64) as u16,
                 (value & 0xFFFFFFFFu64) as u32
             );
+            match accepted && address == |lapic|::BASE + 0xB0u64 && vector != 0u8 {
+                true -> |ioapic|::eoi(@mutable system.io, vector),
+                false -> {}
+            };
             match accepted {
                 true -> |bus|::ok_write(0u32),
                 false -> |bus|::fault_write(|fault|::HardwareFaultKind::MmuPermissionViolation, 0u32)
@@ -234,12 +265,62 @@ public machine advance<'m>(
     };
 }
 
+// The two interrupt controllers see the same ISA inputs. IRQ0 is a
+// pulse on GSI2, while the other external lines retain their levels.
+public machine synchronize<'m>(
+    board: @|pc|::Pc,
+    system: @mutable System<'m>
+)
+    reaches none
+{
+    let pins: u32 = |pic|::asserted(@board.devices.pic);
+    match (system.io.asserted & 0xFFFFu32) != pins {
+        true -> wire(@mutable system.io, pins, 1u8),
+        false -> {}
+    };
+    match board.devices.pit_edge != system.pit_edge {
+        true -> {
+            system.pit_edge = board.devices.pit_edge;
+            _ = |ioapic|::set_irq(@mutable system.io, 2u8, true);
+            _ = |ioapic|::service(@mutable system.io, @mutable system.local);
+            _ = |ioapic|::set_irq(@mutable system.io, 2u8, false);
+        },
+        false -> {}
+    };
+    _ = |ioapic|::service(@mutable system.io, @mutable system.local);
+
+    machine wire(
+        io: @mutable |ioapic|::Controller,
+        pins: u32,
+        line: u8
+    )
+        requires line < 16u8
+        terminates by 16u8 - line
+        reaches none
+    {
+        let bit: u32 = 1u32 <<% (line as u32);
+        match ((io.asserted ^ pins) & bit) != 0u32 {
+            true -> {
+                _ = |ioapic|::set_irq(io, line, (pins & bit) != 0u32);
+            },
+            false -> {}
+        };
+        transition line < 15u8 {
+            true -> wire(io, pins, line + 1u8),
+            false -> {}
+        }
+    }
+}
+
 public machine step<'m>(
     board: @mutable |pc|::Pc,
     system: @mutable System<'m>
 ) -> |pc|::Event
     reaches none
 {
+    synchronize(board, system);
+    board.processor.cr8 = system.local.tpr >> 4u8;
+    let writes: u64 = board.processor.cr8_writes;
     let ready: bool8 = |cpu|::interrupt_ready(@board.processor);
     let local: bool8 = ready && |lapic|::pending(@system.local);
     let reason: |cpu|::Exit = match local || (ready && |ports|::interrupt(@board.devices)) {
@@ -253,8 +334,46 @@ public machine step<'m>(
         false -> |cpu|::run::<System<'m>,
         SystemBus::<'m>>(@mutable board.processor, system, 1u64)
     };
+    match writes != board.processor.cr8_writes {
+        true -> {
+            system.local.tpr = board.processor.cr8 <<% 4u8;
+        },
+        false -> {}
+    };
     let event: |pc|::Event = dispatch(board, system, reason);
     |pc|::finish_input::<System<'m>, SystemBus::<'m>>(board, system, event)
+}
+
+machine first(
+    left: u64,
+    right: u64
+) -> u64
+    reaches none
+{
+    transition left == 0u64 || (right > 0u64 && right < left) {
+        true -> right,
+        false -> left
+    }
+}
+
+// Probe copies of both controllers so a blocked vector cannot cause
+// HLT to stop before an independent timer can actually interrupt.
+machine routed<'m>(
+    system: @System<'m>,
+    pin: u8,
+    clocks: u64
+) -> u64
+    reaches none
+{
+    mutable io: |ioapic|::Controller = system.io;
+    mutable local: |lapic|::Local = system.local;
+    _ = |ioapic|::set_irq(@mutable io, pin, true);
+    let sent: bool8 = |ioapic|::service(@mutable io, @mutable local);
+    let deliver: bool8 = sent && |lapic|::pending(@local);
+    transition deliver {
+        true -> clocks,
+        false -> 0u64
+    }
 }
 
 // Respect the fraction of a PIT clock already consumed at HLT. A local
@@ -265,6 +384,7 @@ public machine wake<'m>(
 ) -> bool8
     reaches none
 {
+    synchronize(board, system);
     let ready: bool8 = board.processor.halted && |cpu|::interrupt_ready(@board.processor);
     let pending: bool8 = |lapic|::pending(@system.local) || |ports|::interrupt(@board.devices);
     let elapsed: bool8 = match ready && !pending {
@@ -272,24 +392,20 @@ public machine wake<'m>(
         true -> {
             let deadline: u64 = |lapic|::until_timer(@system.local);
             let phase: u64 = board.phase as u64;
-            let limit: u64 = match deadline == 0u64 {
-                true -> 0xFFFF_FFFF_FFFF_FFFFu64,
-                false -> (deadline +% phase) / 64u64
+            let timer: u64 = routed(system, 2u8, |pit|::until_irq0(@board.devices.pit));
+            let rtc: u64 = routed(system, 8u8, |ports|::rtc_deadline(@board.devices));
+            let sci: u64 = routed(system, 9u8, |pci|::until_sci_pit(@board.pci));
+            let edge: u64 = first(first(timer, rtc), first(sci, |pc|::pic_deadline(board)));
+            let clocks: u64 = match edge == 0u64 {
+                true -> deadline,
+                false -> first(deadline, edge *% 64u64 -% phase)
             };
-            let waited: u64 = |pc|::wait_for_timer(board, limit);
-            let extra: u64 = match waited == 0u64 && deadline != 0u64 {
-                true -> limit,
-                false -> 0u64
-            };
-            |pc|::tick(board, extra);
-            let pit: u64 = waited +% extra;
-            let clocks: u64 = match {
-                waited != 0u64 && |ports|::interrupt(@board.devices) -> waited *% 64u64 -% phase,
-                _ -> deadline
-            };
+            let pit: u64 = (clocks +% phase) / 64u64;
+            |pc|::tick(board, pit);
             board.phase = ((clocks +% phase) & 63u64) as u8;
             |vga|::tick_pit(@mutable system.video, pit);
             |lapic|::tick(@mutable system.local, clocks);
+            synchronize(board, system);
             |ports|::interrupt(@board.devices) || |lapic|::pending(@system.local)
         }
     };

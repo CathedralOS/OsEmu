@@ -13,6 +13,10 @@ use {system}/virtual_memory/virtual_memory.omg as vm;
 use {system}/virtual_memory/pages.omg;
 use {osemu_images}/input.omg;
 use {osemu_images}/mapped.omg;
+use {osemu_disk_host}/arena.omg;
+use {osemu_ata_stream}/stream.omg;
+use {osemu_ata_stream}/paged.omg;
+use {osemu_ata}/sparse.omg;
 use {osemu_pc}/media.omg as tray;
 use {osemu_cold_checkpoint}/image.omg;
 use {osemu_cold_checkpoint}/disc.omg;
@@ -97,7 +101,10 @@ MappedEditor satisfies |mapped|::ReadOnlyGuest {
     {
         // The replacement slice is borrowed for this call. An empty
         // slice ejects the original medium without closing the tray.
-        rewrite(primary, ram, iso, options)
+        transition media.length == 0u64 {
+            true -> rewrite(primary, ram, iso, options),
+            false -> rewrite_external(primary, ram, iso, options, media)
+        }
     }
 }
 
@@ -117,6 +124,7 @@ machine rewrite(
     };
     let result: i32 = match {
         !d.valid || !d.fixed_ports || primary.length < |image|::FIXED || original.length == 0u64 || ram.length < |image|::FIXED -> fail("invalid OSFC topology"),
+        |image|::header(primary).detached -> fail("use --load-osad=ORIGINAL.osad with this checkpoint"),
         d.ide_cd == d.sata_cd -> fail("no optical drive attached"),
         d.disc_bytes != original.length -> fail("original disc size does not match checkpoint"),
         _ ->
@@ -130,12 +138,101 @@ machine rewrite(
                         false -> |tray|::Status::Storage
                     };
                     |pages|::release_plain::<u8>(move buffer);
-                    match {
-                        !(status in |tray|::Status::Ok) -> fail(|tray|::message(status)),
-                        primary.length >= |image|::FIXED && ram.length >= |image|::FIXED && emit(@ram[..|image|::FIXED], 0u64) && emit(primary, |image|::FIXED) ->
-                            0i32,
-                        _ -> fail("failed to write the complete checkpoint")
-                    }
+                    finish(status, primary, @ram[..])
+                }
+            }
+    };
+    result
+}
+
+machine finish(
+    status: |tray|::Status,
+    primary: @[u8],
+    head: @[u8]
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError
+{
+    let result: i32 = match {
+        !(status in |tray|::Status::Ok) -> fail(|tray|::message(status)),
+        primary.length >= |image|::FIXED && head.length >= |image|::FIXED && emit(@head[..|image|::FIXED], 0u64) && emit(primary, |image|::FIXED) -> 0i32,
+        _ -> fail("failed to write the complete checkpoint")
+    };
+    result
+}
+
+machine rewrite_external(
+    primary: @[u8],
+    ram: @mutable [u8],
+    original: @[u8],
+    replacement: @[u8],
+    data: @mutable [u8]
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError
+{
+    let result: i32 = match {
+        !|image|::header(primary).detached -> fail("--load-osad requires an external primary"),
+        data.length < 16u64 || ram.length < |image|::FIXED -> fail("invalid external disk buffer"),
+        _ -> {
+            let sectors: u64 = |b|::load_u64_le(@data[..], 0u64);
+            let d: |sparse|::Layout = |sparse|::Layout {
+                mode: |sparse|::Mode::Sparse,
+                sectors: sectors,
+                capacity: |b|::load_u32_le(@data[..], 8u64) as u64,
+                allocated: |b|::load_u32_le(@data[..], 12u64) as u64,
+                table: |sparse|::pages(sectors) *% 4u64,
+                ..
+            };
+            let status: |tray|::Status = |disc|::external(primary, original, replacement, @mutable data[16..], @mutable ram[..|image|::FIXED], d);
+            finish(status, primary, @ram[..])
+        }
+    };
+    result
+}
+
+// Prefix the private arena with the geometry actually loaded from OSAD.
+// The OSFC decoder must validate it before accepting this external disk.
+machine load_disk(
+    path: @[u8],
+    original: @[u8],
+    replacement: @[u8]
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    let source: |arena|::Source = blocks? |arena|::open(path, 0u64, |stream|::MAX_PAGED_SLOTS, false);
+    let d: |sparse|::Layout = source.cursor.layout;
+    let size: u64 = |sparse|::required(d.sectors, d.capacity) +% 16u64;
+    let result: i32 = match {
+        !(source.cursor.status in |stream|::Status::Ok) || size <= 16u64 -> {
+            blocks? |arena|::close(source);
+            fail("expected a readable OSAD file")
+        },
+        _ ->
+            match |pages|::allocate_bytes(size) {
+                |pages|::ZeroedAllocation::<u8>::Failed -> {
+                    blocks? |arena|::close(source);
+                    fail("cannot reserve external disk space")
+                },
+                |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
+                    mutable buffer: |pages|::PageBuffer<u8> = move storage;
+                    let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buffer);
+                    let cursor: |paged|::Cursor = match size <= data.length && size > 16u64 {
+                        true -> blocks? |arena|::load(source, @mutable data[16..size]),
+                        false -> |paged|::Cursor { status: |stream|::Status::Capacity, .. }
+                    };
+                    blocks? |arena|::close(source);
+                    let code: i32 = match cursor.status in |stream|::Status::Ok && size <= data.length && size > 16u64 {
+                        true -> {
+                            |b|::store_u64_le(data, 0u64, cursor.layout.sectors);
+                            |b|::store_u32_le(data, 8u64, (cursor.layout.capacity & 0x1fffffu64) as u32);
+                            |b|::store_u32_le(data, 12u64, (cursor.layout.allocated & 0x1fffffu64) as u32);
+                            blocks? map_discs(original, replacement, @mutable data[..size])
+                        },
+                        false -> fail(|stream|::message(cursor.status))
+                    };
+                    |pages|::release_plain::<u8>(move buffer);
+                    code
                 }
             }
     };
@@ -144,16 +241,16 @@ machine rewrite(
 
 machine map_discs(
     original: @[u8],
-    replacement: @[u8]
+    replacement: @[u8],
+    disk: @mutable [u8]
 ) -> i32
     blocks?
     terminates?
     reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
 {
-    mutable empty: [u8; 1];
     let length: u64 = blocks? |input|::image_length(replacement);
     let result: i32 = match {
-        replacement.length == 0u64 -> blocks? |mapped|::run_pc::<MappedEditor>("", original, @mutable empty[..0], "", |image|::MAX_IMAGE, ""),
+        replacement.length == 0u64 -> blocks? |mapped|::run_pc::<MappedEditor>("", original, disk, "", |image|::MAX_IMAGE, ""),
         !|mapped|::valid_pc(length) || !|b|::no_nul(replacement) -> fail("expected a stable replacement ISO of whole sectors up to 16 GiB"),
         _ ->
             match blocks? |fs|::Filesystem::open(replacement as + |paths|::Path) {
@@ -164,7 +261,7 @@ machine map_discs(
                         |mapping|::MapReadResult::Ok { mapped } -> {
                             let disc: @[u8] = |mapping|::as_read_slice(@mapped);
                             let code: i32 = match disc.length == length {
-                                true -> blocks? |mapped|::run_pc::<MappedEditor>("", original, @mutable empty[..0], disc, |image|::MAX_IMAGE, ""),
+                                true -> blocks? |mapped|::run_pc::<MappedEditor>("", original, disk, disc, |image|::MAX_IMAGE, ""),
                                 false -> fail("replacement ISO size changed while opening")
                             };
                             let released: bool8 = blocks? |mapping|::unmap_read_slice(move mapped);
@@ -258,10 +355,12 @@ public machine main()
     mutable one: [u8; 4096];
     mutable two: [u8; 4096];
     mutable extra: [u8; 1];
-    mutable flag: [u8; 9];
+    mutable flag: [u8; 4096];
+    mutable empty: [u8; 1];
     let option: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable flag[..]);
-    let view: bool8 = option in |args|::ArgumentRead::Ok && option.length == 9u64 && |slice|::bytes_equal(@flag[..], "--map-iso");
-    let first: u64 = match view {
+    let view: bool8 = option in |args|::ArgumentRead::Ok && option.length == 9u64 && |slice|::bytes_equal(@flag[..9], "--map-iso");
+    let external: bool8 = option in |args|::ArgumentRead::Ok && option.length <= 4096u64 && |slice|::bytes_starts_with(@flag[..option.length], "--load-osad=");
+    let first: u64 = match view || external {
         true -> 2u64,
         false -> 1u64
     };
@@ -280,12 +379,15 @@ public machine main()
                 true -> "",
                 false -> @two[..b.length]
             };
-            match view {
-                true -> blocks? map_discs(original, replacement),
-                false -> blocks? edit(original, replacement)
+            match {
+                external && option in |args|::ArgumentRead::Ok && option.length > 12u64 && option.length <= 4096u64 ->
+                    blocks? load_disk(@flag[12..option.length], original, replacement),
+                external -> fail("expected an OSAD path"),
+                view -> blocks? map_discs(original, replacement, @mutable empty[..0]),
+                _ -> blocks? edit(original, replacement)
             }
         },
-        false -> fail("usage: change_disc [--map-iso] (OLD.iso NEW.iso | --eject OLD.iso)")
+        false -> fail("usage: change_disc [--map-iso | --load-osad=ORIGINAL.osad] (OLD.iso NEW.iso | --eject OLD.iso)")
     };
     |exit|::ProcessExit::exit_process(result);
 }

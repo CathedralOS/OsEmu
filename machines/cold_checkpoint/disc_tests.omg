@@ -1,5 +1,8 @@
 use image.omg;
 use disc.omg;
+use partner.omg;
+use {osemu_ata}/sparse.omg;
+use {osemu_ide}/ide.omg;
 use {osemu_pc}/pc.omg;
 use {osemu_pc}/media.omg;
 use {osemu_pc}/assembly.omg;
@@ -26,6 +29,54 @@ machine check(
             crash Trap;
         }
     };
+}
+
+machine external_disk()
+    satisfies DiscTests::run
+{
+    mutable ram: [u8; 4096];
+    mutable video: [u8; 262144];
+    mutable vars: [u8; 4096];
+    mutable code: [u8; 4096];
+    mutable disk: [u8; 65544];
+    mutable sector: [u8; 512];
+    mutable scratch: [u8; 65544];
+    mutable empty: [u8; 1];
+    mutable before: [u8; 4096];
+    mutable after: [u8; 2048];
+    mutable bytes: [u8; 16600];
+    mutable head: [u8; 6360];
+    mutable board: |pc|::Pc = |pc|::power_on();
+    let profile: |assembly|::Profile = |assembly|::Profile { sata: true, optical: true, msi: true, .. };
+    mutable s: |cold|::System = |assembly|::bind(
+        profile,
+        @code[..],
+        @mutable vars[..],
+        @mutable ram[..],
+        @mutable video[..],
+        @mutable disk[..],
+        @before[..],
+        @mutable empty[..0]
+    );
+    check(|ide|::blank_primary(@mutable s.disk, 256u64));
+    sector[511] = 42u8;
+    check(|sparse|::write(s.disk.drive.media, @mutable s.disk.drive.layout, 255u64, @sector[..]));
+    check(|image|::measure_mode(@s, true) == bytes.length);
+    check(|image|::save_mode(@board, @s, @board.processor, |partner|::Schedule { .. }, 55u64, 0u64, true, @mutable bytes[..]) in |image|::Status::Ok);
+    let layout: |sparse|::Layout = s.disk.drive.layout;
+    check(|slice|::copy_bytes_range(@s.disk.drive.media[..], @mutable scratch[..], 0u64, 0u64, 65544u64));
+    head[0] = 233u8;
+    check(|disc|::prefix(@bytes[..], @before[..], @after[..], @mutable scratch[..], @mutable head[..]) in |media|::Status::Checkpoint);
+    scratch[65543] = 43u8;
+    check(|disc|::external(@bytes[..], @before[..], @after[..], @mutable scratch[..], @mutable head[..], layout) in |media|::Status::Storage);
+    check(head[0] == 233u8);
+    scratch[65543] = 42u8;
+    check(|disc|::external(@bytes[..], @before[..], @after[..], @mutable scratch[..], @mutable head[..], layout) in |media|::Status::Ok);
+    check(|slice|::copy_bytes_range(@head[..], @mutable bytes[..], 0u64, 0u64, head.length));
+    check(|media|::exchange(@mutable s, @after[..]) in |media|::Status::Ok);
+    check(|image|::restore_fresh(@mutable board, @mutable s, @bytes[..]) in |image|::Status::Ok);
+    check(|image|::header(@bytes[..]).detached && s.optical.optical.medium.attention);
+    check(|sparse|::read(@s.disk.drive.media[..], s.disk.drive.layout, 255u64, @mutable sector[..]) && sector[511] == 42u8);
 }
 
 machine change_piix()

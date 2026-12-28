@@ -4,6 +4,7 @@ use image.omg;
 use virtio.omg;
 use {osemu_pc}/media.omg;
 use {osemu_ide}/ide.omg;
+use {osemu_ata}/sparse.omg;
 use {osemu_ahci}/ahci.omg;
 use {osemu_ahci}/pair.omg;
 use {osemu_storage_state}/storage_state.omg as record;
@@ -24,12 +25,44 @@ public machine prefix(
 ) -> |media|::Status
     reaches none
 {
+    edit(src, original, replacement, scratch, out, false, |sparse|::Layout { .. })
+}
+
+// The caller has read and validated the original OSAD into private
+// storage. Check its canonical binding before changing either controller.
+public machine external(
+    src: @[u8],
+    original: @[u8],
+    replacement: @[u8],
+    scratch: @mutable [u8],
+    out: @mutable [u8],
+    layout: |sparse|::Layout
+) -> |media|::Status
+    reaches none
+{
+    edit(src, original, replacement, scratch, out, true, layout)
+}
+
+machine edit(
+    src: @[u8],
+    original: @[u8],
+    replacement: @[u8],
+    scratch: @mutable [u8],
+    out: @mutable [u8],
+    detached: bool8,
+    layout: |sparse|::Layout
+) -> |media|::Status
+    reaches none
+{
     let h: |image|::Header = |image|::header(src);
     let d: |payload|::Layout = |image|::topology(src);
     // Stage the complete OSFC v1 header before touching caller output.
     mutable pending: [u8; 6360];
     let result: |media|::Status = match {
-        h.detached || src.length < |image|::FIXED || h.disk_start > src.length || !(|image|::inspect(src) in |image|::Status::Ok) -> |media|::Status::Checkpoint,
+        h.detached != detached || src.length < |image|::FIXED || h.disk_start > src.length || !(|image|::inspect(src) in |image|::Status::Ok) ->
+            |media|::Status::Checkpoint,
+        detached && (!(layout.mode in |sparse|::Mode::Sparse) || layout.sectors != d.first.sectors || layout.capacity != d.first.capacity || layout.allocated != d.first.allocated || layout.table != |sparse|::pages(d.first.sectors) *% 4u64 || layout.exhausted) ->
+            |media|::Status::Storage,
         d.ide_cd == d.sata_cd || d.disc_bytes == 0u64 -> |media|::Status::NoDrive,
         d.disc_bytes != original.length || |b|::load_u64_le(src, 64u64) != |codec|::fnv1a_hash_bytes(original) -> |media|::Status::Original,
         scratch.length != d.first.bytes || out.length != |image|::FIXED || pending.length != |image|::FIXED -> |media|::Status::Storage,
@@ -39,6 +72,8 @@ public machine prefix(
                 @src[|image|::STORAGE..|image|::FIXED],
                 @src[h.disk_start..],
                 h.virtio || h.nvme,
+                detached,
+                layout,
                 d,
                 original,
                 replacement,
@@ -73,6 +108,8 @@ machine update(
     osst: @[u8],
     payload: @[u8],
     block: bool8,
+    detached: bool8,
+    layout: |sparse|::Layout,
     d: |payload|::Layout,
     original: @[u8],
     replacement: @[u8],
@@ -86,6 +123,12 @@ machine update(
         false -> |ide|::attach(scratch)
     };
     disk.fixed_ports = true;
+    match detached {
+        true -> {
+            disk.drive.layout = layout;
+        },
+        false -> {}
+    };
     match d.dma {
         true -> |ide|::offer_dma(@mutable disk),
         false -> {}
@@ -103,8 +146,13 @@ machine update(
         true -> original.length,
         false -> replacement.length
     };
-    let ready: bool8 = |payload|::restore(@mutable disk, osst, payload) && |record|::restore(@mutable disk, @mutable sata, @mutable port, original.length, osst)
-        && (!block || (osst.length == 2048u64 && |virtio|::valid_task(@disk.drive, @osst[256..832])));
+    let ready: bool8 = |payload|::restore_mode(@mutable disk, osst, detached, payload) && |record|::restore(
+        @mutable disk,
+        @mutable sata,
+        @mutable port,
+        original.length,
+        osst
+    ) && (!block || (osst.length == 2048u64 && |virtio|::valid_task(@disk.drive, @osst[256..832])));
     let status: |media|::Status = match ready {
         true -> |media|::change(@mutable disk, @mutable port, original.length, replacement),
         false -> |media|::Status::Storage

@@ -48,7 +48,8 @@ numbers, contents and padding. Restore streams the external file into
 private pages and compares its canonical header before restoring RAM.
 This saves space in the 8 GiB envelope and avoids an extra in-memory
 copy of the OSAD stream. The disk still needs its own host memory
-and storage. Offline disc replacement currently requires a packed image.
+and storage. For [offline disc replacement](../../tools/change-disc/#change-media-with-an-external-primary)
+provide the matching OSAD with `--load-osad`.
 Keep it private. The ISO is external. Supply the same image at restore.
 FNV-1a checksums detect accidental damage or mismatched media and provide
 no authentication. Load only trusted files.

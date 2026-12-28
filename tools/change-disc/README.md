@@ -51,6 +51,28 @@ back to the 65 MiB APIC disc caused one optical check condition.
 Linux reported 133,120 sectors of 512 bytes after the first read,
 then read the serial kernel command from optical block 8673.
 
+## Change media with an external primary
+
+For an [external disk checkpoint](../../devices/ata_stream/#save-a-sparse-disk-beside-a-checkpoint)
+use `--load-osad=FILE` first. This form maps the optical files and
+reads the supplied disk into a private arena. The same stability
+requirements apply. Keep the original OSAD alongside the new OSFC.
+There is no disk output and no change to the guest's write budget.
+
+```
+build/change-disc/change_disc --load-osad=build/disk.osad setup.iso drivers.iso \
+  <build/setup.osfc >build/drivers.osfc
+build/reset/osemu_reset --ram=512 --load --load-osad=build/disk.osad \
+  --map-iso drivers.iso <build/drivers.osfc
+```
+
+In the Alpine AHCI test a 64 GiB primary held 56 allocated pages.
+Both the packed and external forms changed optical discs, resumed for
+12,000 steps and produced identical packed checkpoints. A different
+OSAD with the same geometry and allocation count failed with status
+2 and empty stdout. Omitting a required disk or adding one to a packed
+checkpoint also failed.
+
 ## Behavior and limits
 
 - The original disc must match both the stored length and fingerprint.
@@ -81,6 +103,9 @@ An offline client can use [`disc.prefix`](../../machines/cold_checkpoint/disc.om
 and append the input bytes starting at `image.FIXED`. Supply a fresh
 scratch slice of `image.topology(input).first.bytes` bytes. Leave the
 input checkpoint and both discs unchanged for the entire operation.
+For an external disk, call `disc.external` with a privately loaded
+OSAD arena and its actual layout. The operation verifies the binding
+against the checkpoint before publishing the new header.
 
 ## Linux check
 

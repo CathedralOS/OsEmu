@@ -216,6 +216,7 @@ machine fixture<'f>(
         pit_edge: false,
         pit_shift: 0u8,
         pit_group: 0u8,
+        deferred: 0u64,
         video: |vga|::reset(0x40000u64),
         vram: @mutable storage.video[..],
         memory: |physical|::Map {
@@ -569,6 +570,98 @@ machine test_hpet_cached_expiry()
     expect(irq.steps == 1u64 && irq.event in |pc|::Event::Stop && irq.event.reason in |cpu|::Exit::Interrupt && irq.event.reason.vector == 0x51u8);
     expect(board.phase == 6u8 && board.processor.rip == 0xFFFFF005u64 && !board.processor.halted);
     expect(system.timer.counter == 1u64 && system.timer.phase == 128u64 && system.timer.pulses == 0u8);
+}
+
+machine timer_window(
+    address: u64,
+    halt: bool8,
+    fault: bool8
+)
+    crashes? Trap
+{
+    // Five XORs, MOV EAX,[RCX], then HLT or another XOR. The last
+    // possible access precedes an HPET edge by two clocks.
+    mutable storage: ColdStorage = ColdStorage { .. };
+    let code: [u8; 14] = [0x31, 0xd2, 0x31, 0xd2, 0x31, 0xd2, 0x31, 0xd2, 0x31, 0xd2, 0x8b, 0x01, 0x31, 0xd2];
+    expect(|slice|::copy_bytes_range(@code[..], @mutable storage.rom[..], 0u64, 0u64, 14u64));
+    match halt {
+        true -> {
+            storage.rom[12] = 0xf4u8;
+        },
+        false -> {}
+    };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    // Share page zero between the three page-table levels. The leaves
+    // cover both APICs, the HPET and high flash.
+    write_mmio(@mutable system, 0u64, 3u64);
+    write_mmio(@mutable system, 24u64, 3u64);
+    write_mmio(@mutable system, 4016u64, 0xfec00083u64);
+    write_mmio(@mutable system, 4024u64, 0xfee00083u64);
+    write_mmio(@mutable system, 4088u64, 0xffe00083u64);
+    board.processor.rip = 0xfffff000u64;
+    board.processor.paged = true;
+    board.processor.code_cache.enabled = true;
+    |cpu|::set_tlb(@mutable board.processor, true);
+    _ = |cold|::active_slice(@mutable board, @mutable system, 1u64);
+    expect(board.processor.rip == 0xfffff002u64);
+    board.processor.rip = 0xfffff000u64;
+    board.processor.gpr[1] = address;
+    board.processor.rflags = 0x202u64;
+    write_mmio(@mutable system, 0xfee000f0u64, 0x1ffu64);
+    write_mmio(@mutable system, 0xfee00380u64, 128u64);
+    write_mmio(@mutable system, 0xfec00000u64, 0x38u64);
+    write_mmio(@mutable system, 0xfec00010u64, 0x51u64);
+    write_mmio(@mutable system, 0xfed00100u64, 0x2804u64);
+    write_mmio(@mutable system, 0xfed00108u64, 2u64);
+    write_mmio(@mutable system, 0xfed00010u64, 1u64);
+    system.timer.phase = 512u64;
+    let run: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 7u64);
+    expect(system.deferred == 0u64 && system.timer.counter == 1u64 && system.local.current == 125u32 && !|lapic|::pending(@system.local));
+    match fault {
+        true -> {
+            expect(run.steps == 6u64 && board.processor.rip == 0xfffff00au64 && system.timer.phase == 640u64 && system.local.phase == 0u64);
+            expect(run.event in |pc|::Event::Stop && run.event.reason in |cpu|::Exit::PageFault && board.processor.cr2 == address);
+            board.processor.gpr[1] = 0xfed000f0u64;
+            let retry: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 7u64);
+            expect(retry.steps == 1u64 && retry.event in |pc|::Event::Continue && board.processor.gpr[0] == 1u64);
+        },
+        false -> {
+            expect(run.steps == 7u64 && system.timer.phase == 832u64 && system.local.phase == 1u64);
+            expect((address == 0xfed000f0u64 && board.processor.gpr[0] == 1u64) || (address == 0xfee00390u64 && board.processor.gpr[0] == 125u64));
+        }
+    };
+    match halt {
+        true -> {
+            expect(run.event in |pc|::Event::Stop && run.event.reason in |cpu|::Exit::Halted && board.processor.halted);
+            expect(|cold|::wake(@mutable board, @mutable system));
+            expect(|lapic|::acknowledge(@mutable system.local) == 0x51u8);
+        },
+        false -> {
+            let irq: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 7u64);
+            expect(irq.steps == 1u64 && irq.event in |pc|::Event::Stop && irq.event.reason in |cpu|::Exit::Interrupt && irq.event.reason.vector == 0x51u8);
+        }
+    };
+    expect(system.timer.counter == 2u64 && system.timer.phase == 0u64 && system.local.current == 124u32 && system.local.phase == 0u64);
+    expect(|cpu|::timestamp(@board.processor) == 9u64 && system.deferred == 0u64);
+}
+
+machine test_cached_hpet_read_halt()
+    satisfies BusTests::run
+{
+    timer_window(0xfed000f0u64, true, false);
+}
+
+machine test_cached_lapic_read_interrupt()
+    satisfies BusTests::run
+{
+    timer_window(0xfee00390u64, false, false);
+}
+
+machine test_cached_fault_mmio_retry()
+    satisfies BusTests::run
+{
+    timer_window(0x400000u64, false, true);
 }
 
 machine test_local_timer_subclock_wakeup()

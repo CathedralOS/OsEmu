@@ -42,6 +42,9 @@ public data System<'mem> {
     // phase bits stay in Pc for compatibility with the original rate.
     pit_shift: u8;
     pit_group: u8;
+    // Zero outside a window. Otherwise one plus the unobserved clocks
+    // shared by the LAPIC and HPET before their next possible expiry.
+    deferred: u64;
 }
 
 // This profile has no TPM. TIS discovery sees undriven data throughout
@@ -225,6 +228,7 @@ public machine read<'m>(
             }
         },
         touches(|lapic|::BASE, address, size) -> {
+            settle(system);
             let reply: |lapic|::Read = match register(access) && access.kind == |bus|::BusAccessKind::DataRead {
                 true -> |lapic|::read(@system.local, (address & 4095u64) as u16),
                 false -> |lapic|::Read { .. }
@@ -235,6 +239,7 @@ public machine read<'m>(
             }
         },
         touches(|hpet|::BASE, address, size) -> {
+            settle(system);
             let offset: u64 = address -% |hpet|::BASE;
             match access.privilege == |bus|::BusPrivilege::Supervisor && access.kind == |bus|::BusAccessKind::DataRead && |hpet|::access(offset, size) {
                 true -> |bus|::ok_read64(|hpet|::read(@system.timer, offset, size), 0u32),
@@ -273,6 +278,7 @@ public machine write<'m>(
         ordinary(system, address) -> |mem|::write(@mutable system.memory.ram, access, value),
         high(system, address) -> |mem|::write(@mutable system.memory.ram, high_access(access), value),
         touches(|ioapic|::BASE, address, size) -> {
+            settle(system);
             let accepted: bool8 = register(access) && access.kind == |bus|::BusAccessKind::DataWrite && |ioapic|::write(
                 @mutable system.io,
                 (address & 4095u64) as u16,
@@ -284,6 +290,7 @@ public machine write<'m>(
             }
         },
         touches(|lapic|::BASE, address, size) -> {
+            settle(system);
             let vector: u8 = system.local.servicing;
             let accepted: bool8 = register(access) && access.kind == |bus|::BusAccessKind::DataWrite && |lapic|::write(
                 @mutable system.local,
@@ -300,6 +307,7 @@ public machine write<'m>(
             }
         },
         touches(|hpet|::BASE, address, size) -> {
+            settle(system);
             let accepted: bool8 = access.privilege == |bus|::BusPrivilege::Supervisor && access.kind == |bus|::BusAccessKind::DataWrite && |hpet|::write(
                 @mutable system.timer,
                 address -% |hpet|::BASE,
@@ -322,6 +330,7 @@ public machine write<'m>(
             }
         },
         access.kind == |bus|::BusAccessKind::DataWrite && abar(system, access) -> {
+            settle(system);
             // Validate CLB, RFIS, each command table and each PRD
             // independently. No valid span straddles the PCI hole.
             let limit: u64 = match system.sata.wide {
@@ -350,6 +359,24 @@ public machine write<'m>(
     result
 }
 
+// Neither controller can signal during this interval. Flush before any
+// timer observation or write that could change interrupt eligibility.
+machine settle<'m>(
+    system: @mutable System<'m>
+)
+    reaches none
+{
+    let count: u64 = system.deferred;
+    system.deferred = 0u64;
+    match count > 1u64 {
+        true -> {
+            |lapic|::tick(@mutable system.local, count - 1u64);
+            |hpet|::advance(@mutable system.timer, count - 1u64, system.pit_shift);
+        },
+        false -> {}
+    };
+}
+
 // A subclock decrements a timer at most once. Hand a possible expiry,
 // a queued vector or a priority change back to normal arbitration.
 Clock<'m> satisfies |cpu|::WindowClock<System<'m>> {
@@ -359,13 +386,14 @@ Clock<'m> satisfies |cpu|::WindowClock<System<'m>> {
     ) -> bool8
         reaches none
     {
-        let ok: bool8 = !board.sata_dirty && board.local.requested == 0u8 && board.io.ready == 0u32 && (board.local.tpr >> 4u8) == priority && (!board.timer.enabled
-            || !|hpet|::boundary(@board.timer, board.pit_shift)) && |lapic|::try_clock(@mutable board.local);
-        match ok && board.timer.enabled {
-            true -> |hpet|::subclock(@mutable board.timer, board.pit_shift),
+        let allowed: bool8 = board.deferred != 0u64 && (board.local.tpr >> 4u8) == priority;
+        match allowed {
+            true -> {
+                board.deferred = board.deferred +% 1u64;
+            },
             false -> {}
         };
-        ok
+        allowed
     }
 }
 
@@ -863,6 +891,14 @@ machine issue<'m>(
     let local: bool8 = ready && |lapic|::pending(@system.local);
     let interrupt: bool8 = local || (ready && pic);
     let start: u64 = |cpu|::timestamp(@board.processor);
+    // The first attempt is already clocked. At most one LAPIC decrement
+    // per further attempt. A pending vector requires normal arbitration.
+    let limit: u64 = budget - done;
+    system.deferred = match limit >= 2u64 && !pic && !system.sata_dirty && system.local.requested == 0u8 && system.io.ready == 0u32
+        && (system.local.current == 0u32 || (system.local.current as u64) >= limit) && (!system.timer.enabled || |hpet|::quiet(@system.timer, limit -% 1u64, system.pit_shift)) {
+        true -> 1u64,
+        false -> 0u64
+    };
     let window: |cpu|::Window = match {
         interrupt -> {
             let vector: u8 = match local {
@@ -883,6 +919,7 @@ machine issue<'m>(
         SystemBus::<'m>, HighCode::<'m>, Clock::<'m>>(@mutable board.processor, system, budget - done, false, extra)
     };
     let reason: |cpu|::Exit = window.reason;
+    settle(system);
     let steps: u64 = done + window.steps;
     // Match the clocked CPU window for single attempts and interrupts.
     // The CPU already charged any partial REP inside its own window.

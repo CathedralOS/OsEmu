@@ -10,6 +10,10 @@ There is no legacy replacement mode or FSB message delivery.
 Keep the fractional phase across instruction windows and halted time.
 `cycles` rounds a future deadline up to the first CPU attempt that
 reaches it. A zero result means there is no new interrupt to schedule.
+The cold PC can combine at most 1024 clocks when `quiet` excludes
+every comparator match and the local APIC cannot expire. Reads and
+writes to either timer first apply the elapsed clocks. Every exit,
+including a page fault or HLT, also applies them before returning.
 The 64-byte checkpoint includes the phase, periodic intervals, pending
 edges and latched levels. Reset state takes zero bytes.
 

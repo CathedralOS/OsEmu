@@ -4,7 +4,7 @@ The Omega reset runner saves a running machine after the reset CPU has
 handed execution to the long-mode core. OSFC v1 supports 64 through
 4096 MiB of RAM, the reset runner's 16 MiB VGA card, PIIX and AHCI
 including MSI, raw disks and sparse primary storage. Legacy VirtIO
-block supports a raw primary and both RAM banks. Use the same
+block supports a raw or sparse primary and both RAM banks. Use the same
 OsEmu and Silicon builds when comparing runs.
 The guest sees no special save or resume instructions.
 
@@ -193,11 +193,12 @@ step zero, returned 2 and emitted no image.
 ## Cold VirtIO block
 
 Use `--virtio-blk` after the optional RAM and CPU selections with a raw
-primary disk of 4 or more sectors up to 128 MiB. PCI slot 00:03.0
+primary disk of 4 or more sectors up to 128 MiB, or with
+[`--sparse` storage](../../devices/ata_stream/). PCI slot 00:03.0
 owns the disk and uses INTA on IRQ11. The PIIX primary appears empty.
 PIIX can still host a secondary disk or the boot CD. The transport
-supports queues and buffers above 4 GiB. Sparse disks remain limited
-to ATA and AHCI. Use `--load` without a controller option to resume.
+supports queues and buffers above 4 GiB. Use `--load` without a
+controller option to resume.
 
 This example uses the same APIC Alpine ISO and QEMU firmware paths
 as above. The smoke ROM serves as a disposable disk. The guest writes
@@ -226,6 +227,28 @@ physical page frame `0x100a80`, byte address `0x100a80000` above the
 PCI hole. The 230,802,984-byte OSFC restored that exact queue, the
 read still returned `VIRTIO-42`, and sequence and IRQ count again
 advanced from 3 to 4 before ACPI shutdown.
+
+### Reuse a sparse disk from PIIX
+
+Start with the [256 GiB PIIX disk](../../devices/ata_stream/#cross-the-28-bit-boundary)
+at `build/piix.osad`. The guest checks its last sector, writes a
+different marker 128 GiB earlier and synchronizes before the checkpoint.
+
+```
+build/reset/osemu_reset --ram=4096 --virtio-blk \
+  '--save-shell=b=/bin/busybox; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b mount -t devtmpfs devtmpfs /dev; $b modprobe virtio_blk; $b cat /sys/block/vda/size; if [ -b /dev/vda ]; then $b dd if=/dev/vda bs=512 skip=536870911 count=1 | $b hexdump -C; echo SPARSE-$((7*6)) | $b dd of=/dev/vda bs=512 seek=268435455; $b sync; fi; $b cat /proc/interrupts' \
+  --sparse=256,4 --cdrom build/apic.iso /opt/homebrew/share/qemu/edk2-i386-vars.fd build/piix.osad \
+  </opt/homebrew/share/qemu/edk2-x86_64-code.fd >build/sparse.osfc 2>build/sparse.log
+build/reset/osemu_reset --ram=4096 --load \
+  '--shell=b=/bin/busybox; echo 3 > /proc/sys/vm/drop_caches; $b dd if=/dev/vda bs=512 skip=268435455 count=1 | $b hexdump -C; $b dd if=/dev/vda bs=512 skip=536870911 count=1 | $b hexdump -C; $b cat /proc/interrupts; $b poweroff -fn' \
+  --cdrom build/apic.iso <build/sparse.osfc
+```
+
+OVMF and Alpine each found 536,870,912 sectors. Two of the 64 available
+64 KiB slots were in use. The 230,760,272-byte checkpoint restored
+queue PFN `0x101004`. After dropping caches, Alpine read `SPARSE-42` and
+`LBA-48`, advanced both the queue sequence and IRQ11 count from 4 to 6
+and powered off through ACPI.
 
 ## Record layout
 

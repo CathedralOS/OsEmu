@@ -16,6 +16,18 @@ advertises the RO bit and rejects guest writes independently of feature
 negotiation. The disk must contain one or more complete 512-byte sectors.
 An invalid length presents an absent function.
 
+For a sparse PCI disk allocate the exact byte count returned by
+[`sparse.required`](../ata/sparse.omg). Pass the arena to `attach` and
+set `drive.layout` from `sparse.create` or a validated
+[OSAD import](../ata_stream/) before any guest accesses. Preserve that
+layout alongside the arena. The guest sees the logical sector count,
+reads zeroes in holes and cannot access the page index. The controller
+checks all touched slots and reserves space for the full write before
+changing any sector. A full arena returns IOERR and sets
+`layout.exhausted` if another slot is needed. Reads and overwrites of
+allocated pages still work. The cold PC stores the updated layout with
+its disk. The direct OSVB checkpoint and ARM64 MMIO path use raw disks.
+
 - Route PCI configuration addresses for 00:03.0 (`CONFIG_ADDRESS`
   80001800h) to `config_read` and `config_write`. Pass the byte offset
   within the function and the access width in bytes. The device ID is

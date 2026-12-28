@@ -14,6 +14,8 @@ use {osemu_serial}/shell.omg;
 use {system}/arguments/arguments.omg as args;
 use {osemu_ide}/ide.omg;
 use {osemu_pc}/piix.omg;
+use {osemu_pc}/virtio.omg;
+use {osemu_virtio_blk}/virtio_blk.omg as blk;
 use {osemu_linux}/boot_options.omg as flags;
 use {osemu_checkpoint}/checkpoint.omg as snap;
 use {osemu_checkpoint}/pages.omg as sparse;
@@ -73,6 +75,7 @@ Linux satisfies |input|::Guest {
         let plan: |flags|::Plan = |flags|::parse(options);
         let valid: bool8 = |flags|::valid(plan, options.length, secondary.length, media.length);
         let cmdline: @[u8] = match {
+            plan.root_shell -> "root=/dev/vda rootfstype=squashfs modules=virtio_blk init=/bin/sh console=ttyS0 nokaslr noapic nosmp ro",
             plan.shell -> "console=ttyS0 earlyprintk=serial,ttyS0,115200 nokaslr noapic nosmp rdinit=/bin/sh",
             !plan.save && plan.offset > 0u64 && plan.offset < options.length -> @options[plan.offset..options.length],
             _ -> "console=ttyS0 earlyprintk=serial,ttyS0,115200 nokaslr noapic nosmp"
@@ -88,6 +91,7 @@ Linux satisfies |input|::Guest {
             !valid -> bad_command(),
             image.status != |linux|::Status::Ready -> reject(image.status),
             plan.media in |flags|::Storage::Cdrom -> optical(image, ram, command, @media[..]),
+            plan.media in |flags|::Storage::Virtio -> block(image, ram, command, plan, media),
             _ -> primary_disk(image, ram, command, plan, media)
         }
     }
@@ -116,7 +120,24 @@ machine primary_disk(
         true -> |piix|::ready(@mutable disk),
         false -> {}
     };
-    enter(image, ram, command, plan, @mutable disk, attached)
+    mutable empty: [u8; 1];
+    mutable other: |blk|::Drive = |blk|::attach(@mutable empty[0..0], true);
+    enter(image, ram, command, plan, @mutable disk, @mutable other)
+}
+
+machine block(
+    image: |linux|::Image,
+    ram: @mutable [u8],
+    command: @[u8],
+    plan: |flags|::Plan,
+    media: @mutable [u8]
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+{
+    mutable empty: [u8; 1];
+    mutable disk: |ide|::Controller = |ide|::attach(@mutable empty[0..0]);
+    mutable drive: |blk|::Drive = |blk|::attach(media, plan.root_shell);
+    enter(image, ram, command, plan, @mutable disk, @mutable drive)
 }
 
 machine optical(
@@ -130,7 +151,9 @@ machine optical(
     mutable empty: [u8; 1];
     mutable disk: |ide|::Controller = |ide|::attach_cd(@mutable empty[0..0], media);
     |piix|::ready(@mutable disk);
-    enter(image, ram, command, |flags|::Plan { .. }, @mutable disk, true)
+    mutable absent: [u8; 1];
+    mutable other: |blk|::Drive = |blk|::attach(@mutable absent[0..0], true);
+    enter(image, ram, command, |flags|::Plan { media: |flags|::Storage::Cdrom,.. }, @mutable disk, @mutable other)
 }
 
 machine reject_load(
@@ -177,6 +200,7 @@ Resume satisfies |input|::Guest {
         mutable memory: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: ram };
         let result: |snap|::Result = |snap|::restore(@mutable board, @mutable memory, primary);
         mutable disk: |ide|::Controller = |ide|::attach(media);
+        mutable block: |blk|::Drive = |blk|::attach(secondary, true);
         mutable console: |shell|::Session = |shell|::Session { command: options, active: options.length != 0u64, .. };
         match result.status in |snap|::Status::Ok {
             true -> {
@@ -188,7 +212,7 @@ Resume satisfies |input|::Guest {
             false -> {}
         };
         transition result.status in |snap|::Status::Ok {
-            true -> execute(@mutable board, @mutable memory, @mutable console, BUDGET, |flags|::Plan { .. }, @mutable disk, false),
+            true -> execute(@mutable board, @mutable memory, @mutable console, BUDGET, |flags|::Plan { .. }, @mutable disk, @mutable block),
             false -> reject_load()
         }
     }
@@ -211,13 +235,13 @@ machine reject(
     2i32
 }
 
-machine enter<'d>(
+machine enter<'d, 'v>(
     image: |linux|::Image,
     ram: @mutable [u8],
     command: @[u8],
     plan: |flags|::Plan,
     disk: @mutable |ide|::Controller<'d>,
-    attached: bool8
+    drive: @mutable |blk|::Drive<'v>
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
@@ -240,17 +264,17 @@ machine enter<'d>(
     |diag|::number(image.initrd_base);
     |stderr|::ErrorConsole::write_line("");
     mutable console: |shell|::Session = |shell|::Session { command: command, .. };
-    execute(@mutable board, @mutable memory, @mutable console, BUDGET, plan, disk, attached)
+    execute(@mutable board, @mutable memory, @mutable console, BUDGET, plan, disk, drive)
 }
 
-machine execute<'a, 's, 'd>(
+machine execute<'a, 's, 'd, 'v>(
     board: @mutable |pc|::Pc,
     ram: @mutable |mem|::Ram<'a>,
     console: @mutable |shell|::Session<'s>,
     left: u64,
     plan: |flags|::Plan,
     disk: @mutable |ide|::Controller<'d>,
-    attached: bool8
+    drive: @mutable |blk|::Drive<'v>
 ) -> i32
     requires left <= BUDGET
     terminates by left
@@ -260,9 +284,10 @@ machine execute<'a, 's, 'd>(
         true -> |pc|::Event::Stop { reason: |cpu|::Exit::Budget },
         false -> {
             |pc|::active_step(board);
-            match attached {
-                true -> |piix|::step(board, ram, disk),
-                false -> |pc|::step(board, ram)
+            match plan.media {
+                |flags|::Storage::None -> |pc|::step(board, ram),
+                |flags|::Storage::Virtio -> |virtio|::step(board, ram, drive),
+                _ -> |piix|::step(board, ram, disk)
             }
         }
     };
@@ -286,7 +311,7 @@ machine execute<'a, 's, 'd>(
         event in |pc|::Event::Stop && !wake -> |diag|::stopped(event.reason, @board.processor, board.processor.rip),
         console.done -> 0i32,
         plan.save && left > 0u64 && (console.active || plan.step == BUDGET - (left - 1u64)) -> |capture|::emit(board, ram, BUDGET - (left - 1u64)),
-        left > 0u64 -> execute(board, ram, console, left - 1u64, plan, disk, attached),
+        left > 0u64 -> execute(board, ram, console, left - 1u64, plan, disk, drive),
         _ -> 1i32
     }
 }

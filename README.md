@@ -387,7 +387,8 @@ build/linux-app/osemu_linux '--shell=echo OSEMU-$((11*11)); uname -a' amd64/init
 ### Attach media during direct Linux boot
 
 The direct loader can enable the same PIIX4 IDE function used for
-cold firmware boots. Put the initrd first and a raw disk or optical
+cold firmware boots or a [legacy VirtIO block device](devices/virtio_blk/)
+at 00:03.0 with IRQ11. Put the initrd first and a raw disk or optical
 image second. The input limit is 128 MiB per path. Disk writes stay
 private to this run. Use a whole number of 2048-byte blocks for a CD.
 This mode has no storage checkpoints.
@@ -398,11 +399,21 @@ This mode has no storage checkpoints.
 | `--cdrom=CMDLINE` | Secondary CD, full kernel command line supplied by caller |
 | `--ide-shell=COMMAND` | Primary disk and serial shell |
 | `--cdrom-shell=COMMAND` | Secondary CD and serial shell |
+| `--virtio=CMDLINE` | Private writable VirtIO disk and a caller-supplied kernel command line |
+| `--virtio-shell=COMMAND` | Private writable VirtIO disk and an initramfs shell |
+| `--root-shell=COMMAND` | Read-only VirtIO SquashFS root and a shell after the initramfs mounts it |
 
 ```
 build/linux-app/osemu_linux '--ide=console=ttyS0 nokaslr noapic nosmp root=/dev/sda1 ro' initrd disk.raw < vmlinuz
-build/linux-app/osemu_linux '--cdrom-shell=mount -t proc proc /proc; cat /proc/partitions' initrd disc.iso < vmlinuz
+build/linux-app/osemu_linux '--cdrom-shell=mkdir -p /mnt /proc /sys; mount -t proc proc /proc; mount -t sysfs sysfs /sys; mount -t devtmpfs devtmpfs /dev; modprobe isofs; cat /proc/partitions; mount -t iso9660 -o ro /dev/sr0 /mnt && ls /mnt/boot' amd64/initrd disc.iso < amd64/linux
+build/linux-app/osemu_linux '--root-shell=cat /etc/alpine-release; readlink /proc/1/exe; grep " / " /proc/mounts; echo ROOT-$((6*7))' build/linux/initramfs-virt build/rootfs/alpine.squashfs < build/linux/vmlinuz-virt
 ```
 
 The kernel and initrd must include the required device and filesystem
-drivers. The shell mode skips the initrd's normal module loading.
+drivers. Only `--root-shell` runs the normal initramfs initialization
+among the shell modes. Ubuntu 24.04.4 mounted the Alpine 3.22.2 virt
+ISO on `sr0` and listed its kernel, initramfs and bootloaders. Alpine
+mounted the Cathedral ESP on `/dev/vda1` and found `BOOTX64.EFI`.
+With the [minirootfs disk](tools/rootfs/), Alpine reported `3.22.2`,
+`/bin/busybox` as PID 1, `/dev/vda / squashfs ro,relatime,errors=continue 0 0`
+and `ROOT-42`. The latter run uses `init=/bin/sh` on the mounted root.

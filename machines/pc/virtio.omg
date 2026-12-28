@@ -1,0 +1,70 @@
+// Legacy virtio-blk in the direct-entry PC. Guest physical addresses
+// used for DMA are offsets into the contiguous zero-based RAM bank.
+use {osemu_virtio_blk}/virtio_blk.omg as blk;
+use {osemu_core}/memory.omg as mem;
+use {osemu_devices}/pic.omg;
+use {silicon_x86}/cpu.omg;
+use pc.omg;
+use piix.omg;
+
+public machine step<'m, 'd>(
+    board: @mutable |pc|::Pc,
+    ram: @mutable |mem|::Ram<'m>,
+    disk: @mutable |blk|::Drive<'d>
+) -> |pc|::Event
+    reaches none
+{
+    let reason: |cpu|::Exit = |pc|::issue::<|mem|::Ram<'m>, |mem|::RamBus::<'m>>(board, ram);
+    let event: |pc|::Event = match ram.base == 0u64 {
+        true -> dispatch(board, ram.data_bytes, disk, reason),
+        false -> |pc|::dispatch(board, reason)
+    };
+    |pc|::finish_input::<|mem|::Ram<'m>, |mem|::RamBus::<'m>>(board, ram, event)
+}
+
+public machine dispatch<'d>(
+    board: @mutable |pc|::Pc,
+    ram: @mutable [u8],
+    disk: @mutable |blk|::Drive<'d>,
+    reason: |cpu|::Exit
+) -> |pc|::Event
+    reaches none
+{
+    let address: u32 = board.pci.address;
+    let handled: bool8 = match reason {
+        |cpu|::Exit::In { port, width } -> {
+            let response: |blk|::Read = match {
+                |piix|::selected(address, |blk|::CONFIG_ADDRESS, port, width) ->
+                    |blk|::Read {
+                        handled: true,
+                        value: |blk|::config_read(disk, |piix|::offset(address, port), width)
+                    },
+                |blk|::claims(disk, port, width) -> |blk|::read(disk, port, width),
+                _ -> |blk|::Read { .. }
+            };
+            match response.handled {
+                true -> |cpu|::complete_in(@mutable board.processor, width, response.value),
+                false -> {}
+            };
+            response.handled
+        },
+        |cpu|::Exit::Out { port, width, value } ->
+            match {
+                |piix|::selected(address, |blk|::CONFIG_ADDRESS, port, width) -> |blk|::config_write(disk, |piix|::offset(address, port), width, value),
+                |blk|::claims(disk, port, width) -> |blk|::write(disk, ram, port, width, value),
+                _ -> false
+            },
+        _ -> false
+    };
+    match handled {
+        true -> {
+            let pending: bool8 = |blk|::interrupt(disk);
+            _ = |pic|::set_irq(@mutable board.devices.pic, |blk|::IRQ, pending);
+        },
+        false -> {}
+    };
+    transition handled {
+        true -> |pc|::Event::Continue,
+        false -> |pc|::dispatch(board, reason)
+    }
+}

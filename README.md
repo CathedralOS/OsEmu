@@ -34,6 +34,8 @@ VirtIO root disks. A 64-bit Alpine kernel executed a
 input and replays the resulting kernel selection across both runners.
 [Ubuntu Server 24.04.4](docs/ubuntu-iso.md) ran
 Casper from a stock amd64 ISO and opened a shell on its live overlay.
+With a serial GRUB configuration, x86-64 and ARM64 Ubuntu both reached
+[Subiquity's language chooser](docs/ubuntu-iso.md#enter-subiquity-over-com1).
 
 The [ARM64 virt lab](docs/arm64.md) boots Alpine Linux from a VirtIO
 MMIO root disk and runs a PL011 serial shell with GICv2 interrupts.

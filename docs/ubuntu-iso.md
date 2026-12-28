@@ -99,8 +99,38 @@ started `serial-getty@ttyS0.service` and reached `getty.target` at
 step 76,762,721,555. The resume printed
 `Ubuntu 24.04.4 LTS ubuntu-server ttyS0` and finished its full step
 budget at 115,967,728,624 retired instructions. The SATA disk and
-optical command error counts were both zero. These are boot milestones.
-The serial banner alone does not demonstrate an interactive installer.
+optical command error counts were both zero.
+
+### Enter Subiquity over COM1
+
+Starting with the saved serial console, wait for the installer to finish
+drawing its rich mode prompt. The final cursor escape sequence makes a
+useful stop even though the menu itself contains padding and color codes.
+These commands use shell ANSI-C quoting. Check both pipeline exit codes
+and keep the checkpoint private.
+
+```
+build/reset/osemu_reset --ram=4096 --load --steps=100000000000 \
+  $'--save-dialog=\x1b[22;29H\x1b[?25h' --cdrom system.iso \
+  < build/tty.osfc 2> build/chooser.log | gzip -1 > build/chooser.osfc.gz
+gzip -dc build/chooser.osfc.gz | build/reset/osemu_reset --ram=4096 --load \
+  --steps=3000000000 $'--send=\n\x1b[10;19H\x1b[?25h' --cdrom system.iso \
+  > build/language.serial 2> build/language.log
+omega build --build-dir build/terminal tools/terminal/build.omg
+build/terminal/terminal_grid < build/language.serial > build/language.grid
+build/terminal/terminal_grid --ppm < build/language.serial > build/language.ppm
+```
+
+After `waiting for cloud-init` the rich mode prompt appeared at
+step 185,195,075,839. The empty first line of `--send` presses Enter
+on the restored prompt. Subiquity displayed the multilingual welcome
+page with English selected. Both the 80 × 24 text grid and 960 × 480
+render matched the [ARM64 installer](../firmware/arm64/) and its
+ARM64 QEMU reference byte for byte using the same Omega terminal.
+The language PPM had SHA-256
+`0bb100966f963f9b718cdab2255f27d3b64ac4f6f5addce72298c9a470eff5af`.
+This comparison covers the installer screen across architectures.
+The x86 run used the edited GRUB configuration above.
 
 ## Direct Linux with the unmodified disc
 

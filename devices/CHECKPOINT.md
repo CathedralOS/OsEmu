@@ -34,13 +34,18 @@ u16 at 4, size 688 as u16 at 6 and FNV-1a-64 over bytes 16 through 687 at
 | Start | Length | Contents |
 | --- | --- | --- |
 | 16 | 40 | COM1 registers, flags, FIFO head and count, elapsed idle ticks and all 16 FIFO slots |
-| 56 | 8 | Four reserved bytes, POST byte, fast A20 gate, reset latch and PIT edge |
+| 56 | 8 | Primary and secondary ELCR, two reserved bytes, POST byte, fast A20 gate, reset latch and PIT edge |
 | 64 | 16 | Primary and secondary 8259A, eight bytes each including priority, pins and initialization phase |
 | 80 | 96 | Three 32-byte 8254 counters with transfer and read-back latches, divisors and phase. Port B occupies byte 87 |
 | 176 | 112 | Two 48-byte 8237A controllers with byte pointers and four channels each, then all 16 page latches |
 | 288 | 176 | 8042 state, keyboard, mouse, pending commands, resend packet and all 64 tagged queue slots |
 | 464 | 160 | RTC calendar, CMOS selector and battery, crystal phase and PIT remainder, then all 128 CMOS bytes |
 | 624 | 64 | PCI configuration address, i440FX and PIIX4 registers, 24-bit PM counter and fractional remainder |
+
+Older snapshots set the ELCR bytes to zero, selecting edge-triggered
+inputs. A reader predating ELCR rejects snapshots with nonzero ELCR.
+Only bits 0xf8 on the primary and 0xde on the secondary can select
+level triggering. Pending level requests must match the pin levels.
 
 Mouse X and Y are stored as u32 values biased by 2³¹. The RTC validates
 individual fields while SET is asserted so a save between separate month

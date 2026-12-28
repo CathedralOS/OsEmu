@@ -7,6 +7,43 @@ public trait DeviceTests {
         crashes? Trap;
 }
 
+machine test_edge_level_selection()
+    satisfies DeviceTests::run
+{
+    mutable d: |ports|::Devices = |ports|::reset();
+    check(|ports|::read(@mutable d, 0x4D0u16).value == 0u8);
+    check(|ports|::write(@mutable d, 0x4D0u16, 255u8).handled);
+    check(|ports|::write(@mutable d, 0x4D1u16, 255u8).handled);
+    check(|ports|::read(@mutable d, 0x4D0u16).value == 0xF8u8);
+    check(|ports|::read(@mutable d, 0x4D1u16).value == 0xDEu8);
+    check(!|ports|::read(@mutable d, 0x4D2u16).handled);
+    // IRQ0 stays edge-triggered. IRQ5 drops before acknowledgement.
+    check(|pic|::write(@mutable d.pic, 0x21u16, 0xDEu8));
+    check(|pic|::set_irq(@mutable d.pic, 5u8, true) && |pic|::interrupt(@d.pic));
+    check(|pic|::set_irq(@mutable d.pic, 5u8, false) && !|pic|::interrupt(@d.pic));
+    check(|pic|::set_irq(@mutable d.pic, 0u8, true));
+    check(|pic|::set_irq(@mutable d.pic, 0u8, false) && |pic|::interrupt(@d.pic));
+    check(|pic|::acknowledge(@mutable d.pic) == 8u8);
+}
+
+machine held_secondary_irq()
+    satisfies DeviceTests::run
+{
+    mutable pair: |pic|::Pair = |pic|::reset();
+    check(|pic|::write(@mutable pair, 0x4D1u16, 8u8));
+    check(|pic|::write(@mutable pair, 0x21u16, 0xFBu8));
+    check(|pic|::write(@mutable pair, 0xA1u16, 0xF7u8));
+    check(|pic|::set_irq(@mutable pair, 11u8, true));
+    check(|pic|::acknowledge(@mutable pair) == 0x73u8 && !|pic|::interrupt(@pair));
+    check(pair.secondary.pending == 8u8 && pair.secondary.service == 8u8);
+    check(|pic|::write(@mutable pair, 0xA0u16, 0x20u8) && !|pic|::interrupt(@pair));
+    check(|pic|::write(@mutable pair, 0x20u16, 0x20u8) && |pic|::interrupt(@pair));
+    check(|pic|::acknowledge(@mutable pair) == 0x73u8);
+    check(|pic|::set_irq(@mutable pair, 11u8, false));
+    check(|pic|::write(@mutable pair, 0xA0u16, 0x20u8));
+    check(|pic|::write(@mutable pair, 0x20u16, 0x20u8) && !|pic|::interrupt(@pair));
+}
+
 machine check(
     condition: bool8
 )

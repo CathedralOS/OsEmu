@@ -1,11 +1,12 @@
-// Two 8259A interrupt controllers wired like an AT. Only edge-triggered
-// 8086 operation is accepted. IRQ2 is reserved for the secondary controller.
+// Two cascaded 8259As with PC-compatible edge/level control registers.
+// IRQ2 is reserved for the secondary controller.
 public data Controller [copy] {
     base: u8;
     mask: u8;
     pending: u8;
     service: u8;
     pins: u8;
+    level: u8;
     first: u8;
     init: u8;
     read_service: bool8;
@@ -29,6 +30,7 @@ machine idle(
         pending: 0u8,
         service: 0u8,
         pins: 0u8,
+        level: 0u8,
         first: 0u8,
         init: 0u8,
         read_service: false,
@@ -89,11 +91,12 @@ machine drive(
         true -> bit & (chip.pins ^ 0xFFu8),
         false -> 0u8
     };
-    chip.pending = chip.pending | edge;
     chip.pins = match asserted {
         true -> chip.pins | bit,
         false -> chip.pins & (bit ^ 0xFFu8)
     };
+    let held: u8 = bit & chip.level;
+    chip.pending = ((chip.pending | edge) & (held ^ 0xFFu8)) | (chip.pins & held);
 }
 
 machine cascade(
@@ -151,7 +154,7 @@ machine accept(
     let bit: u8 = 1u8 <<% (line & 7u8);
     match line < 8u8 {
         true -> {
-            chip.pending = chip.pending & (bit ^ 0xFFu8);
+            chip.pending = chip.pending & ((bit ^ 0xFFu8) | chip.level);
             match {
                 !chip.auto_eoi -> {
                     chip.service = chip.service | bit;
@@ -201,7 +204,7 @@ machine command(
             let valid: bool8 = (value & 0x0Bu8) == 1u8;
             match valid {
                 true -> {
-                    chip.pending = 0u8;
+                    chip.pending = chip.pins & chip.level;
                     chip.service = 0u8;
                     chip.mask = 0u8;
                     chip.first = 0u8;
@@ -291,6 +294,17 @@ machine data_write(
     ok
 }
 
+machine trigger(
+    chip: @mutable Controller,
+    levels: u8
+) -> bool8
+    reaches none
+{
+    chip.level = levels;
+    chip.pending = (chip.pending & (levels ^ 0xFFu8)) | (chip.pins & levels);
+    true
+}
+
 public machine write(
     pic: @mutable Pair,
     port: u16,
@@ -303,6 +317,8 @@ public machine write(
         0x21u16 -> data_write(@mutable pic.primary, 4u8, value),
         0xA0u16 -> command(@mutable pic.secondary, value),
         0xA1u16 -> data_write(@mutable pic.secondary, 2u8, value),
+        0x4D0u16 -> trigger(@mutable pic.primary, value & 0xF8u8),
+        0x4D1u16 -> trigger(@mutable pic.secondary, value & 0xDEu8),
         _ -> false
     };
     cascade(pic);
@@ -317,6 +333,8 @@ public machine read(
 {
     transition {
         port == 0x21u16 -> pic.primary.mask,
+        port == 0x4D0u16 -> pic.primary.level,
+        port == 0x4D1u16 -> pic.secondary.level,
         port == 0xA1u16 -> pic.secondary.mask,
         port == 0x20u16 && pic.primary.read_service -> pic.primary.service,
         port == 0x20u16 -> pic.primary.pending,

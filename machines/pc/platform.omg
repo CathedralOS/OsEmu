@@ -12,6 +12,7 @@ use {osemu_vga}/vga.omg;
 use {osemu_ide}/ide.omg;
 use {osemu_devices}/pic.omg;
 use pc.omg;
+use piix.omg;
 use physical.omg;
 use {osemu_core}/memory.omg as mem;
 
@@ -209,26 +210,6 @@ public SystemBus<'m> satisfies |bus|::HardwareBus64<System<'m>> {
     }
 }
 
-machine selected(
-    address: u32,
-    function: u32,
-    port: u16,
-    width: u8
-) -> bool8
-    reaches none
-{
-    port >= 0xCFCu16 && |pci|::handles(port, width) && (address & 0xFFFFFF00u32) == function
-}
-
-machine offset(
-    address: u32,
-    port: u16
-) -> u8
-    reaches none
-{
-    ((address & 0xFCu32) | ((port as u32) & 3u32)) as u8
-}
-
 public machine dispatch<'m>(
     board: @mutable |pc|::Pc,
     system: @mutable System<'m>,
@@ -240,19 +221,10 @@ public machine dispatch<'m>(
     let result: |pc|::Event = match reason {
         |cpu|::Exit::In { port, width } -> {
             let reply: |vga|::Read = match {
-                selected(address, |ide|::CONFIG_ADDRESS, port, width) ->
+                |piix|::selected(address, 0x80001000u32, port, width) ->
                     |vga|::Read {
                         handled: true,
-                        value: |ide|::config_read(@system.disk, offset(address, port), width)
-                    },
-                |ide|::claims(@system.disk, port, width) -> {
-                    let io: |ide|::Read = |ide|::read(@mutable system.disk, port, width);
-                    |vga|::Read { handled: io.handled, value: io.value }
-                },
-                selected(address, 0x80001000u32, port, width) ->
-                    |vga|::Read {
-                        handled: true,
-                        value: |vga|::config_read(@system.video, offset(address, port), width)
+                        value: |vga|::config_read(@system.video, |piix|::offset(address, port), width)
                     },
                 _ -> |vga|::read(@mutable system.video, port, width)
             };
@@ -261,31 +233,20 @@ public machine dispatch<'m>(
                     |cpu|::complete_in(@mutable board.processor, width, reply.value);
                     |pc|::Event::Continue
                 },
-                false -> |pc|::dispatch(board, reason)
+                false -> |piix|::dispatch(board, @mutable system.disk, reason)
             }
         },
         |cpu|::Exit::Out { port, width, value } -> {
             let handled: bool8 = match {
-                selected(address, |ide|::CONFIG_ADDRESS, port, width) -> |ide|::config_write(@mutable system.disk, offset(address, port), width, value),
-                |ide|::claims(@system.disk, port, width) -> |ide|::write(@mutable system.disk, port, width, value),
-                selected(address, 0x80001000u32, port, width) -> |vga|::config_write(@mutable system.video, offset(address, port), width, value),
+                |piix|::selected(address, 0x80001000u32, port, width) -> |vga|::config_write(@mutable system.video, |piix|::offset(address, port), width, value),
                 _ -> |vga|::write(@mutable system.video, system.vram, port, width, value)
             };
             match handled {
                 true -> |pc|::Event::Continue,
-                false -> |pc|::dispatch(board, reason)
+                false -> |piix|::dispatch(board, @mutable system.disk, reason)
             }
         },
         _ -> |pc|::dispatch(board, reason)
-    };
-    match reason in |cpu|::Exit::In || reason in |cpu|::Exit::Out {
-        true -> {
-            let asserted: bool8 = |ide|::interrupt(@system.disk);
-            _ = |pic|::set_irq(@mutable board.devices.pic, |ide|::IRQ, asserted);
-            let optical: bool8 = |ide|::cd_interrupt(@system.disk);
-            _ = |pic|::set_irq(@mutable board.devices.pic, |ide|::CD_IRQ, optical);
-        },
-        false -> {}
     };
     result
 }

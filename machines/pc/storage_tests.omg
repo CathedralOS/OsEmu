@@ -4,6 +4,27 @@ use {osemu_devices}/ports.omg;
 use {silicon_x86}/cpu.omg;
 use pc.omg;
 use storage.omg;
+use piix.omg;
+use {osemu_ide}/ide.omg;
+
+machine direct_linux_piix_probe()
+    satisfies StorageTests::run
+{
+    mutable data_bytes: [u8; 2] = [0xEDu8, 0xEDu8];
+    mutable memory: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable data_bytes[..] };
+    mutable board: |pc|::Pc = |pc|::direct_linux(0u64, 1024u64);
+    mutable disk: [u8; 2048];
+    mutable ctl: |ide|::Controller = |ide|::attach(@mutable disk[..]);
+    |piix|::ready(@mutable ctl);
+    expect(|ide|::claims(@ctl, 0x1F0u16, 2u8));
+    board.pci.address = 0x80000900u32;
+    board.processor.gpr[2] = 0xCFCu64;
+    expect(|piix|::step(@mutable board, @mutable memory, @mutable ctl) in |pc|::Event::Continue);
+    expect(board.processor.gpr[0] == 0x71118086u64);
+    board.pci.address = 0x80000000u32;
+    expect(|piix|::step(@mutable board, @mutable memory, @mutable ctl) in |pc|::Event::Continue);
+    expect(board.processor.gpr[0] == 0x12378086u64);
+}
 
 public trait StorageTests {
     machine run()

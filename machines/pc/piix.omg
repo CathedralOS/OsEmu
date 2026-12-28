@@ -1,0 +1,98 @@
+// The firmware machine and the direct Linux adapter share PIIX4 decode,
+// transfer acknowledgement, and interrupt lines.
+use pc.omg;
+use {osemu_core}/memory.omg as mem;
+use {osemu_devices}/pci.omg;
+use {osemu_devices}/pic.omg;
+use {osemu_ide}/ide.omg;
+use {silicon_x86}/cpu.omg;
+
+public machine selected(
+    address: u32,
+    function: u32,
+    port: u16,
+    width: u8
+) -> bool8
+    reaches none
+{
+    port >= 0xCFCu16 && |pci|::handles(port, width) && (address & 0xFFFFFF00u32) == function
+}
+
+public machine offset(
+    address: u32,
+    port: u16
+) -> u8
+    reaches none
+{
+    ((address & 0xFCu32) | ((port as u32) & 3u32)) as u8
+}
+
+public machine ready<'d>(
+    disk: @mutable |ide|::Controller<'d>
+)
+    reaches none
+{
+    // Direct entry bypasses the firmware that enables legacy I/O.
+    _ = |ide|::config_write(disk, 4u8, 2u8, 1u32);
+    _ = |ide|::config_write(disk, 0x40u8, 4u8, 0x8000_8000u32);
+}
+
+public machine step<'m, 'd>(
+    board: @mutable |pc|::Pc,
+    ram: @mutable |mem|::Ram<'m>,
+    disk: @mutable |ide|::Controller<'d>
+) -> |pc|::Event
+    reaches none
+{
+    let reason: |cpu|::Exit = |pc|::issue::<|mem|::Ram<'m>, |mem|::RamBus::<'m>>(board, ram);
+    let event: |pc|::Event = dispatch(board, disk, reason);
+    |pc|::finish_input::<|mem|::Ram<'m>, |mem|::RamBus::<'m>>(board, ram, event)
+}
+
+public machine dispatch<'d>(
+    board: @mutable |pc|::Pc,
+    disk: @mutable |ide|::Controller<'d>,
+    reason: |cpu|::Exit
+) -> |pc|::Event
+    reaches none
+{
+    let address: u32 = board.pci.address;
+    let handled: bool8 = match reason {
+        |cpu|::Exit::In { port, width } -> {
+            let reply: |ide|::Read = match {
+                selected(address, |ide|::CONFIG_ADDRESS, port, width) ->
+                    |ide|::Read {
+                        handled: true,
+                        value: |ide|::config_read(disk, offset(address, port), width)
+                    },
+                |ide|::claims(disk, port, width) -> |ide|::read(disk, port, width),
+                _ -> |ide|::Read { .. }
+            };
+            match reply.handled {
+                true -> |cpu|::complete_in(@mutable board.processor, width, reply.value),
+                false -> {}
+            };
+            reply.handled
+        },
+        |cpu|::Exit::Out { port, width, value } ->
+            match {
+                selected(address, |ide|::CONFIG_ADDRESS, port, width) -> |ide|::config_write(disk, offset(address, port), width, value),
+                |ide|::claims(disk, port, width) -> |ide|::write(disk, port, width, value),
+                _ -> false
+            },
+        _ -> false
+    };
+    match handled {
+        true -> {
+            let primary: bool8 = |ide|::interrupt(disk);
+            let secondary: bool8 = |ide|::cd_interrupt(disk);
+            _ = |pic|::set_irq(@mutable board.devices.pic, |ide|::IRQ, primary);
+            _ = |pic|::set_irq(@mutable board.devices.pic, |ide|::CD_IRQ, secondary);
+        },
+        false -> {}
+    };
+    transition handled {
+        true -> |pc|::Event::Continue,
+        false -> |pc|::dispatch(board, reason)
+    }
+}

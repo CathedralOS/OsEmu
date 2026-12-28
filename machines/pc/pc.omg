@@ -171,6 +171,20 @@ public machine step_on<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
 ) -> Event
     reaches none
 {
+    let reason: |cpu|::Exit = issue::<Board, DeviceBus>(pc, board);
+    let event: Event = dispatch(pc, reason);
+    finish_input::<Board, DeviceBus>(pc, board, event)
+}
+
+// A PCI adapter must intercept configuration cycles before the base
+// chipset supplies its absent-function response. Finish any latched INS
+// after routing the returned exit and before the next issue.
+public machine issue<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    pc: @mutable Pc,
+    board: @mutable Board
+) -> |cpu|::Exit
+    reaches none
+{
     let reason: |cpu|::Exit = match |cpu|::interrupt_ready(@pc.processor) && |ports|::interrupt(@pc.devices) {
         true -> {
             let vector: u8 = |ports|::acknowledge(@mutable pc.devices);
@@ -179,8 +193,7 @@ public machine step_on<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
         false -> |cpu|::run::<Board,
         DeviceBus>(@mutable pc.processor, board, 1u64)
     };
-    let event: Event = dispatch(pc, reason);
-    finish_input::<Board, DeviceBus>(pc, board, event)
+    reason
 }
 
 // A handled INS stores the latched device response before the next IRQ

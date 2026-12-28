@@ -1,0 +1,55 @@
+// Host dialog continuation. A byte offset names a wait field in the
+// original plan. shell::resume_wait validates the position against it.
+use {omega}/language/core/collections/slice.omg;
+
+public data Pause [copy] {
+    enabled: bool8;
+    resume: bool8;
+    invalid: bool8;
+    offset: u64;
+    prefix: u64;
+}
+
+public machine parse(
+    text: @[u8]
+) -> Pause
+    reaches none
+{
+    let exact: bool8 = |slice|::bytes_equal(text, "--save-on-budget");
+    let flag: bool8 = |slice|::bytes_starts_with(text, "--save-on-budget=");
+    let split: u64 = |slice|::find_byte(text, 44u8, 0u64);
+    let result: Pause = match {
+        exact -> Pause { enabled: true, .. },
+        !flag -> Pause { .. },
+        split > 17u64 && split < text.length && split + 1u64 < text.length -> {
+            let offset: u64 = decimal(@text[17..split], 0u64, 0u64);
+            let prefix: u64 = decimal(@text[split + 1u64..], 0u64, 0u64);
+            Pause {
+                enabled: true,
+                resume: true,
+                offset: offset,
+                prefix: prefix,
+                invalid: offset >= 4096u64 || prefix >= 128u64
+            }
+        },
+        _ -> Pause { invalid: true, .. }
+    };
+    result
+}
+
+machine decimal(
+    digits: @[u8],
+    at: u64,
+    value: u64
+) -> u64
+    requires at <= digits.length
+    terminates by digits.length - at
+    reaches none
+{
+    transition {
+        digits.length > 4u64 || (digits.length > 1u64 && digits[0] == 48u8) -> 4096u64,
+        at == digits.length -> value,
+        at < digits.length && digits[at] >= 48u8 && digits[at] <= 57u8 -> decimal(digits, at + 1u64, value *% 10u64 +% (digits[at] as u64) -% 48u64),
+        _ -> 4096u64
+    }
+}

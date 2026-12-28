@@ -1,0 +1,120 @@
+use {window}/input.omg;
+use {window}/window.omg as api;
+use {osemu_bridge}/keyboard.omg;
+use {osemu_bridge}/pointer.omg;
+use {osemu_devices}/ports.omg;
+use {omega}/language/core/float/float_operations.omg;
+use {omega}/language/core/numeric/numeric_policy.omg;
+
+public data Input {
+    keys: |keyboard|::Keys;
+    mouse: |pointer|::Pointer;
+    scroll: f64;
+}
+
+machine coord(
+    n: f64
+) -> i32
+    reaches none
+{
+    let value: i32 in |numeric_policy|::Saturating = |float_operations|::I32::from_f64(n);
+    value as - |numeric_policy|::Saturating
+}
+
+machine bit(
+    n: u32
+) -> u8
+    reaches none
+{
+    transition {
+        n == 1u32 -> 1u8,
+        n == 2u32 -> 2u8,
+        n == 3u32 -> 4u8,
+        n == 4u32 -> 8u8,
+        n == 5u32 -> 16u8,
+        _ -> 0u8
+    }
+}
+
+machine mask(
+    b: |input|::PointerButtons
+) -> u8
+    reaches none
+{
+    let l: u8 = match b.left {
+        true -> 1u8,
+        false -> 0u8
+    };
+    let r: u8 = match b.right {
+        true -> 2u8,
+        false -> 0u8
+    };
+    let m: u8 = match b.middle {
+        true -> 4u8,
+        false -> 0u8
+    };
+    let s: u8 = match b.side_one {
+        true -> 8u8,
+        false -> 0u8
+    };
+    let t: u8 = match b.side_two {
+        true -> 16u8,
+        false -> 0u8
+    };
+    l | r | m | s | t
+}
+
+public machine flush(
+    state: @mutable Input,
+    devices: @mutable |ports|::Devices,
+    reset: bool8
+)
+    reaches none
+{
+    |keyboard|::release(@mutable state.keys, devices, reset);
+    match reset {
+        true -> {
+            state.scroll = 0.0;
+            |pointer|::cancel(@mutable state.mouse, devices);
+        },
+        false -> |pointer|::flush(@mutable state.mouse, devices)
+    };
+}
+
+public machine deliver(
+    state: @mutable Input,
+    devices: @mutable |ports|::Devices,
+    event: @|api|::Event
+)
+    reaches none
+{
+    let kind: u32 = event.kind;
+    match {
+        kind == |input|::KEY -> {
+            _ = |keyboard|::key(@mutable state.keys, devices, event.input.physical as u64, event.input.pressed);
+        },
+        kind == |input|::FOCUS && !event.input.focused -> flush(state, devices, true),
+        kind == |input|::CANCEL || kind == |input|::CAPTURE_LOST -> |pointer|::cancel(@mutable state.mouse, devices),
+        kind == |input|::BUTTON || kind == |input|::MOTION -> {
+            let button: u8 = bit(event.input.button);
+            let buttons: u8 = match {
+                kind == |input|::MOTION -> mask(event.input.motion_buttons),
+                event.input.pressed -> state.mouse.buttons | button,
+                _ -> state.mouse.buttons & (255u8 ^ button)
+            };
+            _ = |pointer|::motion(@mutable state.mouse, devices, coord(event.input.horizontal), coord(event.input.vertical), buttons);
+        },
+        kind == |input|::SCROLL -> {
+            let scale: f64 = match event.input.unit {
+                |input|::PIXELS -> 40.0,
+                |input|::SURFACE -> 10.0,
+                _ -> 1.0
+            };
+            state.scroll = state.scroll + event.input.vertical / scale;
+            let up: i32 = coord(state.scroll);
+            state.scroll = state.scroll - (up as f64);
+            _ = |pointer|::scroll(@state.mouse, devices, up);
+        },
+        _ -> {}
+    };
+}

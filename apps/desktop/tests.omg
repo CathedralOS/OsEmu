@@ -1,0 +1,87 @@
+use events.omg;
+use {window}/window.omg as api;
+use {window}/input.omg;
+use {osemu_devices}/ports.omg;
+
+public trait DesktopTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine pop(
+    devices: @mutable |ports|::Devices
+) -> u8
+    reaches none
+{
+    |ports|::read(devices, 0x60u16).value
+}
+
+machine focus_loss()
+    satisfies DesktopTests::run
+{
+    mutable e: |api|::Event;
+    mutable s: |events|::Input;
+    mutable d: |ports|::Devices = |ports|::reset();
+    d.input.configuration = 3u8;
+    d.input.pointer.reporting = true;
+    e.kind = |input|::KEY;
+    e.input.physical = 225u32;
+    e.input.pressed = true;
+    |events|::deliver(@mutable s, @mutable d, @e);
+    e.kind = |input|::TEXT;
+    e.input.scalar = 65u32;
+    |events|::deliver(@mutable s, @mutable d, @e);
+    check(pop(@mutable d) == 0x12u8 && d.input.queue.count == 0u64);
+    e.kind = |input|::BUTTON;
+    e.input.button = 2u32;
+    e.input.horizontal = 12.5;
+    e.input.vertical = 8.75;
+    |events|::deliver(@mutable s, @mutable d, @e);
+    check(pop(@mutable d) == 10u8 && pop(@mutable d) == 0u8 && pop(@mutable d) == 0u8);
+    e.kind = |input|::MOTION;
+    e.input.motion_buttons.right = true;
+    e.input.horizontal = 13.25;
+    e.input.vertical = 4.5;
+    |events|::deliver(@mutable s, @mutable d, @e);
+    check(pop(@mutable d) == 10u8 && pop(@mutable d) == 1u8 && pop(@mutable d) == 4u8);
+    e.kind = |input|::FOCUS;
+    e.input.focused = false;
+    |events|::deliver(@mutable s, @mutable d, @e);
+    check(pop(@mutable d) == 0xf0u8 && pop(@mutable d) == 0x12u8);
+    check(pop(@mutable d) == 8u8 && pop(@mutable d) == 0u8 && pop(@mutable d) == 0u8 && d.input.queue.count == 0u64);
+}
+
+machine smooth_scroll()
+    satisfies DesktopTests::run
+{
+    mutable e: |api|::Event;
+    mutable s: |events|::Input;
+    mutable d: |ports|::Devices = |ports|::reset();
+    d.input.configuration = 3u8;
+    d.input.pointer.reporting = true;
+    d.input.pointer.id = 3u8;
+    e.kind = |input|::SCROLL;
+    e.input.vertical = -20.0;
+    e.input.unit = |input|::PIXELS;
+    |events|::deliver(@mutable s, @mutable d, @e);
+    check(d.input.queue.count == 0u64);
+    |events|::deliver(@mutable s, @mutable d, @e);
+    check(pop(@mutable d) == 8u8 && pop(@mutable d) == 0u8 && pop(@mutable d) == 0u8 && pop(@mutable d) == 1u8);
+}

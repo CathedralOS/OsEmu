@@ -1,0 +1,268 @@
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/authority/native_execution_authority.omg as native_exec;
+use {omega}/language/core/authority/presentation_authority.omg as presentation;
+use {omega}/language/core/authority/process_authority.omg as streams;
+use {omega}/language/core/process/process_exit.omg as process;
+use {omega}/language/core/authority/time_authority.omg as time;
+use {omega}/language/core/memory/unsafe.omg;
+use {system}/time/time_host.omg as clock;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {system}/console/stderr.omg;
+use {osemu_pc}/pc.omg;
+use {osemu_pc}/platform.omg as cold;
+use {osemu_vga}/vga.omg;
+use {osemu_diagnostics}/stop.omg as diag;
+use {osemu_checkpoints}/checkpoint.omg;
+use {silicon_x86}/cpu.omg;
+use {silicon_x86}/code_cache.omg;
+use events.omg;
+use {window}/window.omg as api;
+use {osemu_bridge}/display.omg;
+use {osemu_vga}/dispi.omg;
+use {osemu_inspect}/window.omg as inspect;
+use {osemu_pc}/physical.omg;
+
+public data Run [copy] {
+    limit: u64;
+    hidden: bool8;
+    save: bool8;
+    v2: bool8;
+}
+data Session {
+    input: |events|::Input;
+    step: u64;
+    recent: u64;
+    frames: u64;
+    last: u64;
+    interval: u64;
+    missed: u64;
+    redraw: bool8;
+    done: bool8;
+}
+
+machine poll(
+    window: @mutable |api|::Window,
+    state: @mutable Session,
+    board: @mutable |pc|::Pc,
+    count: u64
+) -> bool8
+    reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |streams|::ProcessArguments + |process|::ProcessExit
+    terminates?
+{
+    mutable event: |api|::Event;
+    let next: bool8 = |api|::WindowHost::poll(window, @mutable event);
+    let quit: bool8 = next && (event.kind == |api|::CLOSE_REQUESTED || event.kind == |api|::DISCONNECTED);
+    match next && !quit {
+        true -> {
+            state.redraw = state.redraw || event.kind == |api|::REDRAW || event.kind == |api|::RESIZED;
+            |events|::deliver(@mutable state.input, @mutable board.devices, @event);
+        },
+        false -> {}
+    };
+    transition {
+        !next || quit || count <= 1u64 -> quit,
+        _ -> poll(window, state, board, count - 1u64)
+    }
+}
+
+// Sample on a host deadline. Elapsed host time never advances the guest.
+machine paint<'m>(
+    window: @mutable |api|::Window,
+    state: @mutable Session,
+    system: @|cold|::System<'m>,
+    pixels: @mutable [u32]
+) -> bool8
+    reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |streams|::ProcessArguments + |process|::ProcessExit + |vm|::OsPageMemory + |streams|::StandardError + |clock|::TimeHost
+    terminates?
+{
+    let view: |dispi|::Mode = |vga|::mode(@system.video);
+    let size: u64 = match view.enabled {
+        true -> view.width *% view.height,
+        false -> 1u64
+    };
+    let width: u32 = match view.enabled {
+        true -> (view.width & 65535u64) as u32,
+        false -> 1u32
+    };
+    let height: u32 = match view.enabled {
+        true -> (view.height & 65535u64) as u32,
+        false -> 1u32
+    };
+    let ok: bool8 = match {
+        width > 8192u32 || height > 8192u32 || size > pixels.length || pixels.length == 0u64 -> false,
+        _ -> {
+            // Clear stale content when a guest disables DISPI between modes.
+            pixels[0] = 0xff000000u32;
+            let valid: bool8 = (!view.enabled || |display|::draw(@system.video, @system.vram[..], @mutable pixels[..size])) && |api|::WindowHost::resize_surface(
+                window,
+                width,
+                height
+            );
+            let sent: bool8 = valid && |api|::WindowHost::present(window, @pixels[..size]);
+            match sent {
+                true -> {
+                    state.missed = 0u64;
+                    state.frames = state.frames +% 1u64;
+                },
+                false -> {
+                    state.missed = state.missed +% 1u64;
+                }
+            };
+            valid && state.missed < 30u64
+        }
+    };
+    state.last = |clock|::TimeHost::monotonic_ticks();
+    state.redraw = false;
+    ok
+}
+
+const MORE: i32 = -1i32;
+
+machine run_slice<'m>(
+    board: @mutable |pc|::Pc,
+    system: @mutable |cold|::System<'m>,
+    state: @mutable Session,
+    extra: @mutable [|code_cache|::Entry],
+    left: u64
+) -> i32
+    requires left > 0u64
+    terminates by left
+    reaches |streams|::StandardError
+{
+    let progress: |pc|::Advance = |cold|::active_cached(board, system, left, extra);
+    let event: |pc|::Event = progress.event;
+    state.step = state.step +% progress.steps;
+    match event {
+        |pc|::Event::Transmit { byte } -> {
+            state.recent = ((state.recent <<% 8u64) | (byte as u64)) & 0xffffffffffu64;
+            |stderr|::ErrorConsole::write_byte(byte as i32);
+        },
+        |pc|::Event::Debug { debug_byte } -> |stderr|::ErrorConsole::write_byte(debug_byte as i32),
+        _ -> {}
+    };
+    let wake: bool8 = event in |pc|::Event::Stop && event.reason in |cpu|::Exit::Halted && |cold|::wake(board, system);
+    let steps: u64 = progress.steps;
+    let result: i32 = match {
+        event in |pc|::Event::PowerOff -> {
+            |stderr|::ErrorConsole::write_line("guest powered off");
+            0i32
+        },
+        event in |pc|::Event::Reset -> |diag|::reset(),
+        event in |pc|::Event::Stop && !wake -> {
+            let reason: |cpu|::Exit = event.reason;
+            match reason in |cpu|::Exit::Unsupported {
+                true -> |diag|::instruction(|inspect|::split(@board.processor, @system.memory.ram, |physical|::LOW_END, |physical|::HIGH)),
+                false -> {}
+            };
+            let debug: bool8 = match reason {
+                |cpu|::Exit::Out { port, width, value } -> port == 244u16 && (width == 1u8 || width == 4u8) && value == 16u32,
+                _ -> false
+            };
+            match debug {
+                true -> {
+                    |stderr|::ErrorConsole::write_line("debug exit 0x10");
+                    0i32
+                },
+                false -> |diag|::stopped(reason, @board.processor, board.processor.rip)
+            }
+        },
+        steps == 0u64 || steps > left -> 2i32,
+        _ -> MORE
+    };
+    transition {
+        result != MORE || steps == left -> result,
+        steps > 0u64 && steps < left -> run_slice(board, system, state, extra, left - steps),
+        _ -> 2i32
+    }
+}
+
+machine pump<'m>(
+    window: @mutable |api|::Window,
+    board: @mutable |pc|::Pc,
+    system: @mutable |cold|::System<'m>,
+    state: @mutable Session,
+    pixels: @mutable [u32],
+    extra: @mutable [|code_cache|::Entry],
+    left: u64
+) -> i32
+    reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |streams|::ProcessArguments + |process|::ProcessExit + |vm|::OsPageMemory + |streams|::StandardError + |clock|::TimeHost
+    terminates?
+{
+    |events|::flush(@mutable state.input, @mutable board.devices, false);
+    let quit: bool8 = !window.hidden && poll(window, state, board, 64u64);
+    let due: bool8 = state.redraw || left == 0u64 || |clock|::TimeHost::monotonic_ticks() -% state.last >= state.interval;
+    let budget: u64 = match left > 32768u64 {
+        true -> 32768u64,
+        false -> left
+    };
+    let status: i32 = match {
+        quit -> 0i32,
+        due && !paint(window, state, system, pixels) -> {
+            |stderr|::ErrorConsole::write_line("could not submit VGA surface");
+            2i32
+        },
+        budget > 0u64 -> run_slice(board, system, state, extra, budget),
+        _ -> 0i32
+    };
+    state.done = status != MORE && !quit && budget != 0u64;
+    transition {
+        status == MORE && budget > 0u64 && budget <= left -> pump(window, board, system, state, pixels, extra, left - budget),
+        _ -> status
+    }
+}
+
+public machine start<'m>(
+    board: @mutable |pc|::Pc,
+    system: @mutable |cold|::System<'m>,
+    pixels: @mutable [u32],
+    extra: @mutable [|code_cache|::Entry],
+    run: Run,
+    step: u64,
+    recent: u64
+) -> i32
+    reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |streams|::ProcessArguments + |process|::ProcessExit + |vm|::OsPageMemory + |streams|::StandardError + |clock|::TimeHost
+    terminates?
+{
+    mutable window: |api|::Window;
+    mutable state: Session;
+    state.redraw = true;
+    state.step = step;
+    state.recent = recent;
+    state.interval = |clock|::TimeHost::monotonic_ticks_per_second() / 30u64;
+    let bounds: |api|::WindowBounds = |api|::WindowBounds { left: 80, top: 80, width: 1024, height: 768 };
+    let opened: bool8 = |api|::WindowHost::open_hidden(@mutable window, "OsEmu", bounds);
+    let ready: bool8 = opened && (run.hidden || |api|::WindowHost::show(@mutable window));
+    let status: i32 = match ready {
+        true -> pump(@mutable window, board, system, @mutable state, pixels, extra, run.limit),
+        false -> {
+            |stderr|::ErrorConsole::write_line("cannot open native window");
+            2i32
+        }
+    };
+    match opened {
+        true -> |api|::WindowHost::close(@mutable window),
+        false -> {}
+    };
+    |stderr|::ErrorConsole::write("desktop step=");
+    |diag|::number(state.step);
+    |stderr|::ErrorConsole::write(" frames=");
+    |diag|::number(state.frames);
+    |stderr|::ErrorConsole::write_line("");
+    |events|::flush(@mutable state.input, @mutable board.devices, true);
+    let blocked: bool8 = state.input.keys.pending || state.input.mouse.dirty;
+    transition {
+        status == 0i32 && run.save && state.done -> rejected("guest exited before desktop save"),
+        status == 0i32 && run.save && blocked -> rejected("cannot save with pending host releases"),
+        status == 0i32 && run.save -> |checkpoint|::emit(@$board, @$system, state.step, state.recent),
+        _ -> status
+    }
+
+    machine rejected(
+        message: @[u8]
+    ) -> i32
+        reaches |streams|::StandardError
+    {
+        |stderr|::ErrorConsole::write_line(message);
+        2i32
+    }
+}

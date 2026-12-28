@@ -196,18 +196,18 @@ This build prepared 20 programs and verified 1,486 records. Keep the
 guard sectors in `guest.raw`. The first EFI argument is the startup
 bundle, the second is the entire raw disk. OsEmu attaches it to the
 secondary ATA channel and keeps guest writes in memory for this run.
-Use the same kernel for both emulators. The comparison here used the
-original [smoke image](cathedral.md#build-the-guest). The harness also
-produces `$STOCK/esp/EFI/BOOT/BOOTX64.EFI`, whose digest can differ.
+Use the same kernel for both emulators. This run uses all three harness
+outputs. Its kernel digest differs from the original
+[smoke image](cathedral.md#build-the-guest).
 
 ```
-build/efi/osemu_efi --frame=10000000000 "$STOCK/esp/EFI/CATHEDRAL/BUNDLE.BIN" \
-  "$STOCK/guest.raw" < build/guest/out/omega-program.exe \
+build/efi/osemu_efi --frame=4500000000 "$STOCK/esp/EFI/CATHEDRAL/BUNDLE.BIN" \
+  "$STOCK/guest.raw" < "$STOCK/esp/EFI/BOOT/BOOTX64.EFI" \
   > "$OUT/desktop.ppm" 2> "$OUT/desktop.log"
 ```
 
-For the [reference run](cathedral.md#reference-run), place the stock
-bundle under `build/reference/esp/EFI/CATHEDRAL/BUNDLE.BIN` and use
+For the [reference run](cathedral.md#reference-run), copy the entire
+`$STOCK/esp` tree into a fresh `build/reference/esp` and use
 `-monitor stdio`. Add the following arguments. The snapshot keeps the
 original disk unchanged.
 
@@ -229,8 +229,16 @@ The archived checker can read the NEW USER tile directly from the PPM.
 cmp "$OUT/desktop.ppm" build/reference/desktop.ppm
 ```
 
+OsEmu reached the user picker, then returned 1 at the step limit.
+Cathedral's checker read the NEW USER tile and the PPM matched all
+2,359,312 bytes of the QEMU capture. Both runs emitted the same 27
+`Cathedral` lines from user program startup through the picker. Services
+can report readiness in a different order. Both runs reported
+`Cathedral desktop: audio stopped`.
+
 | Artifact | Bytes | SHA-256 for this build |
 | --- | ---: | --- |
+| Stock `BOOTX64.EFI` | 5,221,888 | `b95b2c519792df59a14d9a4af28558e023851c9c0f4d68c7e6abcaacdc4a6884` |
 | Stock `BUNDLE.BIN` | 1,663,000 | `a37f36b0ea847d1c515b7fdd76f216b2b0fc9e17497405a8a600608b73f68157` |
 | Fresh `guest.raw` | 33,562,624 | `c66be1c468a8efc4069a0fef2849effe5b4fcd8c8c272141c3b488960bbd4687` |
-| QEMU picker PPM | 2,359,312 | `1e75c03920e88b805f8992e05aea713b51780419c6798070529e44bf5e736370` |
+| Picker PPM | 2,359,312 | `1e75c03920e88b805f8992e05aea713b51780419c6798070529e44bf5e736370` |

@@ -1,15 +1,29 @@
+// Compatibility entry points for the PC launchers.
+use {osemu_disk_host}/arena.omg as shared;
 use {omega}/language/core/authority/filesystem_authority.omg as access;
-use {omega}/language/core/collections/byte_observation.omg as bytes;
 use {system}/filesystem/filesystem.omg as fs;
-use {system}/filesystem/filesystem_host.omg as paths;
-use {osemu_ata_stream}/stream.omg;
 use {osemu_ata_stream}/paged.omg;
-use {osemu_ata}/sparse.omg;
 
 public data Source [copy] {
     opened: bool8;
     file: |fs|::File;
     cursor: |paged|::Cursor;
+}
+
+machine local(
+    src: |shared|::Source
+) -> Source
+    reaches none
+{
+    Source { opened: src.opened, file: src.file, cursor: src.cursor }
+}
+
+machine underlying(
+    src: Source
+) -> |shared|::Source
+    reaches none
+{
+    |shared|::Source { opened: src.opened, file: src.file, cursor: src.cursor }
 }
 
 public machine blank(
@@ -18,20 +32,7 @@ public machine blank(
 ) -> Source
     reaches none
 {
-    Source {
-        cursor: |paged|::Cursor {
-            status: |stream|::Status::Ok,
-            layout: |sparse|::Layout {
-                mode: |sparse|::Mode::Sparse,
-                sectors: sectors,
-                capacity: slots,
-                table: |sparse|::pages(sectors) *% 4u64,
-                ..
-            },
-            ..
-        },
-        ..
-    }
+    local(|shared|::blank(sectors, slots))
 }
 
 public machine open(
@@ -43,75 +44,8 @@ public machine open(
     blocks?
     reaches |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
 {
-    mutable header: [u8; 2048];
-    let bad: |paged|::Cursor = |paged|::Cursor { status: |stream|::Status::Size, .. };
-    let regular: bool8 = match |bytes|::no_nul(path) {
-        true ->
-            match blocks? |fs|::Filesystem::metadata_path(path as + |paths|::Path) {
-                |fs|::MetadataResult::Ok { meta } -> |fs|::metadata_is_file(@meta),
-                _ -> false
-            },
-        false -> false
-    };
-    let source: Source = match regular && |bytes|::no_nul(path) {
-        true ->
-            match blocks? |fs|::Filesystem::open(path as + |paths|::Path) {
-                |fs|::OpenResult::Ok { file } -> {
-                    let size: u64 = match blocks? |fs|::Filesystem::metadata(file) {
-                        |fs|::MetadataResult::Ok { meta } ->
-                            match |fs|::metadata_is_file(@meta) && meta.length > 0 {
-                                true -> meta.length as u64,
-                                false -> 0u64
-                            },
-                        _ -> 0u64
-                    };
-                    let ok: bool8 = match size >= 2048u64 {
-                        true -> blocks? read_exact(file, @mutable header[..], 0u64),
-                        false -> false
-                    };
-                    // A checkpoint import can discover the original geometry
-                    // before the OSFC arrives. Never expand that disk.
-                    let cursor: |paged|::Cursor = match {
-                        !ok -> bad,
-                        sectors == 0u64 && !expand -> {
-                            let info: |stream|::Info = |stream|::header(@header[..], size, slots);
-                            |paged|::begin(@header[..], size, info.sectors, info.capacity, false)
-                        },
-                        _ -> |paged|::begin(@header[..], size, sectors, slots, expand)
-                    };
-                    Source { opened: true, file: file, cursor: cursor }
-                },
-                _ -> Source { cursor: bad, .. }
-            },
-        false -> Source { cursor: bad, .. }
-    };
-    source
-}
-
-machine read_exact(
-    file: |fs|::File,
-    buf: @mutable [u8],
-    pos: u64
-) -> bool8
-    blocks?
-    requires pos <= buf.length
-    terminates by buf.length - pos
-    reaches |access|::FilesystemContentRead
-{
-    let left: u64 = buf.length - pos;
-    let n: u64 = match left > 0u64 {
-        true ->
-            match blocks? |fs|::Filesystem::read(file, @mutable buf[pos..], left) {
-                |fs|::IoResult::Ok { count } -> count,
-                _ -> 0u64
-            },
-        false -> 0u64
-    };
-    transition {
-        n == left -> true,
-        n == 0u64 || n > left -> false,
-        _ -> blocks? read_exact(file, buf, pos + n)
-    }
+    let src: |shared|::Source = blocks? |shared|::open(path, sectors, slots, expand);
+    local(src)
 }
 
 public machine close(
@@ -120,23 +54,9 @@ public machine close(
     blocks?
     reaches none
 {
-    transition source.opened {
-        true -> blocks? release(source.file),
-        false -> {}
-    }
-
-    machine release(
-        file: |fs|::File
-    )
-        blocks?
-        reaches none
-    {
-        _ = blocks? |fs|::Filesystem::close(file);
-    }
+    blocks? |shared|::close(underlying(source))
 }
 
-// Read into a private, freshly zeroed arena. The caller closes the
-// source on every path and publishes the layout only after success.
 public machine load(
     source: Source,
     data: @mutable [u8]
@@ -144,56 +64,5 @@ public machine load(
     blocks?
     reaches |access|::FilesystemContentRead
 {
-    mutable c: |paged|::Cursor = source.cursor;
-    let count: u64 = c.records;
-    mutable buf: [u8; 65544];
-    let status: |stream|::Status = match {
-        !(c.status in |stream|::Status::Ok) -> c.status,
-        data.length != |sparse|::required(c.layout.sectors, c.layout.capacity) -> |stream|::Status::Capacity,
-        !source.opened -> |stream|::Status::Ok,
-        _ -> blocks? records(source.file, @mutable c, data, @mutable buf[..], count)
-    };
-    c.status = status;
-    c
-}
-
-machine records(
-    file: |fs|::File,
-    c: @mutable |paged|::Cursor,
-    data: @mutable [u8],
-    buf: @mutable [u8],
-    left: u64
-) -> |stream|::Status
-    blocks?
-    terminates by left
-    reaches |access|::FilesystemContentRead
-{
-    let n: u64 = match left > 0u64 {
-        true -> |stream|::RECORD,
-        false -> |paged|::padding(c.records)
-    };
-    let read: bool8 = match n <= buf.length {
-        true -> blocks? read_exact(file, @mutable buf[..n], 0u64),
-        false -> false
-    };
-    let done: |stream|::Status = match {
-        !read || n > buf.length -> |stream|::Status::Size,
-        left == 0u64 -> {
-            mutable extra: [u8; 1];
-            let eof: bool8 = match blocks? |fs|::Filesystem::read(file, @mutable extra[..], 1u64) {
-                |fs|::IoResult::Ok { count } -> count == 0u64,
-                _ -> false
-            };
-            match eof {
-                true -> |paged|::finish(c, @buf[..n]),
-                false -> |stream|::Status::Size
-            }
-        },
-        |paged|::accept(c, data, @buf[..n]) -> |stream|::Status::Ok,
-        _ -> c.status
-    };
-    transition {
-        left == 0u64 || !(done in |stream|::Status::Ok) -> done,
-        _ -> blocks? records(file, c, data, buf, left - 1u64)
-    }
+    blocks? |shared|::load(underlying(source), data)
 }

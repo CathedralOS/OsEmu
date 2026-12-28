@@ -1,0 +1,132 @@
+use {osemu_ata}/sparse.omg;
+use {osemu_ata_stream}/stream.omg;
+use {osemu_ata_stream}/paged.omg;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+use {omega}/language/core/authority/filesystem_authority.omg as access;
+
+data Sink [copy] {
+    named: bool8;
+    file: |fs|::File;
+}
+
+public machine emit(
+    media: @[u8],
+    d: |sparse|::Layout,
+    path: @[u8],
+    status: i32
+) -> i32
+    blocks?
+    reaches |process|::StandardOutput + |process|::StandardError + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    mutable header: [u8; 2048];
+    let sealed: |stream|::Status = |paged|::seal(@mutable header[..], media, d);
+    let valid: bool8 = |b|::no_nul(path);
+    let ok: bool8 = match {
+        !(sealed in |stream|::Status::Ok) -> false,
+        path.length == 0u64 -> blocks? publish(Sink { .. }, @header[..], media, d),
+        valid ->
+            match blocks? |fs|::Filesystem::create_new(path as + |paths|::Path) {
+                |fs|::OpenResult::Ok { file } -> {
+                    let complete: bool8 = blocks? publish(Sink { named: true, file: file }, @header[..], media, d);
+                    let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
+                    complete && closed in |fs|::UnitResult::Ok
+                },
+                _ -> false
+            },
+        _ -> false
+    };
+    let result: i32 = match ok {
+        true -> status,
+        false -> {
+            |stderr|::ErrorConsole::write_line("cannot emit complete sparse ATA disk");
+            2i32
+        }
+    };
+    result
+}
+
+machine publish(
+    sink: Sink,
+    header: @[u8],
+    media: @[u8],
+    d: |sparse|::Layout
+) -> bool8
+    blocks?
+    reaches |process|::StandardOutput + |access|::FilesystemContentWrite
+{
+    let ready: bool8 = blocks? write(sink, header, 0u64);
+    transition ready {
+        true -> blocks? send(sink, media, d, 0u64, d.allocated),
+        false -> false
+    }
+}
+
+machine write(
+    sink: Sink,
+    data: @[u8],
+    pos: u64
+) -> bool8
+    blocks?
+    requires pos <= data.length
+    terminates by data.length - pos
+    reaches |process|::StandardOutput + |access|::FilesystemContentWrite
+{
+    let io: |fs|::IoResult = match sink.named {
+        true -> blocks? |fs|::Filesystem::write(sink.file, @data[pos..]),
+        false -> |console|::Console::write_stdout_bytes(@data[pos..])
+    };
+    transition {
+        io in |fs|::IoResult::Ok && io.count > 0u64 && io.count < data.length - pos -> blocks? write(sink, data, pos + io.count),
+        _ -> io in |fs|::IoResult::Ok && io.count == data.length - pos
+    }
+}
+
+machine send(
+    sink: Sink,
+    src: @[u8],
+    d: |sparse|::Layout,
+    first: u64,
+    left: u64
+) -> bool8
+    blocks?
+    terminates by left
+    reaches |process|::StandardOutput + |access|::FilesystemContentWrite
+{
+    let ok: bool8 = match left == 0u64 {
+        true -> {
+            mutable tail: [u8; 512];
+            |slice|::fill_bytes(@mutable tail[..], 0u8);
+            let n: u64 = |paged|::padding(d.allocated);
+            match n > 0u64 && n < 512u64 {
+                true -> blocks? write(sink, @tail[..n], 0u64),
+                false -> n == 0u64
+            }
+        },
+        false -> true
+    };
+    let r: |paged|::Record = match left > 0u64 {
+        true -> |paged|::next(src, d, first),
+        false -> |paged|::Record { .. }
+    };
+    mutable word: [u8; 8];
+    |b|::store_u64_le(@mutable word[..], 0u64, r.page);
+    let prefix: bool8 = match r.valid && r.start < r.end && r.end <= src.length {
+        true -> blocks? write(sink, @word[..], 0u64),
+        false -> false
+    };
+    let sent: bool8 = match prefix && r.start < r.end && r.end <= src.length {
+        true -> blocks? write(sink, @src[r.start..r.end], 0u64),
+        false -> false
+    };
+    transition {
+        left == 0u64 -> ok,
+        !sent -> false,
+        _ -> blocks? send(sink, src, d, r.page +% 1u64, left - 1u64)
+    }
+}

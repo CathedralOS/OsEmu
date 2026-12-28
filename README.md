@@ -11,7 +11,7 @@ desktop and distribution boots remain in development.
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `239bafa` or newer for the x86-64 interpreter and 64-bit bus.
+directories. Use Silicon `cccd9cc` or newer for the x86-64 interpreter and 64-bit bus.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```
@@ -28,6 +28,12 @@ The [PC I/O port router](devices/ports.omg) connects the COM1 UART to IRQ4
 on a cascaded 8259A pair. It exposes serial input, output and interrupt
 acknowledgement without touching host resources. Unknown ports return an
 explicit unhandled result.
+
+The native Linux and EFI runners enable the translation and instruction
+caches. The latter revalidates guest code against physical memory on
+each fetch, using page-contained 64-bit reads on ordinary RAM. The cold
+machine restricts this optimization to extended RAM with A20 open and
+VGA memory decoding off.
 
 ```
 omega build --compare-tests devices/build.omg
@@ -261,7 +267,10 @@ reports the custom CPU vendor as unknown and uses generic initialization.
 With 1 GiB it passed the switch to the TSC clocksource and reported
 `Freeing initrd memory: 8928K` at 10.64 seconds of guest time. Silicon
 `531484a` reached Alpine Init 3.12.0-r0, loaded loop and squashfs, and
-started mounting boot media.
+started mounting boot media. The same compressed kernel and initramfs
+with `--shell=/bin/busybox uname -a` started the shell at 11.4 guest
+seconds, reported `6.12.51-0-virt` and `x86_64 Linux`, and returned to
+the prompt. BusyBox reported that job control was unavailable.
 The [Ubuntu 24.04.4 netboot archive](https://releases.ubuntu.com/noble/ubuntu-24.04.4-netboot-amd64.tar.gz)
 provides the amd64 pair in the last command. With 256 MiB and the
 original two-billion-step limit, its `6.17.0-14-generic` kernel reached

@@ -380,3 +380,29 @@ machine test_cr8_matches_mmio_priority()
     expect(|cold|::step(@mutable board, @mutable system) in |pc|::Event::Continue);
     expect(system.local.tpr == 0x42u8 && board.processor.gpr[0] == 4u64);
 }
+
+machine test_extended_ram_bar_priority()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    system.memory.ram.base = 0x200000u64;
+    let word: |bus|::BusAccess64 = transaction(0x200000u64, |bus|::BusWidth::Word32);
+    expect(|cold|::write(@mutable system, word, 0xAA55u64).fault_kind == |fault|::HardwareFaultKind::None);
+    expect(|cold|::read(@mutable system, word).value == 0xAA55u64);
+    send(@mutable board, @mutable system, 0xCF8u16, 4u8, 0x80001010u32);
+    send(@mutable board, @mutable system, 0xCFCu16, 4u8, 0x200000u32);
+    send(@mutable board, @mutable system, 0xCF8u16, 4u8, 0x80001004u32);
+    send(@mutable board, @mutable system, 0xCFCu16, 2u8, 2u32);
+    write_mmio(@mutable system, 0x200000u64, 0xFEDCu64);
+    expect(|cold|::read(@mutable system, word).value == 0xFEDCu64);
+    send(@mutable board, @mutable system, 0xCFCu16, 2u8, 0u32);
+    expect(|cold|::read(@mutable system, word).value == 0xAA55u64);
+    system.memory.ram.base = 0u64;
+    |cold|::advance(@mutable board, @mutable system);
+    expect(board.processor.code_cache.ram_end == 8192u64);
+    send(@mutable board, @mutable system, 0xCFCu16, 2u8, 2u32);
+    |cold|::advance(@mutable board, @mutable system);
+    expect(board.processor.code_cache.ram_end == 0u64);
+}

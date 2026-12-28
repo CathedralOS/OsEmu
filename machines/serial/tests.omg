@@ -1,5 +1,7 @@
 use {osemu_devices}/ports.omg;
 use shell.omg;
+use dialog.omg;
+use {omega}/language/core/collections/slice.omg;
 use {osemu_pl011}/pl011.omg;
 
 public trait SerialTests {
@@ -119,4 +121,45 @@ machine test_dash_prompt_needs_line_boundary()
     |shell|::observe(@mutable session, 35u8);
     |shell|::observe(@mutable session, 32u8);
     check(session.active);
+}
+
+machine dialog_sequence()
+    satisfies SerialTests::run
+{
+    mutable s: |shell|::Session = |shell|::Session { command: "aab\nX\n>\n\nok", .. };
+    mutable pc: |ports|::Devices = |ports|::reset();
+    check(|shell|::start_dialog(@mutable s));
+    |shell|::observe(@mutable s, 97u8);
+    |shell|::observe(@mutable s, 97u8);
+    |shell|::observe(@mutable s, 97u8);
+    check(!s.active && !s.done);
+    |shell|::observe(@mutable s, 98u8);
+    check(s.active);
+    |shell|::feed(@mutable s, @mutable pc);
+    |shell|::observe(@mutable s, 62u8);
+    check(s.active && |ports|::read(@mutable pc, 0x3F8u16).value == 88u8);
+    |shell|::feed(@mutable s, @mutable pc);
+    check(!s.active && !s.done && |ports|::read(@mutable pc, 0x3F8u16).value == 13u8);
+    |shell|::observe(@mutable s, 62u8);
+    |shell|::feed(@mutable s, @mutable pc);
+    check(!s.active && !s.done && |ports|::read(@mutable pc, 0x3F8u16).value == 13u8);
+    |shell|::observe(@mutable s, 111u8);
+    check(!s.done);
+    |shell|::observe(@mutable s, 107u8);
+    check(s.done && !s.active);
+}
+
+machine dialog_validation()
+    satisfies SerialTests::run
+{
+    check(!|dialog|::valid("") && !|dialog|::valid("x\n") && !|dialog|::valid("x\ny"));
+    check(!|dialog|::valid("\nfoo\nx") && !|dialog|::valid("x\ny\n") && !|dialog|::valid("a\rb"));
+    check(!|dialog|::valid("x\0y") && |dialog|::valid("foo\n\nbar"));
+    mutable plan: [u8; 129];
+    |slice|::fill_bytes(@mutable plan[..], 65u8);
+    check(!|dialog|::valid(@plan[..]) && |dialog|::valid(@plan[..128]));
+    mutable s: |shell|::Session = |shell|::Session { command: "?", .. };
+    check(|shell|::start_dialog(@mutable s));
+    |shell|::observe(@mutable s, 63u8);
+    check(s.done && !s.active && !s.submitted);
 }

@@ -1,7 +1,8 @@
-// A single line over the emulated UART. No guest RAM or instruction
+// Input over the emulated UART. No guest RAM or instruction
 // addresses participate in prompt matching or command delivery.
 use {osemu_devices}/ports.omg;
 use {osemu_pl011}/pl011.omg;
+use dialog.omg;
 
 public data Session<'s> {
     command: @'s [u8];
@@ -10,9 +11,57 @@ public data Session<'s> {
     active: bool8;
     submitted: bool8;
     done: bool8;
+    dialog: |dialog|::State;
+}
+
+public machine start_dialog<'s>(
+    session: @mutable Session<'s>
+) -> bool8
+    reaches none
+{
+    let valid: bool8 = |dialog|::valid(session.command);
+    match valid {
+        true -> |dialog|::begin(@mutable session.dialog, session.command, 0u64),
+        false -> {}
+    };
+    valid
 }
 
 public machine observe<'s>(
+    session: @mutable Session<'s>,
+    byte: u8
+)
+    reaches none
+{
+    transition {
+        session.done || session.active -> {},
+        session.dialog.enabled -> respond(session, byte),
+        _ -> prompt(session, byte)
+    }
+}
+
+machine respond<'s>(
+    session: @mutable Session<'s>,
+    byte: u8
+)
+    reaches none
+{
+    let matched: bool8 = |dialog|::observe(@mutable session.dialog, session.command, byte);
+    let end: u64 = session.dialog.end;
+    match {
+        matched && end < session.command.length -> {
+            session.cursor = end + 1u64;
+            session.active = true;
+            session.submitted = false;
+        },
+        matched -> {
+            session.done = true;
+        },
+        _ -> {}
+    };
+}
+
+machine prompt<'s>(
     session: @mutable Session<'s>,
     byte: u8
 )
@@ -29,6 +78,31 @@ public machine observe<'s>(
             session.done = session.submitted;
             session.active = !session.submitted;
         },
+        false -> {}
+    };
+}
+
+machine line_end<'a>(
+    session: @Session<'a>,
+    pos: u64
+) -> bool8
+    reaches none
+{
+    pos >= session.command.length || (session.dialog.enabled && pos < session.command.length && session.command[pos] == 10u8)
+}
+
+machine advance<'a>(
+    session: @mutable Session<'a>,
+    pos: u64,
+    end: bool8
+)
+    reaches none
+{
+    session.active = !end;
+    session.submitted = end;
+    session.cursor = pos +% 1u64;
+    match end && session.dialog.enabled && pos < session.command.length {
+        true -> |dialog|::begin(@mutable session.dialog, session.command, pos + 1u64),
         false -> {}
     };
 }
@@ -59,18 +133,14 @@ public machine feed_pl011<'s>(
         reaches none
     {
         let pos: u64 = session.cursor;
-        let end: bool8 = pos >= session.command.length;
-        let byte: u8 = match pos < session.command.length {
+        let end: bool8 = line_end(session, pos);
+        let byte: u8 = match !end && pos < session.command.length {
             true -> session.command[pos],
             false -> 13u8
         };
         let accepted: bool8 = |pl011|::receive(uart, byte);
         match accepted {
-            true -> {
-                session.active = !end;
-                session.submitted = end;
-                session.cursor = pos +% 1u64;
-            },
+            true -> advance(session, pos, end),
             false -> {}
         };
         transition accepted && !end && room > 1u64 {
@@ -104,18 +174,14 @@ public machine feed<'s>(
         reaches none
     {
         let pos: u64 = session.cursor;
-        let end: bool8 = pos >= session.command.length;
-        let byte: u8 = match pos < session.command.length {
+        let end: bool8 = line_end(session, pos);
+        let byte: u8 = match !end && pos < session.command.length {
             true -> session.command[pos],
             false -> 13u8
         };
         let accepted: bool8 = |ports|::receive(devices, byte);
         match accepted {
-            true -> {
-                session.active = !end;
-                session.submitted = end;
-                session.cursor = pos +% 1u64;
-            },
+            true -> advance(session, pos, end),
             false -> {}
         };
         transition accepted && !end && room > 1u64 {

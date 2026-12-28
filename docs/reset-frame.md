@@ -184,3 +184,39 @@ controls the output. Check the expected response separately since this
 does not report the command's exit status. Use a single line and avoid
 prompt-like output. This option leaves the boot media and kernel command
 line alone. It is mutually exclusive with frame capture.
+
+## Exercise the live system
+
+Use the original ISO and the same GRUB configuration tool as above.
+Save these three lines with LF endings as `build/live-alpine.cfg`.
+
+```text
+linux /boot/vmlinuz-virt modules=loop,squashfs,sd-mod,usb-storage console=ttyS0 nokaslr noapic nosmp
+initrd /boot/initramfs-virt
+boot
+```
+
+```
+build/grub/grub_config "$ISO" < build/live-alpine.cfg > build/live-alpine.iso
+build/reset/osemu_reset --ram=1024 '--dialog=localhost login:' \
+  --cdrom build/live-alpine.iso "$VARS" < "$CODE" > build/live.out 2> build/live.log
+```
+
+The private ISO had SHA-256
+`957b3ebb4d85b9efa1b88e1e9c2cfe091f605646362c5ca74d88d86977e394d7`.
+The cold guest ran Alpine Init 3.12.0-r0, mounted its ATAPI disc,
+installed 28 packages into RAM, started OpenRC 0.62.6 and reached
+`localhost login:` on ttyS0. OpenRC warned about clock skew because the
+deterministic RTC started in 2000. This is a live CD boot with a changed
+GRUB configuration and the distribution's own init.
+
+`--dialog` accepts one argument with literal LF-separated lines.
+Odd lines wait for an exact byte string on COM1. Even lines send
+text followed by CR. An empty send presses Enter. Each wait must
+contain 1 to 128 bytes, the final line must be a wait and the whole
+option must fit in 4096 bytes. Use literal newlines in the quoted
+argument and omit a trailing newline. The runner stops at the last
+match with status 0. A normal guest exit before a match returns 1.
+Malformed plans return 2. The matcher sees echoed input, so choose
+output markers that differ from the text sent to the guest. Avoid
+secrets since arguments and console traffic are visible on the host.

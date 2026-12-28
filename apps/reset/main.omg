@@ -54,7 +54,7 @@ public machine main()
             |stderr|::ErrorConsole::write_line("expected --ram=MIB from 64 to 3072 before other options");
             2i32
         },
-        arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && (|slice|::bytes_starts_with(@flag[0..arg.length], "--frame=") || |slice|::bytes_starts_with(@flag[0..arg.length], "--shell=")) ->
+        arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && (|slice|::bytes_starts_with(@flag[0..arg.length], "--frame=") || |slice|::bytes_starts_with(@flag[0..arg.length], "--shell=") || |slice|::bytes_starts_with(@flag[0..arg.length], "--dialog=")) ->
             blocks? select_media(first +% 1u64, @flag[0..arg.length], mib),
         _ -> blocks? select_media(first, "", mib)
     };
@@ -205,25 +205,50 @@ machine boot_media(
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
     let layout: |choice|::Layout = |choice|::split(options);
-    let serial: bool8 = layout.flag_size >= 8u64 && layout.flag_size <= options.length && |slice|::bytes_starts_with(@options[..layout.flag_size], "--shell=");
-    let command: @[u8] = match serial && layout.flag_size > 8u64 && layout.flag_size <= options.length {
-        true -> @options[8u64..layout.flag_size],
+    let dialog: bool8 = layout.flag_size >= 9u64 && layout.flag_size <= options.length && |slice|::bytes_starts_with(@options[..layout.flag_size], "--dialog=");
+    let serial: bool8 = dialog || (layout.flag_size >= 8u64 && layout.flag_size <= options.length && |slice|::bytes_starts_with(
+        @options[..layout.flag_size],
+        "--shell="
+    ));
+    let skip: u64 = match dialog {
+        true -> 9u64,
+        false -> 8u64
+    };
+    let command: @[u8] = match serial && layout.flag_size > skip && layout.flag_size <= options.length {
+        true -> @options[skip..layout.flag_size],
         false -> ""
+    };
+    mutable session: |shell|::Session = |shell|::Session { command: command, .. };
+    let ready: bool8 = match dialog {
+        true -> |shell|::start_dialog(@mutable session),
+        false -> !serial || command.length != 0u64
     };
     let capture: bool8 = !serial && layout.flag_size != 0u64;
     mutable plan: |schedule|::Plan = |schedule|::Plan { limit: 10000000000u64, .. };
-    let valid: bool8 = (!serial || command.length != 0u64) && (!capture || (layout.flag_size > 8u64 && layout.flag_size <= options.length && |schedule|::parse(
+    let valid: bool8 = ready && (!capture || (layout.flag_size > 8u64 && layout.flag_size <= options.length && |schedule|::parse(
         @options[8u64..layout.flag_size],
         @mutable plan
     )));
     mutable empty: [u8; 1];
     let code_status: i32 = match {
         valid && layout.valid && layout.offset <= options.length && layout.media == |choice|::DISK ->
-            with_disk(code, vars, ram, vram, media, @options[layout.offset..options.length], @mutable plan, capture, command, profile),
+            with_disk(code, vars, ram, vram, media, @options[layout.offset..options.length], @mutable plan, capture, @mutable session, profile),
         valid && layout.valid && layout.offset <= options.length && (layout.media == 0u8 || layout.media == |choice|::CD) ->
-            start_system(code, vars, ram, vram, media, @options[layout.offset..options.length], @mutable empty[0..0], @mutable plan, capture, command, profile),
+            start_system(
+                code,
+                vars,
+                ram,
+                vram,
+                media,
+                @options[layout.offset..options.length],
+                @mutable empty[0..0],
+                @mutable plan,
+                capture,
+                @mutable session,
+                profile
+            ),
         _ -> {
-            |stderr|::ErrorConsole::write_line("expected --shell=COMMAND or --frame=STEPS with optional PS/2 events before media options");
+            |stderr|::ErrorConsole::write_line("expected --shell=COMMAND, --dialog=WAIT[LF SEND LF WAIT]... or --frame=STEPS with optional PS/2 events before media options");
             2i32
         }
     };
@@ -232,7 +257,7 @@ machine boot_media(
 
 // The option payload is immutable and shared with the host loader.
 // Give the data drive a private writable copy for the duration of boot.
-machine with_disk(
+machine with_disk<'s>(
     code: @[u8],
     vars: @mutable [u8],
     ram: @mutable [u8],
@@ -241,7 +266,7 @@ machine with_disk(
     source: @[u8],
     plan: @mutable |schedule|::Plan,
     capture: bool8,
-    command: @[u8],
+    session: @mutable |shell|::Session<'s>,
     profile: @|disk|::Profile
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
@@ -256,7 +281,7 @@ machine with_disk(
             let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable backing);
             let copied: bool8 = |slice|::copy_bytes_range(source, data, 0u64, 0u64, source.length);
             let result: i32 = match copied && source.length <= data.length {
-                true -> start_system(code, vars, ram, vram, media, "", @mutable data[..source.length], plan, capture, command, profile),
+                true -> start_system(code, vars, ram, vram, media, "", @mutable data[..source.length], plan, capture, session, profile),
                 false -> 2i32
             };
             |pages|::release_plain::<u8>(move backing);
@@ -266,7 +291,7 @@ machine with_disk(
     status
 }
 
-machine start_system(
+machine start_system<'s>(
     code: @[u8],
     vars: @mutable [u8],
     ram: @mutable [u8],
@@ -276,7 +301,7 @@ machine start_system(
     secondary: @mutable [u8],
     plan: @mutable |schedule|::Plan,
     capture: bool8,
-    command: @[u8],
+    session: @mutable |shell|::Session<'s>,
     profile: @|disk|::Profile
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
@@ -339,8 +364,11 @@ machine start_system(
             |diag|::number(map.vars_base);
             |stderr|::ErrorConsole::write_line("");
             let limit: u64 = plan.limit;
-            mutable session: |shell|::Session = |shell|::Session { command: command, .. };
-            let status: i32 = execute(@mutable state, @mutable board, @mutable memory, plan, capture || profile.output, @mutable session, limit);
+            let result: i32 = execute(@mutable state, @mutable board, @mutable memory, plan, capture || profile.output, session, limit);
+            let status: i32 = match session.command.length > 0u64 && !session.done && result == 0i32 {
+                true -> 1i32,
+                false -> result
+            };
             match profile.sectors != 0u64 {
                 true -> {
                     |stderr|::ErrorConsole::write("sparse ATA sectors=");

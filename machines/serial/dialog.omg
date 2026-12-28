@@ -1,0 +1,90 @@
+// Alternate literal waits and input lines, ending with a wait. Each
+// match starts after the preceding line's CR has entered the UART.
+use {omega}/language/core/collections/slice.omg;
+
+public data State [copy] {
+    enabled: bool8;
+    start: u64;
+    end: u64;
+    count: u64;
+    window: [u8; 128];
+}
+
+public machine valid(
+    plan: @[u8]
+) -> bool8
+    reaches none
+{
+    let cr: u64 = |slice|::find_byte(plan, 13u8, 0u64);
+    let nul: u64 = |slice|::find_byte(plan, 0u8, 0u64);
+    transition cr == plan.length && nul == plan.length {
+        true -> lines(plan, 0u64, true),
+        false -> false
+    }
+
+    machine lines(
+        plan: @[u8],
+        at: u64,
+        wait: bool8
+    ) -> bool8
+        requires at <= plan.length
+        terminates by plan.length - at
+        reaches none
+    {
+        let end: u64 = |slice|::find_byte(plan, 10u8, at);
+        transition {
+            wait && (end == at || end -% at > 128u64) -> false,
+            end >= at && end < plan.length -> lines(plan, end + 1u64, !wait),
+            _ -> wait
+        }
+    }
+}
+
+public machine begin(
+    s: @mutable State,
+    plan: @[u8],
+    at: u64
+)
+    requires at <= plan.length
+    reaches none
+{
+    s.enabled = true;
+    s.start = at;
+    s.end = |slice|::find_byte(plan, 10u8, at);
+    s.count = 0u64;
+}
+
+// Keep only the last 128 bytes. Check a candidate backwards so that
+// repeated and overlapping prefixes never hide a later match.
+public machine observe(
+    s: @mutable State,
+    plan: @[u8],
+    byte: u8
+) -> bool8
+    reaches none
+{
+    s.window[s.count & 127u64] = byte;
+    s.count = s.count +% 1u64;
+    let length: u64 = s.end -% s.start;
+    transition length != 0u64 && length <= 128u64 && length <= s.count && s.end <= plan.length {
+        true -> same(s, plan, length),
+        false -> false
+    }
+
+    machine same(
+        s: @State,
+        plan: @[u8],
+        left: u64
+    ) -> bool8
+        terminates by left
+        reaches none
+    {
+        let index: u64 = s.start +% left -% 1u64;
+        let slot: u64 = (s.count -% (s.end -% index)) & 127u64;
+        transition {
+            left == 0u64 -> true,
+            index < plan.length && s.window[slot] == plan[index] -> same(s, plan, left - 1u64),
+            _ -> false
+        }
+    }
+}

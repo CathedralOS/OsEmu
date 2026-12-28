@@ -1,4 +1,5 @@
 use events.omg;
+use config.omg;
 use {window}/window.omg as api;
 use {window}/input.omg;
 use {osemu_devices}/ports.omg;
@@ -6,6 +7,51 @@ use {osemu_devices}/ports.omg;
 public trait DesktopTests {
     machine run()
         crashes? Trap;
+}
+
+machine boot_options()
+    satisfies DesktopTests::run
+{
+    mutable r: |config|::Run;
+    check(!|config|::accept(@mutable r, 1u64, "--ram=512"));
+    check(|config|::accept(@mutable r, 1u64, "--boot"));
+    check(!|config|::accept(@mutable r, 2u64, "--boot"));
+    check(|config|::accept(@mutable r, 2u64, "--ram=4096"));
+    check(!|config|::accept(@mutable r, 3u64, "--ram=512"));
+    check(|config|::accept(@mutable r, 3u64, "--net"));
+    check(|config|::accept(@mutable r, 4u64, "--cpu=x86-64-v2"));
+    check(|config|::accept(@mutable r, 5u64, "--tsc-per-pit=1024"));
+    check(|config|::accept(@mutable r, 6u64, "--rtc=2024-02-29"));
+    check(|config|::accept(@mutable r, 7u64, "--ahci-cd-msi"));
+    check(!|config|::accept(@mutable r, 8u64, "--piix-dma"));
+    check(!|config|::accept(@mutable r, 8u64, "--sparse-out=64,256"));
+    check(|config|::accept(@mutable r, 8u64, "--sparse=64,256"));
+    check(!|config|::accept(@mutable r, 9u64, "--disk=other"));
+    check(!|config|::cold(r, 65536u64, 4096u64, 0u64, 0u64, 0u64).valid);
+    check(!|config|::accept(@mutable r, 9u64, "--cdrom="));
+    check(|config|::accept(@mutable r, 9u64, "--cdrom=guest.iso"));
+    check(r.optical.index == 9u64 && r.optical.offset == 8u64 && r.v2 && r.dated && r.days != 0u64);
+    check(!|config|::cold(r, 65536u64, 4096u64, 0u64, 0u64, 2049u64).valid);
+    let p: |config|::Plan = |config|::cold(r, 65536u64, 4096u64, 0u64, 0u64, 0x1_2000_0000u64);
+    check(p.valid && p.profile.network && p.profile.sata && p.profile.optical && p.profile.msi && p.profile.pit_shift == 4u8);
+    check(p.ram == 0x100000000u64 && p.first == 0x10400000u64 && p.iso == 0x1_2000_0000u64);
+}
+
+machine dual_disk_options()
+    satisfies DesktopTests::run
+{
+    mutable r: |config|::Run;
+    check(|config|::accept(@mutable r, 1u64, "--boot"));
+    check(|config|::accept(@mutable r, 2u64, "--disk=esp.raw"));
+    check(!|config|::accept(@mutable r, 3u64, "--sparse=1"));
+    check(|config|::accept(@mutable r, 3u64, "--secondary=guest.raw"));
+    check(r.disk.offset == 7u64 && r.secondary.offset == 12u64);
+    check(!|config|::cold(r, 65536u64, 4096u64, 0u64, 0u64, 0u64).valid);
+    check(!|config|::cold(r, 65536u64, 0u64, 65536u64, 32768u64, 0u64).valid);
+    let p: |config|::Plan = |config|::cold(r, 65536u64, 4096u64, 65536u64, 32768u64, 0u64);
+    check(p.valid && p.ram == 0x10000000u64 && p.first == 65536u64 && p.second == 32768u64);
+    check(|config|::accept(@mutable r, 4u64, "--cdrom=other"));
+    check(!|config|::cold(r, 65536u64, 4096u64, 65536u64, 32768u64, 4096u64).valid);
 }
 
 machine check(

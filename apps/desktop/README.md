@@ -1,7 +1,7 @@
 # OsEmu desktop
 
-Continue a trusted [OSFC checkpoint](../../machines/cold_checkpoint/) in a
-native Omega window. The headless runner can handle the long firmware and
+Boot x86-64 firmware or continue a trusted [OSFC checkpoint](../../machines/cold_checkpoint/)
+in a native Omega window. The headless runner can handle the long firmware and
 installer boot once. Open the resulting file repeatedly to try different
 inputs from the same state. Each session has its own RAM, firmware variable
 store and writable disks. Keep checkpoints private.
@@ -15,13 +15,41 @@ and its `STOCK`, `OUT`, `VARS` and `CODE` paths.
 ```
 omega build --build-dir build/reset apps/reset/build.omg
 omega build --build-dir build/desktop apps/desktop/build.omg
+build/desktop/osemu_desktop --boot --disk="$OUT/desktop.raw" \
+  --secondary="$STOCK/guest.raw" "$CODE" "$VARS"
+```
+
+For an installer, supply a local bootable ISO. This example gives the
+guest a blank 64 GiB disk and reserves space for 1024 MiB of writes.
+Choose the write budget to fit your workload. A full disk installation
+may require substantially more storage than this boot test.
+
+```
+build/desktop/osemu_desktop --boot --ram=4096 --cpu=x86-64-v2 \
+  --ahci-cd-msi --sparse=64,1024 --cdrom="$ISO" --tsc-per-pit=1024 \
+  --reboot --save "$CODE" "$VARS" > build/installer.osfc
+```
+
+Place hardware options after `--boot` and before the two firmware paths.
+The default is a 256 MiB PC with legacy IDE. Choose one of `--piix-dma`,
+`--virtio-blk`, `--ahci`, `--ahci-msi`, `--ahci-cd` or `--ahci-cd-msi`.
+Only the last two put the optical drive on SATA. `--net` connects a
+[private Ethernet peer](../../docs/net.md). `--rtc=YYYY-MM-DD` sets a
+start date. The two raw disk options each accept up to 128 MiB. A secondary
+disk requires IDE and takes the place of a CD. Optical media can be up to
+8 GiB. `--sparse=GiB,MiB` replaces the raw primary with a blank sparse
+disk. [Checkpoint size limits](../../machines/cold_checkpoint/) still apply.
+
+## Resume a session
+
+```
 build/reset/osemu_reset --save-at=6000000000 --secondary "$STOCK/guest.raw" \
   "$VARS" "$OUT/desktop.raw" < "$CODE" > build/picker.osfc 2> build/picker.log
 build/desktop/osemu_desktop --save build/picker.osfc > build/next.osfc
 build/desktop/osemu_desktop build/next.osfc
 ```
 
-For an optical boot, pass the original ISO as the second path. Repeat
+For an optical checkpoint, pass the original ISO as the second path. Repeat
 `--cpu=x86-64-v2` only if used for the initial boot. RAM size and storage
 topology come from the file.
 

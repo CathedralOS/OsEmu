@@ -9,7 +9,7 @@ OVMF from a GPT disk. A [separately linked Cathedral user
 program](docs/bundle.md) also runs and returns zero. The full Cathedral
 desktop reaches its user picker through [OVMF](docs/bundle.md#cold-boot-the-desktop)
 and synthetic UEFI. Both 1024×768 frames matched QEMU byte for byte.
-The [native desktop app](apps/desktop/) continues a firmware checkpoint
+The [native desktop app](apps/desktop/) boots firmware or resumes a checkpoint
 with live VGA, PS/2 input and save on close. For serial guests,
 [terminal_grid](tools/terminal/) renders the current screen from a UART log.
 The [Alpine live CD](docs/reset-frame.md#exercise-the-live-system) boots

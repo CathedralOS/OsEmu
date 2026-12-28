@@ -22,13 +22,7 @@ use {osemu_vga}/dispi.omg;
 use {osemu_pc_host}/boot.omg as firmware;
 use {silicon_x86_reset}/reset.omg;
 
-public data Run [copy] {
-    limit: u64;
-    hidden: bool8;
-    save: bool8;
-    v2: bool8;
-    reboot: bool8;
-}
+use config.omg;
 data Session {
     boot: |reset|::State;
     reboot: bool8;
@@ -216,7 +210,7 @@ public machine start<'m>(
     system: @mutable |cold|::System<'m>,
     pixels: @mutable [u32],
     extra: @mutable [|code_cache|::Entry],
-    run: Run,
+    run: |config|::Run,
     step: u64,
     recent: u64
 ) -> i32
@@ -225,14 +219,17 @@ public machine start<'m>(
 {
     mutable window: |api|::Window;
     mutable state: Session;
-    state.boot.long_mode = true;
+    state.boot = |reset|::create();
+    state.boot.long_mode = !run.boot;
+    let lba: bool8 = (run.disk.index != 0u64 || run.sectors != 0u64) && !run.machine_profile.sata && !run.machine_profile.virtio;
+    let configured: bool8 = !run.boot || |firmware|::configure(@mutable state.boot, board, system.memory.ram.data_bytes.length, run.v2, run.days, lba);
     state.reboot = run.reboot;
     state.redraw = true;
     state.step = step;
     state.recent = recent;
     state.interval = |clock|::TimeHost::monotonic_ticks_per_second() / 30u64;
     let bounds: |api|::WindowBounds = |api|::WindowBounds { left: 80, top: 80, width: 1024, height: 768 };
-    let opened: bool8 = |api|::WindowHost::open_hidden(@mutable window, "OsEmu", bounds);
+    let opened: bool8 = configured && |api|::WindowHost::open_hidden(@mutable window, "OsEmu", bounds);
     let ready: bool8 = opened && (run.hidden || |api|::WindowHost::show(@mutable window));
     let status: i32 = match ready {
         true -> pump(@mutable window, board, system, @mutable state, pixels, extra, run.limit),

@@ -1,0 +1,188 @@
+// Retain file argument positions, never host handles in the PC.
+use {osemu_reset_scanout}/options.omg;
+use {osemu_pc}/assembly.omg;
+use {osemu_ata}/sparse.omg;
+use {osemu_ata_stream}/stream.omg;
+use {osemu_flash}/flash.omg;
+use {osemu_vga}/vga.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public data File [copy] {
+    index: u64;
+    offset: u64;
+}
+
+public data Run [copy] {
+    limit: u64;
+    hidden: bool8;
+    save: bool8;
+    v2: bool8;
+    reboot: bool8;
+    boot: bool8;
+    mib: u64;
+    days: u64;
+    dated: bool8;
+    clocked: bool8;
+    bus: bool8;
+    machine_profile: |assembly|::Profile;
+    disk: File;
+    vars: File;
+    secondary: File;
+    optical: File;
+    sectors: u64;
+    slots: u64;
+}
+
+public machine accept(
+    r: @mutable Run,
+    index: u64,
+    text: @[u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match {
+        !r.reboot && |slice|::bytes_equal(text, "--reboot") -> {
+            r.reboot = true;
+            true
+        },
+        !r.hidden && |slice|::bytes_equal(text, "--hidden") -> {
+            r.hidden = true;
+            true
+        },
+        !r.v2 && |slice|::bytes_equal(text, "--cpu=x86-64-v2") -> {
+            r.v2 = true;
+            true
+        },
+        !r.save && |slice|::bytes_equal(text, "--save") -> {
+            r.save = true;
+            true
+        },
+        r.limit == 0u64 && |options|::steps(text) != 0u64 -> {
+            r.limit = |options|::steps(text);
+            true
+        },
+        !r.boot && |slice|::bytes_equal(text, "--boot") -> {
+            r.boot = true;
+            true
+        },
+        r.boot -> hardware(r, index, text),
+        _ -> false
+    };
+    ok
+}
+
+machine hardware(
+    r: @mutable Run,
+    index: u64,
+    text: @[u8]
+) -> bool8
+    reaches none
+{
+    let mode: |options|::Bus = |options|::bus(text);
+    let budget: |options|::Budget = |options|::budget(text);
+    let ok: bool8 = match {
+        !r.bus && !(mode in |options|::Bus::Piix) -> {
+            r.bus = true;
+            r.machine_profile.dma = mode in |options|::Bus::PiixDma;
+            r.machine_profile.virtio = mode in |options|::Bus::Virtio;
+            r.machine_profile.sata = !r.machine_profile.dma && !r.machine_profile.virtio;
+            r.machine_profile.optical = mode in |options|::Bus::SataCd || mode in |options|::Bus::SataCdMsi;
+            r.machine_profile.msi = mode in |options|::Bus::SataMsi || mode in |options|::Bus::SataCdMsi;
+            true
+        },
+        !r.machine_profile.network && |slice|::bytes_equal(text, "--net") -> {
+            r.machine_profile.network = true;
+            true
+        },
+        !r.clocked && |options|::rate(text) <= 4u8 -> {
+            r.clocked = true;
+            r.machine_profile.pit_shift = |options|::rate(text);
+            true
+        },
+        !r.dated && |options|::rtc_days(text) <= |options|::MAX_DAY -> {
+            r.dated = true;
+            r.days = |options|::rtc_days(text);
+            true
+        },
+        r.mib == 0u64 && |options|::ram_mib(text) != 0u64 -> {
+            r.mib = |options|::ram_mib(text);
+            true
+        },
+        r.disk.index == 0u64 && r.sectors == 0u64 && budget.gib != 0u64 && !budget.output -> {
+            r.sectors = budget.gib <<% 21u64;
+            r.slots = match budget.mib == 0u64 {
+                true -> |stream|::MAX_SLOTS,
+                false -> budget.mib *% 16u64
+            };
+            true
+        },
+        r.disk.index == 0u64 && r.sectors == 0u64 && text.length > 7u64 && |slice|::bytes_starts_with(text, "--disk=") -> {
+            r.disk = File { index: index, offset: 7u64 };
+            true
+        },
+        r.secondary.index == 0u64 && text.length > 12u64 && |slice|::bytes_starts_with(text, "--secondary=") -> {
+            r.secondary = File { index: index, offset: 12u64 };
+            true
+        },
+        r.optical.index == 0u64 && text.length > 8u64 && |slice|::bytes_starts_with(text, "--cdrom=") -> {
+            r.optical = File { index: index, offset: 8u64 };
+            true
+        },
+        _ -> false
+    };
+    ok
+}
+
+public data Plan [copy] {
+    valid: bool8;
+    start: u64;
+    code: u64;
+    vars: u64;
+    ram: u64;
+    vram: u64;
+    first: u64;
+    second: u64;
+    iso: u64;
+    step: u64;
+    recent: u64;
+    profile: |assembly|::Profile;
+}
+
+public machine cold(
+    r: Run,
+    code: u64,
+    vars: u64,
+    disk: u64,
+    second: u64,
+    iso: u64
+) -> Plan
+    reaches none
+{
+    let mib: u64 = match r.mib == 0u64 {
+        true -> 256u64,
+        false -> r.mib
+    };
+    let first: u64 = match r.sectors != 0u64 {
+        true -> |sparse|::required(r.sectors, r.slots),
+        false -> disk
+    };
+    let p: |assembly|::Profile = r.machine_profile;
+    let valid: bool8 = r.boot && |flash|::layout(code, vars).valid && mib >= 64u64 && mib <= |options|::MAX_MIB && (r.disk.index == 0u64 || |options|::fits(
+        |options|::DISK,
+        disk
+    )) && (r.secondary.index == 0u64 || |options|::fits(|options|::DISK, second)) && (r.optical.index == 0u64 || |options|::fits(|options|::CD, iso))
+        && (r.sectors == 0u64 || first != 0u64) && (first != 0u64 || (!p.virtio && (!p.sata || p.optical))) && (!p.optical || iso != 0u64) && (second == 0u64
+        || (iso == 0u64 && !p.sata && !p.virtio));
+    Plan {
+        valid: valid,
+        code: code,
+        vars: vars,
+        ram: mib <<% 20u64,
+        vram: |vga|::DEFAULT_BYTES,
+        first: first,
+        second: second,
+        iso: iso,
+        profile: p,
+        ..
+    }
+}

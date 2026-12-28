@@ -23,7 +23,9 @@ use {omega}/language/core/collections/byte_observation.omg as bytes;
 use {omega}/language/core/collections/slice.omg;
 use {osemu_storage_state}/payload.omg as drives;
 use {osemu_images}/input.omg;
-use {osemu_reset_scanout}/options.omg;
+use config.omg;
+use {osemu_flash}/flash.omg;
+use {osemu_ata}/sparse.omg;
 use {osemu_pc}/assembly.omg;
 use {osemu_cold_checkpoint}/image.omg;
 
@@ -32,6 +34,7 @@ machine usage(
     reaches |streams|::StandardError
 {
     |stderr|::ErrorConsole::write_line("usage: osemu_desktop [--hidden] [--steps=N] [--save] [--reboot] [--cpu=x86-64-v2] CHECKPOINT.osfc [ORIGINAL.iso]");
+    |stderr|::ErrorConsole::write_line("  or: osemu_desktop --boot [options] [--disk=FILE | --sparse=GiB,MiB] [--cdrom=FILE | --secondary=FILE] CODE.fd VARS.fd");
     2i32
 }
 
@@ -49,13 +52,13 @@ public machine main()
     terminates?
     reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |streams|::ProcessArguments + |process|::ProcessExit + |vm|::OsPageMemory + |streams|::StandardError + |clock|::TimeHost
 {
-    mutable run: |live|::Run;
+    mutable run: |config|::Run;
     let code: i32 = blocks? parse(@mutable run, 1u64);
     |process|::ProcessExit::exit_process(code);
 }
 
 machine parse(
-    run: @mutable |live|::Run,
+    run: @mutable |config|::Run,
     index: u64
 ) -> i32
     blocks?
@@ -71,7 +74,7 @@ machine parse(
 }
 
 machine option_or_path(
-    run: @mutable |live|::Run,
+    run: @mutable |config|::Run,
     index: u64,
     text: @[u8]
 ) -> i32
@@ -79,32 +82,10 @@ machine option_or_path(
     terminates?
     reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |streams|::ProcessArguments + |process|::ProcessExit + |vm|::OsPageMemory + |streams|::StandardError + |clock|::TimeHost
 {
-    let accepted: bool8 = match {
-        !run.reboot && |slice|::bytes_equal(text, "--reboot") -> {
-            run.reboot = true;
-            true
-        },
-        !run.hidden && |slice|::bytes_equal(text, "--hidden") -> {
-            run.hidden = true;
-            true
-        },
-        !run.v2 && |slice|::bytes_equal(text, "--cpu=x86-64-v2") -> {
-            run.v2 = true;
-            true
-        },
-        !run.save && |slice|::bytes_equal(text, "--save") -> {
-            run.save = true;
-            true
-        },
-        run.limit == 0u64 && |options|::steps(text) != 0u64 -> {
-            run.limit = |options|::steps(text);
-            true
-        },
-        _ -> false
-    };
+    let accepted: bool8 = |config|::accept(run, index, text);
     let option: bool8 = |slice|::bytes_starts_with(text, "--");
     transition {
-        accepted && index < 6u64 -> blocks? parse(run, index + 1u64),
+        accepted && index < 20u64 -> blocks? parse(run, index + 1u64),
         text.length == 0u64 || option || (run.hidden && run.limit == 0u64) -> usage(),
         _ -> blocks? source(text, index +% 1u64, $run)
     }
@@ -135,7 +116,7 @@ machine length(
 machine source(
     path: @[u8],
     index: u64,
-    run: |live|::Run
+    run: |config|::Run
 ) -> i32
     blocks?
     terminates?
@@ -152,17 +133,29 @@ machine source(
     let n: u64 = blocks? length(path);
     let status: i32 = match {
         !(end in |args|::ArgumentRead::End) || (path_size == 0u64 && !(arg in |args|::ArgumentRead::End)) -> usage(),
-        n < |image|::FIXED || n > |image|::MAX_IMAGE -> fail("expected a regular OSFC file up to 8 GiB"),
+        run.boot && path_size == 0u64 -> usage(),
+        run.boot && (n == 0u64 || n >= |flash|::MAX_SIZE) -> fail("expected firmware CODE image"),
+        !run.boot && (n < |image|::FIXED || n > |image|::MAX_IMAGE) -> fail("expected a regular OSFC file up to 8 GiB"),
         _ ->
             match |pages|::allocate_zeroed::<u8>(n) {
-                |pages|::ZeroedAllocation::<u8>::Failed -> fail("cannot allocate OSFC input"),
+                |pages|::ZeroedAllocation::<u8>::Failed -> fail("cannot allocate input"),
                 |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
                     mutable buf: |pages|::PageBuffer<u8> = move storage;
                     let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buf);
                     let read: bool8 = blocks? |input|::read_image(path, data);
-                    let code: i32 = match read && path_size <= 4096u64 {
-                        true -> blocks? optical(@data[..], @name[..path_size], run),
-                        false -> fail("cannot read OSFC input")
+                    mutable request: |config|::Run = run;
+                    match {
+                        run.boot -> {
+                            request.vars.index = index;
+                        },
+                        path_size > 0u64 -> {
+                            request.optical.index = index;
+                        },
+                        _ -> {}
+                    };
+                    let code: i32 = match read {
+                        true -> blocks? optical(@data[..], request),
+                        false -> fail("cannot read input")
                     };
                     |pages|::release_plain::<u8>(move buf);
                     code
@@ -183,35 +176,107 @@ machine bank(
     }
 }
 
+machine measure(
+    file: |config|::File
+) -> u64
+    blocks?
+    reaches |streams|::ProcessArguments + |fs|::FilesystemMetadataQuery
+{
+    mutable path: [u8; 4096];
+    let arg: |args|::ArgumentRead = match file.index != 0u64 {
+        true -> |args|::ProcessArgumentReader::read_argument(file.index, @mutable path[..]),
+        false -> |args|::ArgumentRead::End
+    };
+    transition arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && file.offset < arg.length {
+        true -> blocks? length(@path[file.offset..arg.length]),
+        false -> 0u64
+    }
+}
+
+machine read(
+    file: |config|::File,
+    data: @mutable [u8]
+) -> bool8
+    blocks?
+    reaches |streams|::ProcessArguments + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataMutation + |fs|::FilesystemNamespaceMutation
+{
+    mutable path: [u8; 4096];
+    let arg: |args|::ArgumentRead = match file.index != 0u64 {
+        true -> |args|::ProcessArgumentReader::read_argument(file.index, @mutable path[..]),
+        false -> |args|::ArgumentRead::End
+    };
+    transition {
+        file.index == 0u64 -> true,
+        arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && file.offset < arg.length ->
+            blocks? |input|::read_image(@path[file.offset..arg.length], data),
+        _ -> false
+    }
+}
+
+machine saved(
+    src: @[u8]
+) -> |config|::Plan
+    reaches none
+{
+    let h: |image|::Header = |image|::header(src);
+    let d: |drives|::Layout = |image|::topology(src);
+    let valid: bool8 = h.valid && h.ram >= 0x4000000u64 && h.ram <= 0x400000000u64 && h.ram % 1048576u64 == 0u64 && h.vram == |vga|::DEFAULT_BYTES
+        && d.valid && d.fixed_ports && !d.second.sparse && d.second.bytes <= 0x8000000u64 && d.wide == (h.ram > 0xc0000000u64);
+    |config|::Plan {
+        valid: valid,
+        start: |image|::FIXED,
+        code: h.code,
+        vars: h.vars,
+        ram: h.ram,
+        vram: h.vram,
+        first: d.first.bytes,
+        second: d.second.bytes,
+        iso: d.disc_bytes,
+        step: h.step,
+        recent: h.recent,
+        profile: |assembly|::Profile {
+            sata: d.sata,
+            optical: d.sata_cd,
+            msi: d.msi,
+            dma: d.dma,
+            virtio: h.virtio,
+            network: h.network,
+            ..
+        }
+    }
+}
+
 machine optical(
     src: @[u8],
-    path: @[u8],
-    run: |live|::Run
+    run: |config|::Run
 ) -> i32
     blocks?
     terminates?
     reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |streams|::ProcessArguments + |process|::ProcessExit + |vm|::OsPageMemory + |streams|::StandardError + |clock|::TimeHost
 {
-    let h: |image|::Header = |image|::header(src);
-    let d: |drives|::Layout = |image|::topology(src);
-    let n: u64 = blocks? length(path);
-    let valid: bool8 = h.valid && h.ram >= 0x4000000u64 && h.ram <= 0x400000000u64 && h.ram % 1048576u64 == 0u64 && h.vram == |vga|::DEFAULT_BYTES
-        && d.valid && d.fixed_ports && !d.second.sparse && d.second.bytes <= 0x8000000u64 && d.wide == (h.ram > 0xc0000000u64);
+    let n: u64 = blocks? measure(run.optical);
+    let h: |config|::Plan = match run.boot {
+        true -> {
+            let vars: u64 = blocks? measure(run.vars);
+            let first: u64 = blocks? measure(run.disk);
+            let second: u64 = blocks? measure(run.secondary);
+            |config|::cold(run, src.length, vars, first, second, n)
+        },
+        false -> saved(src)
+    };
     let result: i32 = match {
-        !valid || run.limit > 0xffffffffffffffffu64 - h.step -> fail("invalid OSFC geometry or step range"),
-        (path.length > 0u64 && n == 0u64) || n != d.disc_bytes || n > 0x200000000u64 -> fail("OSFC needs its original optical image"),
+        run.boot && !h.valid -> fail("invalid firmware pair, disk geometry or storage profile"),
+        !h.valid || run.limit > 0xffffffffffffffffu64 - h.step -> fail("invalid OSFC geometry or step range"),
+        (run.optical.index > 0u64 && n == 0u64) || n != h.iso || n > 0x200000000u64 -> fail("OSFC needs its original optical image"),
         _ ->
             match bank(n) {
                 |pages|::ZeroedAllocation::<u8>::Failed -> fail("cannot allocate optical image"),
                 |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
                     mutable buf: |pages|::PageBuffer<u8> = move storage;
                     let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buf);
-                    let read: bool8 = match n == 0u64 {
-                        true -> true,
-                        false -> blocks? |input|::read_image(path, data)
-                    };
-                    let code: i32 = match read {
-                        true -> memory(src, @data[..], run, h, d),
+                    let complete: bool8 = blocks? read(run.optical, data);
+                    let code: i32 = match complete {
+                        true -> blocks? memory(src, @data[..], run, h),
                         false -> fail("cannot read optical image")
                     };
                     |pages|::release_plain::<u8>(move buf);
@@ -225,10 +290,10 @@ machine optical(
 machine memory(
     src: @[u8],
     disc: @[u8],
-    run: |live|::Run,
-    h: |image|::Header,
-    d: |drives|::Layout
+    run: |config|::Run,
+    h: |config|::Plan
 ) -> i32
+    blocks?
     terminates?
     reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |streams|::ProcessArguments + |process|::ProcessExit + |vm|::OsPageMemory + |streams|::StandardError + |clock|::TimeHost
 {
@@ -244,12 +309,11 @@ machine memory(
                         |pages|::ZeroedAllocation::<u8>::Failed -> fail("cannot allocate variable store"),
                         |pages|::ZeroedAllocation::<u8>::Ready { storage as backing } -> {
                             mutable vars: |pages|::PageBuffer<u8> = move backing;
-                            let rc: i32 = disks(
+                            let rc: i32 = blocks? disks(
                                 src,
                                 disc,
                                 run,
                                 h,
-                                d,
                                 |pages|::as_mut_slice::<u8>(@mutable ram),
                                 |pages|::as_mut_slice::<u8>(@mutable vram),
                                 |pages|::as_mut_slice::<u8>(@mutable vars)
@@ -272,49 +336,49 @@ machine memory(
 machine disks(
     src: @[u8],
     disc: @[u8],
-    run: |live|::Run,
-    h: |image|::Header,
-    d: |drives|::Layout,
+    run: |config|::Run,
+    h: |config|::Plan,
     ram: @mutable [u8],
     vram: @mutable [u8],
     vars: @mutable [u8]
 ) -> i32
+    blocks?
     terminates?
     reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |streams|::ProcessArguments + |process|::ProcessExit + |vm|::OsPageMemory + |streams|::StandardError + |clock|::TimeHost
 {
-    let end: u64 = |image|::FIXED +% h.code;
-    let result: i32 = match bank(d.first.bytes) {
+    let end: u64 = h.start +% h.code;
+    let result: i32 = match bank(h.first) {
         |pages|::ZeroedAllocation::<u8>::Failed -> fail("cannot allocate primary disk"),
         |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
             mutable first: |pages|::PageBuffer<u8> = move storage;
-            let status: i32 = match bank(d.second.bytes) {
+            let status: i32 = match bank(h.second) {
                 |pages|::ZeroedAllocation::<u8>::Failed -> fail("cannot allocate secondary disk"),
                 |pages|::ZeroedAllocation::<u8>::Ready { storage as backing } -> {
                     mutable second: |pages|::PageBuffer<u8> = move backing;
-                    let rc: i32 = match end >= |image|::FIXED && end <= src.length {
-                        true -> {
-                            let profile: |assembly|::Profile = |assembly|::Profile {
-                                sata: d.sata,
-                                optical: d.sata_cd,
-                                msi: d.msi,
-                                dma: d.dma,
-                                virtio: h.virtio,
-                                network: h.network,
-                                ..
+                    let primary: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable first);
+                    let secondary: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable second);
+                    let loaded: bool8 = blocks? read(run.vars, vars);
+                    let a: bool8 = blocks? read(run.disk, primary);
+                    let b: bool8 = blocks? read(run.secondary, secondary);
+                    let rc: i32 = match {
+                        !loaded || !a || !b -> fail("could not load VARS or disk image"),
+                        end >= h.start && end <= src.length -> {
+                            mutable system: |cold|::System = |assembly|::bind(h.profile, @src[h.start..end], vars, ram, vram, primary, disc, secondary);
+                            match run.sectors != 0u64 {
+                                true -> {
+                                    system.disk.drive.layout = |sparse|::Layout {
+                                        mode: |sparse|::Mode::Sparse,
+                                        sectors: run.sectors,
+                                        capacity: run.slots,
+                                        table: |sparse|::pages(run.sectors) *% 4u64,
+                                        ..
+                                    };
+                                },
+                                false -> {}
                             };
-                            mutable system: |cold|::System = |assembly|::bind(
-                                profile,
-                                @src[|image|::FIXED..end],
-                                vars,
-                                ram,
-                                vram,
-                                |pages|::as_mut_slice::<u8>(@mutable first),
-                                disc,
-                                |pages|::as_mut_slice::<u8>(@mutable second)
-                            );
                             resume(src, run, h, @mutable system)
                         },
-                        false -> fail("missing firmware")
+                        _ -> fail("missing firmware")
                     };
                     |pages|::release_plain::<u8>(move second);
                     rc
@@ -329,8 +393,8 @@ machine disks(
 
 machine resume<'m>(
     src: @[u8],
-    run: |live|::Run,
-    h: |image|::Header,
+    run: |config|::Run,
+    h: |config|::Plan,
     system: @mutable |cold|::System<'m>
 ) -> i32
     terminates?
@@ -345,16 +409,11 @@ machine resume<'m>(
         true -> run.limit,
         false -> 0xffffffffffffffffu64 - h.step
     };
-    let bounded: |live|::Run = |live|::Run {
-        limit: limit,
-        hidden: run.hidden,
-        v2: run.v2,
-        save: run.save,
-        reboot: run.reboot
-    };
+    mutable bounded: |config|::Run = run;
+    bounded.limit = limit;
     let result: i32 = match {
         !|cpu|::set_x86_64_v2(@mutable board.processor, run.v2) -> fail("CPU profile requires atomic RAM"),
-        !|checkpoint|::resume(@mutable board, system, src) -> 2i32,
+        !run.boot && !|checkpoint|::resume(@mutable board, system, src) -> 2i32,
         _ ->
             match |pages|::allocate_zeroed::<u32>(h.vram) {
                 |pages|::ZeroedAllocation::<u32>::Failed -> fail("cannot allocate desktop surface"),

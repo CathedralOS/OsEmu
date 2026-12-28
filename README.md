@@ -24,7 +24,9 @@ boots to an initramfs shell.
 continue at an instruction boundary or at a shell prompt.
 The [Ubuntu arm64 netboot lab](firmware/arm64/) reaches the installer
 initramfs shell and [Ubuntu Base on disk](docs/arm64.md#ubuntu-base-on-arm64)
-runs dash as PID 1. The [isolated network lab](docs/net.md) runs
+runs dash as PID 1. [Ubuntu Minimal 24.04.5 LTS](firmware/arm64/#ubuntu-minimal-with-systemd)
+starts systemd and reaches the serial login prompt across four checkpoints.
+The [isolated network lab](docs/net.md) runs
 an x86 Linux guest against an in-memory ARP and ICMP peer.
 
 ## Develop

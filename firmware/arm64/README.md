@@ -212,6 +212,26 @@ app/osemu_arm64 --rtc --systemd-dtb ../ubuntu/initrd ubuntu-24.04-minimal-cloudi
 qemu-system-aarch64 -machine virt,accel=tcg,gic-version=2 -cpu cortex-a53 -smp 1 -m 512M -nodefaults -display none -serial mon:stdio -rtc base=2026-01-01T00:00:00,clock=vm -kernel ../ubuntu/Image -initrd ../ubuntu/initrd -dtb ubuntu.dtb -drive if=none,file=ubuntu-24.04-minimal-cloudimg-arm64.squashfs,readonly=on,format=raw,id=disk -device virtio-blk-device,drive=disk,bus=virtio-mmio-bus.0 -append 'earlycon=pl011,0x09000000 console=ttyAMA0 nokaslr rootfstype=squashfs boot=local root=/dev/vda ro overlayroot=tmpfs cloud-init=disabled systemd.show_status=true'
 ```
 
+The Ubuntu guest booted Linux 7.0.0-31-generic, ran systemd
+255.4-1ubuntu8.19 as PID 1, started `serial-getty@ttyAMA0.service` and reached
+`getty.target`. In the checkpoint test we saved at 17,000,000,003
+steps and used `--resave-at` at steps 26,000,000,005, 36,000,000,007
+and 39,000,000,011 before the final `--load-dialog`. The wait matched
+at PC `0xffff800081086bb8` after `0x0000000afb24d433` instructions
+retired. No user logged in.
+
+```
+Ubuntu 24.04.5 LTS ubuntu ttyAMA0
+
+ubuntu login:
+```
+
+Those final 51 bytes, including CRLF pairs and the trailing space,
+matched QEMU 11.0.2 byte for byte. Their SHA-256 was
+`f504fa84183d7b0df35b19d6aa71e5df4d1cfb36153572a42fb257fc3e5e5dd3`.
+Timestamps and service ordering earlier in the log differ between the
+two emulators.
+
 ## Debian 13 netboot and serial check
 
 Place the unmodified `linux` and `initrd.gz` files from the

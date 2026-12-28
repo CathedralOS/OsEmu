@@ -236,6 +236,16 @@ public machine synchronize<'a>(
 ) -> bool8
     reaches none
 {
+    sample(state, b);
+    |gic|::highest(@b.controller) != |gic|::NONE
+}
+
+machine sample<'a>(
+    state: @|cpu|::Cpu,
+    b: @mutable Board<'a>
+)
+    reaches none
+{
     let physical: u64 = match |cpu|::physical_timer(state) {
         true -> 0x40000000u64,
         false -> 0u64
@@ -253,7 +263,6 @@ public machine synchronize<'a>(
         false -> 0u64
     };
     |gic|::sample(@mutable b.controller, physical | virtual | uart | storage);
-    |gic|::highest(@b.controller) != |gic|::NONE
 }
 
 // UARTCLK is 24 MHz and the architected timer runs at 62.5 MHz.
@@ -315,7 +324,7 @@ public machine wake<'a>(
 
 // No instruction in this window can update the GIC, timer controls,
 // PL011, DMA state or interrupt masks. End at a timer boundary and use
-// ordinary stepping while an interrupt or UART timeout is active.
+// ordinary stepping for deliverable IRQs or an active UART timeout.
 public machine window<'a>(
     state: @mutable |cpu|::Cpu,
     b: @mutable Board<'a>,
@@ -325,14 +334,14 @@ public machine window<'a>(
 {
     let count: u64 = match {
         limit < 2u64 || b.pending || b.uart.remaining != 0u64 || b.ram.base != RAM -> 0u64,
-        synchronize(state, b) || |cpu|::physical_timer(state) || |cpu|::virtual_timer(state) -> 0u64,
         _ -> {
-            let timer: u64 = |cpu|::until_timer(state);
-            let bound: u64 = match timer != 0u64 && timer < limit {
-                true -> timer,
-                false -> limit
-            };
-            |cpu|::run_ram_window(state, b.ram.data_bytes, RAM, bound)
+            sample(state, b);
+            let enabled: bool8 = |cpu|::irq_enabled(state);
+            let bound: u64 = |cpu|::timer_window(state, limit);
+            match enabled && |gic|::highest(@b.controller) != |gic|::NONE {
+                true -> 0u64,
+                false -> |cpu|::run_ram_window(state, b.ram.data_bytes, RAM, bound)
+            }
         }
     };
     match count != 0u64 {
@@ -348,7 +357,8 @@ public machine step<'a>(
 ) -> Event
     reaches none
 {
-    match synchronize(state, b) {
+    sample(state, b);
+    match |cpu|::irq_enabled(state) && |gic|::highest(@b.controller) != |gic|::NONE {
         true -> {
             _ = |cpu|::irq(state);
         },

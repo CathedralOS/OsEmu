@@ -26,7 +26,7 @@ an x86 Linux guest against an in-memory ARP and ICMP peer.
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `09acbb8` or newer for the processors and checkpoints.
+directories. Use Silicon `b23b038` or newer for the processors and checkpoints.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```

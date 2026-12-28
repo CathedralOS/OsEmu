@@ -68,6 +68,40 @@ This ran for 31 minutes on a shared Apple silicon host. The clock
 and the kernel-specific top layer differ from the direct HWE run.
 Neither shell test starts the installer UI.
 
+## Boot the live system through systemd
+
+Use this `system.cfg` with a final LF to keep the normal init process,
+enable the APIC and select the serial installer console.
+
+```text
+linux /casper/vmlinuz console=ttyS0,115200n8 nokaslr nosmp boot=casper ro ---
+initrd /casper/initrd
+boot
+```
+
+The private ISO copy had SHA-256
+`97486dedfeba28417dc826074ac127abd636696ee7b9c05a767e382f1f29ea6c`.
+The guest uses a SATA CD, a blank 64 GiB SATA disk, 4 GiB of RAM and a
+single baseline x86-64 CPU. Start with fresh firmware variables.
+
+```
+build/grub/grub_config ubuntu-24.04.4-live-server-amd64.iso < system.cfg > system.iso
+build/reset/osemu_reset --ram=4096 --ahci-cd --tsc-per-pit=1024 \
+  --steps=200000000000 '--save-dialog=Login Prompts.' --sparse=64,1024 \
+  --cdrom system.iso "$VARS" < "$CODE" > build/getty.osfc 2> build/getty.log
+build/reset/osemu_reset --ram=4096 --load --steps=40000000000 --save-stop \
+  --cdrom system.iso < build/getty.osfc > build/tty.osfc 2> build/tty.log
+```
+
+On macOS arm64, OVMF and GRUB loaded Linux 6.8.0-100-generic.
+Casper started systemd 255.4-1ubuntu8.12 as PID 1. The first run
+started `serial-getty@ttyS0.service` and reached `getty.target` at
+step 76,762,721,555. The resume printed
+`Ubuntu 24.04.4 LTS ubuntu-server ttyS0` and finished its full step
+budget at 115,967,728,624 retired instructions. The SATA disk and
+optical command error counts were both zero. These are boot milestones.
+The serial banner alone does not demonstrate an interactive installer.
+
 ## Direct Linux with the unmodified disc
 
 Use the matching netboot `amd64/linux` and `amd64/initrd`. Both files

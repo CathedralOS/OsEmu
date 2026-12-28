@@ -167,6 +167,51 @@ and 32 optical transfers above 4 GiB. Linux counted 50 interrupts
 through IO-APIC 11 and none on IRQ14 or IRQ15. A 512 MiB boot without
 the sparse disk also read the descriptor and counted 45 AHCI interrupts.
 
+### Compare an Ubuntu installer disc with QEMU
+
+Use [Ubuntu Server 24.04.4's serial ISO](../../docs/ubuntu-iso.md#cold-boot-into-the-initramfs)
+and a disposable copy of the 64 GiB OSAD fixture above. The test writes
+to the guest disk. Run it only on a private disposable image. The
+initramfs bypasses automatic module loading, so load `ahci` explicitly.
+Ubuntu's small BusyBox lacks `dd` and `hexdump`. A loop device maps
+the last 512 bytes of the disk to offset zero for the shell's `read`.
+
+```
+build/reset/osemu_reset --ram=4096 --ahci-cd --steps=30000000000 \
+  '--shell=b=/bin/busybox; $b uname -mr; $b mkdir -p /proc /sys /dev /cdrom; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b mount -t devtmpfs devtmpfs /dev; $b sleep 1; /sbin/modprobe ahci; /sbin/modprobe loop; $b sleep 2; $b cat /proc/partitions; $b cat /proc/modules; $b mount -t iso9660 -o ro /dev/sr0 /cdrom && $b cat /cdrom/.disk/info; echo DISC-$((6*7)); if [ -b /dev/sda ]; then dev=/dev/sda; if /sbin/losetup -o 68719476224 /dev/loop0 /dev/sda; then dev=/dev/loop0; read -r before < $dev; echo BEFORE-$before; fi; echo SATA-$((24*7)) > $dev; $b sync; echo 3 > /proc/sys/vm/drop_caches; read -r after < $dev; echo AFTER-$after; fi; $b cat /proc/interrupts' \
+  --sparse=64,256 --cdrom serial.iso "$VARS" build/sata.osad \
+  < "$CODE" > build/ubuntu-sata.serial 2> build/ubuntu-sata.log
+```
+
+To compare the same guest on QEMU, [convert the disk to raw](../../tools/osad-raw/)
+and use a private copy of the same firmware variable store. At the
+serial prompt, enter the command inside the `--shell=` argument above.
+
+```
+qemu-system-x86_64 -machine pc,max-ram-below-4g=3G -accel tcg \
+  -cpu Haswell -smp 1 -m 4096M -nodefaults -display none \
+  -serial mon:stdio -nic none -no-reboot \
+  -drive if=pflash,format=raw,readonly=on,file="$CODE" \
+  -drive if=pflash,format=raw,file="$PRIVATE_VARS" \
+  -device VGA,addr=0x2 -device ich9-ahci,id=sata,addr=0x3 \
+  -drive if=none,id=target,file=build/sata.raw,format=raw,snapshot=on \
+  -device ide-hd,drive=target,bus=sata.0 \
+  -drive if=none,id=iso,file=serial.iso,media=cdrom,readonly=on,format=raw \
+  -device ide-cd,drive=iso,bus=sata.1,bootindex=1
+```
+
+Both OsEmu and QEMU 11.0.2 reported `6.8.0-100-generic x86_64`,
+67,108,864 KiB on `sda` and 3,325,654 KiB on `sr0`. Both mounted the
+ISO, printed the Ubuntu Server release label and `DISC-42`, then printed
+`BEFORE-SATA-COLD` and `AFTER-SATA-168` across the write, sync and
+page-cache drop. OsEmu completed nine SATA commands and 47 optical
+commands after the controller reset, with zero errors. All 56 interrupts
+arrived on IRQ11 through the PIC. QEMU exposed six ports and used
+MSI and NCQ. This exercises the Ubuntu initramfs and both drives.
+It does not install Ubuntu or test Windows.
+
+### Port implementation
+
 The optional [port pair](pair.omg) exposes one PCI function with two
 implemented ports. Port 0 is the existing disk and can have an empty
 link. Port 1 identifies as an ATAPI CD-ROM. Each port has its own

@@ -113,6 +113,11 @@ controller refuses an event the log identifies the step.
   two flags of 0 or 1.
 - `STEP:mouse:DX:DY:BUTTONS` accepts relative movements from -255
   through 255, positive Y up, with a three-bit button mask.
+- `STEP:wheel:DZ:BUTTONS` accepts a signed vertical delta from -7 to 7.
+  A nonzero delta requires a guest that negotiated a wheel. Explorer
+  guests also accept side buttons in mask bits 3 and 4. For example
+  `--frame=22000000,10000000:wheel:-1:24,13000000:wheel:1:0`
+  presses both side buttons and then releases them.
 
 To press and release Enter at the held menu, run
 

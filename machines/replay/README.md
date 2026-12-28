@@ -10,7 +10,8 @@ doesn't include a snapshot of memory, disks, firmware, or the device state.
 
 Import `{osemu_replay}/wire.omg` and `{osemu_replay}/replay.omg`. Construct
 an input schedule with `wire.receive(step, byte)`, `wire.key(step, code,
-extended, pressed)` and `wire.mouse(step, dx, dy, buttons)`. Use the
+extended, pressed)`, `wire.mouse(step, dx, dy, buttons)` and
+`wire.wheel(step, dz, buttons)`. Use the
 [PS/2 controller](../../devices/ps2/) scan-set-2 key codes and device counts.
 Inputs with the same step are injected in slice order.
 
@@ -98,6 +99,7 @@ unless that step already emitted output or stopped.
 | 5 Debug | Debug byte | Register fingerprint | Retired |
 | 6 Check | 0 | Register fingerprint | Retired |
 | 7 Stop | Exit code | Exit detail | Exit argument |
+| 8 Wheel | Five button bits | Z + 2³¹, Z in -7..7 | 0 |
 
 RIP is zero for inputs and sampled after execution for observations. The
 fingerprint starts at 2166136261 and processes RFLAGS, CR2 and registers

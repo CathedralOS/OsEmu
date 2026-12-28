@@ -165,6 +165,26 @@ machine timer_latches_and_dma_byte_pointers()
     expect(|ports|::read(@mutable copy, 0x81u16).value == 0x12u8);
 }
 
+machine ps2_extended_poll_resume()
+    satisfies CheckpointTests::run
+{
+    mutable d: |ports|::Devices = |ports|::reset();
+    let p: |pci|::Bus = |pci|::Bus { .. };
+    send(@mutable d, 0x64u16, 0xA8u8);
+    d.input.pointer.id = 4u8;
+    d.input.pointer.detect = 1u8;
+    d.input.pointer.remote = true;
+    expect(|ports|::wheel(@mutable d, -2i32, 16u8));
+    mutable copy: |ports|::Devices = |ports|::reset();
+    mutable bus: |pci|::Bus = |pci|::Bus { .. };
+    round_trip(@d, @p, @mutable copy, @mutable bus);
+    expect(copy.input.pointer.id == 4u8 && copy.input.pointer.detect == 1u8 && copy.input.pointer.wheel == -2i32);
+    send(@mutable copy, 0x64u16, 0xD4u8);
+    send(@mutable copy, 0x60u16, 0xEBu8);
+    round_trip(@copy, @p, @mutable d, @mutable bus);
+    expect(d.input.pointer.last.count == 5u64 && d.input.pointer.last.bytes[4] == 0x2eu8 && d.input.pointer.wheel == 0i32);
+}
+
 machine ps2_tagged_queue_and_remote_poll()
     satisfies CheckpointTests::run
 {
@@ -293,6 +313,9 @@ machine reject_malformed_state_even_with_valid_hash()
     reject_field(90u64, 2u8); // PIT divisor above 65536
     reject_field(177u64, 16u8); // DMA mask
     reject_field(309u64, 5u8); // PS/2 resend packet length
+    reject_field(310u64, 2u8); // Unknown mouse ID
+    reject_field(311u64, 4u8); // Invalid wheel negotiation phase
+    reject_field(325u64, 1u8); // Scroll pending on three-byte mouse
     reject_field(329u64, 65u8); // PS/2 queue count
     reject_field(337u64, 2u8); // Unknown queue tag
     reject_field(466u64, 13u8); // Month

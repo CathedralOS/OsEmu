@@ -42,6 +42,10 @@ u16 at 4, size 688 as u16 at 6 and FNV-1a-64 over bytes 16 through 687 at
 | 464 | 160 | RTC calendar, CMOS selector and battery, crystal phase and PIT remainder, then all 128 CMOS bytes |
 | 624 | 64 | PCI configuration address, i440FX and PIIX4 registers, 24-bit PM counter and fractional remainder |
 
+Bytes 310 and 311 carry the PS/2 mouse ID and rate negotiation phase.
+Byte 324 holds the optional fifth resend byte. Bytes 325 and 326 store
+the signed pending wheel delta. These bytes are zero in older images.
+
 Byte 630 holds the PIIX reset type latch as a boolean. Older snapshots
 restore this bit as zero. A reset or power-off request is a terminal
 event, so neither strobe is carried into a later step.

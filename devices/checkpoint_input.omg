@@ -68,10 +68,15 @@ public machine valid_ps2(
 {
     let k: u8 = c.keyboard.pending;
     let m: u8 = c.pointer.pending;
+    let extended: bool8 = c.pointer.id == 3u8 || c.pointer.id == 4u8;
+    let mode: bool8 = extended || (c.pointer.id == 0u8 && c.pointer.wheel == 0i32);
+    let buttons: bool8 = c.pointer.buttons < 8u8 || (c.pointer.id == 4u8 && c.pointer.buttons < 32u8);
+    let history: bool8 = c.pointer.last.count <= 4u64 || (extended && c.pointer.last.count == 5u64 && c.pointer.last.bytes[0] == 0xFAu8);
     (c.configuration & 0x88u8) == 0u8 && (c.pending == 0u8 || c.pending == 0x60u8 || (c.pending >= 0xD1u8 && c.pending <= 0xD4u8)) && (c.keyboard.scan_set == 1u8
         || c.keyboard.scan_set == 2u8) && c.keyboard.leds < 8u8 && c.keyboard.typematic < 128u8 && (k == 0u8 || k == 0xEDu8 || k == 0xF0u8 || k == 0xF3u8)
-        && (m == 0u8 || m == 0xE8u8 || m == 0xF3u8) && c.pointer.buttons < 8u8 && c.pointer.last.count <= 4u64 && c.pointer.x >= -256i32 && c.pointer.x <= 256i32
-        && c.pointer.y >= -256i32 && c.pointer.y <= 256i32 && c.queue.head < 64u64 && c.queue.count <= 64u64 && valid_words(c, 0u64)
+        && (m == 0u8 || m == 0xE8u8 || m == 0xF3u8) && buttons && history && mode && c.pointer.detect < 4u8 && c.pointer.wheel >= -256i32 && c.pointer.wheel <= 256i32
+        && c.pointer.x >= -256i32 && c.pointer.x <= 256i32 && c.pointer.y >= -256i32 && c.pointer.y <= 256i32 && c.queue.head < 64u64 && c.queue.count <= 64u64
+        && valid_words(c, 0u64)
 
     machine valid_words(
         c: @|ps2|::Controller,
@@ -112,10 +117,16 @@ public machine save_ps2(
     out[19] = c.pointer.pending;
     out[20] = c.pointer.buttons;
     out[21] = (c.pointer.last.count & 255u64) as u8;
+    out[22] = c.pointer.id;
+    out[23] = c.pointer.detect;
     // Offset binary for signed accumulated movement, including saturation.
     |b|::store_u32_le(out, 24u64, ((c.pointer.x as i64) + 2147483648i64) as u32);
     |b|::store_u32_le(out, 28u64, ((c.pointer.y as i64) + 2147483648i64) as u32);
-    _ = |slice|::copy_bytes_range(@c.pointer.last.bytes[..], out, 0u64, 32u64, 4u64);
+    _ = |slice|::copy_bytes_range(@c.pointer.last.bytes[..], out, 0u64, 32u64, 5u64);
+    // Two's complement so older all-zero extension fields are neutral.
+    let scroll: u64 = ((c.pointer.wheel as i64) + 2147483648i64) as u64;
+    out[37] = (scroll & 255u64) as u8;
+    out[38] = ((scroll >> 8u64) & 255u64) as u8;
     out[40] = (c.queue.head & 255u64) as u8;
     out[41] = (c.queue.count & 255u64) as u8;
     write_words(c, out, 0u64)
@@ -178,9 +189,16 @@ public machine load_ps2(
     c.pointer.pending = src[19];
     c.pointer.buttons = src[20];
     c.pointer.last.count = src[21] as u64;
+    c.pointer.id = src[22];
+    c.pointer.detect = src[23];
     c.pointer.x = ((|b|::load_u32_le(src, 24u64) as i64) - 2147483648i64) as i32;
     c.pointer.y = ((|b|::load_u32_le(src, 28u64) as i64) - 2147483648i64) as i32;
-    _ = |slice|::copy_bytes_range(src, @mutable c.pointer.last.bytes[..], 32u64, 0u64, 4u64);
+    _ = |slice|::copy_bytes_range(src, @mutable c.pointer.last.bytes[..], 32u64, 0u64, 5u64);
+    let scroll: i32 = |f|::word(src[37], src[38]) as i32;
+    c.pointer.wheel = match scroll >= 32768i32 {
+        true -> scroll - 65536i32,
+        false -> scroll
+    };
     c.queue.head = src[40] as u64;
     c.queue.count = src[41] as u64;
     read_words(c, src, 0u64)

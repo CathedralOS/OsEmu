@@ -1,7 +1,8 @@
 # PS/2 controller
 
-This package models an i8042 with an enhanced keyboard and a three-button
-mouse. All state lives in `ps2.Controller`. The caller supplies input events
+This package models an i8042 with an enhanced keyboard and a PS/2 mouse
+with optional wheel and Explorer modes. All state lives in
+`ps2.Controller`. The caller supplies input events
 and guest port accesses in order. There is no host I/O or clock.
 
 ## Board integration
@@ -29,12 +30,20 @@ can select sets 1 and 2 or enable controller translation to set 1.
 and 2 for left, right and middle. Each call supplies one sample. Stream
 mode reports changes and remote mode accumulates motion for command `EB`.
 
+Three F3h rate settings of 200, 100 and 80 select ID 03h. Rates 200,
+200 and 80 select Explorer ID 04h. Reset restores ID 00h. In extended
+modes `pointer_event` also takes a signed wheel delta from -7 to 7.
+ID 03h sends a signed fourth byte. ID 04h sends the signed low nibble
+and shifts button bits 3 and 4 into bits 4 and 5. Remote polling can
+return five bytes including the ACK. Resend repeats the same bytes
+without consuming another sample. See the [QEMU mouse implementation](https://github.com/qemu/qemu/blob/master/hw/input/ps2.c).
+
 Events return false when disabled, unsupported or unable to fit in the
 64-byte queue. A rejected event never inserts a partial packet. Device
 commands that require a resend return `FE` through the guest data port.
 
 Serial line timing, autonomous key repeat, scan set 3, special multi-key
-sequences, wheel extensions and controller diagnostics beyond the self and
+sequences, horizontal scrolling and controller diagnostics beyond the self and
 interface tests are outside this model. Typematic, resolution and sample
 rate settings are stored. The event source supplies already sampled counts
 and explicit key repeats.
@@ -47,6 +56,12 @@ probing rate 66h. The following command inside the same restored
 [Casper guest](../../docs/ubuntu-iso.md) reproduced the warning before
 the fix. Afterward the rescan completed with an acknowledged F4h on
 IRQ12 and no new enable warning.
+
+Both a cold Ubuntu 6.8.0-100-generic boot resumed before `/init` and
+an HWE rescan detected an ImExPS/2 Generic Explorer Mouse. The rescan
+reported `mouse0 event1` with `KEY=1f0000` and `REL=143`. The cold
+guest accepted two wheel events after resume and reached the requested
+frame boundary at 22 million additional steps.
 
 ```
 echo 1 > /sys/module/i8042/parameters/debug

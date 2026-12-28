@@ -79,6 +79,44 @@ machine test_reject_invalid_events()
     check(!|schedule|::parse("100,9:touch:28:0:0", @mutable plan));
 }
 
+machine aux(
+    board: @mutable |pc|::Pc,
+    byte: u8
+)
+    crashes? Trap
+{
+    _ = |ports|::write(@mutable board.devices, 0x64u16, 0xD4u8);
+    _ = |ports|::write(@mutable board.devices, 0x60u16, byte);
+    check(|ports|::read(@mutable board.devices, 0x60u16).value == 0xFAu8);
+}
+
+machine test_wheel_delivery()
+    satisfies TimelineTests::run
+{
+    mutable plan: |schedule|::Plan = |schedule|::Plan { .. };
+    mutable board: |pc|::Pc = |pc|::start(0u64);
+    check(!|schedule|::parse("100,9:wheel:-8:0", @mutable plan));
+    check(!|schedule|::parse("100,9:wheel:1:32", @mutable plan));
+    check(!|schedule|::parse("100,9:wheel:1:", @mutable plan));
+    check(!|schedule|::parse("100,9:wheel:1:2:0", @mutable plan));
+    check(|schedule|::cold("100,0:wheel:-1:24", @mutable plan));
+    check(!|schedule|::deliver(@mutable plan, @mutable board));
+    _ = |ports|::write(@mutable board.devices, 0x64u16, 0x60u8);
+    _ = |ports|::write(@mutable board.devices, 0x60u16, 3u8);
+    aux(@mutable board, 0xF3u8);
+    aux(@mutable board, 200u8);
+    aux(@mutable board, 0xF3u8);
+    aux(@mutable board, 200u8);
+    aux(@mutable board, 0xF3u8);
+    aux(@mutable board, 80u8);
+    aux(@mutable board, 0xF4u8);
+    check(|schedule|::deliver(@mutable plan, @mutable board));
+    check(|ports|::read(@mutable board.devices, 0x60u16).value == 8u8);
+    check(|ports|::read(@mutable board.devices, 0x60u16).value == 0u8);
+    check(|ports|::read(@mutable board.devices, 0x60u16).value == 0u8);
+    check(|ports|::read(@mutable board.devices, 0x60u16).value == 0x3fu8);
+}
+
 machine test_deliver_ps2()
     satisfies TimelineTests::run
 {

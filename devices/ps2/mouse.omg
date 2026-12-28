@@ -1,4 +1,5 @@
-// Standard 3-button PS/2 mouse, ID 00h. Each sample is one explicit
+// Default three-button mouse, plus negotiated wheel and Explorer IDs.
+// Each sample is one explicit
 // caller-supplied event, in device counts with positive Y upward.
 use fifo.omg;
 
@@ -10,6 +11,9 @@ public data Mouse [copy] {
     resolution: u8;
     rate: u8;
     pending: u8;
+    id: u8;
+    detect: u8;
+    wheel: i32;
     buttons: u8;
     x: i32;
     y: i32;
@@ -98,14 +102,29 @@ machine packet(
         true -> 128u8,
         false -> 0u8
     };
-    let flags: u8 = 8u8 | sx | sy | ox | oy | dev.buttons;
+    let flags: u8 = 8u8 | sx | sy | ox | oy | (dev.buttons & 7u8);
     let dx: u8 = low(x);
     let dy: u8 = low(y);
+    let delta: i32 = match {
+        dev.id == 4u8 && dev.wheel > 7i32 -> 7i32,
+        dev.id == 4u8 && dev.wheel < -7i32 -> -7i32,
+        dev.wheel > 127i32 -> 127i32,
+        dev.wheel < -127i32 -> -127i32,
+        _ -> dev.wheel
+    };
+    let z: u8 = low(delta);
+    let extra: u8 = match dev.id == 4u8 {
+        true -> (z & 15u8) | ((dev.buttons & 24u8) <<% 1u8),
+        false -> z
+    };
     dev.x = 0i32;
     dev.y = 0i32;
-    transition poll {
-        true -> |fifo|::four(0xFAu8, flags, dx, dy),
-        false -> |fifo|::three(flags, dx, dy)
+    dev.wheel = dev.wheel -% delta;
+    transition {
+        poll && dev.id != 0u8 -> |fifo|::five(0xFAu8, flags, dx, dy, extra),
+        poll -> |fifo|::four(0xFAu8, flags, dx, dy),
+        dev.id != 0u8 -> |fifo|::four(flags, dx, dy, extra),
+        _ -> |fifo|::three(flags, dx, dy)
     }
 }
 
@@ -113,14 +132,16 @@ public machine sample(
     dev: @mutable Mouse,
     dx: i32,
     dy: i32,
+    dz: i32,
     buttons: u8
 ) -> |fifo|::Packet
     reaches none
 {
     let x: i32 = limit(dx);
     let y: i32 = limit(dy);
-    let changed: bool8 = buttons != dev.buttons || x != 0i32 || y != 0i32;
-    dev.buttons = buttons & 7u8;
+    dev.wheel = limit(dev.wheel +% limit(dz));
+    let changed: bool8 = buttons != dev.buttons || x != 0i32 || y != 0i32 || dev.wheel != 0i32;
+    dev.buttons = buttons;
     dev.x = limit(dev.x +% x);
     dev.y = limit(dev.y +% y);
     transition dev.remote || !changed {
@@ -162,6 +183,8 @@ machine defaults(
     dev.resolution = 2u8;
     dev.rate = 100u8;
     dev.pending = 0u8;
+    dev.detect = 0u8;
+    dev.wheel = 0i32;
     dev.x = 0i32;
     dev.y = 0i32;
 }
@@ -182,11 +205,31 @@ public machine request(
         },
         dev.pending == 0xF3u8 -> {
             dev.rate = value;
+            let prior: u8 = dev.detect;
+            dev.id = match {
+                prior == 2u8 && value == 80u8 -> 3u8,
+                prior == 3u8 && value == 80u8 -> 4u8,
+                _ -> dev.id
+            };
+            dev.detect = match {
+                prior == 0u8 && value == 200u8 -> 1u8,
+                prior == 1u8 && value == 100u8 -> 2u8,
+                prior == 1u8 && value == 200u8 -> 3u8,
+                _ -> 0u8
+            };
+            match dev.id != 4u8 {
+                true -> {
+                    dev.buttons = dev.buttons & 7u8;
+                },
+                false -> {}
+            };
             dev.pending = 0u8;
             |fifo|::one(0xFAu8)
         },
         value == 0xFFu8 -> {
             defaults(dev);
+            dev.id = 0u8;
+            dev.buttons = dev.buttons & 7u8;
             |fifo|::three(0xFAu8, 0xAAu8, 0u8)
         },
         dev.wrap && value != 0xECu8 -> |fifo|::one(value),
@@ -205,6 +248,7 @@ public machine request(
         },
         value == 0xEAu8 || value == 0xF0u8 -> {
             dev.remote = value == 0xF0u8;
+            dev.wheel = 0i32;
             dev.x = 0i32;
             dev.y = 0i32;
             |fifo|::one(0xFAu8)
@@ -214,7 +258,7 @@ public machine request(
             dev.wrap = value == 0xEEu8;
             |fifo|::one(0xFAu8)
         },
-        value == 0xF2u8 -> |fifo|::two(0xFAu8, 0u8),
+        value == 0xF2u8 -> |fifo|::two(0xFAu8, dev.id),
         value == 0xF4u8 || value == 0xF5u8 -> {
             dev.reporting = value == 0xF4u8;
             |fifo|::one(0xFAu8)

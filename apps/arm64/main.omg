@@ -1578,6 +1578,39 @@ machine reporting<'a, 's>(
             field(" pc=0x", state.pc);
             field(" retired=0x", state.retired);
             field(" counter=0x", state.sys.clock.count);
+            // These are the live 16-bit split-ring cursors. Read them
+            // without touching the guest's queue or acknowledging IRQs.
+            match b.socket in |mmio|::Socket::Disk {
+                true -> field(" media_used=0x", b.transport.ring.sequence as u64),
+                false -> {}
+            };
+            match b.target in |mmio|::Socket::Disk {
+                true -> {
+                    field(" target_used=0x", b.target_transport.ring.sequence as u64);
+                    field(" target_pages=0x", b.target.layout.allocated);
+                    field(" target_limit=0x", b.target.layout.capacity);
+                    match b.target.layout.exhausted {
+                        true -> |stderr|::ErrorConsole::write(" target_exhausted"),
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            match policy.profile {
+                true -> {
+                    field(" word=0x", peek(@$state, @b.ram.data_bytes[..]));
+                    field(" samples=0x", stats.samples);
+                    let hot: u64 = |histogram|::ranked(@stats.pages, |histogram|::CAPACITY);
+                    match hot < |histogram|::CAPACITY {
+                        true -> {
+                            field(" hot_page=0x", stats.pages.bins[hot].address);
+                            field(" hot_min=0x", stats.pages.bins[hot].count);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
             |stderr|::ErrorConsole::write_line("");
         },
         false -> {}

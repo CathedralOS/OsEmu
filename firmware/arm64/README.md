@@ -412,6 +412,13 @@ order alongside `--acpi`, `--map-iso` and `--reboot`.
   counter to stderr every 100 million steps. Use `--progress=N` for
   powers of ten from 1 million through 10 billion. Saves send their
   serial output to stderr too, so omit this flag for a clean transcript.
+  For attached VirtIO disks, `media_used` and `target_used` give the
+  current 16-bit completion indices. They wrap at 65,536 requests
+  and reset on queue reset. The writable drive adds `target_pages`
+  and `target_limit` in 64 KiB pages and flags a failed allocation
+  with `target_exhausted`. With `--profile`, the same line includes
+  the current instruction word, cumulative sample count and the most
+  frequently sampled page by lower bound. Progress values are hex.
 - `--save-on-budget` lets a firmware dialog, send or stop capture
   succeed when the allowance runs out. Look for `budget exhausted`
   and `saving step=` before assuming the wait matched. A partially sent

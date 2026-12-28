@@ -269,6 +269,27 @@ queue PFN `0x101004`. After dropping caches, Alpine read `SPARSE-42` and
 `LBA-48`, advanced both the queue sequence and IRQ11 count from 4 to 6
 and powered off through ACPI.
 
+To verify a complete guest reset, return to the first checkpoint.
+The saved shell submits the reboot command, then the runner waits for
+the next kernel's prompt before saving again.
+
+```
+build/reset/osemu_reset --ram=4096 --load --reboot --steps=6500000000 \
+  '--save-shell=/bin/busybox reboot -fn' --cdrom build/apic.iso \
+  <build/sparse.osfc >build/rebooted.osfc 2>build/rebooted.log
+build/reset/osemu_reset --ram=4096 --load \
+  '--shell=b=/bin/busybox; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b mount -t devtmpfs devtmpfs /dev; $b modprobe virtio_blk; $b dd if=/dev/vda bs=512 skip=268435455 count=1 | $b hexdump -C; $b dd if=/dev/vda bs=512 skip=536870911 count=1 | $b hexdump -C; $b cat /proc/interrupts; $b poweroff -fn' \
+  --cdrom build/apic.iso <build/rebooted.osfc
+```
+
+The second OVMF boot reached the Alpine shell with the queue disabled.
+After restoring that 237,769,904-byte checkpoint, the new Linux
+driver selected PFN `0x101a60` and read both markers before powering
+off. These measurements used the original 64-byte VirtIO BAR.
+[New adapters](../../devices/virtio_blk/#discard-and-write-zeroes)
+have a 128-byte BAR. The runner also resumed the original checkpoint
+after this change and read `SPARSE-42` with discard disabled.
+
 ## Record layout
 
 Integers are little endian. The 128-byte header contains the checksum

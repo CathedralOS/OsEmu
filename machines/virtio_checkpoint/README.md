@@ -94,7 +94,7 @@ then the complete OSCP record. No padding or optional records are allowed.
 | 52 | 1 | PCI interrupt line register |
 | 53 | 1 | Device status |
 | 54 | 1 | Pending ISR bits |
-| 55 | 1 | Bit 0 read-only, bit 1 broken queue, remaining bits zero |
+| 55 | 1 | Bit 0 read-only, bit 1 broken queue, bit 2 wide I/O BAR, remaining bits zero |
 | 56 | 8 | Guest RAM length |
 
 The checksum covers the bytes from offset 8 through the disk and the
@@ -107,6 +107,12 @@ the RAM limits for an operational ring. A broken ring can contain an
 out-of-range page frame after a failed guest setup. It stays inactive
 until reset. Interrupt state lives in the drive's ISR and in the PC's PIC.
 The actual descriptors, available and used rings remain in guest RAM.
+
+Byte 55 is byte 23 of the same transport record used by
+[OSFC](../cold_checkpoint/). New writable disks use a 128-byte BAR and
+can negotiate [DISCARD and WRITE_ZEROES](../../devices/virtio_blk/#discard-and-write-zeroes).
+Earlier images and read-only disks have bit 2 clear. They keep a
+64-byte BAR with the original feature mask, even after a device reset.
 
 ## Verification
 

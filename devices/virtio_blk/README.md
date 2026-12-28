@@ -32,7 +32,9 @@ its disk. The direct OSVB checkpoint and ARM64 MMIO path use raw disks.
   80001800h) to `config_read` and `config_write`. Pass the byte offset
   within the function and the access width in bytes. The device ID is
   1AF4:1001, revision 0, with subsystem 1AF4:0002. BAR0 is a relocatable
-  64-byte I/O range starting at C000h. Both PCI command enables reset off.
+  128-byte I/O range starting at C000h for new writable PCI disks.
+  Read-only disks and older checkpoints retain a 64-byte range.
+  Both PCI command enables reset off.
 - Check `claims(@drive, port, width)` before dispatch. Use
   `read(@mutable drive, port, width)` for a `Read { handled, value }`
   result. Use `write(@mutable drive, @mutable ram[..], port, width, value)`
@@ -70,9 +72,14 @@ mastering is enabled. Status reset leaves PCI setup and disk contents intact.
 | 14h | 8 | Capacity in 512-byte sectors, read with byte, word or dword accesses |
 | 1Ch, 20h | 4 | Maximum segment bytes (65536) and data segments (126) |
 | 28h | 4 | Logical block size (512 bytes) |
+| 38h, 3Ch, 40h | 4 | DISCARD limits in sectors (32768), ranges (1) and sector alignment (1) |
+| 44h, 48h | 4 | WRITE_ZEROES limits in sectors (32768) and ranges (1) |
+| 4Ch | 1 | WRITE_ZEROES may unmap on a sparse disk (1), raw disk (0) |
 
 The advertised [block features](https://github.com/torvalds/linux/blob/master/include/uapi/linux/virtio_blk.h)
-are SIZE_MAX, SEG_MAX, BLK_SIZE, FLUSH and optionally RO. All transport
+are SIZE_MAX, SEG_MAX, BLK_SIZE, FLUSH and optionally RO. Writable PCI
+adapters with a 128-byte BAR also offer DISCARD and WRITE_ZEROES.
+All transport
 and queue fields use x86 little-endian order. The descriptor table starts
 at PFN × 4096, the available ring at +0800h and the used ring at +1000h.
 The [legacy split queue](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html)
@@ -94,6 +101,47 @@ stops queue processing, sets NEEDS_RESET and raises the configuration
 interrupt. The malformed request does not transfer data or publish a
 completion. Earlier completions remain visible. Reset status to zero
 before reinitializing the device.
+
+### Discard and write zeroes
+
+After negotiation, each operation accepts a single 16-byte range of
+1 to 32,768 sectors. It may span multiple readable descriptors.
+DISCARD clears sectors and releases whole sparse pages through the
+[ATA discard engine](../ata/trim.omg). WRITE_ZEROES with UNMAP does
+the same. With UNMAP clear it writes actual zeroes, including to
+unallocated pages, after verifying the full range fits in the arena.
+Partial-page discards preserve neighboring sectors. Neither operation
+is a secure erase. An unnegotiated command or unknown flag returns
+UNSUPP. Bad direction, length or sector bounds return IOERR.
+
+Use the [APIC Alpine ISO](../fw_cfg/#check-the-pci-interrupt-route-under-linux)
+and a private copy of the [256 GiB PIIX fixture](../ata_stream/#cross-the-28-bit-boundary).
+Start with the same firmware and paths as the
+[cold reboot lab](../../machines/cold_checkpoint/#reuse-a-sparse-disk-from-piix).
+
+```
+build/reset/osemu_reset --ram=512 --virtio-blk \
+  '--save-shell=b=/bin/busybox; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b mount -t devtmpfs devtmpfs /dev; $b modprobe virtio_blk; $b cat /sys/block/vda/queue/discard_max_bytes /sys/block/vda/queue/write_zeroes_max_bytes; $b dd if=/dev/vda bs=512 skip=536870911 count=1 | $b hexdump -C; $b cat /sys/block/vda/stat' \
+  --sparse=256,4 --cdrom build/apic.iso /opt/homebrew/share/qemu/edk2-i386-vars.fd build/piix.osad \
+  </opt/homebrew/share/qemu/edk2-x86_64-code.fd >build/ranges.osfc 2>build/ranges.log
+build/reset/osemu_reset --ram=512 --load \
+  '--shell=$b blkdiscard -o 274877841408 -l 65536 /dev/vda && echo DISCARD-$((9*9)); $b sync; echo 3 > /proc/sys/vm/drop_caches; $b dd if=/dev/vda bs=512 skip=536870911 count=1 | $b hexdump -C; $b cat /sys/block/vda/stat; $b poweroff -fn' \
+  --cdrom build/apic.iso <build/ranges.osfc
+```
+
+Alpine reported both limits as 16,777,216 bytes and read `LBA-48`
+from the last sector. Restoring the 156,112,744-byte checkpoint let
+Linux discard the final 128 sectors. It printed `DISCARD-81`, counted
+one discard of 128 sectors, read zeroes after dropping caches and
+powered off through ACPI. The queue advanced from 2 to 4.
+
+A separate direct Linux test placed a small Omega executable on a
+disposable 33-sector raw image. Alpine copied the program into its
+initramfs and ran it against a guest-opened file descriptor for the
+private disk. The [Linux BLKZEROOUT ioctl](https://github.com/torvalds/linux/blob/master/include/uapi/linux/fs.h)
+for one sector returned success. The guest dropped caches and read
+512 zero bytes in place of the ELF header. The device tests separately
+issue WRITE_ZEROES requests with and without UNMAP.
 
 ## MMIO transport
 
@@ -122,8 +170,9 @@ before any payload write.
 ## Scope and checks
 
 This profile omits modern PCI capabilities, MSI-X, indirect or packed
-descriptors, EVENT_IDX, multiple queues, discard, write-zeroes and IOMMU
-translation. It does not emulate a delayed storage backend.
+descriptors, EVENT_IDX, multiple queues and IOMMU translation.
+The MMIO profile omits DISCARD and WRITE_ZEROES. Both transports
+perform all disk work synchronously.
 
 Run `omega build --compare-tests devices/virtio_blk/build.omg` from
 OsEmu. The tests perform a PCI probe, boot-sector read, scatter/gather

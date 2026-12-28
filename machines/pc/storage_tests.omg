@@ -36,6 +36,29 @@ machine direct_linux_sata_probe()
     expect(read.steps == 2u64 && board.processor.gpr[0] == 0x80000002u64);
 }
 
+machine direct_linux_sata_tsc()
+    satisfies StorageTests::run
+{
+    // REP INSD from the SATA PCI config space, followed by RDTSC.
+    mutable code: [u8; 13] = [0xF3, 0x6D, 0x0F, 0x31, 0xF4, 0, 0, 0, 0, 0, 0, 0, 0];
+    mutable memory: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable code[..] };
+    mutable board: |pc|::Pc = |pc|::direct_linux(0u64, 1024u64);
+    mutable disk: [u8; 2048];
+    mutable drive: |ata|::Drive = |ata|::attach(@mutable disk[..]);
+    mutable c: |ahci|::Controller = |ahci|::reset(true);
+    board.pci.address = |ahci|::CONFIG_ADDRESS;
+    board.processor.gpr[1] = 2u64;
+    board.processor.gpr[2] = 0xCFCu64;
+    board.processor.gpr[7] = 5u64;
+    _ = |sata|::active_slice(@mutable board, @mutable memory, @mutable drive, @mutable c, 64u64);
+    expect(board.processor.retired == 0u64 && |cpu|::timestamp(@board.processor) == 1u64);
+    _ = |sata|::active_slice(@mutable board, @mutable memory, @mutable drive, @mutable c, 64u64);
+    expect(board.processor.retired == 1u64 && |cpu|::timestamp(@board.processor) == 2u64);
+    _ = |sata|::active_slice(@mutable board, @mutable memory, @mutable drive, @mutable c, 64u64);
+    expect(board.processor.gpr[0] == 2u64 && |cpu|::timestamp(@board.processor) == 4u64);
+    expect(|b|::load_u32_le(@memory.data_bytes[..], 9u64) == 0x29228086u32);
+}
+
 machine direct_linux_piix_probe()
     satisfies StorageTests::run
 {
@@ -76,6 +99,7 @@ machine active_piix_input_stops_each_iteration()
     expect(last.steps == 1u64 && last.event in |pc|::Event::Continue && board.processor.rip == 3u64);
     expect(|b|::load_u32_le(@memory.data_bytes[..], 8u64) == 0x12378086u32);
     expect(board.phase == 3u8 && board.processor.retired == 2u64 && !board.processor.ins.pending);
+    expect(|cpu|::timestamp(@board.processor) == 3u64);
 }
 
 public trait StorageTests {

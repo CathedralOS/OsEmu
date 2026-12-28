@@ -388,9 +388,10 @@ normal netboot path leaves the init program and serial input alone.
 output goes to stderr and the binary [checkpoint](machines/checkpoint/)
 goes to stdout. Use `--load-shell=COMMAND` to branch repeatedly from that
 point without reloading a kernel or initrd. Keep snapshots private like
-guest RAM. The Alpine run saved 106,813,504 bytes at step `0x5f80d1b6`.
+guest RAM. The Alpine run saved 106,797,088 bytes at step `0x5f6dbaa5`.
 Two fresh processes resumed that checkpoint, printed `OSEMU-121` and
-the kernel version, and returned identical serial streams. The Linux
+returned identical serial streams. The guest clock source stayed on
+`tsc` and uptime advanced from 11.52 to 12.56 seconds across `sleep 1`. The Linux
 runner selects Silicon's Intel-compatible vendor string so glibc takes
 its CPU feature discovery path. The feature bits remain unchanged.
 

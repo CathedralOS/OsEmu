@@ -164,6 +164,26 @@ machine active_pending_irq_shadows()
     let irq: |pc|::Advance = |pc|::active_slice(@mutable board, @mutable ram, 8u64);
     expect(irq.steps == 1u64 && irq.event in |pc|::Event::Stop && irq.event.reason in |cpu|::Exit::Interrupt);
     expect(board.phase == 4u8 && board.processor.rip == 4u64 && board.processor.retired == 3u64);
+    expect(|cpu|::timestamp(@board.processor) == 4u64);
+}
+
+machine direct_linux_fractional_halt()
+    satisfies PcTests::run
+{
+    mutable board: |pc|::Pc = |pc|::direct_linux(0u64, 256u64);
+    board.processor.rflags = 0x202u64;
+    board.processor.halted = true;
+    board.phase = 62u8;
+    _ = |ports|::write(@mutable board.devices, 0x43u16, 0x30u8);
+    _ = |ports|::write(@mutable board.devices, 0x40u16, 3u8);
+    _ = |ports|::write(@mutable board.devices, 0x40u16, 0u8);
+    _ = |ports|::write(@mutable board.devices, 0x21u16, 0xFEu8);
+    expect(|pc|::wait_for_timer(@mutable board, 0u64) == 0u64 && board.phase == 62u8);
+    expect(|pc|::wait_for_timer(@mutable board, 1u64) == 1u64 && board.phase == 0u8);
+    expect(|cpu|::timestamp(@board.processor) == 2u64 && board.pci.chipset.timer == 2u32);
+    expect(|pc|::wake_on_irq(@mutable board) && board.pci.chipset.timer == 11u32);
+    expect(|cpu|::timestamp(@board.processor) == 194u64 && board.processor.retired == 0u64);
+    expect(|pc|::wake_on_irq(@mutable board) && |cpu|::timestamp(@board.processor) == 194u64);
 }
 
 machine active_rep_and_sti_halt()
@@ -177,10 +197,12 @@ machine active_rep_and_sti_halt()
     board.processor.gpr[7] = 4u64;
     let partial: |pc|::Advance = |pc|::active_slice(@mutable board, @mutable ram, 2u64);
     expect(partial.steps == 2u64 && board.processor.retired == 0u64 && board.processor.gpr[1] == 2u64);
+    expect(|cpu|::timestamp(@board.processor) == 2u64);
     expect(ram.data_bytes[5] == 42u8 && ram.data_bytes[6] == 0u8);
     let end: |pc|::Advance = |pc|::active_slice(@mutable board, @mutable ram, 128u64);
     expect(end.steps == 4u64 && end.event in |pc|::Event::Stop && end.event.reason in |cpu|::Exit::Halted);
     expect(board.processor.retired == 3u64 && board.phase == 6u8 && ram.data_bytes[7] == 42u8);
+    expect(|cpu|::timestamp(@board.processor) == 6u64);
     board.devices.pic.primary.pending = 1u8;
     board.devices.pic.primary.mask = 0xFEu8;
     expect(|pc|::wake_on_irq(@mutable board));
@@ -208,6 +230,7 @@ machine active_repeat_input()
     let second: |pc|::Advance = |pc|::active_slice(@mutable board, @mutable ram, 32u64);
     expect(second.steps == 1u64 && second.event in |pc|::Event::Continue && !board.processor.ins.pending);
     expect(board.processor.rip == 3u64 && board.phase == 3u8 && board.processor.retired == 2u64 && ram.data_bytes[5] == 0u8);
+    expect(|cpu|::timestamp(@board.processor) == 3u64);
 }
 
 machine active_io_and_fault()

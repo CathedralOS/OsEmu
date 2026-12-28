@@ -164,7 +164,10 @@ public machine finish_slice<'m>(
 ) -> Advance
     reaches none
 {
+    // A latched INS store may retire here, within the issuing attempt.
+    let ticks: u64 = |cpu|::timestamp(@pc.processor);
     let final_event: Event = finish_input::<|mem|::Ram<'m>, |mem|::RamBus::<'m>>(pc, ram, event);
+    pc.processor.tsc_offset = ticks -% pc.processor.retired;
     Advance { event: final_event, steps: steps }
 }
 
@@ -248,7 +251,9 @@ public machine active_issue<'m>(
         ensures result.steps == 1u64
         reaches none
     {
+        let ticks: u64 = |cpu|::timestamp(@pc.processor) +% 1u64;
         let reason: |cpu|::Exit = issue::<|mem|::Ram<'a>, |mem|::RamBus::<'a>>(pc, ram);
+        pc.processor.tsc_offset = ticks -% pc.processor.retired;
         Issued { reason: reason, steps: 1u64 }
     }
 
@@ -265,12 +270,14 @@ public machine active_issue<'m>(
     {
         // REP iterations and exceptions delivered through the IDT count as
         // attempts even when the guest retirement counter does not change.
+        let start: u64 = |cpu|::timestamp(@pc.processor);
         let window: |cpu|::Window = |cpu|::run_ram_window::<|mem|::Ram<'a>, |mem|::RamBus::<'a>, RamCode::<'a>, RamClock::<'a>>(
             @mutable pc.processor,
             ram,
             budget - done
         );
         let reason: |cpu|::Exit = window.reason;
+        pc.processor.tsc_offset = start +% window.steps -% pc.processor.retired;
         let steps: u64 = done + window.steps;
         transition {
             reason in |cpu|::Exit::Budget && steps < budget -> batch(pc, ram, budget, steps),
@@ -337,6 +344,15 @@ public machine wait_for_timer(
         !pc.processor.halted || !ready || pending || edge == 0u64 -> 0u64,
         edge > max_ticks -> max_ticks,
         _ -> edge
+    };
+    // The direct Linux i440FX guest waits until the requested PIT edge.
+    // Preserve the independently clocked synthetic firmware profile.
+    match elapsed != 0u64 && pc.pci.chipset.present {
+        true -> {
+            pc.processor.tsc_offset = pc.processor.tsc_offset +% elapsed *% 64u64 -% (pc.phase as u64);
+            pc.phase = 0u8;
+        },
+        false -> {}
     };
     tick(pc, elapsed);
     elapsed

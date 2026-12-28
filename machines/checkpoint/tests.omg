@@ -3,6 +3,7 @@ use checkpoint.omg as snap;
 use {osemu_pc}/pc.omg;
 use {osemu_core}/memory.omg as mem;
 use {osemu_devices}/ports.omg;
+use {silicon_x86}/cpu.omg;
 use {silicon_core}/binary_codec.omg as codec;
 use {omega}/language/core/collections/slice.omg;
 use {omega}/language/core/collections/byte_observation.omg as bytes;
@@ -78,6 +79,35 @@ data Capture {
     ram: [u8; 8192];
     first: [u8; 6904];
     next: [u8; 6904];
+}
+
+machine resume_rep_timestamp()
+    satisfies CheckpointTests::run
+{
+    mutable data: Capture = Capture { .. };
+    let program: [u8; 5] = [0xF3, 0xAA, 0x0F, 0x31, 0xF4];
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable data.ram[..] };
+    mutable board: |pc|::Pc = |pc|::direct_linux(0u64, 256u64);
+    expect(|mem|::load(@mutable ram, 0u64, @program[..]));
+    board.processor.gpr[0] = 99u64;
+    board.processor.gpr[1] = 6u64;
+    board.processor.gpr[7] = 16u64;
+    let partial: |pc|::Advance = |pc|::active_slice(@mutable board, @mutable ram, 4u64);
+    expect(partial.steps == 4u64 && board.processor.retired == 0u64 && board.processor.rip == 0u64);
+    expect(|snap|::save(@board, @ram, 4u64, @mutable data.first[..]) in |snap|::Status::Ok);
+    _ = |pc|::active_slice(@mutable board, @mutable ram, 64u64);
+    expect(board.processor.gpr[0] == 6u64 && board.processor.retired == 3u64 && board.processor.halted);
+    expect(|snap|::save(@board, @ram, 8u64, @mutable data.next[..]) in |snap|::Status::Ok);
+    board = |pc|::start(12u64);
+    let restored: |snap|::Result = |snap|::restore(@mutable board, @mutable ram, @data.first[..]);
+    expect(restored.status in |snap|::Status::Ok && restored.step == 4u64 && board.phase == 4u8);
+    expect(|cpu|::timestamp(@board.processor) == 4u64 && board.processor.retired == 0u64);
+    // Repartition the remaining attempts across a one-step boundary.
+    _ = |pc|::active_slice(@mutable board, @mutable ram, 1u64);
+    _ = |pc|::active_slice(@mutable board, @mutable ram, 64u64);
+    expect(board.processor.gpr[0] == 6u64 && |cpu|::timestamp(@board.processor) == 8u64);
+    expect(|snap|::save(@board, @ram, 8u64, @mutable data.first[..]) in |snap|::Status::Ok);
+    expect(|slice|::bytes_equal(@data.first[..], @data.next[..]));
 }
 
 machine resume_uart()

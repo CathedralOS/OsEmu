@@ -134,6 +134,7 @@ machine issue<'m, 'd, 's>(
     terminates by budget - done
     reaches none
 {
+    let ticks: u64 = |cpu|::timestamp(@board.processor) +% 1u64;
     let reason: |cpu|::Exit = match irq && |cpu|::interrupt_ready(@board.processor) {
         true -> {
             let vector: u8 = |ports|::acknowledge(@mutable board.devices);
@@ -142,6 +143,7 @@ machine issue<'m, 'd, 's>(
         false -> |cpu|::step_with_code::<Window<'m,
         'd, 's>, Memory::<'m, 'd, 's>, Code::<'m, 'd, 's>>(@mutable board.processor, window)
     };
+    board.processor.tsc_offset = ticks -% board.processor.retired;
     let steps: u64 = done + 1u64;
     transition reason in |cpu|::Exit::Budget && steps < budget && !window.dirty {
         true -> issue(board, window, irq, budget, steps),
@@ -157,8 +159,10 @@ machine issue<'m, 'd, 's>(
         reaches none
     {
         board.phase = (board.phase +% (((steps -% 1u64) & 63u64) as u8)) & 63u8;
+        let ticks: u64 = |cpu|::timestamp(@board.processor);
         let event: |pc|::Event = dispatch(board, w.hba, reason);
         let completed: |pc|::Event = |pc|::finish_input::<Window<'a, 'b, 'c>, Memory::<'a, 'b, 'c>>(board, w, event);
+        board.processor.tsc_offset = ticks -% board.processor.retired;
         let active: bool8 = |ahci|::interrupt(@$w.hba);
         _ = |pic|::set_irq(@mutable board.devices.pic, |ahci|::IRQ, active);
         |pc|::Advance { event: completed, steps: steps }

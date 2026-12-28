@@ -2,6 +2,7 @@ use {osemu_ata}/ata.omg;
 use {osemu_ata}/sparse.omg;
 use {omega}/language/core/collections/slice.omg;
 use prp.omg;
+use ranges.omg;
 use state.omg as s;
 
 // The drive is write-through, including FUA requests. No volatile
@@ -18,14 +19,16 @@ public machine execute<'a, const Map: |prp|::Translate>(
     let count: u64 = ((c.dw12 & 65535u32) as u64) + 1u64;
     let capacity: u64 = |ata|::sectors(disk);
     let code: u32 = match {
-        c.op > 2u32 -> |s|::INVALID_OPCODE,
+        c.op > 2u32 && c.op != 8u32 && c.op != 9u32 -> |s|::INVALID_OPCODE,
         capacity == 0u64 || (c.ns != 1u32 && !(c.op == 0u32 && c.ns == 0xffff_ffffu32)) -> |s|::INVALID_NS,
         c.op == 0u32 -> {
             d.flushes = d.flushes +% 1u64;
             0u32
         },
+        c.op == 9u32 -> |ranges|::dataset::<Map>(d, disk, ram, c, capacity),
         count > 256u64 || (c.dw12 & 0x3cff_0000u32) != 0u32 -> |s|::INVALID_FIELD,
         lba >= capacity || count > capacity -% lba -> 0x4080u32,
+        c.op == 8u32 -> |ranges|::zero(disk, lba, count, c.dw12),
         _ -> transfer::<Map>(d, disk, ram, c, lba, count)
     };
     |s|::status(code)

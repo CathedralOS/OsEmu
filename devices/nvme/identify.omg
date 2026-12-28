@@ -2,6 +2,7 @@ use {omega}/language/core/collections/byte_observation.omg as b;
 use {omega}/language/core/collections/slice.omg;
 use state.omg as s;
 use prp.omg;
+use ranges.omg;
 
 const EUI: u64 = 0x0100_0045_535f_5102u64;
 
@@ -23,6 +24,7 @@ machine controller(
     page[512] = 0x66u8;
     page[513] = 0x44u8;
     page[516] = 1u8;
+    page[520] = 12u8; // ONCS, Dataset Management and Write Zeroes.
     text(@mutable page[..], 768u64, "nqn.2014-08.org.nvmexpress:uuid:6e8fdfdb-7233-45c6-b115-6cdf0a7d1fd0");
     page[2048] = 100u8;
 
@@ -60,8 +62,13 @@ machine identify(
             0u32
         },
         // Linux probes the NVM command-set controller page separately.
-        // No Verify, Write Zeroes, Write Uncorrectable or DSM limits.
-        kind == 6u32 && c.dw11 == 0u32 -> 0u32,
+        kind == 6u32 && c.dw11 == 0u32 -> {
+            page[1] = |ranges|::ZERO_SHIFT;
+            page[3] = |ranges|::RANGES;
+            |b|::store_u32_le(@mutable page[..], 4u64, |ranges|::BLOCKS);
+            |b|::store_u64_le(@mutable page[..], 8u64, (|ranges|::RANGES as u64) * (|ranges|::BLOCKS as u64));
+            0u32
+        },
         kind != 0u32 && kind != 3u32 -> |s|::INVALID_FIELD,
         c.ns != 1u32 || sectors == 0u64 -> |s|::INVALID_NS,
         kind == 3u32 -> {
@@ -75,6 +82,7 @@ machine identify(
             |b|::store_u64_le(@mutable page[..], 8u64, sectors);
             |b|::store_u64_le(@mutable page[..], 16u64, sectors);
             |b|::store_u64_le(@mutable page[..], 120u64, EUI);
+            page[33] = 9u8; // DLFEAT, deallocated reads return zeroes, DEAC supported.
             page[130] = 9u8;
             0u32
         }
@@ -96,7 +104,7 @@ machine log(
                     |b|::store_u64_le(@mutable page[..], 0u64, d.errors);
                     |b|::store_u32_le(@mutable page[..], 8u64, d.error_qid | (d.error_cid <<% 16u32));
                     |b|::store_u32_le(@mutable page[..], 12u64, 0xffff_0000u32 | (d.error_code <<% 1u32));
-                    match d.error_qid != 0u32 && (d.error_op == 1u32 || d.error_op == 2u32) {
+                    match d.error_qid != 0u32 && (d.error_op == 1u32 || d.error_op == 2u32 || d.error_op == 8u32) {
                         true -> {
                             |b|::store_u32_le(@mutable page[..], 16u64, d.error_dw10);
                             |b|::store_u32_le(@mutable page[..], 20u64, d.error_dw11);

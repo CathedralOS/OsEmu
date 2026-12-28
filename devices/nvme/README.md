@@ -39,7 +39,7 @@ events. Abort reports no command aborted. A reset drops outstanding
 requests. The model supports the two queue pairs used by
 [EDK II](https://github.com/tianocore/edk2/blob/master/MdeModulePkg/Bus/Pci/NvmExpressDxe/NvmExpressHci.c).
 It also answers the [Linux 6.8 NVM command-set controller probe](https://github.com/torvalds/linux/blob/v6.8/drivers/nvme/host/core.c#L2821-L2837)
-with zero optional command limits.
+with the supported Dataset Management and Write Zeroes limits.
 
 Submission and completion queues must be contiguous, page-aligned,
 disjoint and 2 to 256 entries long. The controller consumes ready
@@ -54,11 +54,27 @@ before copying any bytes. Data must avoid the live queues. Writes also
 preflight the complete sparse allocation. Capacity failures leave the
 medium unchanged. The disk is write-through, so FUA has the same effect
 as ordinary Write and Flush completes in issue order. There is no
-volatile cache, SGL, MSI-X, namespace management, discard or format.
+volatile cache, SGL, MSI-X, namespace management or format.
+
+Dataset Management accepts up to 64 ranges of 1 to 32,768 sectors each.
+The controller reads the complete descriptor list through the PRPs and
+checks every range before changing the disk. It accepts read and write
+hints. Only the deallocate attribute changes data. The shared
+[media compactor](../ata/trim.omg) merges overlapping or adjacent
+ranges, releases fully covered sparse pages and clears partial pages.
+Deallocated sectors read as zeroes. Raw disks retain their size.
+
+Write Zeroes accepts 1 to 256 sectors without a DMA buffer. When DEAC
+is set it can release pages as above. Otherwise the controller checks
+space for every page before materializing zeroes in holes. An exhausted
+arena returns Capacity Exceeded. The SMART data units written counter
+excludes Write Zeroes as specified in the
+[SMART health log](https://nvmexpress.org/wp-content/uploads/NVM-Express-1_4c-2021.06.28-Ratified.pdf).
 
 The tests cover the 33-fragment limit, chained and malformed lists,
 high memory, completion wrap and backpressure, PCI gating, MSI masking,
-error logs, reset, queue removal and sparse exhaustion.
+error logs, reset, queue removal, sparse exhaustion, a split descriptor
+list, rejected ranges and reclaiming a whole page from 64 ranges.
 
 ## Snapshot
 
@@ -152,3 +168,25 @@ The mapped ISO run completed 30 NVMe commands with zero errors,
 six high-memory transfers, 24 KiB read and 4 KiB written. One 64 KiB
 OSAD page was allocated. Check the serial output for the returned
 marker and the NVMe diagnostics on stderr for the counters.
+
+### Check discard and zero fill
+
+Use the same test ISO and a **new blank namespace**. This destructive
+test takes `blkdiscard` and `od` from the installer’s read-only squashfs.
+It writes one marker before each operation and evicts the Linux page
+cache before sampling the first 16 bytes again.
+
+```
+build/reset/osemu_reset --ram=4096 --nvme-msi --boot=cd --steps=30000000000 \
+  '--shell=b=/bin/busybox; $b uname -mr; $b mkdir -p /proc /sys /dev /cdrom /lower; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b mount -t devtmpfs devtmpfs /dev; /sbin/modprobe nvme; /sbin/modprobe loop; /sbin/modprobe squashfs; $b sleep 2; x=/sys/block/nvme0n1; $b cat $x/queue/discard_max_bytes $x/queue/write_zeroes_max_bytes; $b mount -t iso9660 -o ro /dev/sr0 /cdrom && /sbin/losetup /dev/loop0 /cdrom/casper/ubuntu-server-minimal.squashfs && $b mount -t squashfs -o ro /dev/loop0 /lower && $b mount --bind /dev /lower/dev && { n=/dev/nvme0n1; echo FIRST > $n; $b sync; $b chroot /lower /usr/sbin/blkdiscard -v -f -l 65536 $n; echo 3 > /proc/sys/vm/drop_caches; $b chroot /lower /usr/bin/od -N16 -tx1 $n; echo SECOND > $n; $b sync; $b chroot /lower /usr/sbin/blkdiscard -v -f -z -l 65536 $n; echo 3 > /proc/sys/vm/drop_caches; $b chroot /lower /usr/bin/od -N16 -tx1 $n; $b cat $x/stat; }' \
+  --sparse=64,8 --map-iso build/nvme.iso "$VARS" < "$CODE" \
+  > build/nvme-ranges.serial 2> build/nvme-ranges.log
+```
+
+Linux 6.8.0-100-generic reported discard and zero limits of 16,777,216
+and 131,072 bytes. Both operations cleared 65,536 bytes. Both samples
+read as zeroes. The controller recorded 35 commands, zero errors and
+8,192 written bytes, accounting for the two marker writes. Linux
+reported 144 sectors written, including the 128 sectors zeroed with
+[Write Zeroes](https://github.com/torvalds/linux/blob/v6.8/drivers/nvme/host/core.c#L847-L868).
+One sparse page remained allocated.

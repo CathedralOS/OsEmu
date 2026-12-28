@@ -1,0 +1,224 @@
+// Replace one file in the primary ISO9660 namespace. The file length,
+// directory records and sector slack stay unchanged. No path fallback
+// through Rock Ridge or Joliet.
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+
+public data Status [copy] {
+    case Ready;
+    case BadVolume;
+    case BadPath;
+    case BadText;
+    case TooLong;
+}
+
+data Extent [copy] {
+    start: u64;
+    end: u64;
+    malformed: bool8;
+}
+
+const BLOCK: u64 = 2048u64;
+const PVD: u64 = 16u64 * BLOCK;
+const AFTER_PVD: u64 = PVD + BLOCK;
+// 16-bit values written in both byte orders.
+const VOLUME_ONE: u32 = 0x01000001u32;
+const SECTOR_2048: u32 = 0x00080800u32;
+
+// ISO both-byte-order 32-bit unsigned number. Zero also represents a
+// disagreement because all selected record lengths and LBAs are positive.
+machine both(
+    pair: @[u8]
+) -> u64
+    requires pair.length == 8u64
+    reaches none
+{
+    let n: u64 = |bytes|::load_u32_le(pair, 0u64) as u64;
+    transition pair[0] == pair[7] && pair[1] == pair[6] && pair[2] == pair[5] && pair[3] == pair[4] {
+        true -> n,
+        false -> 0u64
+    }
+}
+
+machine extent(
+    record: @[u8],
+    directory: bool8,
+    limit: u64
+) -> Extent
+    reaches none
+{
+    let result: Extent = match record.length >= 34u64 && (record[0] as u64) == record.length {
+        true -> {
+            let start: u64 = both(@record[2..10]) *% BLOCK;
+            let size: u64 = both(@record[10..18]);
+            let end: u64 = start +% size;
+            let kind: u8 = match directory {
+                true -> 2u8,
+                false -> 0u8
+            };
+            // Permit hidden entries. Reject interleaving, multi-extent files,
+            // extended attributes and records on another volume.
+            let ok: bool8 = record[1] == 0u8 && (record[25] & 0xFEu8) == kind && record[26] == 0u8 && record[27] == 0u8 && |bytes|::load_u32_le(record, 28u64) == VOLUME_ONE
+                && start >= AFTER_PVD && end > start && end <= limit && (!directory || size % BLOCK == 0u64);
+            match ok {
+                true -> Extent { start: start, end: end, .. },
+                false -> Extent { .. }
+            }
+        },
+        false -> Extent { .. }
+    };
+    result
+}
+
+machine find(
+    image: @[u8],
+    dir: Extent,
+    name: @[u8],
+    directory: bool8,
+    limit: u64
+) -> Extent
+    reaches none
+{
+    transition dir.start < dir.end && dir.end <= image.length {
+        true -> scan(@image[dir.start..dir.end], name, directory, limit, 0u64, Extent { .. }),
+        false -> Extent { .. }
+    }
+}
+
+machine scan(
+    data_bytes: @[u8],
+    name: @[u8],
+    directory: bool8,
+    limit: u64,
+    pos: u64,
+    found: Extent
+) -> Extent
+    requires pos <= data_bytes.length
+    terminates by data_bytes.length - pos
+    reaches none
+{
+    let length: u64 = match pos < data_bytes.length {
+        true -> data_bytes[pos] as u64,
+        false -> 0u64
+    };
+    let available: u64 = BLOCK - (pos % BLOCK);
+    let step: u64 = match length == 0u64 {
+        true -> available,
+        false -> length
+    };
+    let next: u64 = pos +% step;
+    let record: Extent = match {
+        length == 0u64 -> found,
+        length >= 34u64 && length <= available && next > pos && next <= data_bytes.length -> inspect(@data_bytes[pos..next], name, directory, limit, found),
+        _ -> Extent { malformed: true, .. }
+    };
+    transition {
+        pos == data_bytes.length -> found,
+        next <= pos || next > data_bytes.length || record.malformed -> Extent { .. },
+        _ -> scan(data_bytes, name, directory, limit, next, record)
+    }
+}
+
+machine inspect(
+    record: @[u8],
+    name: @[u8],
+    directory: bool8,
+    limit: u64,
+    found: Extent
+) -> Extent
+    reaches none
+{
+    let length: u64 = match record.length >= 34u64 {
+        true -> record[32] as u64,
+        false -> 0u64
+    };
+    let end: u64 = 33u64 +% length;
+    let valid: bool8 = length > 0u64 && (record.length & 1u64) == 0u64 && end +% (end & 1u64) <= record.length;
+    let same: bool8 = end >= 33u64 && end <= record.length && |slice|::bytes_equal(@record[33u64..end], name);
+    let current: Extent = extent(record, directory, limit);
+    transition {
+        !valid -> Extent { malformed: true, .. },
+        !same -> found,
+        found.end != 0u64 || current.end == 0u64 -> Extent { malformed: true, .. },
+        _ -> current
+    }
+}
+
+machine separate(
+    a: Extent,
+    b: Extent
+) -> bool8
+    reaches none
+{
+    a.end <= b.start || b.end <= a.start
+}
+
+machine patch(
+    image: @mutable [u8],
+    cfg: Extent,
+    text: @[u8]
+) -> Status
+    reaches none
+{
+    let result: Status = match cfg.start < cfg.end && cfg.end <= image.length {
+        true -> {
+            let size: u64 = cfg.end - cfg.start;
+            let tail: u64 = cfg.start +% text.length;
+            match {
+                text.length > size -> Status::TooLong,
+                tail >= cfg.start && tail <= cfg.end && |slice|::copy_bytes_range(text, image, 0u64, cfg.start, text.length) -> {
+                    |slice|::fill_bytes(@mutable image[tail..cfg.end], 32u8);
+                    Status::Ready
+                },
+                _ -> Status::BadPath
+            }
+        },
+        false -> Status::BadPath
+    };
+    result
+}
+
+machine volume_limit(
+    pvd: @[u8]
+) -> u64
+    requires pvd.length == BLOCK
+    reaches none
+{
+    let ok: bool8 = pvd[0] == 1u8 && |slice|::bytes_equal(@pvd[1..6], "CD001") && pvd[6] == 1u8 && |bytes|::load_u32_le(pvd, 120u64) == VOLUME_ONE
+        && |bytes|::load_u32_le(pvd, 124u64) == VOLUME_ONE && |bytes|::load_u32_le(pvd, 128u64) == SECTOR_2048 && pvd[188] == 1u8 && pvd[189] == 0u8;
+    let blocks: u64 = both(@pvd[80..88]);
+    transition ok {
+        true -> blocks *% BLOCK,
+        false -> 0u64
+    }
+}
+
+public machine replace(
+    image: @mutable [u8],
+    text: @[u8]
+) -> Status
+    reaches none
+{
+    let valid_text: bool8 = text.length > 0u64 && |bytes|::no_nul(text);
+    let limit: u64 = match image.length >= AFTER_PVD && image.length % BLOCK == 0u64 {
+        true -> volume_limit(@image[PVD..AFTER_PVD]),
+        false -> 0u64
+    };
+    let root: Extent = match limit <= image.length && image.length >= AFTER_PVD {
+        true -> extent(@image[PVD + 156u64..PVD + 190u64], true, limit),
+        false -> Extent { .. }
+    };
+    let boot: Extent = find(@$image, root, "BOOT", true, limit);
+    let grub: Extent = find(@$image, boot, "GRUB", true, limit);
+    let cfg: Extent = find(@$image, grub, "GRUB.CFG;1", false, limit);
+    let distinct: bool8 = separate(boot, root) && separate(grub, root) && separate(grub, boot) && separate(cfg, root) && separate(cfg, boot) && separate(
+        cfg,
+        grub
+    );
+    transition {
+        !valid_text -> Status::BadText,
+        root.end == 0u64 -> Status::BadVolume,
+        !distinct -> Status::BadPath,
+        _ -> patch(image, cfg, text)
+    }
+}

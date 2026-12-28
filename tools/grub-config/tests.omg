@@ -1,0 +1,152 @@
+use iso.omg;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+
+public trait ConfigTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+// Last sector holds an eight-byte file with adjacent nonzero slack.
+// BOOT is in a second directory block after the first block's padding.
+data Image {
+    disk: [u8; 47104];
+}
+
+machine record(
+    row: @mutable [u8],
+    name: @[u8],
+    length: u8,
+    block: u8,
+    directory: bool8
+)
+    requires row.length >= 44u64
+    reaches none
+{
+    row[0] = length;
+    row[2] = block;
+    row[9] = block;
+    match directory {
+        true -> {
+            row[11] = 8u8;
+            row[16] = 8u8;
+            row[25] = 2u8;
+        },
+        false -> {
+            row[10] = 8u8;
+            row[17] = 8u8;
+        }
+    };
+    row[28] = 1u8;
+    row[31] = 1u8;
+    row[32] = (name.length & 255u64) as u8;
+    _ = |slice|::copy_bytes_range(name, row, 0u64, 33u64, name.length);
+}
+
+machine setup(
+    image: @mutable Image
+)
+    reaches none
+{
+    let header: [u8; 7] = [1, 67, 68, 48, 48, 49, 1];
+    _ = |slice|::copy_bytes_range(@header[..], @mutable image.disk[..], 0u64, 32768u64, 7u64);
+    image.disk[32848] = 23u8;
+    image.disk[32855] = 23u8;
+    |bytes|::store_u32_le(@mutable image.disk[..], 32888u64, 0x01000001u32);
+    |bytes|::store_u32_le(@mutable image.disk[..], 32892u64, 0x01000001u32);
+    |bytes|::store_u32_le(@mutable image.disk[..], 32896u64, 0x00080800u32);
+    let zero: [u8; 1] = [0];
+    record(@mutable image.disk[32924..32968], @zero[..], 34u8, 18u8, true);
+    image.disk[32935] = 16u8;
+    image.disk[32940] = 16u8;
+    record(@mutable image.disk[36864..36908], @zero[..], 34u8, 18u8, true);
+    record(@mutable image.disk[38912..38956], "BOOT", 38u8, 20u8, true);
+    record(@mutable image.disk[40960..41004], "GRUB", 38u8, 21u8, true);
+    record(@mutable image.disk[43008..43052], "GRUB.CFG;1", 44u8, 22u8, false);
+    _ = |slice|::copy_bytes_range("old text!", @mutable image.disk[..], 0u64, 45056u64, 9u64);
+}
+
+machine test_patch()
+    satisfies ConfigTests::run
+{
+    mutable image: Image = Image { .. };
+    setup(@mutable image);
+    check(|iso|::replace(@mutable image.disk[..], "boot\n") == |iso|::Status::Ready);
+    check(|slice|::bytes_equal(@image.disk[45056..45065], "boot\n   !"));
+    check(|iso|::replace(@mutable image.disk[..], "12345678") == |iso|::Status::Ready);
+    check(|slice|::bytes_equal(@image.disk[45056..45065], "12345678!"));
+}
+
+machine test_no_write_on_error()
+    satisfies ConfigTests::run
+{
+    mutable image: Image = Image { .. };
+    setup(@mutable image);
+    check(|iso|::replace(@mutable image.disk[..], "") == |iso|::Status::BadText);
+    let binary: [u8; 2] = [65, 0];
+    check(|iso|::replace(@mutable image.disk[..], @binary[..]) == |iso|::Status::BadText);
+    check(|iso|::replace(@mutable image.disk[..], "123456789") == |iso|::Status::TooLong);
+    check(|slice|::bytes_equal(@image.disk[45056..45065], "old text!"));
+}
+
+machine test_volume()
+    satisfies ConfigTests::run
+{
+    mutable image: Image = Image { .. };
+    setup(@mutable image);
+    check(|iso|::replace(@mutable image.disk[0..1], "x") == |iso|::Status::BadVolume);
+    check(|iso|::replace(@mutable image.disk[0..45056], "x") == |iso|::Status::BadVolume);
+    image.disk[32855] = 22u8;
+    check(|iso|::replace(@mutable image.disk[..], "x") == |iso|::Status::BadVolume);
+    image.disk[32855] = 23u8;
+    image.disk[32898] = 1u8;
+    check(|iso|::replace(@mutable image.disk[..], "x") == |iso|::Status::BadVolume);
+    image.disk[32898] = 8u8;
+    image.disk[32769] = 0u8;
+    check(|iso|::replace(@mutable image.disk[..], "x") == |iso|::Status::BadVolume);
+}
+
+machine test_records()
+    satisfies ConfigTests::run
+{
+    mutable image: Image = Image { .. };
+    setup(@mutable image);
+    image.disk[43025] = 9u8;
+    check(|iso|::replace(@mutable image.disk[..], "x") == |iso|::Status::BadPath);
+    image.disk[43025] = 8u8;
+    image.disk[43010] = 23u8;
+    check(|iso|::replace(@mutable image.disk[..], "x") == |iso|::Status::BadPath);
+    image.disk[43017] = 23u8;
+    check(|iso|::replace(@mutable image.disk[..], "x") == |iso|::Status::BadPath);
+    image.disk[43010] = 21u8;
+    image.disk[43017] = 21u8;
+    check(|iso|::replace(@mutable image.disk[..], "x") == |iso|::Status::BadPath);
+    image.disk[43010] = 22u8;
+    image.disk[43017] = 22u8;
+    image.disk[43033] = 128u8;
+    check(|iso|::replace(@mutable image.disk[..], "x") == |iso|::Status::BadPath);
+    image.disk[43033] = 0u8;
+    record(@mutable image.disk[43052..43096], "GRUB.CFG;1", 44u8, 22u8, false);
+    check(|iso|::replace(@mutable image.disk[..], "x") == |iso|::Status::BadPath);
+    image.disk[43052] = 0u8;
+    image.disk[38912] = 12u8;
+    check(|iso|::replace(@mutable image.disk[..], "x") == |iso|::Status::BadPath);
+    check(|slice|::bytes_equal(@image.disk[45056..45065], "old text!"));
+}

@@ -16,7 +16,9 @@ The [native desktop app](apps/desktop/) boots firmware or resumes a checkpoint
 with live VGA or an [interactive COM1 console](apps/desktop/#use-a-serial-console),
 [input recording and replay](apps/desktop/#record-and-verify-input), save on close and
 [disk and firmware export](apps/desktop/#keep-disks-and-firmware-after-shutdown).
-The [osfc tool](tools/osfc/) inspects checkpoints and extracts their disks.
+The [osfc tool](tools/osfc/) inspects checkpoints and extracts embedded disks.
+[External OSAD files](apps/desktop/#keep-a-sparse-primary-disk-outside-the-checkpoint)
+let large sparse disks grow independently of the checkpoint size limit.
 The [boot media checker](tools/boot-media/) inspects x64 and ARM64
 UEFI boot images on local installer ISOs.
 For serial guests,

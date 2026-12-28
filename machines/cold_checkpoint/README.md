@@ -11,8 +11,8 @@ OsEmu and Silicon builds when comparing runs.
 The guest sees no special save or resume instructions.
 
 The [two-core profile](../../docs/smp.md#resume-both-processors)
-uses byte 91 of the header. Zero preserves the original layout.
-Two adds a 2,224-byte record after the network payload and before
+uses bit 1 of header byte 91. Zero preserves the original layout.
+Setting bit 1 adds a 2,224-byte record after the network payload and before
 RAM. It contains the AP step count, next turn, current APIC owner,
 remaining quantum, AP CPU record and inactive local APIC. The primary
 interrupt record contains the active local APIC and shared I/O APIC.
@@ -21,7 +21,16 @@ Restore the pair together on a fresh board. Single-CPU loaders reject
 this extension. Host input and presentation state remain external.
 
 The checkpoint contains RAM, video memory, firmware CODE, writable VARS
-and private copies of all attached hard disks.
+and, by default, private copies of all attached hard disks.
+The [external primary option](../../apps/desktop/#keep-a-sparse-primary-disk-outside-the-checkpoint)
+sets bit 7 of byte 91. Only the 2,048-byte OSAD header of the primary
+is stored in the disk payload. A secondary disk still follows inline.
+The header records geometry, allocation and a checksum covering page
+numbers, contents and padding. Restore streams the external file into
+private pages and compares its canonical header before restoring RAM.
+This saves space in the 8 GiB envelope and avoids an extra in-memory
+copy of the OSAD stream. The disk still needs its own host memory
+and storage. Offline disc replacement currently requires a packed image.
 Keep it private. The ISO is external. Supply the same image at restore.
 FNV-1a checksums detect accidental damage or mismatched media and provide
 no authentication. Load only trusted files.

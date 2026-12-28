@@ -116,6 +116,41 @@ The program checks paths before starting the CPU and uses exclusive file
 creation on exit. The files are written separately. If an export fails,
 status 2 indicates that files may be incomplete.
 
+### Keep a sparse primary disk outside the checkpoint
+
+Use `--save-osad=NEW.osad` in place of `--save`. The desktop writes
+the checkpoint to stdout and the committed primary disk to a new OSAD
+file. Keep **both** outputs only when the command exits 0. Always choose
+new paths. The files are written separately. A later I/O error can leave
+one file incomplete. This mode requires a sparse primary and excludes
+additional exports and input journals.
+
+To restore, give `--load-osad=FILE` and the matching checkpoint. The
+runner reads the original into a private arena and checks the disk
+against the saved OSAD header. Use `--save-osad` again to keep the new
+pair, or `--save` to pack the disk back into a self-contained checkpoint
+if it fits. A CD still requires the same ISO on resume.
+
+```
+APP=build/desktop/osemu_desktop
+"$APP" --boot --hidden --smp=2 --steps=30000 --sparse=1,1 \
+  --osad=build/first.osad --save-osad=build/link.osad \
+  build/tick.rom build/blank.fd >build/link.osfc
+"$APP" --hidden --steps=17001 --load-osad=build/link.osad \
+  --save build/link.osfc >build/packed.osfc
+"$APP" --boot --hidden --smp=2 --steps=47001 --sparse=1,1 \
+  --osad=build/first.osad --save build/tick.rom build/blank.fd >build/direct.osfc
+cmp build/first.osad build/link.osad
+cmp build/direct.osfc build/packed.osfc
+```
+
+Use the first disk and blank VARS from the example below. Generate
+`tick.rom` with [`--ipi-tick`](../../tools/smoke-rom/). The 68,096-byte
+disk was unchanged. The 133,616-byte checkpoint resumed to the same
+199,664-byte packed image as the uninterrupted run. An absent disk,
+a different blank OSAD and an existing destination each returned 2
+before any checkpoint bytes were emitted.
+
 ### Check persistence across two firmware boots
 
 This synthetic ROM writes sector 1 on a disposable PIIX disk, programs the

@@ -169,6 +169,22 @@ machine sparse_virtio_restart()
     expect(|image|::header(@bytes[..]).virtio && |image|::topology(@bytes[..]).first.sparse);
     expect(|image|::inspect(@bytes[..]) in |image|::Status::Ok);
     expect(|image|::topology(@bytes[..]).first.allocated == 1u64 && |image|::topology(@bytes[..]).first.sectors == 256u64);
+    mutable small: [u8; 16624];
+    expect(|image|::measure_mode(@system, true) == small.length);
+    expect(|image|::save_mode(@board, @system, @board.processor, |partner|::Schedule { .. }, 100u64, 0u64, true, @mutable small[..]) in |image|::Status::Ok);
+    let h: |image|::Header = |image|::header(@small[..]);
+    expect(h.detached && !h.dual && h.disk_start == 14576u64);
+    expect(|image|::inspect(@small[..]) in |image|::Status::Ok);
+    expect(|image|::topology(@small[..]).first.length == 68096u64);
+    sector[511] = 43u8;
+    expect(|sparse|::write(system.disk.drive.media, @mutable system.disk.drive.layout, 255u64, @sector[..]));
+    system.memory.ram.data_bytes[0] = 9u8;
+    expect(|image|::restore_fresh(@mutable board, @mutable system, @small[..]) in |image|::Status::Storage);
+    expect(system.memory.ram.data_bytes[0] == 9u8);
+    sector[511] = 42u8;
+    expect(|sparse|::write(system.disk.drive.media, @mutable system.disk.drive.layout, 255u64, @sector[..]));
+    expect(|image|::restore_fresh(@mutable board, @mutable system, @small[..]) in |image|::Status::Ok);
+    expect(system.memory.ram.data_bytes[0] == 0u8 && system.virtio.ring.sequence == 31u16);
     // Resume as the loader does, with an uninitialized private arena.
     system.disk.drive.layout = |sparse|::Layout { mode: |sparse|::Mode::Raw, .. };
     system.virtio = |cold|::block_adapter(true);

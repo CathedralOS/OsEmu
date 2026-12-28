@@ -704,6 +704,10 @@ with empty stdout and no target export.
 
 ### Ubuntu Server installer through systemd
 
+For a second writable disk, ACPI and the installer's guided
+partitioning screens, follow the [ARM64 Ubuntu Server disk lab](../../docs/arm64-ubuntu.md).
+The commands below use only a read-only ISO.
+
 Use the same ISO, firmware and working directory as above. The 2 GiB
 server profile runs the normal installer init sequence. The GRUB command
 line keeps the serial console and lets Casper start the live root's

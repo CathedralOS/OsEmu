@@ -3,11 +3,13 @@
 use {osemu_core}/memory.omg as mem;
 use {osemu_devices}/ports.omg;
 use {osemu_devices}/pit.omg;
+use {osemu_devices}/pci.omg;
 use {silicon_x86}/cpu.omg;
 
 public data Pc {
     processor: |cpu|::Cpu;
     devices: |ports|::Devices;
+    pci: |pci|::Bus;
 }
 
 public machine start(
@@ -15,7 +17,11 @@ public machine start(
 ) -> Pc
     reaches none
 {
-    Pc { processor: |cpu|::create(entry), devices: |ports|::reset() }
+    Pc {
+        processor: |cpu|::create(entry),
+        devices: |ports|::reset(),
+        pci: |pci|::Bus { .. }
+    }
 }
 
 public data Event {
@@ -85,8 +91,13 @@ public machine step<'mem>(
     ) -> Event
         reaches none
     {
-        let event: Event = match width == 1u8 {
-            true -> {
+        let event: Event = match {
+            |pci|::handles(port, width) -> {
+                let value: u32 = |pci|::read(@pc.pci, port, width);
+                |cpu|::complete_in(@mutable pc.processor, width, value);
+                Event::Continue
+            },
+            width == 1u8 -> {
                 let response: |ports|::Read = |ports|::read(@mutable pc.devices, port);
                 match response.handled {
                     true -> {
@@ -96,7 +107,7 @@ public machine step<'mem>(
                     false -> Event::Stop { reason: |cpu|::Exit::In { port: port, width: width } }
                 }
             },
-            false -> Event::Stop { reason: |cpu|::Exit::In { port: port, width: width } }
+            _ -> Event::Stop { reason: |cpu|::Exit::In { port: port, width: width } }
         };
         event
     }
@@ -109,8 +120,12 @@ public machine step<'mem>(
     ) -> Event
         reaches none
     {
-        let event: Event = match width == 1u8 {
-            true -> {
+        let event: Event = match {
+            |pci|::handles(port, width) -> {
+                |pci|::write(@mutable pc.pci, port, value);
+                Event::Continue
+            },
+            width == 1u8 -> {
                 let response: |ports|::Write = |ports|::write(@mutable pc.devices, port, (value & 255u32) as u8);
                 match {
                     !response.handled -> Event::Stop {
@@ -120,7 +135,7 @@ public machine step<'mem>(
                     _ -> Event::Continue
                 }
             },
-            false -> Event::Stop {
+            _ -> Event::Stop {
                     reason: |cpu|::Exit::Out { port: port, width: width, value: value }
                 }
         };

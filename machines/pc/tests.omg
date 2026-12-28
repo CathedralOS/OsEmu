@@ -217,3 +217,23 @@ machine eight_timer_wakes()
         }
     }
 }
+
+machine empty_pci_bus()
+    satisfies PcTests::run
+{
+    // Select an absent function, read back the address, probe vendor ID,
+    // then attempt an unaligned configuration word read.
+    mutable code: [u8; 29] = [
+        0xBA, 0xF8, 0x0C, 0, 0, 0xB8, 3, 8, 0, 0xFF, 0xEF, 0xED, 0xBA, 0xFC, 0x0C, 0, 0, 0x66, 0xED, 0xEF, 0xED, 0xBA, 0xFD, 0x0C, 0, 0, 0x66, 0xED, 0xF4
+    ];
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable code[..] };
+    mutable board: |pc|::Pc = |pc|::start(0u64);
+    _ = |pc|::run(@mutable board, @mutable ram, 4u64);
+    expect(board.pci.address == 0x80000800u32 && board.processor.gpr[0] == 0x80000800u64);
+    _ = |pc|::run(@mutable board, @mutable ram, 2u64);
+    expect(board.processor.gpr[0] == 0x8000FFFFu64);
+    _ = |pc|::run(@mutable board, @mutable ram, 2u64);
+    expect(board.processor.gpr[0] == 0xFFFFFFFFu64);
+    let stop: |pc|::Event = |pc|::run(@mutable board, @mutable ram, 3u64);
+    expect(stop in |pc|::Event::Stop && stop.reason in |cpu|::Exit::In && stop.reason.port == 0xCFDu16 && stop.reason.width == 2u8);
+}

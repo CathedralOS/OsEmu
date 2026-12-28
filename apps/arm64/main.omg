@@ -26,10 +26,11 @@ public machine main()
         false -> ""
     };
     let code: i32 = match {
-        mode.length == 0u64 -> blocks? |input|::run::<Virt>(),
-        |slice|::bytes_equal(mode, "--raw") || |slice|::bytes_equal(mode, "--dtb") || |slice|::bytes_equal(mode, "--gzip-payload") || (mode.length > 8u64 && |slice|::bytes_starts_with(mode, "--shell=")) ->
-            blocks? |input|::configured::<Virt>(false, 2u64, mode),
-        _ -> fail("usage: osemu_arm64 [--dtb|--shell=COMMAND] [initrd] < Image, --gzip-payload < vmlinuz or --raw < binary")
+        mode.length == 0u64 -> blocks? |input|::configured_limit::<Virt>(false, 1u64, mode, |loader|::MAX_IMAGE),
+        |slice|::bytes_equal(mode, "--raw") -> blocks? |input|::configured::<Virt>(false, 2u64, mode),
+        |slice|::bytes_equal(mode, "--dtb") || |slice|::bytes_equal(mode, "--gzip-payload") || |slice|::bytes_equal(mode, "--zstd-payload") || (mode.length > 8u64 && |slice|::bytes_starts_with(mode, "--shell=")) ->
+            blocks? |input|::configured_limit::<Virt>(false, 2u64, mode, |loader|::MAX_IMAGE),
+        _ -> fail("usage: osemu_arm64 [--dtb|--shell=COMMAND] [initrd] < Image, --gzip-payload or --zstd-payload < vmlinuz, or --raw < binary")
     };
     |exit|::ProcessExit::exit_process(code);
 }
@@ -40,7 +41,13 @@ Virt satisfies |input|::Guest {
     ) -> u64
         reaches none
     {
-        |loader|::SIZE
+        // Reserve address space for the largest profile. Only expose
+        // the selected RAM slice to the DTB and board.
+        let raw: bool8 = |slice|::bytes_equal(options, "--raw");
+        transition raw {
+            true -> |loader|::SIZE,
+            false -> |loader|::LARGE_SIZE
+        }
     }
 
     machine start(
@@ -52,12 +59,17 @@ Virt satisfies |input|::Guest {
     ) -> i32
         reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
     {
+        let size: u64 = |loader|::memory_size(primary.length);
+        let zstd: bool8 = |slice|::bytes_equal(options, "--zstd-payload");
         let code: i32 = match {
-            |slice|::bytes_equal(options, "--gzip-payload") -> {
-                let member: @[u8] = |loader|::payload(primary);
+            |slice|::bytes_equal(options, "--gzip-payload") || zstd -> {
+                let member: @[u8] = match zstd {
+                    true -> |loader|::zstd_payload(primary),
+                    false -> |loader|::payload(primary)
+                };
                 match secondary.length == 0u64 && member.length != 0u64 {
                     true -> output(member),
-                    false -> fail("expected a gzip zboot image without an initrd")
+                    false -> fail("expected a matching zboot image without an initrd")
                 }
             },
             |slice|::bytes_equal(options, "--raw") -> {
@@ -67,15 +79,21 @@ Virt satisfies |input|::Guest {
                     false -> fail("expected a raw payload without an initrd")
                 }
             },
+            size > ram.length -> fail("insufficient memory for arm64 guest"),
             _ -> {
-                let image: |loader|::Image = |loader|::load(primary, @secondary[..], "earlycon=pl011,0x09000000 console=ttyAMA0 nokaslr rdinit=/bin/sh", ram);
+                let image: |loader|::Image = |loader|::load(
+                    primary,
+                    @secondary[..],
+                    "earlycon=pl011,0x09000000 console=ttyAMA0 nokaslr rdinit=/bin/sh",
+                    @mutable ram[0..size]
+                );
                 match {
                     image.status in |loader|::Status::Header -> fail("expected an uncompressed arm64 Linux Image"),
                     image.status in |loader|::Status::Unsupported -> fail("unsupported arm64 Image flags"),
                     !(image.status in |loader|::Status::Ready) || image.dtb_size > ram.length -> fail("cannot place Image, device tree and initrd in RAM"),
                     |slice|::bytes_equal(options, "--dtb") -> output(@ram[0..image.dtb_size]),
                     _ -> {
-                        mutable b: |board|::Board = |board|::create(ram);
+                        mutable b: |board|::Board = |board|::create(@mutable ram[0..size]);
                         let command: @[u8] = match options.length > 8u64 {
                             true -> @options[8u64..],
                             false -> ""

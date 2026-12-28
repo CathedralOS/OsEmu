@@ -13,7 +13,6 @@ use {system}/filesystem/filesystem.omg as fs;
 use {system}/filesystem/filesystem_host.omg as paths;
 
 const LIMIT: u64 = 0x4000000u64;
-const CAPACITY: u64 = LIMIT + 4096u64;
 const SECONDARY_LIMIT: u64 = 0x8000000u64;
 const SECONDARY_CAPACITY: u64 = SECONDARY_LIMIT + 4096u64;
 public const RAM_SIZE: u64 = 0x10000000u64;
@@ -73,6 +72,21 @@ public machine configured<const Engine: Guest>(
     terminates?
     reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
 {
+    blocks? configured_limit::<Engine>(allow_disk, first, options, LIMIT)
+}
+
+// Only callers that opt in here may increase their primary input bound.
+// Auxiliary image, disk and checkpoint limits remain independent.
+public machine configured_limit<const Engine: Guest>(
+    allow_disk: bool8,
+    first: u64,
+    options: @[u8],
+    limit: u64
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
     mutable path: [u8; 4096];
     mutable disk: [u8; 4096];
     mutable absent: [u8; 1];
@@ -81,11 +95,12 @@ public machine configured<const Engine: Guest>(
     let second: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(first +% 1u64, @mutable disk[..]);
     let extra: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(first +% 2u64, @mutable scratch[..]);
     transition {
-        arg in |args|::ArgumentRead::End -> blocks? open::<Engine>("", @mutable absent[0..0], options),
+        limit == 0u64 || limit > 0x8000000u64 -> fail("invalid primary input capacity"),
+        arg in |args|::ArgumentRead::End -> blocks? open::<Engine>("", @mutable absent[0..0], options, limit),
         arg in |args|::ArgumentRead::Ok && arg.length > 0u64 && arg.length <= 4096u64 && second in |args|::ArgumentRead::End ->
-            blocks? open::<Engine>(@path[0..arg.length], @mutable absent[0..0], options),
+            blocks? open::<Engine>(@path[0..arg.length], @mutable absent[0..0], options, limit),
         allow_disk && arg in |args|::ArgumentRead::Ok && arg.length > 0u64 && arg.length <= 4096u64 && second in |args|::ArgumentRead::Ok && second.length > 0u64 && second.length <= 4096u64 && extra in |args|::ArgumentRead::End ->
-            blocks? disk_image::<Engine>(@path[0..arg.length], @disk[0..second.length], options),
+            blocks? disk_image::<Engine>(@path[0..arg.length], @disk[0..second.length], options, limit),
         allow_disk -> fail("expected optional secondary image and raw disk paths"),
         _ -> fail("expected at most one path for the optional secondary image")
     }
@@ -94,7 +109,8 @@ public machine configured<const Engine: Guest>(
 machine disk_image<const Engine: Guest>(
     path: @[u8],
     disk: @[u8],
-    options: @[u8]
+    options: @[u8],
+    limit: u64
 ) -> i32
     blocks?
     terminates?
@@ -107,7 +123,7 @@ machine disk_image<const Engine: Guest>(
             let media: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buffer);
             let size: u64 = blocks? read_path(disk, media);
             let result: i32 = match size >= 2048u64 && size <= SECONDARY_LIMIT && size <= media.length && size % 512u64 == 0u64 {
-                true -> blocks? open::<Engine>(path, @mutable media[0..size], options),
+                true -> blocks? open::<Engine>(path, @mutable media[0..size], options, limit),
                 false -> fail("expected a raw disk of 4 or more whole sectors, up to 128 MiB")
             };
             |pages|::release_plain::<u8>(move buffer);
@@ -128,13 +144,14 @@ public machine prepared<const Engine: Guest>(
     terminates?
     reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
 {
-    blocks? open::<Engine>(path, media, options)
+    blocks? open::<Engine>(path, media, options, LIMIT)
 }
 
 machine open<const Engine: Guest>(
     path: @[u8],
     media: @mutable [u8],
-    options: @[u8]
+    options: @[u8],
+    limit: u64
 ) -> i32
     blocks?
     terminates?
@@ -148,7 +165,7 @@ machine open<const Engine: Guest>(
         |pages|::ZeroedAllocation::<u8>::Failed -> fail("cannot allocate image storage"),
         |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
             mutable buffer: |pages|::PageBuffer<u8> = move storage;
-            let result: i32 = blocks? load::<Engine>(path, |pages|::as_mut_slice::<u8>(@mutable buffer), media, options);
+            let result: i32 = blocks? load::<Engine>(path, |pages|::as_mut_slice::<u8>(@mutable buffer), media, options, limit);
             |pages|::release_plain::<u8>(move buffer);
             result
         }
@@ -182,7 +199,8 @@ machine load<const Engine: Guest>(
     path: @[u8],
     data_bytes: @mutable [u8],
     media: @mutable [u8],
-    options: @[u8]
+    options: @[u8],
+    limit: u64
 ) -> i32
     blocks?
     terminates?
@@ -192,24 +210,25 @@ machine load<const Engine: Guest>(
     transition {
         size > SECONDARY_LIMIT || size > data_bytes.length || (size == 0u64 && path.length != 0u64) ->
             fail("cannot read secondary image (expected 1 byte to 128 MiB)"),
-        _ -> blocks? primary::<Engine>(@mutable data_bytes[0u64..size], media, options)
+        _ -> blocks? primary::<Engine>(@mutable data_bytes[0u64..size], media, options, limit)
     }
 }
 
 machine primary<const Engine: Guest>(
     secondary: @mutable [u8],
     media: @mutable [u8],
-    options: @[u8]
+    options: @[u8],
+    limit: u64
 ) -> i32
     blocks?
     terminates?
     reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
-    let code: i32 = match |pages|::allocate_bytes(CAPACITY) {
+    let code: i32 = match |pages|::allocate_bytes(limit +% 4096u64) {
         |pages|::ZeroedAllocation::<u8>::Failed -> fail("cannot allocate input storage"),
         |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
             mutable buffer: |pages|::PageBuffer<u8> = move storage;
-            let result: i32 = blocks? ingest::<Engine>(|pages|::as_mut_slice::<u8>(@mutable buffer), secondary, media, options, 0u64, LIMIT);
+            let result: i32 = blocks? ingest::<Engine>(|pages|::as_mut_slice::<u8>(@mutable buffer), secondary, media, options, 0u64, limit);
             |pages|::release_plain::<u8>(move buffer);
             result
         }

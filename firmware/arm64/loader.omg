@@ -6,19 +6,53 @@ use tree.omg;
 
 public const BASE: u64 = 0x40000000u64;
 public const SIZE: u64 = 0x10000000u64;
+public const LARGE_SIZE: u64 = 0x20000000u64;
+public const MAX_IMAGE: u64 = 0x8000000u64;
 public const ENTRY: u64 = 0x200000u64;
 
-// A gzip-compressed Linux EFI zboot wrapper carries its payload range in
-// the DOS header. The caller still has to decompress and check the gzip.
+public machine memory_size(
+    kernel_size: u64
+) -> u64
+    reaches none
+{
+    transition kernel_size > 0x4000000u64 {
+        true -> LARGE_SIZE,
+        false -> SIZE
+    }
+}
+
+// EFI zboot records the compressed member's type, offset and extent in
+// the DOS header. Decompression and checksum validation stay with the caller.
 public machine payload(
     image: @[u8]
 ) -> @[u8]
     reaches none
 {
+    member(image, false)
+}
+
+public machine zstd_payload(
+    image: @[u8]
+) -> @[u8]
+    reaches none
+{
+    member(image, true)
+}
+
+machine member(
+    image: @[u8],
+    zstd: bool8
+) -> @[u8]
+    reaches none
+{
+    let expected: u64 = match zstd {
+        true -> 0x6474737Au64,
+        false -> 0x70697A67u64
+    };
     let valid: bool8 = image.length >= 64u64 && |bytes|::load_u32_le(image, 0u64) == 0x5A4Du32 && |bytes|::load_u32_le(image, 4u64) == 0x676D697Au32
-        && |bytes|::load_u64_le(image, 24u64) == 0x70697A67u64;
+        && |bytes|::load_u64_le(image, 24u64) == expected;
     let result: @[u8] = match valid && image.length >= 64u64 {
-        true -> extract(image, |bytes|::load_u32_le(image, 8u64) as u64, |bytes|::load_u32_le(image, 12u64) as u64),
+        true -> extract(image, |bytes|::load_u32_le(image, 8u64) as u64, |bytes|::load_u32_le(image, 12u64) as u64, zstd),
         false -> @image[0..0]
     };
     result
@@ -26,12 +60,26 @@ public machine payload(
     machine extract(
         src: @[u8],
         offset: u64,
-        size: u64
+        size: u64,
+        zstd: bool8
     ) -> @[u8]
         reaches none
     {
-        transition offset >= 64u64 && offset <= 0xFFFFFFFFu64 && size >= 18u64 && size <= 0xFFFFFFFFu64 && offset + size <= src.length && offset < src.length
-                && offset + 1u64 < src.length && offset + 2u64 < src.length && src[offset] == 31u8 && src[offset + 1u64] == 139u8 && src[offset + 2u64] == 8u8 {
+        let minimum: u64 = match zstd {
+            true -> 9u64,
+            false -> 18u64
+        };
+        let header: bool8 = match offset <= 0xFFFFFFFFu64 && offset + 4u64 <= src.length {
+            true -> {
+                let magic: u32 = |bytes|::load_u32_le(src, offset);
+                match zstd {
+                    true -> magic == 0xFD2FB528u32,
+                    false -> (magic & 0xFFFFFFu32) == 0x088B1Fu32
+                }
+            },
+            false -> false
+        };
+        transition header && offset >= 64u64 && offset <= 0xFFFFFFFFu64 && size >= minimum && size <= 0xFFFFFFFFu64 && offset + size <= src.length {
             true -> @src[offset..offset + size],
             false -> @src[0..0]
         }
@@ -67,7 +115,7 @@ public machine load(
     transition {
         !valid || kernel.length < 64u64 -> Image { status: Status::Header, .. },
         !line -> Image { status: Status::Command, .. },
-        ram.length < 0x400000u64 || ram.length > SIZE || initrd.length > ram.length -> Image { status: Status::Range, .. },
+        ram.length < 0x400000u64 || ram.length > LARGE_SIZE || initrd.length > ram.length -> Image { status: Status::Range, .. },
         _ -> layout(kernel, initrd, command, ram)
     }
 
@@ -77,7 +125,7 @@ public machine load(
         command: @[u8],
         ram: @mutable [u8]
     ) -> Image
-        requires kernel.length >= 64u64 && ram.length >= 0x400000u64 && ram.length <= SIZE && initrd.length <= ram.length
+        requires kernel.length >= 64u64 && ram.length >= 0x400000u64 && ram.length <= LARGE_SIZE && initrd.length <= ram.length
         reaches none
     {
         let size: u64 = |bytes|::load_u64_le(kernel, 16u64);
@@ -111,7 +159,7 @@ public machine load(
         span: u64,
         stop: u64
     ) -> Image
-        requires first >= ENTRY && first <= stop && stop <= ram.length && ram.length <= SIZE && span <= stop - first && initrd.length <= ram.length - stop
+        requires first >= ENTRY && first <= stop && stop <= ram.length && ram.length <= LARGE_SIZE && span <= stop - first && initrd.length <= ram.length - stop
         reaches none
     {
         let addr: u64 = BASE + stop;

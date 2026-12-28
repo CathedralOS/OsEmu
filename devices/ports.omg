@@ -302,6 +302,14 @@ public machine rtc_deadline(
     |rtc|::until_irq8_pit(@devices.clock)
 }
 
+public machine serial_deadline(
+    devices: @Devices
+) -> u64
+    reaches none
+{
+    |uart|::deadline(@devices.com1)
+}
+
 public machine next_wake(
     devices: @Devices
 ) -> u64
@@ -311,7 +319,10 @@ public machine next_wake(
     let second: u64 = |rtc|::until_irq8_pit(@devices.clock);
     let timer: bool8 = first > 0u64 && visible(devices.pic, 0u8);
     let clock: bool8 = second > 0u64 && visible(devices.pic, 8u8);
+    let third: u64 = serial_deadline(devices);
+    let serial: bool8 = third > 0u64 && visible(devices.pic, 4u8);
     transition {
+        serial && (!timer || third <= first) && (!clock || third <= second) -> third,
         timer && (!clock || first <= second) -> first,
         clock -> second,
         _ -> 0u64
@@ -338,6 +349,13 @@ public machine tick(
     reaches none
 {
     let pulse: bool8 = |pit|::tick(@mutable devices.pit, pit_clocks);
+    match devices.com1.count != 0u64 {
+        true -> {
+            |uart|::tick(@mutable devices.com1, pit_clocks);
+            sync_com1(devices);
+        },
+        false -> {}
+    };
     |rtc|::tick_pit(@mutable devices.clock, pit_clocks);
     sync_rtc(devices);
     match pulse {

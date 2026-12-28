@@ -13,6 +13,7 @@ public data Uart [copy] {
     overrun: bool8;
     head: u64;
     count: u64;
+    idle_ticks: u64;
     fifo: [u8; 16];
 }
 
@@ -33,6 +34,7 @@ public machine reset(
         overrun: false,
         head: 0u64,
         count: 0u64,
+        idle_ticks: 0u64,
         fifo: [
             0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8
         ]
@@ -53,6 +55,7 @@ machine enqueue(
         true -> {
             uart.fifo[(uart.head +% uart.count) & 15u64] = value;
             uart.count = uart.count +% 1u64;
+            uart.idle_ticks = 0u64;
             true
         },
         false -> {
@@ -75,11 +78,65 @@ public machine receive(
     }
 }
 
+// A 16550A with a partial receive FIFO requests service after four
+// character times. Count half bits to represent 5-bit words with 1.5
+// stop bits. Round the deadline up to the next PIT clock.
+machine timeout(
+    uart: @Uart
+) -> u64
+    reaches none
+{
+    let divisor: u64 = (uart.dll as u64) | ((uart.dlm as u64) <<% 8u64);
+    let bits: u64 = 5u64 +% ((uart.lcr & 3u8) as u64);
+    let stop: u64 = match {
+        (uart.lcr & 4u8) == 0u8 -> 2u64,
+        bits == 5u64 -> 3u64,
+        _ -> 4u64
+    };
+    let parity: u64 = match (uart.lcr & 8u8) != 0u8 {
+        true -> 2u64,
+        false -> 0u64
+    };
+    let half_bits: u64 = 2u64 +% (bits *% 2u64) +% stop +% parity;
+    (half_bits *% 2u64 *% divisor *% 1193182u64 +% 115199u64) / 115200u64
+}
+
+public machine tick(
+    uart: @mutable Uart,
+    clocks: u64
+)
+    reaches none
+{
+    match uart.count > 0u64 && (uart.fcr & 1u8) != 0u8 {
+        true -> {
+            let room: u64 = 0xFFFF_FFFF_FFFF_FFFFu64 - uart.idle_ticks;
+            uart.idle_ticks = match clocks <= room {
+                true -> uart.idle_ticks +% clocks,
+                false -> 0xFFFF_FFFF_FFFF_FFFFu64
+            };
+        },
+        false -> {}
+    };
+}
+
+public machine deadline(
+    uart: @Uart
+) -> u64
+    reaches none
+{
+    let ticks: u64 = timeout(uart);
+    transition uart.count > 0u64 && (uart.fcr & uart.ier & 1u8) != 0u8 && (uart.mcr & 8u8) != 0u8 && ticks > uart.idle_ticks {
+        true -> ticks - uart.idle_ticks,
+        false -> 0u64
+    }
+}
+
 machine cause(
     uart: @Uart
 ) -> u8
     reaches none
 {
+    let ticks: u64 = timeout(uart);
     let trigger: u64 = match uart.fcr & 0xC0u8 {
         0x40u8 -> 4u64,
         0x80u8 -> 8u64,
@@ -89,6 +146,7 @@ machine cause(
     transition {
         (uart.ier & 4u8) != 0u8 && uart.overrun -> 6u8,
         (uart.ier & 1u8) != 0u8 && uart.count >= trigger -> 4u8,
+        (uart.ier & uart.fcr & 1u8) != 0u8 && uart.count > 0u64 && ticks > 0u64 && uart.idle_ticks >= ticks -> 12u8,
         (uart.ier & 2u8) != 0u8 && uart.thre_pending -> 2u8,
         (uart.ier & 8u8) != 0u8 && (uart.msr & 15u8) != 0u8 -> 0u8,
         _ -> 1u8
@@ -118,6 +176,7 @@ public machine read(
             let value: u8 = uart.fifo[uart.head & 15u64];
             uart.head = (uart.head +% 1u64) & 15u64;
             uart.count = uart.count -% 1u64;
+            uart.idle_ticks = 0u64;
             value
         },
         offset == 1u16 -> uart.ier,
@@ -215,6 +274,7 @@ public machine write(
                 true -> {
                     uart.head = 0u64;
                     uart.count = 0u64;
+                    uart.idle_ticks = 0u64;
                 },
                 false -> {}
             };

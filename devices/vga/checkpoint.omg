@@ -1,0 +1,186 @@
+// Cold PC register payload. VRAM is a separate page stream. Restore
+// requires the original capacity and never programs the device through
+// the guest interface, which can clear VRAM or advance DAC cursors.
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+use vga.omg;
+use dispi.omg;
+use legacy.omg;
+
+public const SIZE: u64 = 1144u64;
+
+machine valid(
+    ctl: @|vga|::Controller
+) -> bool8
+    reaches none
+{
+    let size: u64 = ctl.capacity;
+    let d: @|dispi|::Registers = @ctl.display;
+    let r: @|legacy|::Registers = @ctl.legacy;
+    let depth: bool8 = d.bits == 8u16 || d.bits == 15u16 || d.bits == 16u16 || d.bits == 24u16 || d.bits == 32u16;
+    size >= 0x40000u64 && size <= 0x10000000u64 && (size & (size -% 1u64)) == 0u64 && ctl.command <= 7u32 && ctl.framebuffer <= 0xFFFFFFFFu64
+        && (ctl.framebuffer & (size -% 1u64)) == 0u64 && (ctl.mmio & 0xFFFFF000u64) == ctl.mmio && d.id >= 0xB0C0u16 && d.id <= 0xB0C5u16 && d.width > 0u16
+        && d.width <= 16000u16 && d.height > 0u16 && d.height <= 16000u16 && depth && (d.flags & 0xFF1Cu16) == 0u16 && (d.bank as u64) < (size >> 16u64)
+        && ((d.flags & 1u16) == 0u16 || |vga|::mode(ctl).enabled) && r.component < 3u8 && r.phase < 1193182u64 && r.seq_index < 8u8 && r.graphics_index < 16u8
+        && r.attribute_index < 64u8 && (r.misc & 16u8) == 0u8 && (r.feature & 16u8) == r.feature
+}
+
+machine pair(
+    lo: u16,
+    hi: u16
+) -> u32
+    reaches none
+{
+    (lo as u32) | ((hi as u32) <<% 16u32)
+}
+
+machine word(
+    lo: u8,
+    hi: u8
+) -> u16
+    reaches none
+{
+    (lo as u16) | ((hi as u16) <<% 8u16)
+}
+
+public machine save(
+    ctl: @|vga|::Controller,
+    out: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = valid(ctl);
+    transition out.length == SIZE && ok {
+        true -> encode(ctl, out),
+        false -> false
+    }
+
+    machine encode(
+        ctl: @|vga|::Controller,
+        out: @mutable [u8]
+    ) -> bool8
+        requires out.length == SIZE
+        reaches none
+    {
+        let d: @|dispi|::Registers = @ctl.display;
+        let r: @|legacy|::Registers = @ctl.legacy;
+        |b|::store_u64_le(out, 0u64, ctl.capacity);
+        |b|::store_u32_le(out, 8u64, ctl.command);
+        |b|::store_u32_le(out, 12u64, (ctl.framebuffer & 0xFFFFFFFFu64) as u32);
+        |b|::store_u32_le(out, 16u64, (ctl.mmio & 0xFFFFFFFFu64) as u32);
+        |b|::store_u32_le(out, 20u64, pair(d.index, d.id));
+        |b|::store_u32_le(out, 24u64, pair(d.width, d.height));
+        |b|::store_u32_le(out, 28u64, pair(d.bits, d.flags));
+        |b|::store_u32_le(out, 32u64, pair(d.bank, d.virtual_width));
+        |b|::store_u32_le(out, 36u64, pair(d.x, d.y));
+        out[40] = r.misc;
+        out[41] = r.feature;
+        out[42] = r.seq_index;
+        out[43] = r.graphics_index;
+        out[44] = r.crtc_index;
+        out[45] = r.attribute_index;
+        out[46] = match r.attribute_data {
+            true -> 1u8,
+            false -> 0u8
+        };
+        out[47] = r.mask;
+        out[48] = match r.reading {
+            true -> 1u8,
+            false -> 0u8
+        };
+        out[49] = r.read_index;
+        out[50] = r.write_index;
+        out[51] = r.component;
+        |b|::store_u32_le(out, 52u64, r.latch);
+        |b|::store_u64_le(out, 56u64, r.phase);
+        |slice|::copy_bytes_range(@r.seq[..], out, 0u64, 64u64, 8u64) && |slice|::copy_bytes_range(@r.graphics[..], out, 0u64, 72u64, 16u64) && |slice|::copy_bytes_range(
+            @r.crtc[..],
+            out,
+            0u64,
+            88u64,
+            256u64
+        ) && |slice|::copy_bytes_range(@r.attribute[..], out, 0u64, 344u64, 32u64) && |slice|::copy_bytes_range(@r.palette[..], out, 0u64, 376u64, 768u64)
+    }
+}
+
+public machine restore(
+    ctl: @mutable |vga|::Controller,
+    src: @[u8]
+) -> bool8
+    reaches none
+{
+    transition src.length == SIZE {
+        true -> decode(ctl, src),
+        false -> false
+    }
+
+    machine decode(
+        ctl: @mutable |vga|::Controller,
+        src: @[u8]
+    ) -> bool8
+        requires src.length == SIZE
+        reaches none
+    {
+        mutable next: |vga|::Controller = |vga|::Controller {
+            capacity: |b|::load_u64_le(src, 0u64),
+            command: |b|::load_u32_le(src, 8u64),
+            framebuffer: |b|::load_u32_le(src, 12u64) as u64,
+            mmio: |b|::load_u32_le(src, 16u64) as u64,
+            display: |dispi|::Registers {
+                index: word(src[20], src[21]),
+                id: word(src[22], src[23]),
+                width: word(src[24], src[25]),
+                height: word(src[26], src[27]),
+                bits: word(src[28], src[29]),
+                flags: word(src[30], src[31]),
+                bank: word(src[32], src[33]),
+                virtual_width: word(src[34], src[35]),
+                x: word(src[36], src[37]),
+                y: word(src[38], src[39])
+            },
+            legacy: |legacy|::Registers {
+                misc: src[40],
+                feature: src[41],
+                seq_index: src[42],
+                graphics_index: src[43],
+                crtc_index: src[44],
+                attribute_index: src[45],
+                attribute_data: src[46] == 1u8,
+                mask: src[47],
+                reading: src[48] == 1u8,
+                read_index: src[49],
+                write_index: src[50],
+                component: src[51],
+                latch: |b|::load_u32_le(src, 52u64),
+                phase: |b|::load_u64_le(src, 56u64),
+                ..
+            }
+        };
+        let ok: bool8 = ctl.capacity == next.capacity && src[46] <= 1u8 && src[48] <= 1u8 && |slice|::copy_bytes_range(
+            src,
+            @mutable next.legacy.seq[..],
+            64u64,
+            0u64,
+            8u64
+        ) && |slice|::copy_bytes_range(src, @mutable next.legacy.graphics[..], 72u64, 0u64, 16u64) && |slice|::copy_bytes_range(
+            src,
+            @mutable next.legacy.crtc[..],
+            88u64,
+            0u64,
+            256u64
+        ) && |slice|::copy_bytes_range(src, @mutable next.legacy.attribute[..], 344u64, 0u64, 32u64) && |slice|::copy_bytes_range(
+            src,
+            @mutable next.legacy.palette[..],
+            376u64,
+            0u64,
+            768u64
+        ) && valid(@next);
+        match ok {
+            true -> {
+                $ctl = next;
+            },
+            false -> {}
+        };
+        ok
+    }
+}

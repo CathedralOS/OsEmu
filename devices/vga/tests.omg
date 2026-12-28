@@ -1,4 +1,5 @@
 use vga.omg;
+use checkpoint.omg;
 
 public trait VgaTests {
     machine run()
@@ -116,6 +117,67 @@ machine dispi(
 {
     out(f, 0x1CEu16, 2u8, index);
     out(f, 0x1CFu16, 2u8, value);
+}
+
+machine test_checkpoint_in_progress()
+    satisfies VgaTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    attach(@mutable f);
+    dispi(@mutable f, 1u32, 320u32);
+    dispi(@mutable f, 2u32, 200u32);
+    dispi(@mutable f, 3u32, 32u32);
+    dispi(@mutable f, 4u32, 0xE1u32);
+    f.memory[1] = 83u8;
+    f.ctl.legacy.latch = 0x44332211u32;
+    |vga|::tick_pit(@mutable f.ctl, 999u64);
+    out(@mutable f, 0x3C0u16, 1u8, 35u32);
+    out(@mutable f, 0x3C8u16, 1u8, 255u32);
+    out(@mutable f, 0x3C9u16, 1u8, 205u32);
+    mutable image: [u8; 1144];
+    expect(|checkpoint|::save(@f.ctl, @mutable image[..]));
+    f.ctl = |vga|::reset(0x40000u64);
+    expect(|checkpoint|::restore(@mutable f.ctl, @image[..]));
+    expect(f.ctl.framebuffer == FB && f.ctl.mmio == MMIO && f.memory[1] == 83u8);
+    expect(f.ctl.legacy.latch == 0x44332211u32 && f.ctl.legacy.phase == 59940u64);
+    expect(input(@mutable f, 0x1CFu16, 2u8) == 0xE1u32 && |vga|::mode(@f.ctl).enabled);
+    out(@mutable f, 0x3C0u16, 1u8, 46u32);
+    expect(input(@mutable f, 0x3C1u16, 1u8) == 46u32);
+    out(@mutable f, 0x3C9u16, 1u8, 137u32);
+    out(@mutable f, 0x3C9u16, 1u8, 222u32);
+    expect(f.ctl.legacy.write_index == 0u8);
+    out(@mutable f, 0x3C7u16, 1u8, 255u32);
+    expect(input(@mutable f, 0x3C9u16, 1u8) == 205u32);
+    expect(|checkpoint|::save(@f.ctl, @mutable image[..]));
+    f.ctl = |vga|::reset(0x40000u64);
+    expect(|checkpoint|::restore(@mutable f.ctl, @image[..]));
+    expect(input(@mutable f, 0x3C9u16, 1u8) == 137u32);
+    expect(input(@mutable f, 0x3C9u16, 1u8) == 222u32);
+}
+
+machine test_checkpoint_wrong_geometry()
+    satisfies VgaTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    attach(@mutable f);
+    mutable image: [u8; 1144];
+    expect(|checkpoint|::save(@f.ctl, @mutable image[..]));
+    mutable target: |vga|::Controller = |vga|::reset(|vga|::DEFAULT_BYTES);
+    expect(!|checkpoint|::restore(@mutable target, @image[..]));
+    target = |vga|::reset(0x40000u64);
+    expect(!|checkpoint|::restore(@mutable target, @image[..1143]));
+    image[30] = 1u8;
+    expect(!|checkpoint|::restore(@mutable target, @image[..]));
+    image[30] = 0u8;
+    image[51] = 3u8;
+    expect(!|checkpoint|::restore(@mutable target, @image[..]));
+    image[51] = 0u8;
+    image[12] = 1u8;
+    expect(!|checkpoint|::restore(@mutable target, @image[..]));
+    expect(target.command == 0u32 && target.framebuffer == 0u64);
+    target.legacy.phase = 1193182u64;
+    expect(!|checkpoint|::save(@target, @mutable image[..]));
+    expect(image[12] == 1u8);
 }
 
 machine test_ovmf_mmio_sequence_and_port_aliases()

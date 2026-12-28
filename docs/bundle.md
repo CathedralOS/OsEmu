@@ -195,7 +195,8 @@ STOCK="$CATHEDRAL/build/boot-harness-rs/build-only"
 This build prepared 20 programs and verified 1,486 records. Keep the
 guard sectors in `guest.raw`. The first EFI argument is the startup
 bundle, the second is the entire raw disk. OsEmu attaches it to the
-secondary ATA channel and keeps guest writes in memory for this run.
+secondary ATA channel and keeps guest writes in memory. Use
+[`--disk-out`](#export-the-guest-disk-and-boot-it-again) to retain them.
 Use the same kernel for both emulators. This run uses all three harness
 outputs. Its kernel digest differs from the original
 [smoke image](cathedral.md#build-the-guest).
@@ -263,7 +264,7 @@ Supply the entire event list as one argument. The first number is the
 step limit. Each event begins with an absolute step number.
 
 ```
-build/efi/osemu_efi --frame=8050000000,\
+COLORS_INPUT=8050000000,\
 4500000000:mouse:118:-86:0,4520000000:mouse:118:-86:0,\
 4540000000:mouse:118:-86:0,4560000000:mouse:118:-86:0,\
 4600000000:mouse:0:0:1,4620000000:mouse:0:0:0,\
@@ -273,7 +274,8 @@ build/efi/osemu_efi --frame=8050000000,\
 7200000000:mouse:-58:100:0,7220000000:mouse:-58:100:0,7240000000:mouse:-58:100:0,\
 7260000000:mouse:-58:100:0,7280000000:mouse:0:112:0,\
 7350000000:mouse:0:0:1,7370000000:mouse:0:0:0,\
-7500000000:key:90:0:1,7520000000:key:90:0:0 \
+7500000000:key:90:0:1,7520000000:key:90:0:0
+build/efi/osemu_efi --frame="$COLORS_INPUT" \
   "$STOCK/esp/EFI/CATHEDRAL/BUNDLE.BIN" "$STOCK/guest.raw" \
   < build/guest/out/omega-program.exe > "$OUT/colors.ppm" 2> "$OUT/colors.log"
 "$BIN/runner/omega-program" --check-ppm "$OUT/colors.ppm" - "$OUT/colors.png" \
@@ -291,8 +293,7 @@ The 23-event run reached `Cathedral desktop: user matrix furnished`,
 then launched Colors and reported two storage commits. All 57 lines
 beginning with `Cathedral` matched the QEMU run when sorted. The seven
 pixel checks passed and the entire saved scene matched QEMU. The host
-disk retained its original digest. These checks cover a save within one
-boot. They do not establish persistence across reboots.
+disk retained its original digest.
 
 For a separate capture of the launcher before starting Colors, use the
 following nine events. Capture the QEMU reference with the cursor still
@@ -317,3 +318,89 @@ QEMU 11.0.2 and OsEmu PPM files matched byte for byte.
 | --- | ---: | --- |
 | Launcher | 2,359,312 | `bd46d578f5bd15ea0a8dcb6ac9cd9a398616d0bd0b89b5eceda29109caaf3ed8` |
 | Colors after Return | 2,359,312 | `ae6de72155245aaa9f2a4db86d4e3a941867babd94806b8b01b10e88b3f8932e` |
+
+## Export the guest disk and boot it again
+
+`--disk-out=STEPS` accepts the same event list as `--frame`. It writes
+the complete raw ATA disk to standard output, with all diagnostics and
+guest text on standard error. It requires both image paths. Redirect
+to a **new file**. Redirecting to the input file would truncate it
+before OsEmu starts.
+
+Use `COLORS_INPUT` from the preceding section and start from the fresh
+stock disk. This runs the guest again with the same input schedule.
+
+```
+build/efi/osemu_efi --disk-out="$COLORS_INPUT" \
+  "$STOCK/esp/EFI/CATHEDRAL/BUNDLE.BIN" "$STOCK/guest.raw" \
+  < build/guest/out/omega-program.exe > "$OUT/saved.raw" 2> "$OUT/save.log"
+"$CATHEDRAL/build/host/volume-cli/omega-program" verify-guards \
+  "$STOCK/guest.raw" "$OUT/saved.raw" 4096 33554432
+```
+
+Check for both storage commits and the expected `budget exhausted` line
+before reusing the export. A guest that stops early can also produce a
+disk. A rejected image or output error returns 2. Discard partial output
+on any write error. This saves only disk sectors, including the two
+4 KiB guards. A new boot starts with fresh CPU, memory and device state.
+
+For an independent comparison, copy the fresh disk to a disposable
+`build/reference/colors.raw`. In the QEMU disk arguments point
+`file=` at this copy and remove `snapshot=on,`. Repeat the four clicks
+and Return from the Colors run with the same kernel, then quit QEMU
+before comparing the disks.
+
+```
+cmp "$OUT/saved.raw" build/reference/colors.raw
+"$CATHEDRAL/build/host/volume-cli/omega-program" inspect-hierarchy \
+  "$OUT/saved.raw" 4096 33554432
+```
+
+The OsEmu export matched all 33,562,624 bytes of QEMU's modified disk.
+Both had SHA-256 `9783b2f6c2b295867df208852ff2bbe5e16e566e130409e213687cd5f8486ba2`.
+The guard check passed. The hierarchy grew from 90 to 179 objects,
+including User 1 at 91, its Colors realm at 94 and a stored record
+under Colors at 179. The original disk digest was unchanged.
+
+### Reopen the saved account
+
+First capture the picker after a fresh boot with the exported disk.
+
+```
+build/efi/osemu_efi --frame=4500000000 \
+  "$STOCK/esp/EFI/CATHEDRAL/BUNDLE.BIN" "$OUT/saved.raw" \
+  < build/guest/out/omega-program.exe > "$OUT/users.ppm" 2> "$OUT/users.log"
+"$BIN/runner/omega-program" --check-ppm "$OUT/users.ppm" \
+  "$CATHEDRAL/source/platform/libraries/bitmap-font/font.hex" "$OUT/users.png" \
+  'text:400,412,ffffff,USER 1'
+```
+
+Then boot the same export and click USER 1 at (436,384) and Colors at
+(390,720). Leave the app untouched. This schedule has no key presses,
+account creation or color change.
+
+```
+build/efi/osemu_efi --frame=7200000000,\
+5000000000:mouse:99:-86:0,5020000000:mouse:99:-86:0,\
+5040000000:mouse:99:-86:0,5060000000:mouse:99:-86:0,\
+5100000000:mouse:0:0:1,5120000000:mouse:0:0:0,\
+6300000000:mouse:-46:-112:0,6320000000:mouse:0:-112:0,6340000000:mouse:0:-112:0,\
+6400000000:mouse:0:0:1,6420000000:mouse:0:0:0 \
+  "$STOCK/esp/EFI/CATHEDRAL/BUNDLE.BIN" "$OUT/saved.raw" \
+  < build/guest/out/omega-program.exe > "$OUT/restored.ppm" 2> "$OUT/restored.log"
+"$BIN/runner/omega-program" --check-ppm "$OUT/restored.ppm" - "$OUT/restored.png" \
+  px:13,18,d18b35 px:1011,667,d18b35 px:43,53,e5e7eb px:192,122,ffcc44 \
+  px:200,122,7755dd px:4,4,101827 px:512,676,101827
+```
+
+The USER 1 tile survived the reboot. Opening Colors restored the orange
+surface without another storage commit. Both captures reached their
+step limits and matched independent QEMU boots of the same disk contents
+byte for byte. The 53 lines beginning with `Cathedral` in the Colors
+reboot matched when sorted. The cursor ends over the launcher, so this
+frame differs from the one taken immediately after saving.
+
+| PPM | Bytes | SHA-256 for this build |
+| --- | ---: | --- |
+| Saved account picker | 2,359,312 | `b00967492766f577a3a3150678cccbc661d55937094c879e0613f295615a038f` |
+| Reopened Colors | 2,359,312 | `25ff68ccc7f9145e65716675f8fd960c4cb9bd1a66a2c110cc5a2291b17ba938` |

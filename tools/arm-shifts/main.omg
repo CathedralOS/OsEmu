@@ -1,0 +1,121 @@
+// Emit a position-independent bare A64 guest with a Linux Image header.
+// Each case reloads both inputs, executes one shift and emits Q0 on PL011.
+use {omega}/language/core/process/process_exit.omg as exit;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {system}/console/console.omg;
+use {system}/filesystem/filesystem.omg as fs;
+
+public const CASES: u64 = 3840u64;
+const UART: u64 = 96u64;
+const START: u64 = 256u64;
+const ROW: u64 = 48u64;
+const STOP: u64 = START + CASES * ROW;
+public const SIZE: u64 = STOP + 16u64;
+
+public machine instruction(
+    i: u64
+) -> u32
+    requires i < CASES
+    reaches none
+{
+    // immh:immb ranges from 8 to 63 for 64-bit vectors, 8 to 127 for
+    // 128-bit vectors, and 64 to 127 for a scalar D register.
+    let form: u64 = i >> 4u64;
+    let base: u64 = match {
+        form < 56u64 -> 0x0F080400u64 +% (form <<% 16u64),
+        form < 176u64 -> 0x4F080400u64 +% ((form -% 56u64) <<% 16u64),
+        _ -> 0x5F400400u64 +% ((form -% 176u64) <<% 16u64)
+    };
+    // Low index bits toggle accumulate, round, unsigned, and Rn=1.
+    let word: u64 = base | ((i & 3u64) <<% 12u64) | ((i & 4u64) <<% 27u64) | ((i & 8u64) <<% 2u64);
+    (word & 0xFFFFFFFFu64) as u32
+}
+
+machine rows(
+    out: @mutable [u8],
+    i: u64
+)
+    requires out.length == SIZE
+    requires i < CASES
+    terminates by CASES - i
+    reaches none
+{
+    let at: u64 = START +% i *% ROW;
+    let link: u64 = 0x94000000u64 | (((UART -% (at +% 12u64)) >> 2u64) & 0x3FFFFFFu64);
+    match at <= STOP - ROW {
+        true -> {
+            |bytes|::store_u64_le(out, at, 0x9C0000E19C000080u64); // LDR Q0,+16 and LDR Q1,+28
+            |bytes|::store_u32_le(out, at + 8u64, instruction(i));
+            |bytes|::store_u32_le(out, at + 12u64, (link & 0xFFFFFFFFu64) as u32); // BL to UART
+            |bytes|::store_u64_le(out, at + 16u64, 0xFFFFFFFFFFFFFFFFu64);
+            |bytes|::store_u64_le(out, at + 24u64, 0x807F0100FEFDE010u64);
+            |bytes|::store_u64_le(out, at + 32u64, 0x8000000000000001u64);
+            |bytes|::store_u64_le(out, at + 40u64, 0x7FFFBBC000FF8001u64);
+        },
+        false -> {}
+    };
+    transition i + 1u64 < CASES {
+        true -> rows(out, i + 1u64),
+        false -> {}
+    }
+}
+
+public machine generate(
+    out: @mutable [u8]
+)
+    requires out.length == SIZE
+    reaches none
+{
+    // The caller provides a zeroed image.
+    |bytes|::store_u64_le(out, 0u64, 0xD503201F14000010u64); // B +64 and NOP
+    |bytes|::store_u64_le(out, 8u64, 0x80000u64);
+    |bytes|::store_u64_le(out, 16u64, 0x100000u64);
+    |bytes|::store_u32_le(out, 56u64, 0x644D5241u32);
+    |bytes|::store_u64_le(out, 64u64, 0xD2A00601D2A12000u64); // PL011 base and CPACR value
+    |bytes|::store_u64_le(out, 72u64, 0xD5033FDFD5181041u64); // MSR CPACR_EL1,X1 and ISB
+    |bytes|::store_u32_le(out, 80u64, 0x1400002Cu32); // B 256
+    |bytes|::store_u32_le(out, UART, 0x4E083C03u32); // UMOV X3,V0.D[0]
+    |bytes|::store_u32_le(out, 164u64, 0x4E183C03u32); // UMOV X3,V0.D[1]
+    emit_uart(out, 0u64);
+    // Skip both input literals on return to the next case.
+    |bytes|::store_u64_le(out, 232u64, 0xD65F03C0910083DEu64); // ADD X30,X30,#32 and RET
+    rows(out, 0u64);
+    |bytes|::store_u64_le(out, STOP, 0xF2800100D2B08000u64); // PSCI SYSTEM_OFF
+    |bytes|::store_u32_le(out, STOP + 8u64, 0xD4000002u32);
+
+    machine emit_uart(
+        out: @mutable [u8],
+        i: u64
+    )
+        requires out.length == SIZE
+        requires i < 16u64
+        terminates by 16u64 - i
+        reaches none
+    {
+        let at: u64 = 100u64 +% (i *% 8u64) +% ((i >> 3u64) *% 4u64);
+        match at <= 224u64 {
+            true -> |bytes|::store_u64_le(out, at, 0xD348FC6339000003u64), // STRB W3,[X0] and LSR X3,X3,#8
+            false -> {}
+        };
+        transition i < 15u64 {
+            true -> emit_uart(out, i + 1u64),
+            false -> {}
+        }
+    }
+}
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |exit|::ProcessExit
+{
+    mutable image: [u8; 184592];
+    generate(@mutable image[..]);
+    let result: |fs|::IoResult = |console|::Console::write_stdout_bytes(@image[..]);
+    let code: i32 = match result in |fs|::IoResult::Ok && result.count == SIZE {
+        true -> 0i32,
+        false -> 1i32
+    };
+    |exit|::ProcessExit::exit_process(code);
+}

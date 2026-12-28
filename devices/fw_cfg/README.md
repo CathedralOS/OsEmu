@@ -37,6 +37,22 @@ zero and makes its own reservations for the legacy window and loaded
 images. See the [fw_cfg specification](https://www.qemu.org/docs/master/specs/fw_cfg.html)
 and [OVMF low-memory detection](https://github.com/tianocore/edk2/blob/master/OvmfPkg/Library/PlatformInitLib/MemDetect.c#L163-L186).
 
+## Advertise COM1 for serial console redirection
+
+Set `device.spcr = true` before the first firmware read to supply a
+revision 4 [Microsoft SPCR](https://learn.microsoft.com/en-us/windows-hardware/drivers/bringup/serial-port-console-redirection-table).
+The 16550 uses I/O ports starting at 3F8h, IRQ4 on the 8259 pair and
+GSI 4 on the I/O APIC. The table specifies 115200 baud, 8N1, VT-UTF8
+and no flow control. Its namespace path resolves to the existing
+`\_SB.PCI0.ISA0.COM1` in the DSDT.
+
+The optional 108 bytes follow the HPET table. The RSDT expands backwards
+by four bytes, ending at the same offset as before. The linker stream
+gains one relocation and one checksum record. With the option disabled
+the firmware receives the original streams. The table advertises a
+console to guests that support it. Guest settings still control whether
+serial redirection is enabled.
+
 ## Describe two cores
 
 Set `device.dual = true` after `reset` or `split_ram` and before

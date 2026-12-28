@@ -29,6 +29,47 @@ public const HPET: u64 = 912u64;
 public const HPET_SIZE: u64 = 56u64;
 public const TABLES_SIZE: u64 = HPET + HPET_SIZE;
 public const RSDP_SIZE: u64 = 20u64;
+public const SPCR_SIZE: u64 = 108u64;
+
+// The dual MADT ends at 412. Grow the RSDT backwards by one pointer
+// so the existing relocation slots and DSDT stay fixed in both layouts.
+public machine root(
+    serial: bool8
+) -> u64
+    reaches none
+{
+    transition serial {
+        true -> RSDT - 4u64,
+        false -> RSDT
+    }
+}
+
+// Microsoft SPCR revision 4. ISA COM1 has an eight-bit port interface,
+// IRQ4 on both PIC and IOAPIC and no PCI function of its own.
+machine spcr(
+    at: u64
+) -> u8
+    reaches none
+{
+    transition {
+        at == 8u64 -> 4u8,
+        at < 36u64 -> header("SPCR", SPCR_SIZE, at),
+        at == 40u64 -> 1u8,
+        at == 41u64 -> 8u8,
+        at >= 44u64 && at < 52u64 -> little(0x3f8u64, at -% 44u64),
+        at == 52u64 -> 3u8,
+        at == 53u64 || at == 54u64 -> 4u8,
+        at == 58u64 -> 7u8,
+        at == 60u64 -> 1u8,
+        at == 62u64 -> 2u8,
+        at >= 64u64 && at < 68u64 -> 255u8,
+        at >= 76u64 && at < 80u64 -> little(1843200u64, at -% 76u64),
+        at == 84u64 -> 20u8,
+        at == 86u64 -> 88u8,
+        at >= 88u64 -> literal("\\_SB.PCI0.ISA0.COM1", at -% 88u64),
+        _ -> 0u8
+    }
+}
 
 // The second Processor object adds 13 bytes to the DSDT. Keep the
 // HPET table aligned and clear of both that object and the NIC route.
@@ -554,19 +595,35 @@ public machine routed(
 ) -> u8
     reaches none
 {
+    configured(ram, at, network, dual, tablet, false)
+}
+
+public machine configured(
+    ram: u64,
+    at: u64,
+    network: bool8,
+    dual: bool8,
+    tablet: bool8,
+    serial: bool8
+) -> u8
+    reaches none
+{
     let size: u64 = routed_length(network, dual, tablet);
     let timer: u64 = timer_offset(dual, tablet);
+    let base: u64 = root(serial);
     transition {
         at < 4u64 -> literal("FACS", at),
         at < FADT -> little(64u64, at -% 4u64),
         at < MADT -> fadt(at -% FADT),
-        at < RSDT -> madt(dual, at -% MADT),
-        at < RSDT + 36u64 -> header("RSDT", RSDT_SIZE, at -% RSDT),
+        at < base -> madt(dual, at -% MADT),
+        at < base +% 36u64 -> header("RSDT", DSDT -% base, at -% base),
+        at < RSDT + 36u64 -> little(timer +% HPET_SIZE, at -% (base +% 36u64)),
         at < RSDT + 40u64 -> little(FADT, at -% (RSDT + 36u64)),
         at < RSDT + 44u64 -> little(MADT, at -% (RSDT + 40u64)),
         at < DSDT -> little(timer, at -% (RSDT + 44u64)),
         at < DSDT +% size -> dsdt(ram, network, dual, tablet, at -% DSDT),
         at >= timer && at < timer +% HPET_SIZE -> event_timer(at -% timer),
+        serial && at >= timer +% HPET_SIZE && at < timer +% HPET_SIZE +% SPCR_SIZE -> spcr(at -% timer -% HPET_SIZE),
         _ -> 0u8
     }
 }
@@ -576,10 +633,20 @@ public machine rsdp(
 ) -> u8
     reaches none
 {
+    pointer(at, false)
+}
+
+public machine pointer(
+    at: u64,
+    serial: bool8
+) -> u8
+    reaches none
+{
+    let base: u64 = root(serial);
     transition {
         at < 8u64 -> literal("RSD PTR ", at),
         at < 16u64 -> literal("OSEMU ", at -% 9u64),
-        at < RSDP_SIZE -> little(RSDT, at -% 16u64),
+        at < RSDP_SIZE -> little(base, at -% 16u64),
         _ -> 0u8
     }
 }

@@ -105,7 +105,24 @@ public machine routed(
 ) -> u8
     reaches none
 {
-    let record: u64 = position >> 7u64;
+    configured(position, network, dual, tablet, false)
+}
+
+public machine configured(
+    position: u64,
+    network: bool8,
+    dual: bool8,
+    tablet: bool8,
+    serial: bool8
+) -> u8
+    reaches none
+{
+    let index: u64 = position >> 7u64;
+    let record: u64 = match serial && index >= 8u64 {
+        true -> index - 1u64,
+        false -> index
+    };
+    let base: u64 = |acpi|::root(serial);
     let size: u64 = |acpi|::routed_length(network, dual, tablet);
     let processors: u64 = |acpi|::madt_length(dual);
     let timer: u64 = |acpi|::timer_offset(dual, tablet);
@@ -113,6 +130,8 @@ public machine routed(
     // OVMF also uses the targets of these pointer records to discover
     // the tables to install. Both FACS and DSDT precede their FADT.
     transition {
+        serial && index == 8u64 -> relocate(false, base +% 36u64, at),
+        serial && index == 16u64 -> checksum(false, timer +% |acpi|::HPET_SIZE, |acpi|::SPCR_SIZE, at),
         record == 0u64 -> allocate(false, at),
         record == 1u64 -> allocate(true, at),
         record == 2u64 -> relocate(false, |acpi|::FADT + 36u64, at),
@@ -126,7 +145,7 @@ public machine routed(
         record == 10u64 -> checksum(false, |acpi|::FADT, |acpi|::FADT_SIZE, at),
         record == 11u64 -> checksum(false, |acpi|::MADT, processors, at),
         record == 12u64 -> checksum(false, timer, |acpi|::HPET_SIZE, at),
-        record == 13u64 -> checksum(false, |acpi|::RSDT, |acpi|::RSDT_SIZE, at),
+        record == 13u64 -> checksum(false, base, |acpi|::DSDT -% base, at),
         record == 14u64 -> checksum(true, 0u64, |acpi|::RSDP_SIZE, at),
         _ -> 0u8
     }

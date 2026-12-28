@@ -156,7 +156,7 @@ machine relocate(
         crashes? Trap
     {
         let target: u32 = |bytes|::load_u32_le(dst, offset);
-        expect(target < 968u32);
+        expect(target < 968u32 || (offset == 448u64 && (target == 968u32 || target == 984u32 || target == 1000u32)));
         |bytes|::store_u32_le(dst, offset, base +% target);
     }
 }
@@ -198,7 +198,7 @@ machine checksum(
 
 data Image {
     rsdp: [u8; 20];
-    tables: [u8; 1000];
+    tables: [u8; 1108];
 }
 
 machine load(
@@ -219,10 +219,28 @@ machine routing(
 )
     crashes? Trap
 {
+    configured(image, base, network, dual, tablet, false)
+}
+
+machine configured(
+    image: @mutable Image,
+    base: u32,
+    network: bool8,
+    dual: bool8,
+    tablet: bool8,
+    serial: bool8
+)
+    crashes? Trap
+{
     mutable d: |cfg|::Device = |cfg|::reset(256u64);
     d.network = network;
     d.dual = dual;
     d.tablet = tablet;
+    d.spcr = serial;
+    let extra: u64 = match serial {
+        true -> 108u64,
+        false -> 0u64
+    };
     let length: u64 = match {
         dual && tablet -> 1000u64,
         dual || tablet -> 984u64,
@@ -230,7 +248,7 @@ machine routing(
     };
     |util|::select_item(@mutable d, 0x21u32);
     fetch(@mutable d, @mutable image.tables[..], 0u64);
-    eof(@mutable d, length);
+    eof(@mutable d, length +% extra);
     |util|::select_item(@mutable d, 0x23u32);
     fetch(@mutable d, @mutable image.rsdp[..], 0u64);
     eof(@mutable d, 20u64);
@@ -243,6 +261,10 @@ machine routing(
     relocate(@mutable d, false, @mutable image.tables[..], base);
     relocate(@mutable d, false, @mutable image.tables[..], base);
     relocate(@mutable d, false, @mutable image.tables[..], base);
+    match serial {
+        true -> relocate(@mutable d, false, @mutable image.tables[..], base),
+        false -> {}
+    };
     relocate(@mutable d, true, @mutable image.rsdp[..], base);
     checksum(@mutable d, false, @mutable image.tables[..]);
     checksum(@mutable d, false, @mutable image.tables[..]);
@@ -250,7 +272,13 @@ machine routing(
     checksum(@mutable d, false, @mutable image.tables[..]);
     checksum(@mutable d, false, @mutable image.tables[..]);
     checksum(@mutable d, true, @mutable image.rsdp[..]);
-    eof(@mutable d, 1920u64)
+    match serial {
+        true -> {
+            checksum(@mutable d, false, @mutable image.tables[..]);
+            eof(@mutable d, 2176u64);
+        },
+        false -> eof(@mutable d, 1920u64)
+    };
 }
 
 machine table(
@@ -262,12 +290,38 @@ machine table(
 {
     expect(|slice|::bytes_equal(@data[0u64..4u64], signature));
     expect(|bytes|::load_u32_le(data, 4u64) as u64 == data.length);
-    let revision: u8 = match |slice|::bytes_equal(signature, "FACP") {
-        true -> 3u8,
-        false -> 1u8
+    let revision: u8 = match {
+        |slice|::bytes_equal(signature, "FACP") -> 3u8,
+        |slice|::bytes_equal(signature, "SPCR") -> 4u8,
+        _ -> 1u8
     };
     expect(data[8] == revision && sum(data, data.length, 0u8) == 0u8);
     expect(|slice|::bytes_equal(@data[10u64..24u64], "OSEMU OSEMU440"));
+}
+
+machine test_spcr()
+    satisfies AcpiTests::run
+{
+    mutable image: Image;
+    configured(@mutable image, 0x100000u32, false, false, false, true);
+    table(@image.tables[968..1076], "SPCR");
+    table(@image.tables[412..464], "RSDT");
+    expect(|bytes|::load_u32_le(@image.tables[..], 448u64) == 0x1003c8u32);
+    configured(@mutable image, 0x200000u32, true, true, true, true);
+    let t: @[u8] = @image.tables[..];
+    expect(sum(@image.rsdp[..], 20u64, 0u8) == 0u8 && |bytes|::load_u32_le(@image.rsdp[..], 16u64) == 0x20019cu32);
+    table(@t[320..412], "APIC");
+    table(@t[412..464], "RSDT");
+    table(@t[464..937], "DSDT");
+    table(@t[944..1000], "HPET");
+    table(@t[1000..1108], "SPCR");
+    expect(|bytes|::load_u32_le(t, 448u64) == 0x2003e8u32 && |bytes|::load_u32_le(t, 460u64) == 0x2003b0u32);
+    expect(|bytes|::load_u32_le(t, 1036u64) == 0u32 && |bytes|::load_u32_le(t, 1040u64) == 0x801u32);
+    expect(|bytes|::load_u64_le(t, 1044u64) == 0x3f8u64);
+    expect(t[1052] == 3u8 && t[1053] == 4u8 && |bytes|::load_u32_le(t, 1054u64) == 4u32);
+    expect(t[1058] == 7u8 && t[1060] == 1u8 && t[1062] == 2u8);
+    expect(|bytes|::load_u32_le(t, 1064u64) == 0xffffffffu32 && |bytes|::load_u32_le(t, 1076u64) == 1843200u32);
+    expect(t[1084] == 20u8 && t[1086] == 88u8 && |slice|::bytes_equal(@t[1088..1107], "\\_SB.PCI0.ISA0.COM1") && t[1107] == 0u8);
 }
 
 machine test_link_at_top_of_256_mib()

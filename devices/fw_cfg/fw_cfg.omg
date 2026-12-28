@@ -24,6 +24,7 @@ public data Device [copy] {
     valid: bool8;
     network: bool8;
     tablet: bool8;
+    spcr: bool8;
     dual: bool8;
     boot: u8;
     ram_bytes: u64;
@@ -96,25 +97,18 @@ public machine valid_cursor(
 ) -> bool8
     reaches none
 {
-    device.valid && |order|::valid(device.boot) && (device.selector & 0x4000u16) == 0u16 && device.cursor <= size(
-        device.selector,
-        device.high_bytes,
-        device.boot,
-        device.dual,
-        device.tablet
-    )
+    device.valid && |order|::valid(device.boot) && (device.selector & 0x4000u16) == 0u16 && device.cursor <= size(device.selector, device)
 }
 
 machine size(
     key: u16,
-    high: u64,
-    boot: u8,
-    dual: bool8,
-    tablet: bool8
+    device: @Device
 ) -> u64
     reaches none
 {
-    let timer: u64 = |acpi|::timer_offset(dual, tablet);
+    let timer: u64 = |acpi|::timer_offset(device.dual, device.tablet);
+    let boot: u8 = device.boot;
+    let high: u64 = device.high_bytes;
     transition {
         key == 0u16 || key == 1u16 -> 4u64,
         key == 3u16 -> 8u64,
@@ -123,7 +117,9 @@ machine size(
         key == DIRECTORY -> DIRECTORY_BYTES,
         key == E820 && high != 0u64 -> E820_BYTES + 20u64,
         key == E820 -> E820_BYTES,
+        key == TABLES && device.spcr -> timer +% |acpi|::HPET_SIZE +% |acpi|::SPCR_SIZE,
         key == TABLES -> timer +% |acpi|::HPET_SIZE,
+        key == LOADER && device.spcr -> |linker|::SIZE + 256u64,
         key == LOADER -> |linker|::SIZE,
         key == RSDP -> |acpi|::RSDP_SIZE,
         key == SMBIOS_ANCHOR -> |smbios|::ANCHOR_SIZE,
@@ -137,21 +133,18 @@ machine size(
 // are an ASCII name padded with zeroes, including its NUL terminator.
 machine directory(
     at: u64,
-    high: u64,
-    boot: u8,
-    dual: bool8,
-    tablet: bool8
+    device: @Device
 ) -> u8
     reaches none
 {
     let index: u64 = at -% 4u64;
     let key: u16 = E820 +% (((index >> 6u64) & 7u64) as u16);
     let field: u64 = index & 63u64;
-    let length: u64 = size(key, high, boot, dual, tablet);
-    let total: u64 = size(DIRECTORY, high, boot, dual, tablet);
+    let length: u64 = size(key, device);
+    let total: u64 = size(DIRECTORY, device);
     let name: u64 = field -% 8u64;
     transition {
-        at == 3u64 && boot != 0u8 -> 7u8,
+        at == 3u64 && device.boot != 0u8 -> 7u8,
         at == 3u64 -> 6u8,
         at < 4u64 || at >= total -> 0u8,
         field < 4u64 -> |acpi|::little(length, 3u64 -% field),
@@ -205,12 +198,12 @@ machine item(
         key == 3u16 -> |acpi|::little(device.ram_bytes, at),
         (key == 5u16 || key == 15u16) && device.dual -> |acpi|::little(2u64, at),
         key == 4u16 || key == 5u16 || key == 15u16 -> |acpi|::little(1u64, at),
-        key == DIRECTORY -> directory(at, device.high_bytes, device.boot, device.dual, device.tablet),
+        key == DIRECTORY -> directory(at, device),
         key == BOOT_ORDER -> |order|::byte(device.boot, at),
         key == E820 -> e820(low, device.high_bytes, at),
-        key == TABLES -> |acpi|::routed(low, at, device.network, device.dual, device.tablet),
-        key == LOADER -> |linker|::routed(at, device.network, device.dual, device.tablet),
-        key == RSDP -> |acpi|::rsdp(at),
+        key == TABLES -> |acpi|::configured(low, at, device.network, device.dual, device.tablet, device.spcr),
+        key == LOADER -> |linker|::configured(at, device.network, device.dual, device.tablet, device.spcr),
+        key == RSDP -> |acpi|::pointer(at, device.spcr),
         key == SMBIOS_ANCHOR -> |smbios|::anchor(device.high_bytes, at),
         key == SMBIOS_TABLES -> |smbios|::topology(device.ram_bytes, device.high_bytes, at, device.dual),
         _ -> 0u8
@@ -228,7 +221,7 @@ public machine read(
         true -> {
             let value: u8 = item(device);
             // Saturate at EOF so arbitrary over-reads always return zero.
-            match device.cursor < size(device.selector, device.high_bytes, device.boot, device.dual, device.tablet) {
+            match device.cursor < size(device.selector, device) {
                 true -> {
                     device.cursor = device.cursor + 1u64;
                 },

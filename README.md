@@ -5,13 +5,15 @@ The first machine targets x86-64 PCs, starting with the hardware exercised by
 [Cathedral](https://github.com/CathedralOS/Cathedral). The [Cathedral kernel
 smoke run](docs/cathedral.md) passes 27 milestones through Ring-3 fault
 containment using synthetic UEFI. A [separately linked Cathedral user
-program](docs/bundle.md) also runs and returns zero. General PC firmware,
-desktop and distribution boots remain in development.
+program](docs/bundle.md) also runs and returns zero. The full Cathedral
+desktop reaches its user picker on the synthetic UEFI path. Its 1024×768
+frame matched QEMU byte for byte. Cold firmware and distribution boots
+remain in development.
 
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `cccd9cc` or newer for the x86-64 interpreter and 64-bit bus.
+directories. Use Silicon `e214806` or newer for the x86-64 interpreter and checkpoints.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```
@@ -182,7 +184,13 @@ primary IDE channel. This is an independent check of the disk image.
 The Homebrew QEMU 11.0.2 EDK2 x64 CODE and i386 VARS pair reached long
 mode at `0xfffff773`, decompressed its firmware volume and loaded
 `PlatformPei.efi`. Repeated INSB reads on fw_cfg port 511h then let
-the firmware proceed through `CpuMpPei.efi` to `Tcg2ConfigPei.efi`. OVMF initialization and disk boot
+the firmware proceed through `CpuMpPei.efi` to `Tcg2ConfigPei.efi`.
+With the absent TPM window and long-mode POP support the same firmware
+loaded DXE Core and more than 70 drivers. The run reached an x87
+integer load in `TlsDxe.efi` at RIP `0xe92f79e`. Unsupported instructions
+in the RAM range include two little-endian words from the corresponding
+physical address in the stop report. This preview assumes identity
+mapping and never accesses MMIO. OVMF initialization and disk boot
 remain in progress. This path has no synthetic EFI services.
 
 ## Run an x64 EFI application

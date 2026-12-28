@@ -4,6 +4,7 @@ use {omega}/language/core/process/process_exit.omg as exit;
 use {system}/virtual_memory/virtual_memory.omg as vm;
 use {osemu_images}/input.omg;
 use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
 use {osemu_core}/memory.omg as mem;
 use {osemu_pc}/physical.omg;
 use {osemu_pc}/platform.omg as cold;
@@ -147,7 +148,7 @@ machine execute<'m>(
     let wake: bool8 = state.long_mode && event in |pc|::Event::Stop && event.reason in |cpu|::Exit::Halted && |cold|::wake(board, memory);
     transition {
         event in |pc|::Event::Reset -> |diag|::reset(),
-        event in |pc|::Event::Stop && !wake -> stopped(state, board, event.reason),
+        event in |pc|::Event::Stop && !wake -> stopped(state, board, event.reason, @memory.memory.ram.data_bytes[..]),
         left > 0u64 -> execute(state, board, memory, left - 1u64),
         _ -> 1i32
     }
@@ -187,7 +188,8 @@ machine bootstrap<'m>(
 machine stopped(
     state: @|reset|::State,
     board: @|pc|::Pc,
-    reason: |cpu|::Exit
+    reason: |cpu|::Exit,
+    ram: @[u8]
 ) -> i32
     reaches |process|::StandardError
 {
@@ -203,10 +205,31 @@ machine stopped(
         |cpu|::Exit::Out { port, width, value } -> port == 244u16 && (width == 1u8 || width == 4u8) && value == 16u32,
         _ -> false
     };
+    // Diagnostic only. RAM may not be identity mapped. Avoid reading
+    // through the guest bus and inadvertently consuming MMIO state.
+    match reason in |cpu|::Exit::Unsupported && rip <= ram.length && ram.length - rip >= 16u64 {
+        true -> {
+            |stderr|::ErrorConsole::write("physical RAM at RIP (little-endian words) ");
+            window(@ram[rip..rip + 16u64]);
+        },
+        false -> {}
+    };
     transition {
         debug -> passed(retired),
         state.long_mode -> |diag|::stopped(reason, @board.processor, rip),
         _ -> |diag|::stopped(reason, @state.cpu, rip)
+    }
+
+    machine window(
+        data_bytes: @[u8]
+    )
+        requires data_bytes.length == 16u64
+        reaches |process|::StandardError
+    {
+        |diag|::number(|bytes|::load_u64_le(data_bytes, 0u64));
+        |stderr|::ErrorConsole::write(" ");
+        |diag|::number(|bytes|::load_u64_le(data_bytes, 8u64));
+        |stderr|::ErrorConsole::write_line("");
     }
 
     machine passed(

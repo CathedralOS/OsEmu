@@ -496,7 +496,20 @@ public SystemBus<'m> satisfies |bus|::HardwareBus64<System<'m>> {
     ) -> |bus|::BusReadResult64
         reaches none
     {
-        read(system, access)
+        // A page walk performs several aligned qword reads. Keep ordinary
+        // RAM on the short path without skipping aperture or A20 checks.
+        let address: u64 = access.address;
+        let offset: u64 = match address >= TOP {
+            true -> address -% (TOP - |physical|::LOW_END),
+            false -> address
+        };
+        mutable value: u64 = 0u64;
+        let hit: bool8 = access.width == |bus|::BusWidth::Doubleword64 && system.memory.ram.base == 0u64 && (high(system, address) || ordinary(system, address))
+            && |pc|::fetch_word(@system.memory.ram.data_bytes[..], offset, @mutable value);
+        transition hit {
+            true -> |bus|::ok_read64(value, 0u32),
+            false -> read(system, access)
+        }
     }
 
     machine write64(
@@ -894,8 +907,8 @@ machine issue<'m>(
     // The first attempt is already clocked. At most one LAPIC decrement
     // per further attempt. A pending vector requires normal arbitration.
     let limit: u64 = budget - done;
-    system.deferred = match limit >= 2u64 && !pic && !system.sata_dirty && system.local.requested == 0u8 && system.io.ready == 0u32
-        && (system.local.current == 0u32 || (system.local.current as u64) >= limit) && (!system.timer.enabled || |hpet|::quiet(@system.timer, limit -% 1u64, system.pit_shift)) {
+    system.deferred = match limit >= 2u64 && !pic && !system.sata_dirty && system.local.requested == 0u8 && system.io.ready == 0u32 && (system.local.current == 0u32
+            || (system.local.current as u64) >= limit) && (!system.timer.enabled || |hpet|::quiet(@system.timer, limit -% 1u64, system.pit_shift)) {
         true -> 1u64,
         false -> 0u64
     };

@@ -13,6 +13,7 @@ use {osemu_core}/memory.omg as mem;
 use {osemu_pc}/physical.omg;
 use {osemu_pc}/platform.omg as cold;
 use {osemu_lapic}/lapic.omg;
+use {osemu_rtc}/calendar.omg;
 use {osemu_ioapic}/ioapic.omg;
 use {osemu_vga}/vga.omg;
 use {osemu_ide}/ide.omg;
@@ -117,9 +118,20 @@ public machine main()
         false -> 0u8
     };
     let load: bool8 = speed in |args|::ArgumentRead::Ok && speed.length == 6u64 && |slice|::bytes_equal(@rate[..6], "--load");
-    let control: u64 = match scaled || load {
+    let date_index: u64 = match scaled || load {
         true -> clock +% 1u64,
         false -> clock
+    };
+    mutable date: [u8; 4096];
+    let rtc: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(date_index, @mutable date[..]);
+    let dated: bool8 = rtc in |args|::ArgumentRead::Ok && rtc.length <= 4096u64 && |slice|::bytes_starts_with(@date[..rtc.length], "--rtc=");
+    let days: u64 = match dated && rtc in |args|::ArgumentRead::Ok && rtc.length <= 4096u64 {
+        true -> |choice|::rtc_days(@date[..rtc.length]),
+        false -> 0u64
+    };
+    let control: u64 = match dated {
+        true -> date_index +% 1u64,
+        false -> date_index
     };
     mutable limit: [u8; 4096];
     let supplied: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(control, @mutable limit[..]);
@@ -134,7 +146,7 @@ public machine main()
     };
     // Keep the full 4096-byte argument space for serial and frame input.
     mutable flag: [u8; 4104];
-    |bytes|::store_u64_le(@mutable flag[..], 0u64, |choice|::control(|choice|::Run { limit: budget, vars_out: vars_out, pit_shift: shift, v2: v2 }));
+    |bytes|::store_u64_le(@mutable flag[..], 0u64, |choice|::control(|choice|::Run { limit: budget, vars_out: vars_out, pit_shift: shift, v2: v2, days: days }));
     let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(first, @mutable flag[8..]);
     let frame: bool8 = arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && |slice|::bytes_starts_with(@flag[8..8u64 + arg.length], "--frame=");
     let action: |choice|::Action = match arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 {
@@ -153,6 +165,10 @@ public machine main()
         },
         shift > 4u8 -> {
             |stderr|::ErrorConsole::write_line("expected --tsc-per-pit=64, 128, 256, 512 or 1024");
+            2i32
+        },
+        days > |choice|::MAX_DAY || (dated && load) -> {
+            |stderr|::ErrorConsole::write_line("expected --rtc=YYYY-MM-DD in 2000..2099 on a fresh boot. --load restores the saved RTC");
             2i32
         },
         !available -> {
@@ -489,6 +505,7 @@ machine boot_media(
 {
     let run: |choice|::Run = |choice|::settings(payload);
     profile.pit_shift = run.pit_shift;
+    profile.days = run.days;
     profile.v2 = run.v2;
     let options: @[u8] = match payload.length >= 8u64 {
         true -> @payload[8..],
@@ -768,6 +785,7 @@ machine start_system<'s>(
         true -> |pc|::power_on_with_ram(mib),
         false -> |pc|::power_on()
     };
+    |calendar|::advance(@mutable board.devices.clock.time, profile.days *% 86400u64);
     let accepted: bool8 = |cpu|::set_x86_64_v2(@mutable state.cpu, profile.v2) && |cpu|::set_x86_64_v2(@mutable board.processor, profile.v2);
     match profile.msi {
         true -> |ahci|::offer_msi(@mutable memory.sata),

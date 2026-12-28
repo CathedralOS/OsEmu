@@ -6,6 +6,23 @@ conventional and extended memory fields for a single CPU with up to 4 GiB
 of contiguous RAM. The initial CMOS checksum covers offsets 10h through
 2Dh. Firmware owns later checksum updates.
 
+## Choose a boot date
+
+The reset runner accepts `--rtc=YYYY-MM-DD` for dates in 2000 through
+2099. Place it after optional `--tsc-per-pit` and before `--steps` or
+the action. The initial time is midnight with weekday computed from
+the date. Guest clocks advance only as the machine runs. This lets
+install media check timestamps without reading the host clock.
+
+In the [v2 checkpoint example](../../machines/cold_checkpoint/#select-the-cpu-before-boot)
+insert `--rtc=2024-02-29` after the clock ratio and use `$b date -u`
+in each shell. Alpine's rtc_cmos initialized Linux at 1709164801.
+Both shells printed `Thu Feb 29 00:00:01 UTC 2024`. An invalid leap
+day in 2025 and a date supplied with `--load` returned status 2.
+On resume the date and oscillator phase come from the saved machine.
+
+## Board interface
+
 The board may supply a different calendar with `set_time`. The year ranges
 from 0000 to 9999. Weekday is programmable independently, with Sunday equal
 to 1. The clock uses Gregorian leap years and wraps the century register

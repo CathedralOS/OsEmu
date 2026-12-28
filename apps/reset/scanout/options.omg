@@ -3,6 +3,7 @@
 // Only the command line prefix is scanned. Image bytes are opaque.
 use {omega}/language/core/collections/slice.omg;
 use {omega}/language/core/collections/byte_observation.omg as b;
+use {osemu_rtc}/calendar.omg;
 
 public const CD: u8 = 1u8;
 public const DISK: u8 = 2u8;
@@ -15,6 +16,37 @@ public data Run [copy] {
     vars_out: bool8;
     pit_shift: u8;
     v2: bool8;
+    days: u64;
+}
+
+// Restrict the reset date to the RTC century used by the firmware.
+public const MAX_DAY: u64 = 36524u64;
+
+public machine rtc_days(
+    text: @[u8]
+) -> u64
+    reaches none
+{
+    let valid: bool8 = text.length == 16u64 && |slice|::bytes_starts_with(text, "--rtc=20") && text[10] == 45u8 && text[13] == 45u8;
+    let value: u64 = match valid && text.length == 16u64 {
+        true -> |calendar|::days_from_epoch(2000u64 +% pair(text[8], text[9]), pair(text[11], text[12]), pair(text[14], text[15])),
+        false -> MAX_DAY +% 1u64
+    };
+    value
+
+    machine pair(
+        first: u8,
+        last: u8
+    ) -> u64
+        reaches none
+    {
+        let a: u8 = first -% 48u8;
+        let b: u8 = last -% 48u8;
+        transition a <= 9u8 && b <= 9u8 {
+            true -> (a as u64) *% 10u64 +% (b as u64),
+            false -> 10000u64
+        }
+    }
 }
 
 public machine rate(
@@ -33,22 +65,23 @@ public machine rate(
     shift
 }
 
-// The tag is always T or V, never the leading S of a sparse header.
+// Private invocation word. The tag in bits 0..3 excludes the leading
+// S of a sparse header. Then 40 budget, 16 date, 1 CPU and 3 clock bits.
 public machine control(
     request: Run
 ) -> u64
     reaches none
 {
     let tag: u64 = match request.vars_out {
-        true -> 86u64,
-        false -> 84u64
+        true -> 6u64,
+        false -> 4u64
     };
     let cpu: u64 = match request.v2 {
-        true -> 1u64 <<% 55u64,
+        true -> 1u64 <<% 60u64,
         false -> 0u64
     };
-    transition request.limit > 0u64 && request.limit <= MAX_STEPS && request.pit_shift <= 4u8 {
-        true -> (request.limit <<% 8u64) | tag | cpu | ((request.pit_shift as u64) <<% 56u64),
+    transition request.limit > 0u64 && request.limit <= MAX_STEPS && request.pit_shift <= 4u8 && request.days <= MAX_DAY {
+        true -> (request.limit <<% 4u64) | tag | (request.days <<% 44u64) | cpu | ((request.pit_shift as u64) <<% 61u64),
         false -> 0u64
     }
 }
@@ -58,16 +91,21 @@ public machine settings(
 ) -> Run
     reaches none
 {
-    let limit: u64 = match src.length >= 8u64 {
-        true -> (|b|::load_u64_le(src, 0u64) >> 8u64) & 0x7FFF_FFFF_FFFFu64,
+    let word: u64 = match src.length >= 8u64 {
+        true -> |b|::load_u64_le(src, 0u64),
         false -> 0u64
     };
-    transition src.length >= 8u64 && (src[0] == 84u8 || src[0] == 86u8) && limit > 0u64 && limit <= MAX_STEPS && src[7] <= 4u8 {
+    let limit: u64 = (word >> 4u64) & 0xFF_FFFF_FFFFu64;
+    let tag: u64 = word & 15u64;
+    let days: u64 = (word >> 44u64) & 65535u64;
+    let shift: u64 = word >> 61u64;
+    transition (tag == 4u64 || tag == 6u64) && limit > 0u64 && limit <= MAX_STEPS && shift <= 4u64 && days <= MAX_DAY {
         true -> Run {
                 limit: limit,
-                vars_out: src[0] == 86u8,
-                pit_shift: src[7],
-                v2: (src[6] & 128u8) != 0u8
+                vars_out: tag == 6u64,
+                pit_shift: shift as u8,
+                v2: (word & (1u64 <<% 60u64)) != 0u64,
+                days: days
             },
         false -> Run { .. }
     }

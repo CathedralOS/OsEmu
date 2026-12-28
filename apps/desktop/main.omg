@@ -545,12 +545,23 @@ machine session<'m>(
                                         false -> |inputs|::Plan { .. }
                                     }
                                 },
-                                false -> |inputs|::Plan { valid: true, start: start, limit: cap, reboot: run.reboot, .. }
+                                false ->
+                                    |inputs|::Plan {
+                                        valid: true,
+                                        start: start,
+                                        limit: cap,
+                                        reboot: run.reboot,
+                                        detached: run.detached || (!run.save && |image|::header(src).detached),
+                                        ..
+                                    }
                             };
                             mutable log: |inputs|::Log = |inputs|::Log { buffer: data, plan: plan, recording: !run.playback, .. };
-                            let status: i32 = match plan.valid && plan.limit <= 0xffffffffffffffffu64 - h.step {
-                                true -> blocks? resume(src, run, h, system, @mutable log),
-                                false -> fail("journal validation failed, check source checkpoint and step limit")
+                            let status: i32 = match {
+                                !plan.valid || plan.limit > 0xffffffffffffffffu64 - h.step ->
+                                    fail("journal validation failed, check source checkpoint and step limit"),
+                                plan.detached && !|image|::topology(src).first.sparse -> fail("journal requires a sparse primary"),
+                                run.save && plan.detached != run.detached -> fail("match the recorded output mode with --save or --save-osad=NEW.osad"),
+                                _ -> blocks? resume(src, run, h, system, @mutable log)
                             };
                             let rc: i32 = match status == 0i32 && log.recording {
                                 true -> {
@@ -639,6 +650,7 @@ machine present<'m>(
         false -> limit
     };
     bounded.reboot = run.reboot || log.plan.reboot;
+    bounded.detached = run.detached || log.plan.detached;
     bounded.dual = run.dual || (!run.boot && |image|::header(src).dual);
     bounded.v2 = run.v2 || (!run.boot && |image|::processor_summary(src).x86_64_v2);
     |cpu|::set_rdtscp(@mutable board.processor, !run.boot && |image|::processor_summary(src).rdtscp);

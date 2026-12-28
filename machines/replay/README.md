@@ -135,8 +135,11 @@ starting OSFC checksum in place of the interval. Input steps count
 attempts since restore. Equal timestamps preserve delivery order. Mouse
 buttons 3 and 4 require Explorer mode. The terminal record has kind 6
 and the total steps. Its tag and RIP are zero. Detail bit 0 enables a
-final checksum in the argument and bit 1 enables guest reboots. All
-other bits and unused fields are zero. A release on close can share the
+final checksum in the argument and bit 1 enables guest reboots.
+Bit 2 selects the external primary form of the final OSFC and requires
+bit 0. The checksum then covers the binding to the updated disk,
+including the checksum of its pages. All other bits and unused
+fields are zero. A release on close can share the
 terminal timestamp. The journal fits at most 1,048,575 inputs.
 
 OSIN alone accepts kind 9 for an absolute USB tablet sample. The

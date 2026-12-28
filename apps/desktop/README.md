@@ -126,13 +126,44 @@ the checkpoint to stdout and the committed primary disk to a new OSAD
 file. Keep **both** outputs only when the command exits 0. Always choose
 new paths. The files are written separately. A later I/O error can leave
 one file incomplete. This mode requires a sparse primary and excludes
-additional exports and input journals.
+additional disk and VARS exports.
 
 To restore, give `--load-osad=FILE` and the matching checkpoint. The
 runner reads the original into a private arena and checks the disk
 against the saved OSAD header. Use `--save-osad` again to keep the new
 pair, or `--save` to pack the disk back into a self-contained checkpoint
 if it fits. A CD still requires the same ISO on resume.
+
+### Record and replay an external disk
+
+Start recording from an existing checkpoint. When using
+`--save-osad`, give the journal and output disk distinct new names.
+Replay always starts with the **original** pair. For example, in an
+Alpine shell waiting in `read a`, send the digit 7 and Return.
+
+```
+D=build/desktop/osemu_desktop
+"$D" --hidden --map-iso --schedule=34000000,2000000:serial:55,3000000:serial:13 \
+  --record=build/in.osin --load-osad=build/before.osad --save-osad=build/after.osad \
+  build/before.osfc build/apic.iso >build/after.osfc
+"$D" --hidden --map-iso --replay=build/in.osin --load-osad=build/before.osad \
+  --save-osad=build/play.osad build/before.osfc build/apic.iso >build/play.osfc
+cmp build/after.osfc build/play.osfc
+cmp build/after.osad build/play.osad
+```
+
+Omit `--save-osad` during playback to verify without writing a new
+pair. The journal records whether to compare the packed or external
+form. If you request output, match that form. Recording without a
+save option uses the source checkpoint's form. A new journal, disk
+and checkpoint are separate writes. Keep them only on exit status 0.
+
+In the test, the guest wrote `JOURNAL-7` to sector 134,217,727 and
+synced. Both outputs matched across recording, playback and the reset
+runner with the same schedule. Verification alone emitted no files.
+Using the modified disk with the original checkpoint, requesting
+packed output for the external recording and naming the journal and
+disk identically all failed before publishing output.
 
 ```
 APP=build/desktop/osemu_desktop
@@ -239,7 +270,8 @@ Overflow stops the run. A pending queue prevents checkpoint publication.
 Start from a trusted OSFC. `--record=NEW.osin` collects accepted COM1, USB tablet and PS/2
 input, including retries and key releases on close. **Keep the file
 private. It can contain passwords.** Use a new filename. The input
-journal needs the original checkpoint and any attached ISO to play.
+journal needs the original checkpoint, its external primary if any
+and any attached ISO to play.
 
 ```
 build/desktop/osemu_desktop --record=build/session.osin build/picker.osfc

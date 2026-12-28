@@ -18,6 +18,7 @@ public data Plan [copy] {
     limit: u64;
     reboot: bool8;
     verify: bool8;
+    detached: bool8;
     expected: u64;
 }
 
@@ -58,9 +59,13 @@ public machine seal(
         true -> 1u32,
         false -> 0u32
     };
-    let flags: u32 = match plan.reboot {
+    let mode: u32 = match plan.reboot {
         true -> verify | 2u32,
         false -> verify
+    };
+    let flags: u32 = match plan.detached {
+        true -> mode | 4u32,
+        false -> mode
     };
     let check: |w|::Event = |w|::Event {
         kind: |w|::CHECK,
@@ -70,7 +75,7 @@ public machine seal(
         ..
     };
     let end: u64 = |w|::HEADER +% (plan.count +% 1u64) *% |w|::WIDTH;
-    let ok: bool8 = (plan.verify || plan.expected == 0u64) && |w|::put(data, plan.count, check);
+    let ok: bool8 = (plan.verify || (!plan.detached && plan.expected == 0u64)) && |w|::put(data, plan.count, check);
     let result: u64 = match ok && plan.count < |w|::MAX_EVENTS && end >= 56u64 && end <= data.length {
         true -> {
             |b|::store_u32_le(data, 0u64, MAGIC);
@@ -113,16 +118,19 @@ machine parse(
         && |b|::load_u64_le(data, 16u64) == start && |b|::load_u32_le(data, 12u64) == |w|::checksum(data);
     let end: |w|::Event = |w|::get(data, count);
     let verify: bool8 = (end.detail & 1u32) != 0u32;
-    let valid: bool8 = header && end.kind == |w|::CHECK && end.tag == 0u8 && end.detail <= 3u32 && end.rip == 0u64 && (verify || end.arg == 0u64)
+    let detached: bool8 = (end.detail & 4u32) != 0u32;
+    let valid: bool8 = header && end.kind == |w|::CHECK && end.tag == 0u8 && end.detail <= 7u32 && end.rip == 0u64 && (verify || (!detached && end.arg == 0u64))
         && end.step <= limit && ordered(data, count, end.step);
     transition valid {
-        true -> Plan {
+        true ->
+            Plan {
                 valid: true,
                 start: start,
                 count: count,
                 limit: end.step,
                 reboot: (end.detail & 2u32) != 0u32,
                 verify: verify,
+                detached: detached,
                 expected: end.arg
             },
         false -> Plan { .. }

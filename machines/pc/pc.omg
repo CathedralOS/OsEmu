@@ -5,6 +5,7 @@ use {osemu_devices}/ports.omg;
 use {osemu_devices}/pit.omg;
 use {osemu_devices}/pci.omg;
 use {silicon_x86}/cpu.omg;
+use {silicon_core}/bus.omg;
 
 public data Pc {
     processor: |cpu|::Cpu;
@@ -73,14 +74,33 @@ public machine step<'mem>(
 ) -> Event
     reaches none
 {
+    step_on::<|mem|::Ram<'mem>, |mem|::RamBus::<'mem>>(pc, ram)
+}
+
+public machine step_on<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    pc: @mutable Pc,
+    board: @mutable Board
+) -> Event
+    reaches none
+{
     let reason: |cpu|::Exit = match |cpu|::interrupt_ready(@pc.processor) && |ports|::interrupt(@pc.devices) {
         true -> {
             let vector: u8 = |ports|::acknowledge(@mutable pc.devices);
-            |cpu|::hardware_interrupt::<|mem|::Ram<'mem>, |mem|::RamBus::<'mem>>(@mutable pc.processor, ram, vector)
+            |cpu|::hardware_interrupt::<Board, DeviceBus>(@mutable pc.processor, board, vector)
         },
-        false -> |cpu|::run::<|mem|::Ram<'mem>,
-        |mem|::RamBus::<'mem>>(@mutable pc.processor, ram, 1u64)
+        false -> |cpu|::run::<Board,
+        DeviceBus>(@mutable pc.processor, board, 1u64)
     };
+    dispatch(pc, reason)
+}
+
+// Both the reset execution path and the long-mode core use this port bus.
+public machine dispatch(
+    pc: @mutable Pc,
+    reason: |cpu|::Exit
+) -> Event
+    reaches none
+{
     transition reason {
         |cpu|::Exit::Budget -> Event::Continue,
         |cpu|::Exit::In { port, width } -> input(pc, port, width),

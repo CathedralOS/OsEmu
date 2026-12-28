@@ -34,19 +34,35 @@ public machine main()
     terminates?
     reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |exit|::ProcessExit
 {
+    mutable arg1: [u8; 4096];
+    let memarg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable arg1[..]);
+    let sized: bool8 = memarg in |args|::ArgumentRead::Ok && memarg.length <= 4096u64 && |slice|::bytes_starts_with(@arg1[..memarg.length], "--ram=");
+    let mib: u64 = match sized && memarg in |args|::ArgumentRead::Ok && memarg.length <= 4096u64 {
+        true -> |choice|::ram_mib(@arg1[..memarg.length]),
+        false -> 256u64
+    };
+    let first: u64 = match sized {
+        true -> 2u64,
+        false -> 1u64
+    };
     mutable flag: [u8; 4096];
-    let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable flag[..]);
-    let code: i32 = match arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && (|slice|::bytes_starts_with(@flag[0..arg.length], "--frame=")
-            || |slice|::bytes_starts_with(@flag[0..arg.length], "--shell=")) {
-        true -> blocks? select_media(2u64, @flag[0..arg.length]),
-        false -> blocks? select_media(1u64, "")
+    let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(first, @mutable flag[..]);
+    let code: i32 = match {
+        mib == 0u64 -> {
+            |stderr|::ErrorConsole::write_line("expected --ram=MIB from 64 to 3072 before other options");
+            2i32
+        },
+        arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && (|slice|::bytes_starts_with(@flag[0..arg.length], "--frame=") || |slice|::bytes_starts_with(@flag[0..arg.length], "--shell=")) ->
+            blocks? select_media(first +% 1u64, @flag[0..arg.length], mib),
+        _ -> blocks? select_media(first, "", mib)
     };
     |exit|::ProcessExit::exit_process(code);
 }
 
 machine select_media(
     first: u64,
-    flag: @[u8]
+    flag: @[u8],
+    mib: u64
 ) -> i32
     blocks?
     terminates?
@@ -62,12 +78,12 @@ machine select_media(
     };
     let end: u64 = flag.length +% 3u64;
     let result: i32 = match {
-        !sparse -> blocks? select_attachment(first, flag),
+        !sparse -> blocks? select_attachment(first, flag, mib),
         gib > 0u8 && end <= 4100u64 && |slice|::copy_bytes_range(flag, @mutable profile[..], 0u64, 3u64, flag.length) -> {
             profile[0] = 83u8;
             profile[1] = 80u8;
             profile[2] = gib;
-            blocks? select_attachment(first +% 1u64, @profile[..end])
+            blocks? select_attachment(first +% 1u64, @profile[..end], mib)
         },
         _ -> {
             |stderr|::ErrorConsole::write_line("expected --sparse=GIB from 1 to 127 before media options");
@@ -79,15 +95,23 @@ machine select_media(
 
 machine select_attachment(
     first: u64,
-    flag: @[u8]
+    options: @[u8],
+    mib: u64
 ) -> i32
     blocks?
     terminates?
     reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
 {
+    mutable header: [u8; 4104];
+    let end: u64 = |choice|::ram_header(@mutable header[..], options, mib);
+    let flag: @[u8] = match end <= 4104u64 {
+        true -> @header[..end],
+        false -> ""
+    };
     mutable option: [u8; 16];
     let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(first, @mutable option[..]);
     let code: i32 = match {
+        flag.length == 0u64 -> 2i32,
         arg in |args|::ArgumentRead::Ok && arg.length == 7u64 && |slice|::bytes_equal(@option[0..7], "--cdrom") ->
             blocks? |attachment|::run::<Cold>(first +% 1u64, |choice|::CD, flag),
         arg in |args|::ArgumentRead::Ok && arg.length == 11u64 && |slice|::bytes_equal(@option[0..11], "--secondary") ->
@@ -99,10 +123,11 @@ machine select_attachment(
 
 Cold satisfies |input|::Guest {
     machine ram_size(
+        options: @[u8]
     ) -> u64
         reaches none
     {
-        |input|::RAM_SIZE
+        |choice|::installed(options) <<% 20u64
     }
 
     machine start(
@@ -125,9 +150,10 @@ Cold satisfies |input|::Guest {
             },
             |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
                 mutable buffer: |pages|::PageBuffer<u8> = move storage;
-                let status: i32 = match secondary.length == 0u64 {
-                    true -> boot(primary, @mutable erased[..], ram, |pages|::as_mut_slice::<u8>(@mutable buffer), media, options),
-                    false -> boot(primary, secondary, ram, |pages|::as_mut_slice::<u8>(@mutable buffer), media, options)
+                let status: i32 = match {
+                    options.length < 4u64 -> 2i32,
+                    secondary.length == 0u64 -> boot(primary, @mutable erased[..], ram, |pages|::as_mut_slice::<u8>(@mutable buffer), media, @options[4u64..]),
+                    _ -> boot(primary, secondary, ram, |pages|::as_mut_slice::<u8>(@mutable buffer), media, @options[4u64..])
                 };
                 |pages|::release_plain::<u8>(move buffer);
                 status
@@ -269,6 +295,7 @@ machine start_system(
     reaches |process|::StandardOutput + |process|::StandardError
 {
     let map: |flash|::Layout = |flash|::layout(code.length, vars.length);
+    let mib: u64 = ram.length >> 20u64;
     let attached: bool8 = media.length != 0u64;
     mutable memory: |cold|::System = |cold|::System {
         disk: match {
@@ -303,14 +330,17 @@ machine start_system(
     // This PC fits in four GiB. A 40-bit bus leaves ample expansion
     // room without asking firmware for a 64 TiB identity map.
     state.cpu.physical_40 = true;
-    mutable board: |pc|::Pc = |pc|::power_on();
+    mutable board: |pc|::Pc = match mib >= 64u64 && mib <= 3072u64 {
+        true -> |pc|::power_on_with_ram(mib),
+        false -> |pc|::power_on()
+    };
     match attached {
         true -> {
             |ports|::primary_lba(@mutable board.devices);
         },
         false -> {}
     };
-    let result: i32 = match map.valid && primary_ok {
+    let result: i32 = match map.valid && primary_ok && mib >= 64u64 && mib <= 3072u64 {
         true -> {
             |stderr|::ErrorConsole::write("reset code=");
             |diag|::number(map.code_base);

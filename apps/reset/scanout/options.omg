@@ -6,6 +6,79 @@ use {omega}/language/core/collections/slice.omg;
 public const CD: u8 = 1u8;
 public const DISK: u8 = 2u8;
 
+// Any optional RAM header precedes both the sparse profile and media.
+// Decode it before looking for a NUL boundary in the remaining bytes.
+public machine ram_mib(
+    text: @[u8]
+) -> u64
+    reaches none
+{
+    let valid: bool8 = text.length >= 8u64 && text.length <= 10u64 && |slice|::bytes_starts_with(text, "--ram=");
+    transition valid && text.length >= 6u64 {
+        true -> parse(text, 6u64, 0u64),
+        false -> 0u64
+    }
+
+    machine parse(
+        text: @[u8],
+        pos: u64,
+        total: u64
+    ) -> u64
+        requires pos <= text.length
+        terminates by text.length - pos
+        reaches none
+    {
+        let digit: u8 = match pos < text.length {
+            true -> text[pos] -% 48u8,
+            false -> 0u8
+        };
+        transition {
+            digit > 9u8 || total > 3072u64 || (pos == 6u64 && digit == 0u8) -> 0u64,
+            pos < text.length -> parse(text, pos + 1u64, total *% 10u64 +% (digit as u64)),
+            total >= 64u64 -> total,
+            _ -> 0u64
+        }
+    }
+}
+
+public machine ram_header(
+    out: @mutable [u8],
+    flag: @[u8],
+    mib: u64
+) -> u64
+    reaches none
+{
+    let ok: bool8 = out.length >= 4u64 && mib >= 64u64 && mib <= 3072u64 && |slice|::copy_bytes_range(flag, out, 0u64, 4u64, flag.length);
+    match ok && out.length >= 4u64 {
+        true -> {
+            out[0] = 82u8;
+            out[1] = 77u8;
+            out[2] = (mib & 255u64) as u8;
+            out[3] = ((mib >> 8u64) & 255u64) as u8;
+        },
+        false -> {}
+    };
+    transition ok {
+        true -> 4u64 +% flag.length,
+        false -> 0u64
+    }
+}
+
+public machine installed(
+    data_bytes: @[u8]
+) -> u64
+    reaches none
+{
+    let mib: u64 = match data_bytes.length >= 4u64 && data_bytes[0] == 82u8 && data_bytes[1] == 77u8 {
+        true -> (data_bytes[2] as u64) | ((data_bytes[3] as u64) <<% 8u64),
+        false -> 0u64
+    };
+    transition mib >= 64u64 && mib <= 3072u64 {
+        true -> mib,
+        false -> 0u64
+    }
+}
+
 // Optional three-byte SP prefix precedes the existing frame or shell
 // option. The GiB field is never NUL. The prefix is stripped in boot.
 public machine gib(

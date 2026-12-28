@@ -5,6 +5,7 @@ use {system}/virtual_memory/virtual_memory.omg as vm;
 use {osemu_images}/input.omg;
 use boot.omg;
 use frame.omg;
+use {osemu_timeline}/schedule.omg;
 use {system}/arguments/arguments.omg as args;
 use {system}/console/stderr.omg;
 use {omega}/language/core/collections/slice.omg;
@@ -41,17 +42,15 @@ Efi satisfies |input|::Guest {
         reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
     {
         let capture: bool8 = options.length != 0u64;
-        let limit: u64 = match capture {
-            true -> |frame|::steps(options, 8u64, 0u64),
-            false -> 2000000000u64
-        };
-        let code: i32 = match limit > 0u64 {
+        mutable plan: |schedule|::Plan = |schedule|::Plan { limit: 2000000000u64, .. };
+        let valid: bool8 = !capture || (options.length > 8u64 && |schedule|::parse(@options[8u64..options.length], @mutable plan));
+        let code: i32 = match valid {
             false -> {
-                |stderr|::ErrorConsole::write_line("expected --frame=STEPS with a positive decimal count up to 10000000000");
+                |stderr|::ErrorConsole::write_line("expected --frame=STEPS with an optional ordered PS/2 event list");
                 2i32
             },
             true -> {
-                let status: i32 = |boot|::start(primary, secondary, ram, media, limit, capture);
+                let status: i32 = |boot|::start(primary, secondary, ram, media, move plan, capture);
                 match capture && status != 2i32 && !|frame|::emit(@$ram) {
                     true -> 2i32,
                     false -> status

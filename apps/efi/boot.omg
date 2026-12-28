@@ -10,6 +10,7 @@ use {osemu_core}/memory.omg as mem;
 use {osemu_pc}/pc.omg;
 use {osemu_pc}/storage.omg;
 use {osemu_ata}/ata.omg;
+use {osemu_timeline}/schedule.omg;
 use {osemu_pc}/cathedral.omg;
 use {silicon_x86}/cpu.omg;
 
@@ -21,7 +22,7 @@ data Session<'d> {
     drive: |ata|::Drive<'d>;
     capture: bool8;
     timed: bool8;
-    limit: u64;
+    plan: |schedule|::Plan;
 }
 
 public machine start(
@@ -29,7 +30,7 @@ public machine start(
     bundle: @[u8],
     backing: @mutable [u8],
     media: @mutable [u8],
-    limit: u64,
+    plan: |schedule|::Plan,
     capture: bool8
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError
@@ -38,7 +39,7 @@ public machine start(
         drive: |ata|::attach(media),
         capture: capture,
         timed: bundle.length != 0u64,
-        limit: limit
+        plan: move plan
     };
     transition backing.length >= RAM_SIZE {
         true -> load(file, bundle, @mutable backing[0u64..RAM_SIZE], @mutable session),
@@ -130,7 +131,7 @@ machine enter<'d>(
     let ok: bool8 = |tables|::install(ram, BASE, image.image_size);
     mutable firmware: |services|::State = |services|::start();
     mutable memory: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: ram };
-    let limit: u64 = session.limit;
+    let limit: u64 = session.plan.limit;
     transition ok {
         true -> execute(@mutable board, @mutable memory, @mutable firmware, bundle, session, limit),
         false -> 2i32
@@ -175,11 +176,24 @@ machine execute<'a, 'd>(
     reaches |process|::StandardOutput + |process|::StandardError
 {
     let rip: u64 = board.processor.rip;
+    let missed: bool8 = left > 0u64 && left == session.plan.remaining && !|schedule|::deliver(@mutable session.plan, board);
     transition {
+        missed -> input_failed(session.plan.limit -% left),
         rip == 0x2FF000u64 && !firmware.exited -> returned(board.processor.gpr[0], board.processor.retired),
         left == 0u64 -> |diag|::report(|cpu|::Exit::Budget, rip, board.processor.retired),
         rip >= |tables|::FIRST_STUB && rip < |tables|::END_STUB && (rip & 15u64) == 0u64 -> service(board, ram, firmware, bundle, session, left),
         _ -> issue(board, ram, firmware, bundle, session, left)
+    }
+
+    machine input_failed(
+        step: u64
+    ) -> i32
+        reaches |process|::StandardError
+    {
+        |stderr|::ErrorConsole::write("guest input refused at step ");
+        |diag|::number(step);
+        |stderr|::ErrorConsole::write_line("");
+        1i32
     }
 
     machine returned(

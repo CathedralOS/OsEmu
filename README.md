@@ -58,6 +58,16 @@ omega build --compare-tests devices/ps2/build.omg
 
 ## Run x86-64 code
 
+The [record and replay package](machines/replay/) accepts a RAM-backed
+board and ordered external inputs. It records serial and debug bytes,
+execution checkpoints and the first stop. Playback checks for divergence
+against the same starting state. A trace contains no guest RAM or disks.
+
+```
+omega build --compare-tests machines/replay/build.omg
+omega build --compare-tests machines/timeline/build.omg
+```
+
 ```
 omega run --target windows_x86_64 apps/headless/build.omg
 omega run --target windows_x86_64 apps/headless/build.omg -- baf8030000b058eef4
@@ -204,6 +214,28 @@ go to stderr. Inspect the exit code and log even when an image was written.
 The Cathedral compositor lab produced a byte-identical frame in OsEmu
 and QEMU. Both runs reported `Returned(4)` after the first two display
 checks. The full compositor test remains open.
+
+### Drive a graphical guest
+
+The [session lab](docs/bundle.md) exercises a display server, pointer
+and separate applications. At 1.6 billion steps its 1024×768 image
+matched the entire QEMU capture. The optional comma-separated list after
+the budget supplies up to 64 strictly increasing input times. Time starts
+at step zero. Each event arrives before the indicated execution attempt.
+
+```
+build/efi/osemu_efi '--frame=1790000000,1600000000:mouse:40:-80:0,1620000000:mouse:40:-80:0,1640000000:mouse:0:0:1,1660000000:mouse:0:0:0,1690000000:key:90:0:1,1710000000:key:90:0:0' session.bin < BOOTX64.EFI > build/click.ppm 2> build/click.log
+```
+
+| Event | Fields after step and type |
+| --- | --- |
+| `mouse` | Relative X and Y counts from −255 to 255, then a three-bit button mask |
+| `key` | Decimal scan set 2 code, extended flag and pressed flag |
+
+Positive Y moves up. Mouse button bit 0 is left. Flags are 0 or 1.
+The example moves right and down, presses and releases the left button,
+then presses and releases Enter. A disabled or full PS/2 device can
+refuse a packet. The runner reports the exact step in that case.
 
 By default, guest text and COM1 go to stdout. Callback statuses and CPU stops go to
 stderr. Exit 0 means EFI success, a Cathedral kernel success signal or a

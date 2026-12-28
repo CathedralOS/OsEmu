@@ -1,0 +1,187 @@
+// Text input for the same PS/2 events used by the replay stream.
+// STEPS[,STEP:mouse:DX:DY:BUTTONS|,STEP:key:SCAN:EXTENDED:PRESSED]...
+use {omega}/language/core/collections/slice.omg;
+use {osemu_pc}/pc.omg;
+use {osemu_replay}/wire.omg;
+use {osemu_replay}/events.omg;
+
+public data Plan {
+    limit: u64;
+    count: u64;
+    cursor: u64;
+    remaining: u64;
+    items: [|wire|::Event; 64];
+}
+
+const INVALID: u64 = 10000000001u64;
+
+machine decimal(
+    text: @[u8],
+    offset: u64,
+    end: u64
+) -> u64
+    reaches none
+{
+    transition offset < end && end <= text.length && end -% offset <= 11u64 {
+        true -> digits(text, offset, end, 0u64),
+        false -> INVALID
+    }
+
+    machine digits(
+        text: @[u8],
+        pos: u64,
+        end: u64,
+        total: u64
+    ) -> u64
+        requires pos < end && end <= text.length
+        terminates by end - pos
+        reaches none
+    {
+        let d: u8 = text[pos] -% 48u8;
+        let sum: u64 = total *% 10u64 +% (d as u64);
+        transition {
+            d > 9u8 || sum >= INVALID -> INVALID,
+            pos + 1u64 == end -> sum,
+            _ -> digits(text, pos + 1u64, end, sum)
+        }
+    }
+}
+
+machine component(
+    text: @[u8],
+    offset: u64,
+    end: u64
+) -> i32
+    reaches none
+{
+    let negative: bool8 = offset < text.length && text[offset] == 45u8;
+    let start: u64 = match negative {
+        true -> offset +% 1u64,
+        false -> offset
+    };
+    let n: u64 = decimal(text, start, end);
+    transition {
+        n > 255u64 -> 256i32,
+        negative -> 0i32 - (n as i32),
+        _ -> n as i32
+    }
+}
+
+machine separator(
+    text: @[u8],
+    pos: u64
+) -> u64
+    reaches none
+{
+    transition pos < text.length {
+        true -> |slice|::find_byte(text, 58u8, pos),
+        false -> text.length
+    }
+}
+
+machine event(
+    text: @[u8]
+) -> |wire|::Event
+    reaches none
+{
+    let a: u64 = separator(text, 0u64);
+    let b: u64 = separator(text, a +% 1u64);
+    let c: u64 = separator(text, b +% 1u64);
+    let d: u64 = separator(text, c +% 1u64);
+    let step: u64 = decimal(text, 0u64, a);
+    let x: i32 = component(text, b +% 1u64, c);
+    let y: i32 = component(text, c +% 1u64, d);
+    let z: u64 = decimal(text, d +% 1u64, text.length);
+    let result: |wire|::Event = match a < b && b < c && c < d && d < text.length && x <= 255i32 && y <= 255i32 && z < 8u64 {
+        true -> {
+            let kind: @[u8] = @text[a + 1u64..b];
+            match {
+                |slice|::bytes_equal(kind, "mouse") -> |wire|::mouse(step, x, y, z as u8),
+                |slice|::bytes_equal(kind, "key") && x > 0i32 && y >= 0i32 && y <= 1i32 && z <= 1u64 -> |wire|::key(step, x as u8, y == 1i32, z == 1u64),
+                _ -> |wire|::Event { .. }
+            }
+        },
+        false -> |wire|::Event { .. }
+    };
+    result
+}
+
+public machine parse(
+    text: @[u8],
+    plan: @mutable Plan
+) -> bool8
+    reaches none
+{
+    let end: u64 = |slice|::find_byte(text, 44u8, 0u64);
+    let limit: u64 = decimal(text, 0u64, end);
+    plan.limit = limit;
+    plan.count = 0u64;
+    plan.cursor = 0u64;
+    plan.remaining = 0u64;
+    transition {
+        limit == INVALID || limit == 0u64 -> false,
+        end == text.length -> true,
+        _ -> entries(text, end + 1u64, plan, 0u64, 0u64)
+    }
+
+    machine entries(
+        text: @[u8],
+        start: u64,
+        plan: @mutable Plan,
+        index: u64,
+        last: u64
+    ) -> bool8
+        requires start <= text.length && index < 64u64
+        terminates by 64u64 - index
+        reaches none
+    {
+        let end: u64 = |slice|::find_byte(text, 44u8, start);
+        let e: |wire|::Event = match start < end && end <= text.length {
+            true -> event(@text[start..end]),
+            false -> |wire|::Event { .. }
+        };
+        let valid: bool8 = |wire|::valid(e) && |wire|::input(e) && e.step < plan.limit && (index == 0u64 || last < e.step);
+        match valid {
+            true -> {
+                plan.items[index] = e;
+                plan.count = index + 1u64;
+                match index == 0u64 {
+                    true -> {
+                        plan.remaining = plan.limit -% e.step;
+                    },
+                    false -> {}
+                };
+            },
+            false -> {}
+        };
+        transition {
+            !valid -> false,
+            end == text.length -> true,
+            end < text.length && index < 63u64 -> entries(text, end + 1u64, plan, index + 1u64, e.step),
+            _ -> false
+        }
+    }
+}
+
+// The caller checks the countdown before each execution attempt.
+public machine deliver(
+    plan: @mutable Plan,
+    board: @mutable |pc|::Pc
+) -> bool8
+    reaches none
+{
+    let i: u64 = plan.cursor;
+    let ok: bool8 = i < plan.count && i < 64u64 && |events|::inject(board, plan.items[i]);
+    let next: u64 = i +% 1u64;
+    match ok {
+        true -> {
+            plan.cursor = next;
+            plan.remaining = match next < plan.count && next < 64u64 {
+                true -> plan.limit -% plan.items[next].step,
+                false -> 0u64
+            };
+        },
+        false -> {}
+    };
+    ok
+}

@@ -40,7 +40,44 @@ Each RAM record contains an eight-byte bank-relative offset followed by
 4096 bytes. Offsets must be aligned, strictly increasing and in bounds.
 Only nonzero pages are stored. Restore clears all omitted pages.
 
+## Direct Linux time
+
+The RAM, PIIX, VirtIO and SATA execution paths count one timestamp tick
+per attempt. An interrupt and a single REP element each cost one tick.
+Completing a port input costs no extra tick. A halted i440FX guest skips
+to the next requested PIT edge, counting the remaining fraction of its
+first PIT clock. This uses the same 64 ticks per PIT clock as the
+[cold PC](../../devices/fw_cfg/#virtual-clocks-on-the-cold-pc).
+
+OSCP stores the phase and the CPU record separately. The latter keeps
+the offset from retired instructions to timestamp ticks at word 127.
+Older version 1 images restore a zero offset and continue from their
+original timestamp. Resume preserves the saved guest clock even when
+the caller's step number differs. The same rule applies inside the
+[VirtIO disk checkpoint](../virtio_checkpoint/).
+
+To check a resumed clock on Alpine, save the root prompt from the
+[direct Linux runner](../../README.md#enter-a-linux-x86-64-bzimage).
+
+```
+build/linux-app/osemu_linux --save-shell initramfs-virt < vmlinuz-virt > build/shell.oscp
+build/linux-app/osemu_linux \
+  '--load-shell=b=/bin/busybox; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b cat /sys/devices/system/clocksource/clocksource0/current_clocksource; $b cat /proc/uptime; $b sleep 1; $b cat /proc/uptime; echo OSEMU-$((11*11)); $b uname -a' \
+  < build/shell.oscp
+```
+
+Two fresh processes loading the same Alpine 3.22.2 image printed identical
+serial output. The selected clocksource was `tsc`. Uptime advanced from
+11.52 to 12.56 seconds and idle time advanced from 0.00 to 0.99 seconds.
+Two restores of a separate VirtIO snapshot read the saved marker from
+sector 57, each advancing from 12.13 to 13.16 seconds. An earlier
+Alpine OSCP and Ubuntu 24.04.4 OSVB with zero timestamp offsets also
+resumed to working shells.
+
+## Tests
+
 The tests resume across a UART read with a pending clock edge, compare
 the next transmission and full recaptured bytes, acknowledge a restored
 interrupt and reject damaged records even after recomputing the outer
-checksum.
+checksum. A second test pauses inside REP STOSB, resumes with different
+slice sizes and compares both the RDTSC result and the full checkpoint.

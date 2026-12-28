@@ -67,6 +67,7 @@ OUT="$PWD/build/user-guest"
 (cd "$CATHEDRAL" && "$BIN/bundle/omega-program" "$OUT/hello.spec" "$OUT/BUNDLE.BIN")
 build/efi/osemu_efi "$OUT/BUNDLE.BIN" < build/guest/out/omega-program.exe \
   > "$OUT/hello.serial" 2> "$OUT/hello.log"
+omega run --target windows_x86_64 tools/boot-check/build.omg -- --hello < "$OUT/hello.serial"
 ```
 
 For a reference run, also copy the exact bundle into
@@ -85,7 +86,8 @@ Cathedral kernel: user bundle exited ok
 
 ## Verified result
 
-OsEmu retired 212,950,765 instructions and returned 0. QEMU 11.0.2 with
+OsEmu returned 0 with both halt-only timer advancement and the current
+active timer profile. QEMU 11.0.2 with
 OVMF returned 33. Both guests wrote `0x10` to port `0xF4`. After removing
 the OVMF banner, 28 of 29 serial lines matched exactly. The kernel owned
 223 MiB under synthetic EFI and 167 MiB under OVMF. This run demonstrates

@@ -6,6 +6,7 @@ use {omega}/language/core/collections/slice.omg;
 
 public data Profile [copy] {
     case Full;
+    case Hello;
     case Legacy;
 }
 
@@ -30,6 +31,7 @@ public machine count(
 {
     transition profile {
         Profile::Full -> 27u64,
+        Profile::Hello -> 29u64,
         Profile::Legacy -> 15u64
     }
 }
@@ -47,9 +49,13 @@ public machine expected(
         false -> index
     };
     let total: u64 = count(profile);
-    transition index >= total {
-        true -> "end of serial capture",
-        false -> marker(slot)
+    transition {
+        index >= total -> "end of serial capture",
+        profile == Profile::Hello && index == 25u64 -> "Cathedral kernel: starting supplied initial program",
+        profile == Profile::Hello && index == 26u64 -> "300 dots followed by hello from a separately compiled Omega program",
+        profile == Profile::Hello && index == 27u64 -> "Cathedral kernel: initial program stopped: Returned(0)",
+        profile == Profile::Hello && index == 28u64 -> "Cathedral kernel: user bundle exited ok",
+        _ -> marker(slot)
     }
 
     machine marker(
@@ -118,7 +124,33 @@ machine owned(
     }
 }
 
-machine matches(
+machine hello(
+    line: @[u8]
+) -> bool8
+    reaches none
+{
+    transition line.length >= 300u64 {
+        true -> check(line, 0u64),
+        false -> false
+    }
+
+    machine check(
+        line: @[u8],
+        pos: u64
+    ) -> bool8
+        requires line.length >= 300u64 && pos <= 300u64
+        terminates by 300u64 - pos
+        reaches none
+    {
+        transition {
+            pos == 300u64 -> |slice|::bytes_equal(@line[300u64..line.length], "hello from a separately compiled Omega program"),
+            line[pos] != 46u8 -> false,
+            _ -> check(line, pos + 1u64)
+        }
+    }
+}
+
+public machine matches(
     profile: Profile,
     index: u64,
     line: @[u8]
@@ -126,9 +158,10 @@ machine matches(
     reaches none
 {
     let text: @[u8] = expected(profile, index);
-    transition index == 1u64 {
-        true -> owned(line),
-        false -> |slice|::bytes_equal(line, text)
+    transition {
+        index == 1u64 -> owned(line),
+        profile == Profile::Hello && index == 26u64 -> hello(line),
+        _ -> |slice|::bytes_equal(line, text)
     }
 }
 

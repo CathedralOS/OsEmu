@@ -217,10 +217,12 @@ Verify a guest-only transcript with the [marker checker](tools/boot-check/).
 Select `--legacy` for the 15-stage image. The default `--full` profile checks
 all 27 stages including eight timer wakes and both Ring-3 checks. The checker
 rejects missing, reordered and extra lines. It accepts LF or CRLF and a
-variable number of owned MiB.
+variable number of owned MiB. The `--hello` profile checks all 29 lines
+of the guest program run, including each of the 300 progress dots.
 
 ```
 omega run --target windows_x86_64 tools/boot-check/build.omg -- --legacy < build/guest.serial
+omega run --target windows_x86_64 tools/boot-check/build.omg -- --hello < build/hello.serial
 omega build --compare-tests tools/boot-check/build.omg
 ```
 

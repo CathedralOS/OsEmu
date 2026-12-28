@@ -13,6 +13,8 @@ use {system}/filesystem/filesystem_host.omg as paths;
 
 const LIMIT: u64 = 0x4000000u64;
 const CAPACITY: u64 = LIMIT + 4096u64;
+const SECONDARY_LIMIT: u64 = 0x8000000u64;
+const SECONDARY_CAPACITY: u64 = SECONDARY_LIMIT + 4096u64;
 public const RAM_SIZE: u64 = 0x10000000u64;
 
 public trait Guest {
@@ -58,7 +60,11 @@ machine open<const Engine: Guest>(
     terminates?
     reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
 {
-    let code: i32 = match |pages|::allocate_bytes(CAPACITY) {
+    let capacity: u64 = match path.length == 0u64 {
+        true -> 4096u64,
+        false -> SECONDARY_CAPACITY
+    };
+    let code: i32 = match |pages|::allocate_bytes(capacity) {
         |pages|::ZeroedAllocation::<u8>::Failed -> fail("cannot allocate image storage"),
         |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
             mutable buffer: |pages|::PageBuffer<u8> = move storage;
@@ -82,15 +88,16 @@ machine load<const Engine: Guest>(
     let capacity: u64 = data_bytes.length;
     let size: u64 = match {
         path.length == 0u64 -> 0u64,
-        !valid -> CAPACITY,
+        !valid -> SECONDARY_CAPACITY,
         _ ->
             match blocks? |fs|::Filesystem::read_all(path as + |paths|::Path, data_bytes, capacity) {
                 |fs|::IoResult::Ok { count } -> count,
-                _ -> CAPACITY
+                _ -> SECONDARY_CAPACITY
             }
     };
     transition {
-        size > LIMIT || size > data_bytes.length || (size == 0u64 && path.length != 0u64) -> fail("cannot read secondary image (expected 1 byte to 64 MiB)"),
+        size > SECONDARY_LIMIT || size > data_bytes.length || (size == 0u64 && path.length != 0u64) ->
+            fail("cannot read secondary image (expected 1 byte to 128 MiB)"),
         _ -> blocks? primary::<Engine>(@mutable data_bytes[0u64..size])
     }
 }

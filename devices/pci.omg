@@ -1,4 +1,4 @@
-// PCI configuration mechanism 1. No PCI functions are attached at reset.
+// PCI configuration mechanism 1. A default Bus has no PCI functions.
 // The ISA devices on this board are independent of configuration cycles.
 use chipset.omg;
 
@@ -91,7 +91,8 @@ public machine claims(
     reaches none
 {
     let aligned: bool8 = width == 1u8 || (width == 2u8 && (port & 1u16) == 0u16) || (width == 4u8 && (port & 3u16) == 0u16);
-    handles(port, width) || (aligned && (bitmap(bus, port) || |chipset|::pm_port(@bus.chipset, port)))
+    let probe: bool8 = width == 1u8 && (port == 0xCFBu16 || port == 0xCFAu16 || port == 0xCF8u16);
+    probe || handles(port, width) || (aligned && (bitmap(bus, port) || |chipset|::pm_port(@bus.chipset, port)))
 }
 
 machine byte_mask(
@@ -119,6 +120,9 @@ public machine write_width(
     let bits: u32 = (value <<% shift) & mask;
     match {
         !claims(bus, port, width) -> {},
+        // Linux selects mechanism 1 with OUTB CFBh. Only a dword
+        // transfer at CF8h changes CONFIG_ADDRESS on this chipset.
+        width == 1u8 && port >= 0xCF8u16 && port <= 0xCFBu16 -> {},
         port == 0xCF8u16 -> {
             bus.address = value & 0x80FFFFFCu32;
         },
@@ -153,6 +157,7 @@ public machine read(
 {
     let word: u32 = match {
         !claims(bus, port, width) -> 0xFFFF_FFFFu32,
+        width == 1u8 && port >= 0xCF8u16 && port <= 0xCFBu16 -> 0xFFFF_FFFFu32,
         port == 0xCF8u16 -> bus.address,
         handles(port, width) -> |chipset|::configuration(@bus.chipset, bus.address),
         // Legacy read-only CPU-present bitmap, only the bootstrap CPU.

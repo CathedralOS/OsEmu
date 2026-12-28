@@ -10,7 +10,7 @@ boots remain in development.
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `8af5e55` or newer for the x86-64 interpreter and 64-bit bus.
+directories. Use Silicon `62c833c` or newer for the x86-64 interpreter and 64-bit bus.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```
@@ -125,6 +125,8 @@ build/reset/osemu_reset OVMF_VARS.fd < OVMF_CODE.fd
 ```
 
 The [reset runner](apps/reset/main.omg) starts at physical `0xfffffff0`.
+It uses the [i440FX profile](devices/PCI.md). Debug port 402h writes go
+to stderr so the serial stream on stdout contains only guest UART data.
 The 64 KiB smoke ROM enters long mode at `0xfe100`, sends `SP` and writes
 the success byte to the debug-exit port after 71 instructions. QEMU runs
 the same ROM and emits the same bytes.
@@ -203,11 +205,14 @@ build/linux-app/osemu_linux initramfs-virt < vmlinuz-virt
 The [direct loader](firmware/linux/) accepts a relocatable 64-bit bzImage
 following [Linux boot protocol 2.12 or newer](https://docs.kernel.org/arch/x86/boot.html).
 It prepares the zero page, E820 map, serial command line, GDT, identity
-translations and an optional initrd. The kernel and initrd each have a
-64 MiB input limit. The PC starts in long mode at the decompressor with
-interrupts disabled. No EFI callbacks are available here.
+translations and an optional initrd. The kernel input limit is 64 MiB
+and the initrd limit is 128 MiB. The PC starts in long mode at the
+decompressor with interrupts disabled. No EFI callbacks are available here.
+Linux and the reset runner advance the PIT once per 64 active steps.
+This is a deterministic rate for polling and clock calibration.
 
-Alpine 3.22.2's `6.12.51-0-virt` image entered at `0x1000200` both with
-and without an initramfs. With the initramfs and a two billion step limit
-it reached the decompressed kernel at `0x1000470`. Reaching the kernel
-console and starting userspace remain open.
+The [Alpine 3.22.2 netboot pair](https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/x86_64/netboot-3.22.2/)
+entered at `0x1000200`, decompressed Linux `6.12.51-0-virt`, enabled its
+`ttyS0` console and calibrated the TSC at 76.361 MHz via the PIT. Linux
+reports the custom CPU vendor as unknown and uses generic initialization.
+Reaching userspace remains open.

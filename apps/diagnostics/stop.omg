@@ -37,6 +37,64 @@ public machine reset(
     1i32
 }
 
+machine field(
+    label: @[u8],
+    value: u64
+)
+    reaches |process|::StandardError
+{
+    |stderr|::ErrorConsole::write(label);
+    number(value)
+}
+
+// Dump architectural state without fetching guest bytes or walking page
+// tables. Even an inspection read can have side effects on an MMIO device.
+public machine stopped(
+    reason: |cpu|::Exit,
+    state: @|cpu|::Cpu,
+    rip: u64
+) -> i32
+    reaches |process|::StandardError
+{
+    match reason {
+        |cpu|::Exit::Halted -> {},
+        _ -> {
+            |stderr|::ErrorConsole::write_line("");
+            field("rax=", state.gpr[0]);
+            field(" rcx=", state.gpr[1]);
+            field(" rdx=", state.gpr[2]);
+            field(" rbx=", state.gpr[3]);
+            |stderr|::ErrorConsole::write_line("");
+            field("rsp=", state.gpr[4]);
+            field(" rbp=", state.gpr[5]);
+            field(" rsi=", state.gpr[6]);
+            field(" rdi=", state.gpr[7]);
+            |stderr|::ErrorConsole::write_line("");
+            field("r8=", state.gpr[8]);
+            field(" r9=", state.gpr[9]);
+            field(" r10=", state.gpr[10]);
+            field(" r11=", state.gpr[11]);
+            |stderr|::ErrorConsole::write_line("");
+            field("r12=", state.gpr[12]);
+            field(" r13=", state.gpr[13]);
+            field(" r14=", state.gpr[14]);
+            field(" r15=", state.gpr[15]);
+            |stderr|::ErrorConsole::write_line("");
+            field("cr0=", state.cr0);
+            field(" cr2=", state.cr2);
+            field(" cr3=", state.cr3);
+            field(" cr4=", state.cr4);
+            |stderr|::ErrorConsole::write_line("");
+            field("cs=", state.cs as u64);
+            field(" ss=", state.ss as u64);
+            field(" flags=", state.rflags);
+            field(" idt=", state.tables.idt_base);
+            |stderr|::ErrorConsole::write_line("");
+        }
+    };
+    report(reason, rip, state.retired)
+}
+
 public machine report(
     reason: |cpu|::Exit,
     rip: u64,
@@ -50,11 +108,14 @@ public machine report(
         |cpu|::Exit::In { port, width } -> {
             |stderr|::ErrorConsole::write("in ");
             number(port as u64);
+            field(" width=", width as u64);
             " unhandled"
         },
         |cpu|::Exit::Out { port, width, value } -> {
             |stderr|::ErrorConsole::write("out ");
             number(port as u64);
+            field(" width=", width as u64);
+            field(" value=", value as u64);
             " unhandled"
         },
         |cpu|::Exit::Interrupt { vector } -> {
@@ -78,6 +139,7 @@ public machine report(
         },
         |cpu|::Exit::PageFault { address, error } -> {
             number(address);
+            field(" error=", error as u64);
             " #PF"
         },
         |cpu|::Exit::BusFault { address } -> {

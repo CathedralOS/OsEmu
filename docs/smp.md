@@ -5,6 +5,11 @@ processor, storage, clock and date options, before `--progress`,
 `--steps` or the frame schedule. Start with the [shared-memory
 ROM](../tools/smoke-rom/) to check both processors without an OS.
 
+For an OS that starts the second processor itself, follow the
+[Alpine Linux check](../devices/fw_cfg/#verify-both-cores-under-alpine-linux).
+It compares the guest CPU topology, timer activity and interprocessor
+interrupts with a two-core QEMU run.
+
 ## Cold Cathedral check
 
 Build the [archived Cathedral kernel](cathedral.md), then create a

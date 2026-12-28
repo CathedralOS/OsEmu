@@ -56,6 +56,64 @@ address remains FED00000h. The tests read both profiles through the
 selector and data ports, apply relocations and verify table checksums
 with and without the extra interrupt route.
 
+### Verify both cores under Alpine Linux
+
+Build the [reset runner](../../docs/smp.md) and use the
+[APIC ISO](#check-the-pci-interrupt-route-under-linux) with the
+unmodified OVMF pair from Homebrew QEMU 11.0.2. The reference image
+was Alpine virt 3.22.2 x86-64 with only the GRUB configuration
+replaced. Its SHA-256 after patching was
+`e1e58e47a424fd535abfd2132f8081bbebf05cec3dcdfa7cc3128924869443dd`.
+
+```
+FW=/opt/homebrew/share/qemu
+CODE="$FW/edk2-x86_64-code.fd"
+VARS="$FW/edk2-i386-vars.fd"
+build/reset/osemu_reset --ram=512 --cpu=x86-64-v2 --smp=2 --progress \
+  --steps=14000000000 \
+  '--shell=b=/bin/busybox; $b mkdir -p /proc /sys; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b cat /sys/devices/system/cpu/online; $b grep -E "processor|physical id|core id|apicid|cpu cores|siblings" /proc/cpuinfo; $b grep -E "CPU0|LOC|RES|CAL" /proc/interrupts; echo SMP-$((6*7))' \
+  --cdrom build/apic.iso "$VARS" < "$CODE" > build/smp.serial 2> build/smp.log
+```
+
+On macOS arm64 with Silicon `e6810ac`, OVMF found two processors.
+After firmware startup Linux 6.12.51-0-virt sent a new startup IPI
+to 99000h and reported `smp: Brought up 1 node, 2 CPUs`. The guest
+shell printed `0-1` for online CPUs. Both processors reported physical
+ID 0, two siblings and two cores. Processor 0 had core and APIC IDs 0,
+and processor 1 had core and APIC IDs 1. The runner returned 0 after
+`SMP-42` and the next shell prompt. This is an initramfs boot.
+Two cold boots produced byte-identical 21,269-byte serial transcripts
+and 114,321-byte diagnostic logs, ending at step `0x9e8898e7` with
+`0x21c5e5ac` steps on AP1.
+
+For a comparison, use a private copy of VARS and paste the command
+after `--shell=` into the serial guest shell without the outer quotes.
+Run `/bin/busybox reboot -f` in the guest to finish.
+
+```
+cp "$VARS" build/smp-vars.fd
+qemu-system-x86_64 -machine pc -cpu Haswell -accel tcg,thread=single \
+  -m 512M -smp 2,sockets=1,cores=2,threads=1 -display none -net none \
+  -no-reboot -monitor none -serial stdio \
+  -drive if=pflash,format=raw,readonly=on,file="$CODE" \
+  -drive if=pflash,format=raw,file=build/smp-vars.fd \
+  -drive media=cdrom,format=raw,file=build/apic.iso,if=ide,index=2
+```
+
+The CPU topology matched. Check for activity on **both** cores in
+`/proc/interrupts`. The values below depend on guest timing.
+
+| Interrupt | OsEmu CPU0 | OsEmu CPU1 | QEMU CPU0 | QEMU CPU1 |
+| --- | ---: | ---: | ---: | ---: |
+| Local timer | 4,707 | 8,236 | 1,565 | 1,441 |
+| Rescheduling | 60 | 42 | 97 | 39 |
+| Function call | 1,248 | 567 | 214 | 207 |
+
+Linux saw I/O APIC ID 2 in OsEmu and 0 in QEMU. On OsEmu the initial
+fast TSC calibration failed, then the kernel refined its estimate to
+76.363 MHz and selected the TSC clock source. The PCI bridge reported
+no extended MMCONFIG access.
+
 ## Choose the disk or CD for a cold boot
 
 When both a primary disk and CD are attached, the reset runner accepts

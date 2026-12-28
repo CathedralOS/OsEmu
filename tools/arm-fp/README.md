@@ -27,6 +27,26 @@ QEMU 11.0.2 emitted identical 312,320-byte streams with SHA-256
 `c7811ddff7ea2bab18f6383742b17a8a2fa50517a72d32d62b6d2ce4494f7693`.
 OsEmu retired `0xc6408` instructions and stopped at `0x402f4128`.
 
+## Comparison masks and unary operations
+
+For 15,104 more cases, repeat the comparison with `--masks` from
+the same build directory. This also checks that inactive lanes are
+cleared and an unordered comparison returns a zero mask.
+
+```
+./arm_fp --masks >masks.Image
+emu/osemu_arm64 --raw <masks.Image >masks.bin
+qemu-system-aarch64 -machine virt,accel=tcg,gic-version=2 -cpu cortex-a53 -smp 1 -m 128M -nodefaults -display none -serial file:qemu-masks.bin -kernel masks.Image
+cmp masks.bin qemu-masks.bin
+wc -c masks.bin qemu-masks.bin
+shasum -a 256 masks.bin qemu-masks.bin
+```
+
+This 966,960-byte image also matched the output of
+`omega run tools/arm-fp/build.omg -- --masks` at the repository root.
+QEMU 11.0.2 and OsEmu produced identical 302,080-byte streams with
+SHA-256 `8f80b74f1657a2a846aa382eabc875a1f81025da1252485cb1ec26c4ec412faa`.
+
 ## Locating a difference
 
 For byte N reported by `cmp`, the zero-based case is
@@ -38,6 +58,12 @@ literals. The form is `floor(case / 256)`.
 | --- | --- | --- |
 | 0–10, 11–21, 22–32 | 2S, 4S, 2D | FADD, FSUB, FABD, FMUL, FDIV, FMAX, FMIN, FMAXNM, FMINNM, FMLA, FMLS |
 | 33–46, 47–60 | S, D | FABD, FMAX, FMIN, FMAXNM, FMINNM, FNMUL, FMUL, FDIV, FADD, FSUB, FMADD, FMSUB, FSQRT, FCVT |
+
+With `--masks`, forms 0–12, 13–25 and 26–38 are 2S, 4S and 2D.
+Forms 39–48 and 49–58 are scalar S and D. Each group starts with
+FCMEQ, FCMGE, FCMGT, FACGE and FACGT on two registers. The next five
+compare against zero using FCMEQ, FCMGE, FCMGT, FCMLE and FCMLT.
+The vector groups end with FABS, FNEG and FSQRT.
 
 The low lane sweeps all pairs of 16 chosen bit patterns, including
 signed zeros, subnormals, infinities and both kinds of NaN. The

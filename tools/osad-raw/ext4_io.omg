@@ -162,16 +162,29 @@ public machine locate(
     blocks?
     reaches |access|::FilesystemContentRead
 {
-    transition v.g.size >= 1024u64 && path.length >= 2u64 && path.length <= 4096u64 && path[0] == 47u8 {
-        true -> blocks? walk(v, @path[1..], 2u64, 32u64),
-        false -> |e|::Node { .. }
+    blocks? resolve(v, path, false)
+}
+
+public machine resolve(
+    v: Reader,
+    path: @[u8],
+    folder: bool8
+) -> |e|::Node
+    blocks?
+    reaches |access|::FilesystemContentRead
+{
+    transition {
+        v.g.size < 1024u64 || path.length == 0u64 || path.length > 4096u64 || path[0] != 47u8 -> |e|::Node { .. },
+        folder && path.length == 1u64 -> blocks? inode(v, 2u64, true),
+        _ -> blocks? walk(v, @path[1..], 2u64, 32u64, folder)
     }
 
     machine walk(
         v: Reader,
         path: @[u8],
         number: u64,
-        left: u64
+        left: u64,
+        folder: bool8
     ) -> |e|::Node
         blocks?
         terminates by left
@@ -181,13 +194,13 @@ public machine locate(
         let more: bool8 = n < path.length;
         let dir: |e|::Node = blocks? inode(v, number, true);
         let next: u64 = match left > 0u64 && n > 0u64 && n <= path.length && dir.valid && v.g.size > 0u64 && dir.size % v.g.size == 0u64 {
-            true -> blocks? lookup(v, @dir, @path[..n], more, 0u64),
+            true -> blocks? lookup(v, @dir, @path[..n], more || folder, 0u64),
             false -> 0u64
         };
         transition {
             next == 0u64 || next > v.g.inodes || left == 0u64 -> |e|::Node { .. },
-            n < path.length -> blocks? walk(v, @path[n + 1u64..], next, left - 1u64),
-            _ -> blocks? inode(v, next, false)
+            n < path.length -> blocks? walk(v, @path[n + 1u64..], next, left - 1u64, folder),
+            _ -> blocks? inode(v, next, folder)
         }
     }
 }

@@ -1,0 +1,151 @@
+// Inspect directory records without opening any of their children.
+use {omega}/language/core/authority/filesystem_authority.omg as access;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {system}/console/console.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use ext4.omg as e;
+use ext4_io.omg as io;
+
+machine digit(
+    n: u8
+) -> u8
+    reaches none
+{
+    transition n < 10u8 {
+        true -> 48u8 +% n,
+        false -> 87u8 +% n
+    }
+}
+
+// Prefix every line with its file type. Quote backslash and all bytes
+// outside printable ASCII as well as spaces, including embedded newlines.
+public machine line(
+    item: |e|::Entry,
+    name: @[u8],
+    out: @mutable [u8]
+) -> u64
+    requires out.length == 1024u64
+    reaches none
+{
+    let types: @[u8] = "?-dcbpsl";
+    let k: u64 = item.kind as u64;
+    let n: u64 = match k < types.length && !item.hidden && name.length == item.length && name.length > 0u64 && name.length <= 255u64 {
+        true -> {
+            out[0] = types[k];
+            out[1] = 32u8;
+            escape(name, out, 2u64)
+        },
+        false -> 0u64
+    };
+    n
+
+    machine escape(
+        name: @[u8],
+        out: @mutable [u8],
+        at: u64
+    ) -> u64
+        requires out.length == 1024u64
+        terminates by name.length
+        reaches none
+    {
+        let next: u64 = match {
+            name.length == 0u64 && at < out.length -> {
+                out[at] = 10u8;
+                at + 1u64
+            },
+            name.length > 0u64 && at <= 1020u64 -> {
+                let c: u8 = name[0];
+                match c >= 33u8 && c <= 126u8 && c != 92u8 {
+                    true -> {
+                        out[at] = c;
+                        at + 1u64
+                    },
+                    false -> {
+                        out[at] = 92u8;
+                        out[at + 1u64] = 120u8;
+                        out[at + 2u64] = digit(c >> 4u8);
+                        out[at + 3u64] = digit(c & 15u8);
+                        at + 4u64
+                    }
+                }
+            },
+            _ -> 0u64
+        };
+        transition name.length > 0u64 && next != 0u64 {
+            true -> escape(@name[1..], out, next),
+            false -> next
+        }
+    }
+}
+
+machine records(
+    block: @[u8],
+    limit: u64,
+    emit: bool8
+) -> bool8
+    terminates by block.length
+    reaches |process|::StandardOutput
+{
+    let item: |e|::Entry = |e|::entry(block);
+    let ok: bool8 = match {
+        item.span == 0u64 || item.span > block.length || item.number > limit -> false,
+        !emit || item.hidden -> true,
+        block.length >= 8u64 && item.length <= block.length - 8u64 -> {
+            mutable out: [u8; 1024];
+            let n: u64 = line(item, @block[8..8u64 + item.length], @mutable out[..]);
+            match n > 0u64 && n <= out.length {
+                true -> {
+                    let result: |fs|::IoResult = |console|::Console::write_stdout_bytes(@out[..n]);
+                    result in |fs|::IoResult::Ok && result.count == n
+                },
+                false -> false
+            }
+        },
+        _ -> false
+    };
+    transition {
+        block.length == 0u64 -> true,
+        !ok || item.span == 0u64 || item.span > block.length -> false,
+        _ -> records(@block[item.span..], limit, emit)
+    }
+}
+
+machine scan(
+    v: |io|::Reader,
+    folder: @|e|::Node,
+    pages: u64,
+    index: u64,
+    emit: bool8
+) -> bool8
+    blocks?
+    requires index < pages
+    terminates by pages - index
+    reaches |access|::FilesystemContentRead + |process|::StandardOutput
+{
+    mutable block: [u8; 4096];
+    let ok: bool8 = v.g.size <= block.length && blocks? |io|::page(v, folder, index, @mutable block[..]) && records(@block[..v.g.size], v.g.inodes, emit);
+    transition ok && index + 1u64 < pages {
+        true -> blocks? scan(v, folder, pages, index + 1u64, emit),
+        false -> ok
+    }
+}
+
+public machine list(
+    v: |io|::Reader,
+    path: @[u8]
+) -> bool8
+    blocks?
+    reaches |access|::FilesystemContentRead + |process|::StandardOutput
+{
+    let folder: |e|::Node = blocks? |io|::resolve(v, path, true);
+    let width: u64 = v.g.size;
+    let ok: bool8 = match folder.valid && folder.dir && width > 0u64 && folder.size >= width && folder.size % width == 0u64 {
+        true -> {
+            let pages: u64 = folder.size / width;
+            // Check the complete directory before emitting the first name.
+            pages > 0u64 && pages <= 1024u64 && blocks? scan(v, @folder, pages, 0u64, false) && blocks? scan(v, @folder, pages, 0u64, true)
+        },
+        false -> false
+    };
+    ok
+}

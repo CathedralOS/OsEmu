@@ -259,7 +259,7 @@ Both synthetic guided-install images (x86-64 and AArch64) passed with
 stub kernel and initramfs headers. A real Ubuntu Server 24.04.5 ARM64
 snapshot taken during extraction correctly failed at the systemd check.
 
-## Read a regular file from ext4
+## List and read ext4 files
 
 The inspector can copy a guest file to standard output without mounting
 the filesystem, starting a VM or expanding the sparse disk. Use a
@@ -268,6 +268,9 @@ Shell redirection can truncate an existing file. A host I/O failure can
 leave a partial stream.
 
 ```
+build/osad/osad_raw --list-ext4=/bin installed8.osad
+build/osad/osad_raw --list-ubuntu-root=/var/log install.osad
+build/osad/osad_raw --list-ubuntu-boot=/ install.osad
 build/osad/osad_raw --read-ext4=/etc/alpine-release installed8.osad
 build/osad/osad_raw --read-ubuntu-root=/usr/lib/os-release install.osad
 build/osad/osad_raw --read-ubuntu-boot=/grub/grub.cfg install.osad >saved-grub.cfg
@@ -278,6 +281,21 @@ path is relative to the boot filesystem, so omit the `/boot` mount point.
 `--read-ubuntu-root` resolves the linear root LV in the guided layout.
 Use the path on that filesystem, even for links such as `/etc/os-release`
 that normally point elsewhere. Reads never follow symlinks.
+
+The corresponding `--list-` options take a directory path. Use `/` for
+the filesystem root. The inspector checks the whole directory before
+printing any records. It lists names in on-disk order and omits `.`,
+`..` and unused slots. Each line starts with a type byte and a space.
+`-`, `d`, `l`, `c`, `b`, `p`, `s` and `?` denote regular file, directory,
+symlink, character device, block device, FIFO, socket and unknown type.
+The type comes from the directory entry. Listing does not open children.
+Spaces, backslashes and bytes outside printable ASCII appear as `\xNN`.
+
+On the x86-64 and ARM64 Alpine disks, listing `/bin` showed `- busybox`
+and `l ash`. Listing `/bin/ash` returned status 2 with empty stdout. The
+ARM64 Ubuntu snapshot taken during extraction already had 932 live
+names under `/usr/bin` and a separate boot filesystem containing only
+`lost+found` and `efi`.
 
 * Supply an absolute path of up to 4096 bytes and 32 components. Empty
   components, `.` and `..` are rejected. Names are case-sensitive.

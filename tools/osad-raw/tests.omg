@@ -2,6 +2,7 @@ use format.omg as raw;
 use qcow.omg;
 use qcow_read.omg as reader;
 use gpt.omg;
+use directory.omg;
 use lvm.omg;
 use logical.omg;
 use fat.omg;
@@ -621,6 +622,37 @@ machine ext4_directories()
     check(|raw|::parse("--read-ubuntu-root=/usr/lib/os-release").ubuntu);
     check(|raw|::parse("--read-ubuntu-boot=/grub/grub.cfg").ext_path == 19u64);
     check(|raw|::parse("--read-ext4=/etc/alpine-release").ext_path == 12u64);
+}
+
+machine directory_listing()
+    satisfies RawTests::run
+{
+    let ls: |raw|::Options = |raw|::parse("--list-ubuntu-root=/");
+    check(ls.valid && ls.probe && ls.list && ls.ubuntu && ls.ext_path == 19u64);
+    check(!|raw|::parse("--list-ubuntu-boot=/").ubuntu && |raw|::parse("--list-ubuntu-boot=/").list);
+    check(|raw|::parse("--list-ext4=/").ext_path == 12u64 && !|raw|::parse("--read-ext4=/hello").list);
+    check(!|raw|::parse("--list-ext4=dir").valid);
+    mutable block: [u8; 16] = [
+        7u8, 0u8, 0u8, 0u8, 16u8, 0u8, 6u8, 7u8, 65u8, 32u8, 10u8, 27u8, 92u8, 255u8, 0u8, 0u8
+    ];
+    let item: |ext4|::Entry = |ext4|::entry(@block[..]);
+    check(item.span == 16u64 && item.kind == 7u8 && !item.hidden);
+    mutable out: [u8; 1024];
+    let n: u64 = |directory|::line(item, @block[8..14], @mutable out[..]);
+    check(n == 24u64 && |slice|::bytes_equal(@out[..24], "l A\\x20\\x0a\\x1b\\x5c\\xff\n"));
+    block[8] = 47u8;
+    check(|ext4|::entry(@block[..]).span == 0u64);
+    block[8] = 0u8;
+    check(|ext4|::entry(@block[..]).span == 0u64);
+    block[8] = 46u8;
+    block[6] = 1u8;
+    check(|ext4|::entry(@block[..]).hidden);
+    block[7] = 222u8;
+    check(|ext4|::entry(@block[..]).span == 0u64);
+    block[0] = 0u8;
+    block[4] = 12u8;
+    block[6] = 0u8;
+    check(|ext4|::entry(@block[..12]).hidden && |ext4|::entry(@block[..12]).span == 12u64);
 }
 
 machine ubuntu_files()

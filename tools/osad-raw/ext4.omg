@@ -190,13 +190,20 @@ public machine map_block(
     }
 }
 
+public data Entry [copy] {
+    span: u64;
+    length: u64;
+    number: u64;
+    kind: u8;
+    hidden: bool8;
+}
+
 // Unused entries, htree index records and checksum tails have inode 0.
-public machine find(
-    block: @[u8],
-    name: @[u8],
-    folder: bool8
-) -> u64
-    terminates by block.length
+// Zero span means malformed. A live name may contain arbitrary bytes
+// except a slash or NUL.
+public machine entry(
+    block: @[u8]
+) -> Entry
     reaches none
 {
     let n: u64 = match block.length >= 8u64 {
@@ -211,13 +218,59 @@ public machine find(
         true -> |b|::load_u32_le(block, 0u64) as u64,
         false -> 0u64
     };
-    let matches: bool8 = ino > 0u64 && block.length >= 8u64 && len <= block.length - 8u64 && |slice|::bytes_equal(@block[8..8u64 + len], name);
+    let item: Entry = match {
+        block.length < 8u64 || n < 8u64 || n % 4u64 != 0u64 || n > block.length || len > n - 8u64 -> Entry { .. },
+        ino == 0u64 -> Entry { span: n, hidden: true, .. },
+        block.length >= 8u64 && block[7] <= 7u8 && len > 0u64 && len <= block.length - 8u64 -> {
+            let name: @[u8] = @block[8..8u64 + len];
+            match valid_name(name) {
+                true -> Entry {
+                        span: n,
+                        length: len,
+                        number: ino,
+                        kind: block[7],
+                        hidden: |slice|::bytes_equal(name, ".") || |slice|::bytes_equal(name, "..")
+                    },
+                false -> Entry { .. }
+            }
+        },
+        _ -> Entry { .. }
+    };
+    item
+
+    machine valid_name(
+        data: @[u8]
+    ) -> bool8
+        terminates by data.length
+        reaches none
+    {
+        transition {
+            data.length == 0u64 -> true,
+            data[0] == 0u8 || data[0] == 47u8 -> false,
+            _ -> valid_name(@data[1..])
+        }
+    }
+}
+
+public machine find(
+    block: @[u8],
+    name: @[u8],
+    folder: bool8
+) -> u64
+    terminates by block.length
+    reaches none
+{
+    let item: Entry = entry(block);
+    let matches: bool8 = item.number > 0u64 && block.length >= 8u64 && item.length <= block.length - 8u64 && |slice|::bytes_equal(
+        @block[8..8u64 + item.length],
+        name
+    );
     transition {
         block.length == 0u64 -> 0u64,
-        block.length < 8u64 || n < 8u64 || n % 4u64 != 0u64 || n > block.length || len > n - 8u64 -> BAD,
-        matches && ((folder && block[7] == 2u8) || (!folder && block[7] == 1u8)) -> ino,
+        item.span == 0u64 || item.span > block.length -> BAD,
+        matches && ((folder && item.kind == 2u8) || (!folder && item.kind == 1u8)) -> item.number,
         matches -> BAD,
-        _ -> find(@block[n..], name, folder)
+        _ -> find(@block[item.span..], name, folder)
     }
 }
 

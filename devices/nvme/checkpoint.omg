@@ -1,0 +1,305 @@
+// The guest's queue contents live in RAM. Only immutable mappings and
+// mutable cursors travel here. Restore never reads or executes an SQE.
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+use {osemu_msi}/msi.omg;
+use state.omg as s;
+use prp.omg;
+
+public const SIZE: u64 = 304u64;
+
+machine bit(
+    value: bool8
+) -> u8
+    reaches none
+{
+    transition value {
+        true -> 1u8,
+        false -> 0u8
+    }
+}
+
+machine store_queue(
+    out: @mutable [u8],
+    q: |s|::Queue
+)
+    requires out.length == 40u64
+    reaches none
+{
+    |b|::store_u64_le(out, 0u64, q.sq);
+    |b|::store_u64_le(out, 8u64, q.cq);
+    |b|::store_u32_le(out, 16u64, q.depth);
+    |b|::store_u32_le(out, 20u64, q.entries);
+    |b|::store_u32_le(out, 24u64, q.head | (q.tail <<% 16u32));
+    |b|::store_u32_le(out, 28u64, q.ack | (q.posted <<% 16u32));
+    |b|::store_u64_le(out, 32u64, 0u64);
+    out[32] = bit(q.phase);
+    out[33] = bit(q.notify);
+}
+
+machine read_queue(
+    src: @[u8]
+) -> |s|::Queue
+    requires src.length == 40u64
+    reaches none
+{
+    let sq: u32 = |b|::load_u32_le(src, 24u64);
+    let cq: u32 = |b|::load_u32_le(src, 28u64);
+    |s|::Queue {
+        sq: |b|::load_u64_le(src, 0u64),
+        cq: |b|::load_u64_le(src, 8u64),
+        depth: |b|::load_u32_le(src, 16u64),
+        entries: |b|::load_u32_le(src, 20u64),
+        head: sq & 65535u32,
+        tail: sq >> 16u32,
+        ack: cq & 65535u32,
+        posted: cq >> 16u32,
+        phase: src[32] != 0u8,
+        notify: src[33] != 0u8
+    }
+}
+
+machine encode(
+    out: @mutable [u8],
+    d: @|s|::Device
+)
+    requires out.length == SIZE
+    reaches none
+{
+    |b|::store_u32_le(out, 0u64, 0x314d564eu32);
+    |b|::store_u32_le(out, 4u64, d.command);
+    |b|::store_u64_le(out, 8u64, d.bar);
+    out[16] = d.line;
+    out[17] = bit(d.msi.present) | (bit(d.msi.enabled) <<% 1u8) | (bit(d.msi.asserted) <<% 2u8);
+    out[18] = bit(d.async_pending);
+    out[19] = 0u8;
+    |b|::store_u32_le(out, 20u64, d.msi.address);
+    |b|::store_u32_le(out, 24u64, d.msi.upper);
+    |b|::store_u32_le(out, 28u64, d.msi.message);
+    |b|::store_u32_le(out, 32u64, d.cc);
+    |b|::store_u32_le(out, 36u64, d.csts);
+    |b|::store_u32_le(out, 40u64, d.mask);
+    |b|::store_u32_le(out, 44u64, d.aqa);
+    |b|::store_u64_le(out, 48u64, d.asq);
+    |b|::store_u64_le(out, 56u64, d.acq);
+    |b|::store_u32_le(out, 64u64, d.granted);
+    |b|::store_u32_le(out, 68u64, d.events);
+    |b|::store_u32_le(out, 72u64, d.async_cid);
+    |b|::store_u32_le(out, 76u64, d.last_qid);
+    |b|::store_u32_le(out, 80u64, d.last_op);
+    |b|::store_u32_le(out, 84u64, d.last_code);
+    |b|::store_u32_le(out, 88u64, d.error_qid);
+    |b|::store_u32_le(out, 92u64, d.error_cid);
+    |b|::store_u32_le(out, 96u64, d.error_op);
+    |b|::store_u32_le(out, 100u64, d.error_code);
+    |b|::store_u32_le(out, 104u64, d.error_ns);
+    |b|::store_u32_le(out, 108u64, d.error_dw10);
+    |b|::store_u32_le(out, 112u64, d.error_dw11);
+    |b|::store_u32_le(out, 116u64, 0u32);
+    |b|::store_u64_le(out, 120u64, d.issued);
+    |b|::store_u64_le(out, 128u64, d.errors);
+    |b|::store_u64_le(out, 136u64, d.read_bytes);
+    |b|::store_u64_le(out, 144u64, d.written_bytes);
+    |b|::store_u64_le(out, 152u64, d.flushes);
+    |b|::store_u64_le(out, 160u64, d.high_transfers);
+    |b|::store_u64_le(out, 168u64, d.messages);
+    |b|::store_u64_le(out, 176u64, d.refused);
+    store_queue(@mutable out[184..224], d.admin);
+    store_queue(@mutable out[224..264], d.first);
+    store_queue(@mutable out[264..304], d.second);
+}
+
+machine decode(
+    src: @[u8]
+) -> |s|::Device
+    requires src.length == SIZE
+    reaches none
+{
+    |s|::Device {
+        present: true,
+        command: |b|::load_u32_le(src, 4u64),
+        bar: |b|::load_u64_le(src, 8u64),
+        line: src[16],
+        msi: |msi|::Capability {
+            present: (src[17] & 1u8) != 0u8,
+            enabled: (src[17] & 2u8) != 0u8,
+            asserted: (src[17] & 4u8) != 0u8,
+            address: |b|::load_u32_le(src, 20u64),
+            upper: |b|::load_u32_le(src, 24u64),
+            message: |b|::load_u32_le(src, 28u64)
+        },
+        async_pending: src[18] != 0u8,
+        cc: |b|::load_u32_le(src, 32u64),
+        csts: |b|::load_u32_le(src, 36u64),
+        mask: |b|::load_u32_le(src, 40u64),
+        aqa: |b|::load_u32_le(src, 44u64),
+        asq: |b|::load_u64_le(src, 48u64),
+        acq: |b|::load_u64_le(src, 56u64),
+        granted: |b|::load_u32_le(src, 64u64),
+        events: |b|::load_u32_le(src, 68u64),
+        async_cid: |b|::load_u32_le(src, 72u64),
+        last_qid: |b|::load_u32_le(src, 76u64),
+        last_op: |b|::load_u32_le(src, 80u64),
+        last_code: |b|::load_u32_le(src, 84u64),
+        error_qid: |b|::load_u32_le(src, 88u64),
+        error_cid: |b|::load_u32_le(src, 92u64),
+        error_op: |b|::load_u32_le(src, 96u64),
+        error_code: |b|::load_u32_le(src, 100u64),
+        error_ns: |b|::load_u32_le(src, 104u64),
+        error_dw10: |b|::load_u32_le(src, 108u64),
+        error_dw11: |b|::load_u32_le(src, 112u64),
+        issued: |b|::load_u64_le(src, 120u64),
+        errors: |b|::load_u64_le(src, 128u64),
+        read_bytes: |b|::load_u64_le(src, 136u64),
+        written_bytes: |b|::load_u64_le(src, 144u64),
+        flushes: |b|::load_u64_le(src, 152u64),
+        high_transfers: |b|::load_u64_le(src, 160u64),
+        messages: |b|::load_u64_le(src, 168u64),
+        refused: |b|::load_u64_le(src, 176u64),
+        admin: read_queue(@src[184..224]),
+        first: read_queue(@src[224..264]),
+        second: read_queue(@src[264..304])
+    }
+}
+
+machine reserve(
+    r: @mutable |prp|::Rings,
+    q: |s|::Queue,
+    id: u32,
+    size: u64,
+    seam: u64
+) -> bool8
+    reaches none
+{
+    let sq: |prp|::Area = |prp|::Area { start: q.sq, bytes: (q.depth as u64) <<% 6u64 };
+    let cq: |prp|::Area = |prp|::Area { start: q.cq, bytes: (q.entries as u64) <<% 4u64 };
+    let submit: bool8 = match q.depth == 0u32 {
+        true -> q.sq == 0u64 && q.head == 0u32 && q.tail == 0u32,
+        false -> q.depth >= 2u32 && q.depth <= |s|::DEPTH && q.head < q.depth && q.tail < q.depth && q.entries != 0u32 && fits(@$r, sq, size, seam)
+    };
+    match id {
+        0u32 -> {
+            r.admin_sq = sq;
+        },
+        1u32 -> {
+            r.sq1 = sq;
+        },
+        _ -> {
+            r.sq2 = sq;
+        }
+    };
+    let complete: bool8 = match q.entries == 0u32 {
+        true -> q.cq == 0u64 && q.ack == 0u32 && q.posted == 0u32 && !q.phase && !q.notify,
+        false -> q.entries >= 2u32 && q.entries <= |s|::DEPTH && q.ack < q.entries && q.posted < q.entries && fits(@$r, cq, size, seam)
+    };
+    match id {
+        0u32 -> {
+            r.admin_cq = cq;
+        },
+        1u32 -> {
+            r.cq1 = cq;
+        },
+        _ -> {
+            r.cq2 = cq;
+        }
+    };
+    let full: bool8 = q.ack == q.posted +% 1u32 || (q.ack == 0u32 && q.posted +% 1u32 == q.entries);
+    submit && complete && (q.head == q.tail || full)
+
+    machine fits(
+        r: @|prp|::Rings,
+        a: |prp|::Area,
+        size: u64,
+        seam: u64
+    ) -> bool8
+        reaches none
+    {
+        a.start != 0u64 && (a.start & 4095u64) == 0u64 && a.start < size && a.bytes <= size -% a.start && (a.start >= seam || a.bytes <= seam -% a.start)
+            && |prp|::free(r, a)
+    }
+}
+
+// seam is the offset at which packed high RAM begins, or the size
+// of the entire backing on single-bank machines.
+public machine valid<const Map: |prp|::Translate>(
+    d: @|s|::Device,
+    size: u64,
+    seam: u64
+) -> bool8
+    reaches none
+{
+    mutable r: |prp|::Rings = |prp|::Rings { .. };
+    let queues: bool8 = reserve(@mutable r, d.admin, 0u32, size, seam) && reserve(@mutable r, d.first, 1u32, size, seam) && reserve(
+        @mutable r,
+        d.second,
+        2u32,
+        size,
+        seam
+    );
+    let mode: bool8 = (d.cc & 1u32) != 0u32;
+    let fatal: bool8 = (d.csts & 2u32) != 0u32;
+    let cap: bool8 = match d.msi.present {
+        true -> (d.msi.address & 3u32) == 0u32 && d.msi.message <= 65535u32 && (!d.msi.asserted || d.msi.enabled),
+        false ->
+            !d.msi.enabled && !d.msi.asserted && d.msi.address == 0u32 && d.msi.upper == 0u32 && d.msi.message == 0u32 && d.messages == 0u64 && d.refused == 0u64
+    };
+    let config: bool8 = d.present && cap && (d.command & 0x406u32) == d.command && (d.bar & 16383u64) == 0u64 && d.mask <= 1u32 && (d.cc & 0x00ff_fff1u32) == d.cc
+        && (d.csts & 11u32) == d.csts && (d.aqa & 0x0fff_0fffu32) == d.aqa && ((d.asq | d.acq) & 4095u64) == 0u64 && d.granted >= 1u32 && d.granted <= |s|::QUEUES
+        && (d.granted == 2u32 || d.second.entries == 0u32) && d.events <= 255u32 && d.async_cid <= 65535u32 && (d.async_pending || d.async_cid == 0u32);
+    let stats: bool8 = d.last_qid <= 2u32 && d.error_qid <= 2u32 && d.error_cid <= 65535u32 && d.error_op <= 65535u32 && d.last_op <= 65535u32
+        && d.error_code <= 32767u32 && d.last_code <= 32767u32 && ((d.read_bytes | d.written_bytes) & 511u64) == 0u64;
+    let active: bool8 = match d.admin.depth == 0u32 {
+        true ->
+            d.admin.entries == 0u32 && d.first.entries == 0u32 && d.second.entries == 0u32 && !d.async_pending && d.granted == |s|::QUEUES && d.events == 0u32
+                && ((!mode && d.csts == 0u32) || (mode && fatal && (d.csts & 1u32) == 0u32)),
+        false ->
+            mode && d.admin.notify && d.admin.depth == (d.aqa & 4095u32) + 1u32 && d.admin.entries == ((d.aqa >> 16u32) & 4095u32) + 1u32 && (fatal
+                || ((d.cc & 0x00ff_3ff1u32) == 0x0046_0001u32 && (d.csts & 1u32) != 0u32)) && |prp|::location::<Map>(size, d.asq, r.admin_sq.bytes) == d.admin.sq
+                && |prp|::location::<Map>(size, d.acq, r.admin_cq.bytes) == d.admin.cq
+    };
+    config && queues && stats && active
+}
+
+public machine save<const Map: |prp|::Translate>(
+    out: @mutable [u8],
+    d: @|s|::Device,
+    size: u64,
+    seam: u64
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match out.length == SIZE && valid::<Map>(d, size, seam) {
+        true -> {
+            encode(out, d);
+            true
+        },
+        false -> false
+    };
+    ok
+}
+
+public machine restore<const Map: |prp|::Translate>(
+    d: @mutable |s|::Device,
+    src: @[u8],
+    size: u64,
+    seam: u64
+) -> bool8
+    reaches none
+{
+    mutable canonical: [u8; 304];
+    let ok: bool8 = match src.length == SIZE {
+        true -> {
+            let next: |s|::Device = decode(src);
+            encode(@mutable canonical[..], @next);
+            match valid::<Map>(@next, size, seam) && |slice|::bytes_equal(src, @canonical[..]) {
+                true -> {
+                    $d = next;
+                    true
+                },
+                false -> false
+            }
+        },
+        false -> false
+    };
+    ok
+}

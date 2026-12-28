@@ -1,0 +1,329 @@
+use state.omg as s;
+use queue.omg;
+use prp.omg;
+use {osemu_ata}/ata.omg;
+use {osemu_msi}/msi.omg;
+
+public const CONFIG_ADDRESS: u32 = 0x8000_1800u32;
+public const BASE: u64 = 0xfebf_0000u64;
+public const IRQ: u8 = 11u8;
+
+public machine reset(
+    msi: bool8
+) -> |s|::Device
+    reaches none
+{
+    |s|::Device {
+        present: true,
+        bar: BASE,
+        line: IRQ,
+        msi: |msi|::Capability { present: msi, .. },
+        granted: |s|::QUEUES,
+        ..
+    }
+}
+
+public machine pending(
+    d: @|s|::Device
+) -> bool8
+    reaches none
+{
+    d.present && d.mask == 0u32 && (active(d.admin) || active(d.first) || active(d.second))
+
+    machine active(
+        q: |s|::Queue
+    ) -> bool8
+        reaches none
+    {
+        q.notify && q.ack != q.posted
+    }
+}
+
+public machine interrupt(
+    d: @|s|::Device
+) -> bool8
+    reaches none
+{
+    !d.msi.enabled && (d.command & 0x400u32) == 0u32 && pending(d)
+}
+
+public machine poll_msi(
+    d: @mutable |s|::Device,
+    ldr: u32,
+    dfr: u32
+) -> u8
+    reaches none
+{
+    let high: bool8 = pending(@$d);
+    let master: bool8 = (d.command & 4u32) != 0u32;
+    let send: bool8 = |msi|::edge(@mutable d.msi, master, high);
+    let vector: u8 = match send {
+        true -> |msi|::vector(@d.msi, 0u8, ldr, dfr),
+        false -> 0u8
+    };
+    match {
+        send && vector == 0u8 -> {
+            d.refused = d.refused +% 1u64;
+        },
+        send -> {
+            d.messages = d.messages +% 1u64;
+        },
+        _ -> {}
+    };
+    vector
+}
+
+machine mask(
+    offset: u8,
+    width: u8
+) -> u32
+    reaches none
+{
+    transition {
+        width == 1u8 -> 255u32,
+        width == 2u8 && (offset & 1u8) == 0u8 -> 65535u32,
+        width == 4u8 && (offset & 3u8) == 0u8 -> 0xffff_ffffu32,
+        _ -> 0u32
+    }
+}
+
+machine lower(
+    value: u64
+) -> u32
+    reaches none
+{
+    (value & 0xffff_ffffu64) as u32
+}
+
+machine low(
+    previous: u64,
+    value: u32
+) -> u64
+    reaches none
+{
+    (previous & 0xffff_ffff_0000_0000u64) | (value as u64)
+}
+
+machine high(
+    previous: u64,
+    value: u32
+) -> u64
+    reaches none
+{
+    (previous & 0xffff_ffffu64) | ((value as u64) <<% 32u64)
+}
+
+machine header(
+    d: @|s|::Device,
+    field: u8
+) -> u32
+    reaches none
+{
+    let status: u32 = match interrupt(d) {
+        true -> 0x0008_0000u32,
+        false -> 0u32
+    };
+    let pointer: u32 = match d.msi.present {
+        true -> 0x50u32,
+        false -> 0u32
+    };
+    let cap: u32 = match d.msi.present {
+        true -> 0x0010_0000u32,
+        false -> 0u32
+    };
+    let bar: u32 = lower(d.bar) | 4u32;
+    transition field {
+        0u8 -> 0x0010_1b36u32,
+        4u8 -> d.command | status | cap,
+        8u8 -> 0x0108_0201u32,
+        16u8 -> bar,
+        20u8 -> (d.bar >> 32u64) as u32,
+        44u8 -> 0x0010_1b36u32,
+        52u8 -> pointer,
+        60u8 -> 0x100u32 | (d.line as u32),
+        0x50u8 -> |msi|::read(@d.msi, 0u8),
+        0x54u8 -> |msi|::read(@d.msi, 4u8),
+        0x58u8 -> |msi|::read(@d.msi, 8u8),
+        0x5cu8 -> |msi|::read(@d.msi, 12u8),
+        _ -> 0u32
+    }
+}
+
+public machine config_read(
+    d: @|s|::Device,
+    offset: u8,
+    width: u8
+) -> u32
+    reaches none
+{
+    let shift: u32 = ((offset as u32) & 3u32) <<% 3u32;
+    let raw: u32 = match d.present {
+        true -> header(d, offset & 252u8),
+        false -> 0xffff_ffffu32
+    };
+    (raw >>(shift & 31u32)) & mask(offset, width)
+}
+
+public machine config_write(
+    d: @mutable |s|::Device,
+    offset: u8,
+    width: u8,
+    value: u32
+) -> bool8
+    reaches none
+{
+    let field: u8 = match d.present {
+        true -> offset & 252u8,
+        false -> 0u8
+    };
+    let shift: u32 = ((offset as u32) & 3u32) <<% 3u32;
+    let bits: u32 = mask(offset, width) <<% shift;
+    let previous: u32 = header(@$d, field);
+    let next: u32 = (previous & (bits ^ 0xffff_ffffu32)) | ((value <<% shift) & bits);
+    match field {
+        4u8 -> {
+            d.command = next & 0x406u32;
+        },
+        16u8 -> {
+            d.bar = low(d.bar, next & 0xffff_c000u32);
+        },
+        20u8 -> {
+            d.bar = high(d.bar, next);
+        },
+        60u8 -> {
+            d.line = (next & 255u32) as u8;
+        },
+        0x50u8 -> |msi|::write(@mutable d.msi, 0u8, next),
+        0x54u8 -> |msi|::write(@mutable d.msi, 4u8, next),
+        0x58u8 -> |msi|::write(@mutable d.msi, 8u8, next),
+        0x5cu8 -> |msi|::write(@mutable d.msi, 12u8, next),
+        _ -> {}
+    };
+    d.present && bits != 0u32
+}
+
+public machine claims(
+    d: @|s|::Device,
+    address: u64
+) -> bool8
+    reaches none
+{
+    d.present && (d.command & 2u32) != 0u32 && d.bar != 0u64 && address -% d.bar < 16384u64 && (address & 3u64) == 0u64
+}
+
+public machine read(
+    d: @|s|::Device,
+    offset: u32
+) -> u32
+    reaches none
+{
+    transition offset {
+        0u32 -> 0x0f01_00ffu32,
+        4u32 -> 0x20u32,
+        8u32 -> |s|::VERSION,
+        12u32 -> d.mask,
+        16u32 -> d.mask,
+        20u32 -> d.cc,
+        28u32 -> d.csts,
+        36u32 -> d.aqa,
+        40u32 -> lower(d.asq),
+        44u32 -> (d.asq >> 32u64) as u32,
+        48u32 -> lower(d.acq),
+        52u32 -> (d.acq >> 32u64) as u32,
+        _ -> 0u32
+    }
+}
+
+machine enable<const Map: |prp|::Translate>(
+    d: @mutable |s|::Device,
+    size: u64,
+    value: u32
+)
+    reaches none
+{
+    let depth: u32 = (d.aqa & 4095u32) + 1u32;
+    let entries: u32 = ((d.aqa >> 16u32) & 4095u32) + 1u32;
+    let sq_bytes: u64 = (depth as u64) <<% 6u64;
+    let cq_bytes: u64 = (entries as u64) <<% 4u64;
+    let sq: u64 = |prp|::location::<Map>(size, d.asq, sq_bytes);
+    let cq: u64 = |prp|::location::<Map>(size, d.acq, cq_bytes);
+    let ok: bool8 = (value & 0x00ff_3ff1u32) == 0x0046_0001u32 && d.asq != 0u64 && d.acq != 0u64 && depth >= 2u32 && entries >= 2u32 && depth <= |s|::DEPTH
+        && entries <= |s|::DEPTH && sq != |prp|::INVALID && cq != |prp|::INVALID && (sq +% sq_bytes <= cq || cq +% cq_bytes <= sq);
+    match {
+        (value & 1u32) == 0u32 -> {
+            d.csts = 0u32;
+            d.admin = |s|::Queue { .. };
+            d.first = |s|::Queue { .. };
+            d.second = |s|::Queue { .. };
+            d.mask = 0u32;
+            d.granted = |s|::QUEUES;
+            d.events = 0u32;
+            d.async_pending = false;
+            d.async_cid = 0u32;
+            d.msi.asserted = false;
+        },
+        (d.cc & 1u32) == 0u32 && ok -> {
+            d.admin = |s|::Queue {
+                sq: sq,
+                cq: cq,
+                depth: depth,
+                entries: entries,
+                notify: true,
+                phase: true,
+                ..
+            };
+            d.csts = 1u32;
+        },
+        !ok -> {
+            d.csts = 2u32;
+        },
+        (value & 0xc000u32) != 0u32 -> {
+            d.csts = d.csts | 8u32;
+        },
+        _ -> {
+            d.csts = d.csts & 3u32;
+        }
+    };
+    d.cc = value & 0x00ff_fff1u32;
+}
+
+public machine write<'a, const Map: |prp|::Translate>(
+    d: @mutable |s|::Device,
+    disk: @mutable |ata|::Drive<'a>,
+    ram: @mutable [u8],
+    offset: u32,
+    value: u32
+)
+    reaches none
+{
+    match {
+        !d.present || (d.command & 2u32) == 0u32 -> {},
+        offset == 12u32 -> {
+            d.mask = d.mask | (value & 1u32);
+        },
+        offset == 16u32 -> {
+            d.mask = d.mask & (value ^ 1u32);
+        },
+        offset == 20u32 -> enable::<Map>(d, ram.length, value),
+        offset >= 4096u32 && offset < 4120u32 && (offset & 3u32) == 0u32 -> {
+            |queue|::submit::<Map>(d, disk, ram, (offset - 4096u32) >> 3u32, (offset & 4u32) != 0u32, value & 65535u32);
+        },
+        (d.cc & 1u32) != 0u32 -> {},
+        offset == 36u32 -> {
+            d.aqa = value & 0x0fff_0fffu32;
+        },
+        offset == 40u32 -> {
+            d.asq = low(d.asq, value & 0xffff_f000u32);
+        },
+        offset == 44u32 -> {
+            d.asq = high(d.asq, value);
+        },
+        offset == 48u32 -> {
+            d.acq = low(d.acq, value & 0xffff_f000u32);
+        },
+        offset == 52u32 -> {
+            d.acq = high(d.acq, value);
+        },
+        _ -> {}
+    };
+}

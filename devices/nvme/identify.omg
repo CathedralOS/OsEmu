@@ -1,0 +1,175 @@
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+use state.omg as s;
+use prp.omg;
+
+const EUI: u64 = 0x0100_0045_535f_5102u64;
+
+machine controller(
+    page: @mutable [u8; 4096]
+)
+    reaches none
+{
+    |b|::store_u32_le(@mutable page[..], 0u64, 0x1b36_1b36u32);
+    text(@mutable page[..], 4u64, "OSEMU-NVME-000000001");
+    text(@mutable page[..], 24u64, "OsEmu NVM Express Disk                  ");
+    text(@mutable page[..], 64u64, "1.0     ");
+    page[77] = 5u8;
+    page[78] = 1u8;
+    |b|::store_u32_le(@mutable page[..], 80u64, |s|::VERSION);
+    page[260] = 3u8; // One read-only firmware slot.
+    page[261] = 4u8; // Extended log offsets.
+    |b|::store_u32_le(@mutable page[..], 266u64, 0x0166_0157u32);
+    page[512] = 0x66u8;
+    page[513] = 0x44u8;
+    page[516] = 1u8;
+    text(@mutable page[..], 768u64, "nqn.2014-08.org.nvmexpress:uuid:6e8fdfdb-7233-45c6-b115-6cdf0a7d1fd0");
+    page[2048] = 100u8;
+
+    machine text(
+        page: @mutable [u8],
+        offset: u64,
+        value: @[u8]
+    )
+        reaches none
+    {
+        _ = |slice|::copy_bytes_range(value, page, 0u64, offset, value.length);
+    }
+}
+
+machine identify(
+    page: @mutable [u8; 4096],
+    c: |s|::Command,
+    sectors: u64
+) -> u32
+    reaches none
+{
+    let kind: u32 = c.dw10 & 255u32;
+    let code: u32 = match {
+        kind == 1u32 -> {
+            controller(page);
+            0u32
+        },
+        kind == 2u32 && c.ns <= 0xffff_fffdu32 -> {
+            match c.ns == 0u32 && sectors != 0u64 {
+                true -> {
+                    page[0] = 1u8;
+                },
+                false -> {}
+            };
+            0u32
+        },
+        // Linux probes the NVM command-set controller page separately.
+        // No Verify, Write Zeroes, Write Uncorrectable or DSM limits.
+        kind == 6u32 && c.dw11 == 0u32 -> 0u32,
+        kind != 0u32 && kind != 3u32 -> |s|::INVALID_FIELD,
+        c.ns != 1u32 || sectors == 0u64 -> |s|::INVALID_NS,
+        kind == 3u32 -> {
+            page[0] = 1u8;
+            page[1] = 8u8;
+            |b|::store_u64_le(@mutable page[..], 4u64, EUI);
+            0u32
+        },
+        _ -> {
+            |b|::store_u64_le(@mutable page[..], 0u64, sectors);
+            |b|::store_u64_le(@mutable page[..], 8u64, sectors);
+            |b|::store_u64_le(@mutable page[..], 16u64, sectors);
+            |b|::store_u64_le(@mutable page[..], 120u64, EUI);
+            page[130] = 9u8;
+            0u32
+        }
+    };
+    code
+}
+
+machine log(
+    page: @mutable [u8; 4096],
+    d: @|s|::Device,
+    id: u32
+) -> u32
+    reaches none
+{
+    let code: u32 = match id {
+        1u32 -> {
+            match d.errors != 0u64 {
+                true -> {
+                    |b|::store_u64_le(@mutable page[..], 0u64, d.errors);
+                    |b|::store_u32_le(@mutable page[..], 8u64, d.error_qid | (d.error_cid <<% 16u32));
+                    |b|::store_u32_le(@mutable page[..], 12u64, 0xffff_0000u32 | (d.error_code <<% 1u32));
+                    match d.error_qid != 0u32 && (d.error_op == 1u32 || d.error_op == 2u32) {
+                        true -> {
+                            |b|::store_u32_le(@mutable page[..], 16u64, d.error_dw10);
+                            |b|::store_u32_le(@mutable page[..], 20u64, d.error_dw11);
+                        },
+                        false -> {}
+                    };
+                    |b|::store_u32_le(@mutable page[..], 24u64, d.error_ns);
+                },
+                false -> {}
+            };
+            0u32
+        },
+        2u32 -> {
+            page[1] = 44u8;
+            page[2] = 1u8;
+            page[3] = 100u8;
+            page[4] = 10u8;
+            |b|::store_u64_le(@mutable page[..], 32u64, units(d.read_bytes));
+            |b|::store_u64_le(@mutable page[..], 48u64, units(d.written_bytes));
+            |b|::store_u64_le(@mutable page[..], 176u64, d.errors);
+            0u32
+        },
+        3u32 -> {
+            page[0] = 1u8;
+            _ = |slice|::copy_bytes_range("1.0     ", @mutable page[..], 0u64, 8u64, 8u64);
+            0u32
+        },
+        4u32 -> 0u32,
+        _ -> 0x4109u32
+    };
+    code
+
+    machine units(
+        bytes: u64
+    ) -> u64
+        reaches none
+    {
+        transition bytes == 0u64 {
+            true -> 0u64,
+            false -> ((bytes - 1u64) / 512000u64) + 1u64
+        }
+    }
+}
+
+public machine execute<const Map: |prp|::Translate>(
+    d: @|s|::Device,
+    ram: @mutable [u8],
+    c: |s|::Command,
+    sectors: u64
+) -> |s|::Result
+    reaches none
+{
+    mutable page: [u8; 4096];
+    mutable p: |prp|::Plan = |prp|::Plan { .. };
+    let r: |prp|::Rings = |s|::rings(d);
+    let start: u64 = match c.op == 6u32 {
+        true -> 0u64,
+        false -> (c.dw12 as u64) | ((c.dw13 as u64) <<% 32u64)
+    };
+    let bytes: u64 = match c.op == 6u32 {
+        true -> 4096u64,
+        false -> (((c.dw10 >> 16u32) as u64) + 1u64) <<% 2u64
+    };
+    let status: u32 = match {
+        c.op == 6u32 -> identify(@mutable page, c, sectors),
+        (c.dw11 & 0xffffu32) != 0u32 || (start & 3u64) != 0u64 || start > 4096u64 || bytes > 4096u64 -% start -> |s|::INVALID_FIELD,
+        _ -> log(@mutable page, d, c.dw10 & 255u32)
+    };
+    let result: u32 = match {
+        status != 0u32 -> status,
+        !|prp|::prepare::<Map>(@mutable p, @ram[..], @r, c.prp1, c.prp2, bytes) -> |s|::TRANSFER,
+        start <= 4096u64 && bytes <= 4096u64 - start && |prp|::copy(@p, ram, 0u64, @mutable page[start..start + bytes], false) -> 0u32,
+        _ -> |s|::TRANSFER
+    };
+    |s|::status(result)
+}

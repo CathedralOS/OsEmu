@@ -1,0 +1,109 @@
+use {osemu_ata}/ata.omg;
+use {osemu_ata}/sparse.omg;
+use {omega}/language/core/collections/slice.omg;
+use prp.omg;
+use state.omg as s;
+
+// The drive is write-through, including FUA requests. No volatile
+// controller cache is exposed, so a flush is an ordering point.
+public machine execute<'a, const Map: |prp|::Translate>(
+    d: @mutable |s|::Device,
+    disk: @mutable |ata|::Drive<'a>,
+    ram: @mutable [u8],
+    c: |s|::Command
+) -> |s|::Result
+    reaches none
+{
+    let lba: u64 = (c.dw10 as u64) | ((c.dw11 as u64) <<% 32u64);
+    let count: u64 = ((c.dw12 & 65535u32) as u64) + 1u64;
+    let capacity: u64 = |ata|::sectors(disk);
+    let code: u32 = match {
+        c.op > 2u32 -> |s|::INVALID_OPCODE,
+        capacity == 0u64 || (c.ns != 1u32 && !(c.op == 0u32 && c.ns == 0xffff_ffffu32)) -> |s|::INVALID_NS,
+        c.op == 0u32 -> {
+            d.flushes = d.flushes +% 1u64;
+            0u32
+        },
+        count > 256u64 || (c.dw12 & 0x3cff_0000u32) != 0u32 -> |s|::INVALID_FIELD,
+        lba >= capacity || count > capacity -% lba -> 0x4080u32,
+        _ -> transfer::<Map>(d, disk, ram, c, lba, count)
+    };
+    |s|::status(code)
+}
+
+machine transfer<'a, const Map: |prp|::Translate>(
+    d: @mutable |s|::Device,
+    disk: @mutable |ata|::Drive<'a>,
+    ram: @mutable [u8],
+    c: |s|::Command,
+    lba: u64,
+    count: u64
+) -> u32
+    reaches none
+{
+    let write: bool8 = c.op == 1u32;
+    let sparse: bool8 = disk.layout.mode in |sparse|::Mode::Sparse;
+    let bytes: u64 = count <<% 9u64;
+    let r: |prp|::Rings = |s|::rings(@$d);
+    mutable p: |prp|::Plan = |prp|::Plan { .. };
+    mutable sector: [u8; 512];
+    let code: u32 = match {
+        !|prp|::prepare::<Map>(@mutable p, @ram[..], @r, c.prp1, c.prp2, bytes) -> |s|::TRANSFER,
+        write && sparse && !|sparse|::room(@disk.media[..], disk.layout, lba, count) -> {
+            disk.layout.exhausted = true;
+            0x4081u32
+        },
+        !run(disk, ram, @p, lba, count, 0u64, write, sparse, @mutable sector[..]) -> |s|::TRANSFER,
+        _ -> {
+            match write {
+                true -> {
+                    d.written_bytes = d.written_bytes +% bytes;
+                },
+                false -> {
+                    d.read_bytes = d.read_bytes +% bytes;
+                }
+            };
+            match p.high {
+                true -> {
+                    d.high_transfers = d.high_transfers +% 1u64;
+                },
+                false -> {}
+            };
+            0u32
+        }
+    };
+    code
+
+    machine run<'disk>(
+        disk: @mutable |ata|::Drive<'disk>,
+        ram: @mutable [u8],
+        p: @|prp|::Plan,
+        lba: u64,
+        count: u64,
+        offset: u64,
+        write: bool8,
+        sparse: bool8,
+        data: @mutable [u8]
+    ) -> bool8
+        terminates by count
+        reaches none
+    {
+        let start: u64 = lba <<% 9u64;
+        let ready: bool8 = match {
+            write -> true,
+            sparse -> |sparse|::read(@disk.media[..], disk.layout, lba, data),
+            _ -> |slice|::copy_bytes_range(@disk.media[..], data, start, 0u64, 512u64)
+        };
+        let moved: bool8 = ready && |prp|::copy(p, ram, offset, data, write);
+        let ok: bool8 = match {
+            !moved || !write -> moved,
+            sparse -> |sparse|::write(disk.media, @mutable disk.layout, lba, @data[..]),
+            _ -> |slice|::copy_bytes_range(@data[..], disk.media, 0u64, start, 512u64)
+        };
+        transition {
+            !ok -> false,
+            count <= 1u64 -> true,
+            _ -> run(disk, ram, p, lba +% 1u64, count - 1u64, offset +% 512u64, write, sparse, data)
+        }
+    }
+}

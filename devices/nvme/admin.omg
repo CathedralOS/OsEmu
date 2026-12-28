@@ -1,0 +1,154 @@
+use state.omg as s;
+use prp.omg;
+use identify.omg;
+
+// Support one completion queue per submission queue. The paired IDs
+// are used by both EDK II queue paths and by Linux.
+machine setup<const Map: |prp|::Translate>(
+    d: @mutable |s|::Device,
+    size: u64,
+    c: |s|::Command
+) -> |s|::Result
+    reaches none
+{
+    let id: u32 = c.dw10 & 65535u32;
+    let n: u32 = (c.dw10 >> 16u32) + 1u32;
+    mutable q: |s|::Queue = |s|::queues(@$d, id);
+    let sq: bool8 = c.op <= 1u32;
+    let create: bool8 = (c.op & 1u32) != 0u32;
+    let exists: bool8 = match sq {
+        true -> q.depth != 0u32,
+        false -> q.entries != 0u32
+    };
+    let bytes: u64 = match sq {
+        true -> (n as u64) <<% 6u64,
+        false -> (n as u64) <<% 4u64
+    };
+    let at: u64 = |prp|::location::<Map>(size, c.prp1, bytes);
+    let r: |prp|::Rings = |s|::rings(@$d);
+    let code: u32 = match {
+        id == 0u32 || id > d.granted || create == exists -> 0x4101u32,
+        !create && !sq && q.depth != 0u32 -> 0x410cu32,
+        !create && !sq -> {
+            q = |s|::Queue { .. };
+            0u32
+        },
+        !create && q.head != q.tail -> 0x400cu32,
+        !create -> {
+            q.sq = 0u64;
+            q.depth = 0u32;
+            q.head = 0u32;
+            q.tail = 0u32;
+            0u32
+        },
+        n < 2u32 || n >|s|::DEPTH -> 0x4102u32,
+        sq && ((c.dw11 >> 16u32) != id || q.entries == 0u32) -> 0x4100u32,
+        !sq && (c.dw11 >> 16u32) != 0u32 -> 0x4108u32,
+        (c.dw11 & 1u32) == 0u32 || c.prp1 == 0u64 || (c.prp1 & 4095u64) != 0u64 -> |s|::INVALID_FIELD,
+        at == |prp|::INVALID || !|prp|::free(@r, |prp|::Area { start: at, bytes: bytes }) -> |s|::TRANSFER,
+        sq -> {
+            q.sq = at;
+            q.depth = n;
+            0u32
+        },
+        _ -> {
+            q.cq = at;
+            q.entries = n;
+            q.phase = true;
+            q.notify = (c.dw11 & 2u32) != 0u32;
+            0u32
+        }
+    };
+    match code == 0u32 {
+        true -> |s|::update(d, id, q),
+        false -> {}
+    };
+    |s|::status(code)
+}
+
+machine features(
+    d: @mutable |s|::Device,
+    c: |s|::Command
+) -> |s|::Result
+    reaches none
+{
+    let fid: u32 = c.dw10 & 255u32;
+    let set: bool8 = c.op == 9u32;
+    let nr: u32 = c.dw11 & 65535u32;
+    let nc: u32 = c.dw11 >> 16u32;
+    mutable value: u32 = 0u32;
+    let code: u32 = match {
+        (c.dw10 & 0x8000_0000u32) != 0u32 -> 0x410du32,
+        (c.dw10 & 0x700u32) != 0u32 -> |s|::INVALID_FIELD,
+        fid == 7u32 && set && (d.first.entries != 0u32 || d.second.entries != 0u32) -> 0x400cu32,
+        fid == 7u32 && set && (nr == 65535u32 || nc == 65535u32) -> |s|::INVALID_FIELD,
+        fid == 7u32 -> {
+            match set {
+                true -> {
+                    d.granted = match nc == 0u32 || nr == 0u32 {
+                        true -> 1u32,
+                        false -> |s|::QUEUES
+                    };
+                },
+                false -> {}
+            };
+            value = (d.granted -% 1u32) *% 65537u32;
+            0u32
+        },
+        fid == 11u32 -> {
+            match set {
+                true -> {
+                    d.events = c.dw11 & 255u32;
+                },
+                false -> {
+                    value = d.events;
+                }
+            };
+            0u32
+        },
+        fid == 4u32 && !set -> {
+            value = 343u32;
+            0u32
+        },
+        (fid == 1u32 || fid == 2u32 || fid == 5u32 || fid == 8u32 || fid == 9u32) && (!set || c.dw11 == 0u32) -> 0u32,
+        _ -> |s|::INVALID_FIELD
+    };
+    |s|::Result { status: code, value: value, .. }
+}
+
+public machine execute<const Map: |prp|::Translate>(
+    d: @mutable |s|::Device,
+    ram: @mutable [u8],
+    c: |s|::Command,
+    sectors: u64
+) -> |s|::Result
+    reaches none
+{
+    let result: |s|::Result = match c.op {
+        0u32 -> setup::<Map>(d, ram.length, c),
+        1u32 -> setup::<Map>(d, ram.length, c),
+        2u32 -> |identify|::execute::<Map>(@$d, ram, c, sectors),
+        4u32 -> setup::<Map>(d, ram.length, c),
+        5u32 -> setup::<Map>(d, ram.length, c),
+        6u32 -> |identify|::execute::<Map>(@$d, ram, c, sectors),
+        8u32 -> |s|::Result { value: 1u32, .. },
+        9u32 -> features(d, c),
+        10u32 -> features(d, c),
+        12u32 -> {
+            let pending: bool8 = d.async_pending;
+            match !pending {
+                true -> {
+                    d.async_pending = true;
+                    d.async_cid = c.cid;
+                },
+                false -> {}
+            };
+            match pending {
+                true -> |s|::status(0x4105u32),
+                false -> |s|::Result { defer: true, .. }
+            }
+        },
+        _ -> |s|::status(|s|::INVALID_OPCODE)
+    };
+    result
+}

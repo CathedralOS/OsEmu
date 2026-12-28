@@ -1,0 +1,153 @@
+use {osemu_msi}/msi.omg;
+use prp.omg;
+
+public const INVALID_OPCODE: u32 = 0x4001u32;
+public const INVALID_FIELD: u32 = 0x4002u32;
+public const INVALID_NS: u32 = 0x400bu32;
+public const TRANSFER: u32 = 4u32;
+public const QUEUES: u32 = 2u32;
+public const DEPTH: u32 = 256u32;
+public const VERSION: u32 = 0x0001_0300u32;
+
+public data Command [copy] {
+    op: u32;
+    cid: u32;
+    ns: u32;
+    prp1: u64;
+    prp2: u64;
+    dw10: u32;
+    dw11: u32;
+    dw12: u32;
+    dw13: u32;
+}
+public data Result [copy] {
+    status: u32;
+    value: u32;
+    defer: bool8;
+}
+
+public machine status(
+    code: u32
+) -> Result
+    reaches none
+{
+    Result { status: code, .. }
+}
+
+// A queue pair uses packed RAM offsets. An absent SQ or CQ has zero
+// depth. The first CQ phase is one, toggled each time posted wraps.
+public data Queue [copy] {
+    sq: u64;
+    cq: u64;
+    depth: u32;
+    entries: u32;
+    head: u32;
+    tail: u32;
+    ack: u32;
+    posted: u32;
+    phase: bool8;
+    notify: bool8;
+}
+public data Device [copy] {
+    present: bool8;
+    command: u32;
+    bar: u64;
+    line: u8;
+    msi: |msi|::Capability;
+    cc: u32;
+    csts: u32;
+    mask: u32;
+    aqa: u32;
+    asq: u64;
+    acq: u64;
+    admin: Queue;
+    first: Queue;
+    second: Queue;
+    granted: u32;
+    events: u32;
+    async_pending: bool8;
+    async_cid: u32;
+    last_qid: u32;
+    last_op: u32;
+    last_code: u32;
+    error_qid: u32;
+    error_cid: u32;
+    error_op: u32;
+    error_code: u32;
+    error_ns: u32;
+    error_dw10: u32;
+    error_dw11: u32;
+    issued: u64;
+    errors: u64;
+    read_bytes: u64;
+    written_bytes: u64;
+    flushes: u64;
+    high_transfers: u64;
+    messages: u64;
+    refused: u64;
+}
+
+public machine queues(
+    d: @Device,
+    qid: u32
+) -> Queue
+    reaches none
+{
+    transition qid {
+        0u32 -> d.admin,
+        1u32 -> d.first,
+        _ -> d.second
+    }
+}
+
+public machine update(
+    d: @mutable Device,
+    qid: u32,
+    q: Queue
+)
+    reaches none
+{
+    match qid {
+        0u32 -> {
+            d.admin = q;
+        },
+        1u32 -> {
+            d.first = q;
+        },
+        2u32 -> {
+            d.second = q;
+        },
+        _ -> {}
+    };
+}
+
+public machine rings(
+    d: @Device
+) -> |prp|::Rings
+    reaches none
+{
+    |prp|::Rings {
+        admin_sq: sq(d.admin),
+        admin_cq: cq(d.admin),
+        sq1: sq(d.first),
+        cq1: cq(d.first),
+        sq2: sq(d.second),
+        cq2: cq(d.second)
+    }
+
+    machine sq(
+        q: Queue
+    ) -> |prp|::Area
+        reaches none
+    {
+        |prp|::Area { start: q.sq, bytes: (q.depth as u64) <<% 6u64 }
+    }
+
+    machine cq(
+        q: Queue
+    ) -> |prp|::Area
+        reaches none
+    {
+        |prp|::Area { start: q.cq, bytes: (q.entries as u64) <<% 4u64 }
+    }
+}

@@ -1,0 +1,207 @@
+use {osemu_ata}/ata.omg;
+use {omega}/language/core/collections/byte_observation.omg as b;
+use admin.omg;
+use io.omg;
+use state.omg as s;
+use prp.omg;
+
+machine next(
+    index: u32,
+    n: u32
+) -> u32
+    reaches none
+{
+    transition index +% 1u32 < n {
+        true -> index +% 1u32,
+        false -> 0u32
+    }
+}
+
+machine distance(
+    start: u32,
+    end: u32,
+    n: u32
+) -> u32
+    reaches none
+{
+    transition end >= start {
+        true -> end - start,
+        false -> n -% start +% end
+    }
+}
+
+machine valid(
+    q: |s|::Queue,
+    n: u64
+) -> bool8
+    reaches none
+{
+    let sq: u64 = (q.depth as u64) <<% 6u64;
+    let cq: u64 = (q.entries as u64) <<% 4u64;
+    let ready: bool8 = match q.depth == 0u32 {
+        true -> q.sq == 0u64 && q.head == 0u32 && q.tail == 0u32,
+        false -> q.head < q.depth && q.tail < q.depth
+    };
+    q.depth <= |s|::DEPTH && q.entries <= |s|::DEPTH && ready && q.ack < q.entries && q.posted < q.entries && q.sq < n && q.cq < n && sq <= n -% q.sq
+        && cq <= n -% q.cq
+}
+
+machine fetch(
+    ram: @[u8],
+    at: u64
+) -> |s|::Command
+    reaches none
+{
+    let cmd: |s|::Command = match at <= |prp|::INVALID - 64u64 && at + 64u64 <= ram.length {
+        true -> {
+            let head: u32 = |b|::load_u32_le(ram, at);
+            |s|::Command {
+                op: head & 65535u32,
+                cid: head >> 16u32,
+                ns: |b|::load_u32_le(ram, at + 4u64),
+                prp1: |b|::load_u64_le(ram, at + 24u64),
+                prp2: |b|::load_u64_le(ram, at + 32u64),
+                dw10: |b|::load_u32_le(ram, at + 40u64),
+                dw11: |b|::load_u32_le(ram, at + 44u64),
+                dw12: |b|::load_u32_le(ram, at + 48u64),
+                dw13: |b|::load_u32_le(ram, at + 52u64)
+            }
+        },
+        false -> |s|::Command { op: 65535u32, .. }
+    };
+    cmd
+}
+
+machine post(
+    ram: @mutable [u8],
+    qid: u32,
+    q: @mutable |s|::Queue,
+    cid: u32,
+    result: |s|::Result
+)
+    reaches none
+{
+    let at: u64 = q.cq +% ((q.posted as u64) <<% 4u64);
+    let phase: u32 = match q.phase {
+        true -> 0x10000u32,
+        false -> 0u32
+    };
+    put(ram, at, result.value);
+    put(ram, at +% 4u64, 0u32);
+    put(ram, at +% 8u64, (qid <<% 16u32) | q.head);
+    put(ram, at +% 12u64, cid | phase | (result.status <<% 17u32));
+    q.posted = next(q.posted, q.entries);
+    q.phase = q.phase != (q.posted == 0u32);
+
+    machine put(
+        data: @mutable [u8],
+        offset: u64,
+        value: u32
+    )
+        reaches none
+    {
+        match offset < data.length && data.length - offset >= 4u64 {
+            true -> {
+                |b|::store_u32_le(data, offset, value);
+            },
+            false -> {}
+        };
+    }
+}
+
+// Stop with one empty slot to distinguish a full ring from an empty
+// one. A CQ head write resumes submissions which waited for space.
+machine drain<'a, const Map: |prp|::Translate>(
+    d: @mutable |s|::Device,
+    disk: @mutable |ata|::Drive<'a>,
+    ram: @mutable [u8],
+    qid: u32,
+    q: @mutable |s|::Queue,
+    left: u32
+)
+    terminates by left
+    reaches none
+{
+    let proceed: bool8 = left != 0u32 && q.head != q.tail && next(q.posted, q.entries) != q.ack;
+    match proceed {
+        true -> {
+            let c: |s|::Command = fetch(@ram[..], q.sq +% ((q.head as u64) <<% 6u64));
+            q.head = next(q.head, q.depth);
+            let result: |s|::Result = match {
+                c.op > 255u32 -> |s|::status(|s|::INVALID_FIELD),
+                qid == 0u32 && d.async_pending && c.cid == d.async_cid -> |s|::status(0x4003u32),
+                qid == 0u32 -> |admin|::execute::<Map>(d, ram, c, |ata|::sectors(disk)),
+                _ -> |io|::execute::<Map>(d, disk, ram, c)
+            };
+            d.last_qid = qid;
+            d.last_op = c.op;
+            d.last_code = result.status;
+            d.issued = d.issued +% 1u64;
+            match result.status != 0u32 {
+                true -> {
+                    d.errors = d.errors +% 1u64;
+                    d.error_qid = qid;
+                    d.error_cid = c.cid;
+                    d.error_op = c.op;
+                    d.error_code = result.status;
+                    d.error_ns = c.ns;
+                    d.error_dw10 = c.dw10;
+                    d.error_dw11 = c.dw11;
+                },
+                false -> {}
+            };
+            match !result.defer {
+                true -> {
+                    post(ram, qid, q, c.cid, result);
+                    match q.notify {
+                        true -> {
+                            d.msi.asserted = false;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition proceed && left > 0u32 {
+        true -> drain::<Map>(d, disk, ram, qid, q, left - 1u32),
+        false -> {}
+    }
+}
+
+public machine submit<'a, const Map: |prp|::Translate>(
+    d: @mutable |s|::Device,
+    disk: @mutable |ata|::Drive<'a>,
+    ram: @mutable [u8],
+    qid: u32,
+    ack: bool8,
+    index: u32
+)
+    reaches none
+{
+    mutable q: |s|::Queue = |s|::queues(@$d, qid);
+    let ok: bool8 = match ack {
+        true -> index < q.entries && distance(q.ack, index, q.entries) <= distance(q.ack, q.posted, q.entries),
+        false -> index < q.depth && distance(q.head, q.tail, q.depth) +% distance(q.tail, index, q.depth) < q.depth
+    };
+    match {
+        d.csts != 1u32 -> {},
+        qid >|s|::QUEUES || !ok || (d.command & 4u32) == 0u32 || !valid(q, ram.length) -> {
+            d.csts = 3u32;
+        },
+        _ -> {
+            match ack {
+                true -> {
+                    q.ack = index;
+                },
+                false -> {
+                    q.tail = index;
+                }
+            };
+            drain::<Map>(d, disk, ram, qid, @mutable q, |s|::DEPTH);
+            |s|::update(d, qid, q);
+        }
+    };
+}

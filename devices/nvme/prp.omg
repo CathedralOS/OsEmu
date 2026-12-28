@@ -1,0 +1,234 @@
+// Physical region pages. One request spans up to 128 KiB and may
+// start partway through a page. Snapshot every mapped address before
+// DMA so the guest cannot redirect subsequent fragments during a read.
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+
+public const MAX: u64 = 131072u64;
+public const INVALID: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
+public data Translate = machine(address: u64, bytes: u64) -> u64;
+
+public machine flat(
+    address: u64,
+    bytes: u64
+) -> u64
+    reaches none
+{
+    address
+}
+
+public machine location<const Map: Translate>(
+    size: u64,
+    address: u64,
+    bytes: u64
+) -> u64
+    reaches none
+{
+    let at: u64 = match bytes != 0u64 && address +% bytes > address {
+        true -> Map(address, bytes),
+        false -> INVALID
+    };
+    transition at < size && bytes <= size -% at {
+        true -> at,
+        false -> INVALID
+    }
+}
+
+public data Area [copy] {
+    start: u64;
+    bytes: u64;
+}
+
+public data Rings [copy] {
+    admin_sq: Area;
+    admin_cq: Area;
+    sq1: Area;
+    cq1: Area;
+    sq2: Area;
+    cq2: Area;
+}
+
+machine separate(
+    a: Area,
+    b: Area
+) -> bool8
+    reaches none
+{
+    b.bytes == 0u64 || a.start +% a.bytes <= b.start || b.start +% b.bytes <= a.start
+}
+
+public machine free(
+    r: @Rings,
+    a: Area
+) -> bool8
+    reaches none
+{
+    a.start +% a.bytes > a.start && separate(a, r.admin_sq) && separate(a, r.admin_cq) && separate(a, r.sq1) && separate(a, r.cq1) && separate(a, r.sq2)
+        && separate(a, r.cq2)
+}
+
+public data Plan [copy] {
+    start: [u64; 33];
+    first: u64;
+    bytes: u64;
+    high: bool8;
+}
+
+machine minimum(
+    x: u64,
+    y: u64
+) -> u64
+    reaches none
+{
+    transition x < y {
+        true -> x,
+        false -> y
+    }
+}
+
+machine entry(
+    ram: @[u8],
+    at: u64
+) -> u64
+    reaches none
+{
+    let n: u64 = match at <= INVALID - 8u64 && at + 8u64 <= ram.length {
+        true -> |b|::load_u64_le(ram, at),
+        false -> INVALID
+    };
+    n
+}
+
+// A list may start at any qword offset. If the remaining entries do
+// not fit, its last qword points at a second, page-aligned list.
+machine list<const Map: Translate>(
+    p: @mutable Plan,
+    ram: @[u8],
+    r: @Rings,
+    page: u64,
+    index: u64,
+    left: u64
+) -> bool8
+    terminates by left
+    reaches none
+{
+    let length: u64 = minimum(left, 4096u64);
+    let at: u64 = location::<Map>(ram.length, page, length);
+    let link: bool8 = (index & 4095u64) == 4088u64 && left > 8192u64;
+    let next: u64 = match link {
+        true -> entry(ram, location::<Map>(ram.length, index, 8u64)),
+        false -> index
+    };
+    let pointer: u64 = match left > 4096u64 {
+        true -> location::<Map>(ram.length, next, 8u64),
+        false -> INVALID
+    };
+    let address: u64 = entry(ram, pointer);
+    // The first call consumes PRP2 or the first list element. Later
+    // calls consume one page, including a short final fragment.
+    let n: u64 = 1u64 +% ((p.bytes -% p.first -% left) >> 12u64);
+    let ok: bool8 = page != 0u64 && (page & 4095u64) == 0u64 && at != INVALID && n < 33u64 && free(r, Area { start: at, bytes: length });
+    match ok && n < 33u64 {
+        true -> {
+            p.start[n] = at;
+            p.high = p.high || page >= 0x1_0000_0000u64;
+        },
+        false -> {}
+    };
+    transition {
+        !ok || left == 0u64 -> false,
+        left <= 4096u64 -> true,
+        (link && (next & 4095u64) != 0u64) || next == 0u64 || pointer == INVALID -> false,
+        _ -> list::<Map>(p, ram, r, address, next +% 8u64, left - 4096u64)
+    }
+}
+
+public machine prepare<const Map: Translate>(
+    p: @mutable Plan,
+    ram: @[u8],
+    r: @Rings,
+    prp1: u64,
+    prp2: u64,
+    bytes: u64
+) -> bool8
+    reaches none
+{
+    let n: u64 = minimum(bytes, 4096u64 - (prp1 & 4095u64));
+    let first: u64 = location::<Map>(ram.length, prp1, n);
+    let left: u64 = bytes -% n;
+    let chained: bool8 = left > 4096u64 && (prp2 & 4095u64) == 4088u64;
+    let list_at: u64 = match chained {
+        true -> entry(ram, location::<Map>(ram.length, prp2, 8u64)),
+        false -> prp2
+    };
+    let second: u64 = match left > 4096u64 {
+        true -> entry(ram, location::<Map>(ram.length, list_at, 8u64)),
+        false -> prp2
+    };
+    let valid: bool8 = bytes > 0u64 && bytes <= MAX && prp1 != 0u64 && (prp1 & 3u64) == 0u64 && first != INVALID && free(r, Area { start: first, bytes: n });
+    p.start[0] = first;
+    p.first = n;
+    p.bytes = bytes;
+    p.high = prp1 >= 0x1_0000_0000u64;
+    let ok: bool8 = valid && (left == 0u64 || (prp2 != 0u64 && (prp2 & 7u64) == 0u64 && (!chained || (list_at != 0u64 && (list_at & 4095u64) == 0u64))
+        && list::<Map>(p, ram, r, second, list_at +% 8u64, left)));
+    match !ok {
+        true -> {
+            p.bytes = 0u64;
+        },
+        false -> {}
+    };
+    ok
+}
+
+// At most two spans for a sector or a 4 KiB metadata buffer.
+public machine copy(
+    p: @Plan,
+    ram: @mutable [u8],
+    offset: u64,
+    data: @mutable [u8],
+    from_guest: bool8
+) -> bool8
+    reaches none
+{
+    let first: bool8 = offset < p.first;
+    let index: u64 = match first {
+        true -> 0u64,
+        false -> 1u64 +% ((offset -% p.first) >> 12u64)
+    };
+    let within: u64 = match first {
+        true -> offset,
+        false -> (offset -% p.first) & 4095u64
+    };
+    let limit: u64 = match first {
+        true -> p.first,
+        false -> 4096u64
+    };
+    let n: u64 = minimum(data.length, limit -% within);
+    let valid: bool8 = data.length > 0u64 && data.length <= 4096u64 && offset < p.bytes && data.length <= p.bytes -% offset;
+    let result: bool8 = match valid && index < 33u64 {
+        true -> {
+            let at: u64 = p.start[index] +% within;
+            let moved: bool8 = segment(ram, data, at, 0u64, n, from_guest);
+            moved && (n == data.length || (index < 32u64 && segment(ram, data, p.start[index + 1u64], n, data.length -% n, from_guest)))
+        },
+        false -> false
+    };
+    result
+
+    machine segment(
+        ram: @mutable [u8],
+        data: @mutable [u8],
+        address: u64,
+        at: u64,
+        n: u64,
+        from_guest: bool8
+    ) -> bool8
+        reaches none
+    {
+        transition from_guest {
+            true -> |slice|::copy_bytes_range(@ram[..], data, address, at, n),
+            false -> |slice|::copy_bytes_range(@data[..], ram, at, address, n)
+        }
+    }
+}

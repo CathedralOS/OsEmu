@@ -242,3 +242,78 @@ can report readiness in a different order. Both runs reported
 | Stock `BUNDLE.BIN` | 1,663,000 | `a37f36b0ea847d1c515b7fdd76f216b2b0fc9e17497405a8a600608b73f68157` |
 | Fresh `guest.raw` | 33,562,624 | `c66be1c468a8efc4069a0fef2849effe5b4fcd8c8c272141c3b488960bbd4687` |
 | Picker PPM | 2,359,312 | `1e75c03920e88b805f8992e05aea713b51780419c6798070529e44bf5e736370` |
+
+## Sign in and run Colors
+
+Start with the fresh stock disk and bundle above. For these input
+comparisons, both OsEmu and QEMU used the [original smoke kernel](cathedral.md#build-the-guest)
+with SHA-256 `3fa8512206ad3f94ab21b44f97d477fe1db127e25a470136b4866f23a093ef98`.
+The first pointer position is (40,40). Each PS/2 mouse event gives
+relative X, relative Y with positive up, and the button mask. Each key
+event gives the decimal scan set 2 code, extended flag and pressed flag.
+
+| Click position | Action | Expected result |
+| --- | --- | --- |
+| (512,384) | Choose NEW USER | USER 1 appears |
+| (436,384) | Choose USER 1 | The launcher opens |
+| (390,720) | Open Colors | Blue surface |
+| (158,208) | Click the surface and press Return | Orange surface and a guest storage commit |
+
+Supply the entire event list as one argument. The first number is the
+step limit. Each event begins with an absolute step number.
+
+```
+build/efi/osemu_efi --frame=8050000000,\
+4500000000:mouse:118:-86:0,4520000000:mouse:118:-86:0,\
+4540000000:mouse:118:-86:0,4560000000:mouse:118:-86:0,\
+4600000000:mouse:0:0:1,4620000000:mouse:0:0:0,\
+5200000000:mouse:-76:0:0,5240000000:mouse:0:0:1,5260000000:mouse:0:0:0,\
+6300000000:mouse:-46:-112:0,6320000000:mouse:0:-112:0,6340000000:mouse:0:-112:0,\
+6400000000:mouse:0:0:1,6420000000:mouse:0:0:0,\
+7200000000:mouse:-58:100:0,7220000000:mouse:-58:100:0,7240000000:mouse:-58:100:0,\
+7260000000:mouse:-58:100:0,7280000000:mouse:0:112:0,\
+7350000000:mouse:0:0:1,7370000000:mouse:0:0:0,\
+7500000000:key:90:0:1,7520000000:key:90:0:0 \
+  "$STOCK/esp/EFI/CATHEDRAL/BUNDLE.BIN" "$STOCK/guest.raw" \
+  < build/guest/out/omega-program.exe > "$OUT/colors.ppm" 2> "$OUT/colors.log"
+"$BIN/runner/omega-program" --check-ppm "$OUT/colors.ppm" - "$OUT/colors.png" \
+  px:13,18,d18b35 px:1011,667,d18b35 px:43,53,e5e7eb px:192,122,ffcc44 \
+  px:200,122,7755dd px:4,4,101827 px:512,676,101827
+```
+
+To repeat the clicks in the QEMU monitor, use `mouse_move DX DY` for
+each move in the list, reversing the vertical sign. Use `mouse_button 1`
+and `mouse_button 0` for a click. Wait for each new surface before moving
+again. Use `sendkey ret 100` after the last click and wait for the second
+`Cathedral objects heap: committed` line before taking the screenshot.
+
+The 23-event run reached `Cathedral desktop: user matrix furnished`,
+then launched Colors and reported two storage commits. All 57 lines
+beginning with `Cathedral` matched the QEMU run when sorted. The seven
+pixel checks passed and the entire saved scene matched QEMU. The host
+disk retained its original digest. These checks cover a save within one
+boot. They do not establish persistence across reboots.
+
+For a separate capture of the launcher before starting Colors, use the
+following nine events. Capture the QEMU reference with the cursor still
+on the second click position (436,384).
+
+```
+build/efi/osemu_efi --frame=10000000000,\
+7500000000:mouse:118:-86:0,7520000000:mouse:118:-86:0,\
+7540000000:mouse:118:-86:0,7560000000:mouse:118:-86:0,\
+7600000000:mouse:0:0:1,7620000000:mouse:0:0:0,\
+8400000000:mouse:-76:0:0,8440000000:mouse:0:0:1,8460000000:mouse:0:0:0 \
+  "$STOCK/esp/EFI/CATHEDRAL/BUNDLE.BIN" "$STOCK/guest.raw" \
+  < build/guest/out/omega-program.exe > "$OUT/launcher.ppm" 2> "$OUT/launcher.log"
+"$BIN/runner/omega-program" --check-ppm "$OUT/launcher.ppm" - "$OUT/launcher.png" \
+  px:322,708,88ccff px:454,721,83f3dc px:562,720,9ad6f6 px:4,4,101827
+```
+
+Both captures ended with status 1 at the step limit. The corresponding
+QEMU 11.0.2 and OsEmu PPM files matched byte for byte.
+
+| PPM | Bytes | SHA-256 for this build |
+| --- | ---: | --- |
+| Launcher | 2,359,312 | `bd46d578f5bd15ea0a8dcb6ac9cd9a398616d0bd0b89b5eceda29109caaf3ed8` |
+| Colors after Return | 2,359,312 | `ae6de72155245aaa9f2a4db86d4e3a941867babd94806b8b01b10e88b3f8932e` |

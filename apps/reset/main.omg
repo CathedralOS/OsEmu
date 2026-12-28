@@ -12,6 +12,7 @@ use {osemu_lapic}/lapic.omg;
 use {osemu_ioapic}/ioapic.omg;
 use {osemu_vga}/vga.omg;
 use {osemu_ide}/ide.omg;
+use {osemu_ahci}/ahci.omg;
 use primary.omg;
 use {osemu_ata_stream}/stream.omg;
 use disk.omg;
@@ -43,9 +44,16 @@ public machine main()
         true -> |choice|::ram_mib(@arg1[..memarg.length]),
         false -> 256u64
     };
-    let first: u64 = match sized {
+    let storage: u64 = match sized {
         true -> 2u64,
         false -> 1u64
+    };
+    mutable bus: [u8; 16];
+    let mode: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(storage, @mutable bus[..]);
+    let sata: bool8 = mode in |args|::ArgumentRead::Ok && mode.length == 6u64 && |slice|::bytes_equal(@bus[..6], "--ahci");
+    let first: u64 = match sata {
+        true -> storage +% 1u64,
+        false -> storage
     };
     mutable flag: [u8; 4096];
     let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(first, @mutable flag[..]);
@@ -55,8 +63,8 @@ public machine main()
             2i32
         },
         arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && (|slice|::bytes_starts_with(@flag[0..arg.length], "--frame=") || |slice|::bytes_starts_with(@flag[0..arg.length], "--shell=") || |slice|::bytes_starts_with(@flag[0..arg.length], "--dialog=")) ->
-            blocks? select_media(first +% 1u64, @flag[0..arg.length], mib),
-        _ -> blocks? select_media(first, "", mib)
+            blocks? select_media(first +% 1u64, @flag[0..arg.length], mib, sata),
+        _ -> blocks? select_media(first, "", mib, sata)
     };
     |exit|::ProcessExit::exit_process(code);
 }
@@ -64,7 +72,8 @@ public machine main()
 machine select_media(
     first: u64,
     flag: @[u8],
-    mib: u64
+    mib: u64,
+    sata: bool8
 ) -> i32
     blocks?
     terminates?
@@ -81,9 +90,9 @@ machine select_media(
     };
     let end: u64 = |choice|::profile(@mutable profile[..], flag, request);
     let result: i32 = match {
-        !sparse -> blocks? select_attachment(first, flag, mib),
+        !sparse -> blocks? select_attachment(first, flag, mib, sata),
         end > 0u64 && end <= 4112u64 -> {
-            blocks? select_attachment(first +% 1u64, @profile[..end], mib)
+            blocks? select_attachment(first +% 1u64, @profile[..end], mib, sata)
         },
         _ -> {
             |stderr|::ErrorConsole::write_line("expected --sparse=GIB[,MIB] or --sparse-out=GIB[,MIB], 1..127 GiB and optional 1..65536 MiB within disk size");
@@ -96,14 +105,15 @@ machine select_media(
 machine select_attachment(
     first: u64,
     options: @[u8],
-    mib: u64
+    mib: u64,
+    sata: bool8
 ) -> i32
     blocks?
     terminates?
     reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
 {
     mutable header: [u8; 4120];
-    let end: u64 = |choice|::ram_header(@mutable header[..], options, mib);
+    let end: u64 = |choice|::board_header(@mutable header[..], options, mib, sata);
     let flag: @[u8] = match end <= 4120u64 {
         true -> @header[..end],
         false -> ""
@@ -143,6 +153,7 @@ Cold satisfies |input|::Guest {
         // sector. A supplied VARS template is a private in-memory copy.
         mutable erased: [u8; 4096];
         |slice|::fill_bytes(@mutable erased[..], 0xFFu8);
+        let sata: bool8 = |choice|::sata(options);
         let code: i32 = match |pages|::allocate_bytes(|vga|::DEFAULT_BYTES) {
             |pages|::ZeroedAllocation::<u8>::Failed -> {
                 |stderr|::ErrorConsole::write_line("cannot allocate video RAM");
@@ -152,8 +163,13 @@ Cold satisfies |input|::Guest {
                 mutable buffer: |pages|::PageBuffer<u8> = move storage;
                 let status: i32 = match {
                     options.length < 4u64 -> 2i32,
-                    secondary.length == 0u64 -> boot(primary, @mutable erased[..], ram, |pages|::as_mut_slice::<u8>(@mutable buffer), media, @options[4u64..]),
-                    _ -> boot(primary, secondary, ram, |pages|::as_mut_slice::<u8>(@mutable buffer), media, @options[4u64..])
+                    sata && media.length == 0u64 -> {
+                        |stderr|::ErrorConsole::write_line("--ahci requires a primary raw disk or --sparse profile");
+                        2i32
+                    },
+                    secondary.length == 0u64 ->
+                        boot(primary, @mutable erased[..], ram, |pages|::as_mut_slice::<u8>(@mutable buffer), media, @options[4u64..], sata),
+                    _ -> boot(primary, secondary, ram, |pages|::as_mut_slice::<u8>(@mutable buffer), media, @options[4u64..], sata)
                 };
                 |pages|::release_plain::<u8>(move buffer);
                 status
@@ -169,18 +185,20 @@ machine boot(
     ram: @mutable [u8],
     vram: @mutable [u8],
     media: @mutable [u8],
-    options: @[u8]
+    options: @[u8],
+    sata: bool8
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
     let request: |choice|::Budget = |choice|::unpack(options);
     let status: i32 = match {
         request.gib == 0u8 -> {
-            let raw: |disk|::Profile = |disk|::Profile { .. };
+            let raw: |disk|::Profile = |disk|::Profile { sata: sata, .. };
             boot_media(code, vars, ram, vram, media, options, @raw)
         },
         media.length >= 8u64 && options.length >= |choice|::PROFILE -> {
             let sparse: |disk|::Profile = |disk|::Profile {
+                sata: sata,
                 sectors: (request.gib as u64) <<% 21u64,
                 capacity: |bytes|::load_u32_le(@media[..], 0u64) as u64,
                 allocated: |bytes|::load_u32_le(@media[..], 4u64) as u64,
@@ -310,6 +328,8 @@ machine start_system<'s>(
     let mib: u64 = ram.length >> 20u64;
     let attached: bool8 = media.length != 0u64;
     mutable memory: |cold|::System = |cold|::System {
+        sata: |ahci|::reset(profile.sata),
+        sata_dirty: false,
         disk: match {
             secondary.length > 0u64 -> |ide|::attach_pair(media, secondary),
             disc.length > 0u64 -> |ide|::attach_cd(media, disc),
@@ -346,7 +366,7 @@ machine start_system<'s>(
         true -> |pc|::power_on_with_ram(mib),
         false -> |pc|::power_on()
     };
-    match attached {
+    match attached && !profile.sata {
         true -> {
             |ports|::primary_lba(@mutable board.devices);
         },
@@ -368,6 +388,22 @@ machine start_system<'s>(
             let status: i32 = match session.command.length > 0u64 && !session.done && result == 0i32 {
                 true -> 1i32,
                 false -> result
+            };
+            match profile.sata {
+                true -> {
+                    |stderr|::ErrorConsole::write("AHCI commands=");
+                    |diag|::number(memory.sata.issued);
+                    |stderr|::ErrorConsole::write(" errors=");
+                    |diag|::number(memory.sata.errors);
+                    |stderr|::ErrorConsole::write(" read bytes=");
+                    |diag|::number(memory.sata.read_bytes);
+                    |stderr|::ErrorConsole::write(" written bytes=");
+                    |diag|::number(memory.sata.written_bytes);
+                    |stderr|::ErrorConsole::write(" last=");
+                    |diag|::number(memory.sata.last as u64);
+                    |stderr|::ErrorConsole::write_line("");
+                },
+                false -> {}
             };
             match profile.sectors != 0u64 {
                 true -> {

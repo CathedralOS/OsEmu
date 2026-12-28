@@ -32,6 +32,52 @@ IDENTIFY replies are excluded from the storage byte count. Verify the
 hex dump and the counters since a shell prompt alone proves neither
 disk discovery nor DMA. The original host image stayed unchanged.
 
+## Boot through OVMF
+
+The [reset runner](../../apps/reset/main.omg) also accepts `--ahci`
+after the optional `--ram=MIB` and before any frame, shell, dialog or
+disk options. Supply a primary raw disk after VARS or select a
+[sparse primary](../ata_stream/). The primary moves exclusively to
+SATA. The PIIX secondary remains available for `--cdrom` or
+`--secondary`. Omitting `--ahci` leaves the original PIIX wiring.
+
+To check a [Cathedral kernel](../../docs/cathedral.md), set `$CODE`
+and `$VARS` to the OVMF firmware pair and `$EFI` to the guest EFI
+executable. Use the plain kernel without a user bundle.
+
+```
+omega build --build-dir build/reset apps/reset/build.omg
+omega build --build-dir build/esp tools/esp/build.omg
+build/esp/osemu_esp < "$EFI" > build/boot.raw
+build/reset/osemu_reset --ahci "$VARS" build/boot.raw \
+  < "$CODE" > build/sata.serial 2> build/sata.log
+omega run --target windows_x86_64 tools/boot-check/build.omg -- --cold-ahci < build/sata.serial
+```
+
+With the 64 MiB ESP whose SHA-256 is
+`b7d29c8d335b26d9345faee981e800d51cc52a2b86242ac0d1658c52e717f92e`,
+OVMF chose `Pci(0x3,0x0)/Sata(0x0,0xFFFF,0x0)`. The checker verified
+both firmware lines and all 27 Cathedral markers through the ring-3
+fault test. The guest exited at `0x3bdfaa62` retired instructions.
+The controller recorded 222 commands and zero errors. The original
+`--cold` checker requires the PIIX path and rejects this transcript.
+
+To exercise SATA alongside ATAPI, use `build/bridge.iso` from the
+[Alpine high-LBA recipe](../ata_stream/#reproduce-a-high-lba-write).
+
+```
+build/reset/osemu_reset --ahci \
+  '--shell=b=/bin/busybox; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b mount -t devtmpfs devtmpfs /dev; $b modprobe sd_mod; $b cat /proc/partitions; if [ -b /dev/sda ]; then echo SATA-COLD | $b dd of=/dev/sda bs=512 seek=134217727; $b sync; $b dd if=/dev/sda bs=512 skip=134217727 count=1 | $b hexdump -C; fi; echo DONE' \
+  --sparse-out=64,256 --cdrom build/bridge.iso "$VARS" \
+  < "$CODE" > build/sata.osad 2> build/sata-export.log
+```
+
+The firmware booted the PIIX CD. Alpine found 134,217,728 sectors
+on the SATA disk, wrote the final sector and read back `SATA-COLD`.
+The exported disk contained one allocated page and measured 68,096
+bytes. SHA-256 was
+`33a2ffcfdb5c3c79ac67539621fe212da00cb3dcc19b7d90d0e1fb3b5b132e00`.
+
 ## Device model
 
 The [PCI and MMIO model](ahci.omg) implements the register layout
@@ -62,13 +108,17 @@ either raw or sparse backing. Extended requests still fit within the
 existing drive geometry. Sparse writes check the whole page budget
 before committing the first sector.
 
-The profile omits NCQ, ATAPI, MSI, power transitions, hotplug,
-port multipliers and 64-bit DMA. Linux can log a link power management
-warning and keep the port at full power. These checks cover direct
-Linux entry. Windows and firmware-driven SATA boot remain unverified.
+The profile omits NCQ, SATA optical drives, MSI, power transitions,
+hotplug, port multipliers and 64-bit DMA. The cold PC limits DMA to
+the low RAM bank and never exposes packed high memory through the
+PCI hole. Linux can log a link power management warning and keep the
+port at full power. Windows remains unverified.
 
 ```
 omega build --compare-tests devices/ahci/build.omg
 omega build --compare-tests --group StorageTests::run machines/pc/build.omg
+omega build --compare-tests --group BusTests::run machines/pc/build.omg
+omega build --compare-tests apps/reset/scanout/build.omg
+omega build --compare-tests tools/boot-check/build.omg
 omega build --compare-tests firmware/linux/build.omg
 ```

@@ -12,6 +12,7 @@ use {osemu_ioapic}/ioapic.omg;
 use {osemu_devices}/pic.omg;
 use {osemu_vga}/vga.omg;
 use {osemu_ide}/ide.omg;
+use {osemu_ahci}/ahci.omg;
 
 public trait BusTests {
     machine run()
@@ -179,6 +180,8 @@ machine fixture<'f>(
 {
     |cold|::System {
         disk: |ide|::attach(@mutable storage.disk[..]),
+        sata: |ahci|::reset(false),
+        sata_dirty: false,
         local: |lapic|::reset(),
         io: |ioapic|::reset(),
         pit_edge: false,
@@ -364,6 +367,62 @@ machine test_cold_primary_pio_to_guest_ram()
     expect(|cold|::step(@mutable board, @mutable system) in |pc|::Event::Continue);
     expect(board.processor.gpr[7] == 1028u64 && board.processor.rip == 1u64);
     expect(|cold|::read(@mutable system, transaction(1024u64, |bus|::BusWidth::Word32)).value == 0xF4C031FAu64);
+}
+
+machine test_cold_sata_pci_dma_irq()
+    satisfies BusTests::run
+{
+    expect(|cold|::dma_bytes(0x100000000u64) == |physical|::LOW_END);
+    expect(|cold|::dma_bytes(0x4000000u64) == 0x4000000u64);
+    mutable storage: ColdStorage = ColdStorage { .. };
+    storage.disk[0] = 0xa5u8;
+    storage.disk[511] = 0x5au8;
+    // MOV [RDI], ECX followed by HLT. PxCI must end the window
+    // immediately so IRQ11 can be delivered before the next opcode.
+    storage.ram[0] = 0x89u8;
+    storage.ram[1] = 0x0fu8;
+    storage.ram[2] = 0xf4u8;
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    system.disk.fixed_ports = true;
+    send(@mutable board, @mutable system, 0xcf8u16, 4u8, |ahci|::CONFIG_ADDRESS);
+    let absent: |pc|::Event = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::In { port: 0xcfcu16, width: 4u8 });
+    expect(absent in |pc|::Event::Continue && board.processor.gpr[0] == 0xffffffffu64);
+    system.sata = |ahci|::reset(true);
+    let pci: |pc|::Event = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::In { port: 0xcfcu16, width: 4u8 });
+    expect(pci in |pc|::Event::Continue && board.processor.gpr[0] == 0x29228086u64);
+    send(@mutable board, @mutable system, 0xcf8u16, 4u8, |ahci|::CONFIG_ADDRESS + 4u32);
+    send(@mutable board, @mutable system, 0xcfcu16, 2u8, 6u32);
+    send(@mutable board, @mutable system, 0x1f7u16, 1u8, 0xecu32);
+    let ide: |pc|::Event = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::In { port: 0x1f7u16, width: 1u8 });
+    expect(ide in |pc|::Event::Continue && (board.processor.gpr[0] & 255u64) == 0u64 && !|ide|::interrupt(@system.disk));
+    let base: u64 = |ahci|::BASE as u64;
+    write_mmio(@mutable system, base +% 4u64, 2u64);
+    write_mmio(@mutable system, base +% 0x100u64, 0x400u64);
+    write_mmio(@mutable system, base +% 0x108u64, 0x800u64);
+    write_mmio(@mutable system, base +% 0x114u64, 1u64);
+    write_mmio(@mutable system, base +% 0x118u64, 0x11u64);
+    _ = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::Budget);
+    write_mmio(@mutable system, 0x400u64, 0x10005u64);
+    write_mmio(@mutable system, 0x408u64, 0x1000u64);
+    write_mmio(@mutable system, 0x1000u64, 0x00c88027u64);
+    write_mmio(@mutable system, 0x1004u64, 0x40000000u64);
+    write_mmio(@mutable system, 0x100cu64, 1u64);
+    write_mmio(@mutable system, 0x1080u64, 0x1800u64);
+    write_mmio(@mutable system, 0x108cu64, 511u64);
+    board.processor.gpr[7] = base +% 0x138u64;
+    board.processor.gpr[1] = 1u64;
+    let progress: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 16u64);
+    expect(progress.steps == 1u64 && progress.event in |pc|::Event::Continue && system.sata.issued == 1u64);
+    expect(|cold|::read(@mutable system, transaction(0x1800u64, |bus|::BusWidth::Byte8)).value == 0xa5u64);
+    expect(|cold|::read(@mutable system, transaction(0x19ffu64, |bus|::BusWidth::Byte8)).value == 0x5au64);
+    |cold|::synchronize(@board, @mutable system);
+    expect((system.io.asserted & 0x800u32) != 0u32 && |ahci|::interrupt(@system.sata));
+    write_mmio(@mutable system, base +% 0x110u64, 1u64);
+    write_mmio(@mutable system, base +% 8u64, 1u64);
+    _ = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::Budget);
+    |cold|::synchronize(@board, @mutable system);
+    expect((system.io.asserted & 0x800u32) == 0u32 && !|ahci|::interrupt(@system.sata));
 }
 
 machine write_mmio<'m>(

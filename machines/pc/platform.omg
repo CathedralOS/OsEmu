@@ -9,6 +9,7 @@ use {osemu_ioapic}/ioapic.omg;
 use {osemu_devices}/pit.omg;
 use {osemu_vga}/vga.omg;
 use {osemu_ide}/ide.omg;
+use {osemu_ahci}/ahci.omg;
 use {osemu_devices}/pic.omg;
 use pc.omg;
 use piix.omg;
@@ -18,6 +19,8 @@ use {osemu_flash}/flash.omg;
 
 public data System<'mem> {
     disk: |ide|::Controller<'mem>;
+    sata: |ahci|::Controller;
+    sata_dirty: bool8;
     memory: |physical|::Map<'mem>;
     video: |vga|::Controller;
     vram: @'mem mutable [u8];
@@ -78,8 +81,8 @@ machine ordinary<'m>(
     reaches none
 {
     let end: u64 = address +% 8u64;
-    address >= 0x100000u64 && address <= |physical|::LOW_END - 8u64 && !system.memory.mask_a20 && ((system.video.command & 2u32) == 0u32 || ((system.video.framebuffer == 0u64
-        || end <= system.video.framebuffer) && (system.video.mmio == 0u64 || end <= system.video.mmio)))
+    address >= 0x100000u64 && address <= |physical|::LOW_END - 8u64 && end <= system.memory.ram.data_bytes.length && !system.memory.mask_a20 && ((system.video.command & 2u32) == 0u32
+        || ((system.video.framebuffer == 0u64 || end <= system.video.framebuffer) && (system.video.mmio == 0u64 || end <= system.video.mmio)))
 }
 
 // Keep wide code fetches below the first live BAR. Recompute at each
@@ -102,6 +105,32 @@ machine fetch_end(
 }
 
 const TOP: u64 = 0x100000000u64;
+
+// A 32-bit HBA can reach only the complete low RAM bank. Validate
+// that span as one physical transaction before lending it to the DMA
+// engine. Never expose packed high RAM as bytes in the PCI hole.
+public machine dma_bytes(
+    size: u64
+) -> u64
+    reaches none
+{
+    let low: u64 = |physical|::low_size(size);
+    let base: u64 = |physical|::packed(0u64, low);
+    transition base == 0u64 && low <= size {
+        true -> low,
+        false -> 0u64
+    }
+}
+
+machine abar<'m>(
+    system: @System<'m>,
+    access: |bus|::BusAccess64
+) -> bool8
+    reaches none
+{
+    system.sata.present && access.address >= 0x100000u64 && access.address < TOP - |flash|::MAX_SIZE && (system.sata.bar as u64) >= |physical|::low_size(system.memory.ram.data_bytes.length)
+        && access.width == |bus|::BusWidth::Word32 && |ahci|::claims(@system.sata, access.address)
+}
 
 // CODE is read-only above VARS. The upper ROM has no PAM shadow and
 // cannot intersect either APIC, but a guest can map a VGA BAR over it.
@@ -177,6 +206,10 @@ public machine read<'m>(
                 false -> |bus|::fault_read64(|fault|::HardwareFaultKind::UnmappedRead, 0u64, 0u32)
             }
         },
+        access.kind == |bus|::BusAccessKind::DataRead && abar(system, access) -> {
+            let value: u32 = |ahci|::read(@system.sata, (address & 4095u64) as u32);
+            |bus|::ok_read64(value as u64, 0u32)
+        },
         _ -> |physical|::read(@system.memory, access)
     };
     result
@@ -227,6 +260,23 @@ public machine write<'m>(
                 false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
             }
         },
+        access.kind == |bus|::BusAccessKind::DataWrite && abar(system, access) -> {
+            let limit: u64 = dma_bytes(system.memory.ram.data_bytes.length);
+            match system.memory.ram.base == 0u64 && limit > 0u64 && limit <= system.memory.ram.data_bytes.length {
+                true -> {
+                    |ahci|::write(
+                        @mutable system.sata,
+                        @mutable system.memory.ram.data_bytes[..limit],
+                        @mutable system.disk.drive,
+                        (address & 4095u64) as u32,
+                        (value & 0xffffffffu64) as u32
+                    );
+                    system.sata_dirty = true;
+                    |bus|::ok_write(0u32)
+                },
+                false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
+            }
+        },
         _ -> |physical|::write(@mutable system.memory, access, value)
     };
     result
@@ -242,7 +292,8 @@ Clock<'m> satisfies |cpu|::WindowClock<System<'m>> {
         reaches none
     {
         transition {
-            board.local.current == 1u32 || board.local.requested != 0u8 || board.io.ready != 0u32 || (board.local.tpr >> 4u8) != priority -> false,
+            board.sata_dirty || board.local.current == 1u32 || board.local.requested != 0u8 || board.io.ready != 0u32 || (board.local.tpr >> 4u8) != priority ->
+                false,
             board.local.current == 0u32 -> true,
             _ -> advance_timer(board)
         }
@@ -298,6 +349,16 @@ public SystemBus<'m> satisfies |bus|::HardwareBus64<System<'m>> {
     }
 }
 
+// A SATA disk has a single guest owner. PIIX still exposes its
+// secondary channel, including the installation CD.
+machine primary_port(
+    port: u16
+) -> bool8
+    reaches none
+{
+    (port >= 0x1f0u16 && port <= 0x1f7u16) || port == 0x3f6u16
+}
+
 public machine dispatch<'m>(
     board: @mutable |pc|::Pc,
     system: @mutable System<'m>,
@@ -309,6 +370,12 @@ public machine dispatch<'m>(
     let result: |pc|::Event = match reason {
         |cpu|::Exit::In { port, width } -> {
             let reply: |vga|::Read = match {
+                system.sata.present && |piix|::selected(address, |ahci|::CONFIG_ADDRESS, port, width) ->
+                    |vga|::Read {
+                        handled: true,
+                        value: |ahci|::config_read(@system.sata, |piix|::offset(address, port), width)
+                    },
+                system.sata.present && primary_port(port) && |ide|::claims(@system.disk, port, width) -> |vga|::Read { handled: true, value: 0u32 },
                 |piix|::selected(address, 0x80001000u32, port, width) ->
                     |vga|::Read {
                         handled: true,
@@ -326,6 +393,11 @@ public machine dispatch<'m>(
         },
         |cpu|::Exit::Out { port, width, value } -> {
             let handled: bool8 = match {
+                system.sata.present && |piix|::selected(address, |ahci|::CONFIG_ADDRESS, port, width) -> {
+                    system.sata_dirty = true;
+                    |ahci|::config_write(@mutable system.sata, |piix|::offset(address, port), width, value)
+                },
+                system.sata.present && primary_port(port) && |ide|::claims(@system.disk, port, width) -> true,
                 |piix|::selected(address, 0x80001000u32, port, width) -> |vga|::config_write(@mutable system.video, |piix|::offset(address, port), width, value),
                 _ -> |vga|::write(@mutable system.video, system.vram, port, width, value)
             };
@@ -335,6 +407,14 @@ public machine dispatch<'m>(
             }
         },
         _ -> |pc|::dispatch(board, reason)
+    };
+    match system.sata_dirty {
+        true -> {
+            system.sata_dirty = false;
+            let active: bool8 = |ahci|::interrupt(@system.sata);
+            _ = |pic|::set_irq(@mutable board.devices.pic, |ahci|::IRQ, active);
+        },
+        false -> {}
     };
     result
 }
@@ -501,7 +581,7 @@ machine issue<'m>(
     // EOI and route writes can make an IOAPIC vector deliverable. Return
     // for synchronization before the next attempt, even with IF clear.
     transition {
-        reason in |cpu|::Exit::Budget && steps < budget && !interrupt && system.io.ready == 0u32 && board.processor.cr8_writes == writes ->
+        reason in |cpu|::Exit::Budget && steps < budget && !interrupt && !system.sata_dirty && system.io.ready == 0u32 && board.processor.cr8_writes == writes ->
             issue(board, system, pic, budget, steps),
         _ -> finish(board, system, reason, writes, steps)
     }

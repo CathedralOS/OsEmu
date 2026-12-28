@@ -151,10 +151,22 @@ machine divisor(
     check(get(@apic, 0x3E0u16) == code);
     set(@mutable apic, 0x380u16, 3u32);
     check(|lapic|::until_timer(@apic) == scale *% 3u64);
-    |lapic|::tick(@mutable apic, scale *% 3u64 -% 1u64);
+    // Cross a divider edge exactly, then hand the final count back
+    // without consuming the clock that can expire the timer.
+    |lapic|::tick(@mutable apic, scale -% 1u64);
+    check(|lapic|::try_clock(@mutable apic));
+    check(apic.phase == 0u64 && apic.current == 2u32 && |lapic|::until_timer(@apic) == scale *% 2u64);
+    check(|lapic|::try_clock(@mutable apic));
+    check(|lapic|::until_timer(@apic) == scale *% 2u64 -% 1u64);
+    |lapic|::tick(@mutable apic, scale -% 1u64);
+    check(!|lapic|::try_clock(@mutable apic));
+    check(apic.phase == 0u64 && apic.current == 1u32 && !|lapic|::pending(@apic));
+    |lapic|::tick(@mutable apic, scale -% 1u64);
+    check(!|lapic|::try_clock(@mutable apic));
     check(!|lapic|::pending(@apic) && get(@apic, 0x390u16) == 1u32 && |lapic|::until_timer(@apic) == 1u64);
     |lapic|::tick(@mutable apic, 1u64);
     check(|lapic|::pending(@apic) && get(@apic, 0x390u16) == 0u32);
+    check(|lapic|::try_clock(@mutable apic));
     check(|lapic|::acknowledge(@mutable apic) == 0x81u8);
     set(@mutable apic, 0xB0u16, 0u32);
     |lapic|::tick(@mutable apic, 0xFFFF_FFFF_FFFF_FFFFu64);

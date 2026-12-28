@@ -195,6 +195,18 @@ with its matching transcript and ISO. Use disposable guest credentials.
 Typed secrets can remain in checkpoints, recorded inputs and process
 arguments. Keep those files private.
 
+To test field navigation without submitting the form, use a separate
+restore and [literal COM1 input](reset-frame.md#type-without-pressing-enter).
+The following sent a name, one Tab and a hostname. Subiquity repainted
+the name as `Test Lab` and showed `omegavm` in the focused server name
+field. This run stops at the echoed hostname and discards its changes.
+
+```
+gzip -dc build/profile.osfc.gz | build/reset/osemu_reset --ram=4096 --load \
+  --steps=4000000000 $'--send-raw=Test Lab\tomegavm\nomegavm' \
+  --sparse=64,16384 --map-iso system.iso >build/fields.serial 2>build/fields.log
+```
+
 The tested choices were **Skip Ubuntu Pro setup for now**, then Tab
 and Enter from the unchecked **Install OpenSSH server** box. The
 installer advanced directly to **Installing system** and began

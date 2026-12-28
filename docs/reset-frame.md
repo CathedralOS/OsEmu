@@ -286,3 +286,29 @@ build/reset/osemu_reset --ram=1024 \
   $'--dialog=localhost login:\nroot\n# \nuname -m; cat /etc/alpine-release; rc-status; echo LIVE-$((7*6))\nLIVE-42' \
   --cdrom build/live-alpine.iso "$VARS" < "$CODE"
 ```
+
+### Type without pressing Enter
+
+Use `--dialog-raw` to wait for a prompt and send literal bytes.
+On a restored checkpoint use `--send-raw` to start with input instead.
+Add `--save-` in place of the leading `--` to stop with a new OSFC on
+stdout. Each send and wait must be nonempty. LF separates fields and
+NUL is excluded. Send an explicit CR for Enter. These examples use
+shell ANSI-C quoting to pass the actual bytes.
+
+Restore the [two-core Alpine shell](../devices/fw_cfg/#advertise-com1-for-serial-console-redirection).
+Stop on the echo of an unfinished command, then continue it in two ways.
+
+```
+build/reset/osemu_reset --ram=512 --load --steps=100000000 \
+  $'--save-send-raw=echo RAW-$((7*6))\n$((7*6))' --map-iso build/apic.iso \
+  <build/spcr.osfc >build/pending.osfc 2>build/pending.log
+build/reset/osemu_reset --ram=512 --load --steps=100000000 \
+  $'--send-raw=\r\nRAW-42' --map-iso build/apic.iso <build/pending.osfc
+build/reset/osemu_reset --ram=512 --load --steps=100000000 \
+  $'--send-raw=-LITERAL\r\nRAW-42-LITERAL' --map-iso build/apic.iso <build/pending.osfc
+```
+
+The first continuation printed `RAW-42`. The second printed
+`RAW-42-LITERAL`, confirming the shell still had the whole line pending.
+An empty raw send returned status 2 and zero stdout bytes.

@@ -620,6 +620,48 @@ machine ram_timer_window()
     check(state.sys.elr == |board|::RAM + 4u64 && state.pc == |board|::RAM + 644u64 && state.retired == 22u64);
 }
 
+machine server_snapshot_size_bounds()
+    satisfies VirtTests::run
+{
+    check(!|snapshot|::server_ram(0x20000000u64) && !|snapshot|::server_ram(0x40001000u64));
+    check(|snapshot|::server_ram(0x40000000u64) && |snapshot|::server_ram(0x80000000u64));
+    check(|snapshot|::firmware_limit(0x20000000u64) == |snapshot|::MAX);
+    check(|snapshot|::firmware_limit(0x80000001u64) == |snapshot|::MAX);
+    let one: u64 = |snapshot|::firmware_limit(0x40000000u64);
+    let two: u64 = |snapshot|::firmware_limit(0x80000000u64);
+    check(one > |snapshot|::MAX && two -% one == 262144u64 * 4104u64);
+}
+
+machine server_snapshot_header()
+    satisfies VirtTests::run
+{
+    mutable header: [u8; 40];
+    |bytes|::store_u64_le(@mutable header[..], 0u64, 0x000000065641534Fu64);
+    |bytes|::store_u64_le(@mutable header[..], 16u64, 0x40000000u64);
+    |bytes|::store_u64_le(@mutable header[..], 24u64, 3825512448u64);
+    header[32] = 63u8; // read-only disk, RTC and CPU phase 15
+    let max: u64 = |snapshot|::firmware_limit(0x40000000u64);
+    let info: |snapshot|::Info = |snapshot|::inspect_header(@header[..], max);
+    check(info.valid && info.firmware && info.scaled && info.rtc && info.cpu_phase == 15u64 && info.read_only);
+    check(!|snapshot|::inspect_header(@header[..39], max).valid);
+    check(!|snapshot|::inspect_header(@header[..], max +% 4104u64).valid);
+    check(!|snapshot|::inspect_header(@header[..], max -% 1u64).valid);
+    header[32] = 61u8;
+    check(!|snapshot|::inspect_header(@header[..], max).valid); // missing RTC
+    header[32] = 62u8;
+    check(!|snapshot|::inspect_header(@header[..], max).valid); // writable media
+    header[32] = 3u8;
+    header[4] = 5u8;
+    check(!|snapshot|::inspect_header(@header[..], max).valid); // large guest in v5
+    |bytes|::store_u64_le(@mutable header[..], 16u64, 0x20000000u64);
+    header[4] = 6u8;
+    let minimal: u64 = max -% (262144u64 * 4104u64);
+    check(!|snapshot|::inspect_header(@header[..], minimal).valid); // small guest in v6
+    header[4] = 5u8;
+    header[32] = 1u8;
+    check(|snapshot|::inspect_header(@header[..], minimal).valid);
+}
+
 machine scaled_timer_window()
     satisfies VirtTests::run
 {

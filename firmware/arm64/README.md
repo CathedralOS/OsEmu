@@ -129,6 +129,29 @@ and the entire 64 MiB variable image. All numbers are little-endian.
 The code image and block disk remain external. Check their release
 hashes separately and keep the checkpoint private.
 
+### Optional UEFI server profiles
+
+Put `--server=1024` or `--server=2048` before the firmware option to
+select 1 or 2 GiB of RAM and a 1 GHz CPU. The 62.5 MHz timers tick
+once per 16 CPU steps, including during firmware startup. Both profiles
+use the 100 billion step budget and PL031. Standard firmware options
+retain their original memory size and timing.
+
+Use the same profile on resume. Server profiles use OSAV v6 with the
+same firmware payload as v5. The header requires RTC flag bit 1 and
+stores the CPU phase in bits 2 through 5. This example saves at two
+different phases of the counter and compares against a cold boot.
+
+```
+app/osemu_arm64 --server=1024 --save-uefi-at=50000003 /opt/homebrew/share/qemu/edk2-arm-vars.fd </opt/homebrew/share/qemu/edk2-aarch64-code.fd >early.osav
+app/osemu_arm64 --server=1024 --resave-uefi-at=50000017 /opt/homebrew/share/qemu/edk2-aarch64-code.fd <early.osav >split.osav
+app/osemu_arm64 --server=1024 --save-uefi-at=50000017 /opt/homebrew/share/qemu/edk2-arm-vars.fd </opt/homebrew/share/qemu/edk2-aarch64-code.fd >direct.osav
+cmp split.osav direct.osav
+```
+
+Both captures at 50,000,017 steps had SHA-256
+`be8d0daab41acb0cf397f33fed47f00a84f4c2bdc9d90c2f794e226c3f0ecfdf`.
+
 ### From firmware reset to the Alpine login prompt
 
 Use the Alpine 3.22.2 virt ISO linked below. Keep the ISO intact and
@@ -424,8 +447,9 @@ The systemd profile executes 16 CPU steps per 62.5 MHz timer tick.
 This models a 1 GHz CPU at one instruction per cycle. It gives udev
 time to enumerate ttyAMA0 before systemd's 90-second device deadline.
 WFI jumps directly to the next interrupt source in whole counter ticks.
-The systemd and Casper profiles allow up to 100 billion steps per run
-or resume. Other profiles retain one step per tick and a 10 billion step limit.
+The direct systemd and Casper profiles allow up to 100 billion steps
+per run or resume. Other direct Linux profiles retain one step per tick
+and a 10 billion step limit.
 
 `--systemd-login` waits for the literal `ubuntu login: ` including its
 trailing space. It sends no credentials. For other waits and inputs,

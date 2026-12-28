@@ -197,6 +197,19 @@ public machine firmware_ram(
     }
 }
 
+public machine ram_override(
+    options: @[u8]
+) -> u64
+    reaches none
+{
+    let size: u64 = match {
+        |slice|::bytes_starts_with(options, "--server=1024") -> 0x40000000u64,
+        |slice|::bytes_starts_with(options, "--server=2048") -> 0x80000000u64,
+        _ -> 0u64
+    };
+    size
+}
+
 // Keep the standard raw-disk reader for ordinary sector images. Larger
 // firmware media use the same checked ISO loader as direct Casper boots.
 machine large_disk(
@@ -229,24 +242,29 @@ public machine main()
     terminates?
     reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |exit|::ProcessExit
 {
-    // Keep the optional clock prefix alongside the boot mode for the
+    // Keep the optional clock or RAM prefix alongside the mode for the
     // image loader. The command and dialog parsers only see the mode.
-    mutable flag: [u8; 4101];
+    mutable flag: [u8; 4109];
     let first: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable flag[..4096]);
     let rtc: bool8 = first in |args|::ArgumentRead::Ok && first.length == 5u64 && |slice|::bytes_equal(@flag[..5], "--rtc");
-    let arg: |args|::ArgumentRead = match rtc {
-        true -> |args|::ProcessArgumentReader::read_argument(2u64, @mutable flag[5..]),
-        false -> first
-    };
-    let skip: u64 = match rtc {
-        true -> 5u64,
+    let memory: u64 = match first in |args|::ArgumentRead::Ok && first.length == 13u64 {
+        true -> ram_override(@flag[..13]),
         false -> 0u64
     };
-    let base: u64 = match rtc {
+    let skip: u64 = match {
+        rtc -> 5u64,
+        memory != 0u64 -> 13u64,
+        _ -> 0u64
+    };
+    let arg: |args|::ArgumentRead = match skip > 0u64 && skip <= 13u64 {
+        true -> |args|::ProcessArgumentReader::read_argument(2u64, @mutable flag[skip..skip + 4096u64]),
+        false -> first
+    };
+    let base: u64 = match skip > 0u64 {
         true -> 2u64,
         false -> 1u64
     };
-    let count: u64 = match arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && skip <= 5u64 && |slice|::bytes_starts_with(
+    let count: u64 = match arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && skip <= 13u64 && |slice|::bytes_starts_with(
             @flag[skip..skip + arg.length],
             "--"
         ) {
@@ -256,18 +274,20 @@ public machine main()
     let input: @[u8] = @flag[..count];
     let mode: @[u8] = @flag[skip..count];
     let step: u64 = target (mode);
+    let max_save: u64 = |snapshot|::firmware_limit(memory);
     let large: bool8 = match uefi(mode) || uefi_load(mode) {
         true -> blocks? large_disk(base +% 2u64),
         false -> false
     };
     let code: i32 = match {
+        memory != 0u64 && !uefi(mode) && !uefi_load(mode) -> fail("--server=1024 or --server=2048 requires an ARM64 firmware mode"),
         rtc && (loading(mode) || |slice|::bytes_equal(mode, "--raw") || |slice|::bytes_equal(mode, "--fb-ppm") || |slice|::bytes_equal(mode, "--gzip-payload") || |slice|::bytes_equal(mode, "--zstd-payload")) ->
             fail("--rtc applies only to a fresh Linux boot or device tree"),
         invalid_dialog(mode) -> fail("expected alternating serial waits and input lines, ending with a wait"),
         large && uefi(mode) -> blocks? |optical|::run::<Virt>(base +% 1u64, true, input, 0u64),
-        large && uefi_load(mode) -> blocks? |optical|::run::<Virt>(2u64, true, mode, |snapshot|::MAX),
+        large && uefi_load(mode) -> blocks? |optical|::run::<Virt>(base +% 1u64, true, input, max_save),
         uefi(mode) -> blocks? |input|::configured::<Virt>(true, base +% 1u64, input),
-        uefi_load(mode) -> blocks? |input|::configured_checkpoint::<Virt>(2u64, mode, |snapshot|::MAX),
+        uefi_load(mode) -> blocks? |input|::configured_checkpoint::<Virt>(base +% 1u64, input, max_save),
         casper(mode) -> blocks? |optical|::run_limit::<Virt>(base +% 1u64, true, input, 0u64, |loader|::MAX_IMAGE),
         casper_load(mode) -> blocks? |optical|::run::<Virt>(2u64, false, mode, |snapshot|::MAX),
         loading(mode) -> {
@@ -296,8 +316,8 @@ machine usage(
     reaches |process|::StandardError
 {
     |stderr|::ErrorConsole::write_line("usage: osemu_arm64 [--rtc] [--dtb|--shell=COMMAND|--root-shell=COMMAND|--local-shell=COMMAND|--save-[root-|local-]at=STEP|--save-[root-|local-]prompt] [initrd [disk]] < Image");
-    |stderr|::ErrorConsole::write_line("       osemu_arm64 --uefi-shell|--uefi-dialog=PLAN|--uefi-dtb|--save-uefi-at=STEP|--save-uefi-dialog=PLAN vars.fd [disk] < code.fd");
-    |stderr|::ErrorConsole::write_line("       osemu_arm64 --load-uefi-dialog=PLAN|--resave-uefi-dialog=PLAN|--resave-uefi-at=STEP code.fd [disk] < checkpoint.osav");
+    |stderr|::ErrorConsole::write_line("       osemu_arm64 [--server=1024|--server=2048] --uefi-shell|--uefi-dialog=PLAN|--uefi-dtb|--save-uefi-at=STEP|--save-uefi-dialog=PLAN vars.fd [disk] < code.fd");
+    |stderr|::ErrorConsole::write_line("       osemu_arm64 [--server=1024|--server=2048] --load-uefi-dialog=PLAN|--resave-uefi-dialog=PLAN|--resave-uefi-at=STEP code.fd [disk] < checkpoint.osav");
     |stderr|::ErrorConsole::write_line("       osemu_arm64 [--rtc] --fb-dtb|--fb-shell=COMMAND initrd [disk] < Image");
     |stderr|::ErrorConsole::write_line("       osemu_arm64 --fb-ppm < frame.xrgb > frame.ppm");
     |stderr|::ErrorConsole::write_line("       osemu_arm64 [--rtc] --live-login|--live-dialog=PLAN|--live-dtb|--save-live-at=STEP initrd disk.iso < Image");
@@ -317,9 +337,11 @@ Virt satisfies |input|::Guest {
         // Reserve address space for the largest profile. Only expose
         // the selected RAM slice to the DTB and board.
         let raw: bool8 = |slice|::bytes_equal(options, "--raw");
-        transition raw {
-            true -> |loader|::SIZE,
-            false -> |loader|::LARGE_SIZE
+        let memory: u64 = ram_override(options);
+        transition {
+            raw -> |loader|::SIZE,
+            memory != 0u64 -> memory,
+            _ -> |loader|::LARGE_SIZE
         }
     }
 
@@ -333,9 +355,15 @@ Virt satisfies |input|::Guest {
         reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
     {
         let rtc: bool8 = |slice|::bytes_starts_with(packed, "--rtc");
-        let options: @[u8] = match rtc && packed.length >= 5u64 {
-            true -> @packed[5..],
-            false -> packed
+        let memory: u64 = ram_override(packed);
+        let options: @[u8] = match {
+            rtc && packed.length >= 5u64 -> @packed[5..],
+            memory != 0u64 && packed.length >= 13u64 -> @packed[13..],
+            _ -> packed
+        };
+        let bank: u64 = match memory != 0u64 {
+            true -> memory,
+            false -> firmware_ram(media.length)
         };
         let zstd: bool8 = |slice|::bytes_equal(options, "--zstd-payload");
         let root: bool8 = |slice|::bytes_starts_with(options, "--root-shell=") || |slice|::bytes_starts_with(options, "--save-root-");
@@ -352,8 +380,8 @@ Virt satisfies |input|::Guest {
             false -> |loader|::memory_size(primary.length)
         };
         let code: i32 = match {
-            uefi_load(options) -> firmware_resume(primary, @secondary[..], ram, media, options, save),
-            uefi(options) -> cold(primary, secondary, ram, media, options),
+            uefi_load(options) -> firmware_resume(primary, @secondary[..], ram, media, options, save, bank),
+            uefi(options) -> cold(primary, secondary, ram, media, options, bank),
             loading(options) -> resume(primary, ram, media, options, save),
             |slice|::bytes_equal(options, "--fb-ppm") ->
                 match secondary.length == 0u64 && |frame|::raw(primary) {
@@ -440,12 +468,12 @@ machine cold(
     variables: @mutable [u8],
     ram: @mutable [u8],
     media: @mutable [u8],
-    options: @[u8]
+    options: @[u8],
+    size: u64
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
-    let size: u64 = firmware_ram(media.length);
-    let limit: u64 = match size == |loader|::LARGE_SIZE {
+    let limit: u64 = match size >= |loader|::LARGE_SIZE {
         true -> EXTENDED_BUDGET,
         false -> BUDGET
     };
@@ -461,6 +489,7 @@ machine cold(
                 _ -> {
                     mutable b: |board|::Board = |board|::disk(@mutable ram[..size], media, true);
                     b.flash = |nor|::attach(code, variables);
+                    b.scaled = |snapshot|::server_ram(size);
                     |board|::install_rtc(@mutable b);
                     mutable state: |cpu|::Cpu = |cpu|::create(0u64);
                     state.nzcv = 0x40000000u64;
@@ -487,13 +516,13 @@ machine firmware_resume(
     ram: @mutable [u8],
     media: @mutable [u8],
     options: @[u8],
-    save: u64
+    save: u64,
+    size: u64
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
     let info: |snapshot|::Info = |snapshot|::inspect(src);
-    let size: u64 = firmware_ram(media.length);
-    let limit: u64 = match size == |loader|::LARGE_SIZE {
+    let limit: u64 = match size >= |loader|::LARGE_SIZE {
         true -> EXTENDED_BUDGET,
         false -> BUDGET
     };
@@ -511,6 +540,7 @@ machine firmware_resume(
                         true -> {
                             mutable b: |board|::Board = |board|::disk(@mutable ram[..info.ram], media, true);
                             b.flash = |nor|::attach(code, @mutable variables[..|nor|::BANK]);
+                            b.scaled = |snapshot|::server_ram(size);
                             |board|::install_rtc(@mutable b);
                             mutable state: |cpu|::Cpu = |cpu|::create(0u64);
                             let offset: u64 = dialog_offset(options);

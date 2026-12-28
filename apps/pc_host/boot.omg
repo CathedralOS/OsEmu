@@ -123,15 +123,19 @@ machine bootstrap<'m>(
             |pc|::Event::Continue
         },
         reason in |cpu|::Exit::Budget -> |pc|::Event::Continue,
-        state.cpu.ins.pending && reason in |cpu|::Exit::In -> {
-            // A string input response goes only to the pending store.
-            // Avoid copying two whole CPU caches for each word of a CD.
+        reason in |cpu|::Exit::In -> {
+            // complete_in updates only the accumulator or the pending
+            // INS transfer. Preserve the high accumulator bytes on INB
+            // and INW without copying the decoder and TLB on each poll.
+            board.processor.gpr[0] = state.cpu.gpr[0];
             board.processor.ins = state.cpu.ins;
             let outcome: |pc|::Event = |cold|::dispatch(board, memory, reason);
+            state.cpu.gpr[0] = board.processor.gpr[0];
             state.cpu.ins = board.processor.ins;
             board.processor.ins = |cpu|::InputStore { .. };
             outcome
         },
+        reason in |cpu|::Exit::Out -> |cold|::dispatch(board, memory, reason),
         legacy && reason in |cpu|::Exit::Halted && |cpu|::interrupt_ready(@state.cpu) -> {
             board.processor = state.cpu;
             let awake: bool8 = |cold|::wake(board, memory);

@@ -67,6 +67,80 @@ machine disk_checkpoint()
     check(again[3175] == 27u8);
 }
 
+machine external_checkpoint()
+    satisfies VirtTests::run
+{
+    mutable ram: [u8; 8192];
+    mutable disk: [u8; 2048];
+    mutable out: [u8; 6832];
+    mutable again: [u8; 6832];
+    mutable c: |cpu|::Cpu = |cpu|::create(|board|::RAM);
+    ram[8191] = 31u8;
+    disk[0] = 1u8;
+    disk[2047] = 7u8;
+    mutable b: |board|::Board = |board|::disk(@mutable ram[..], @mutable disk[..], true);
+    b.external_media = true;
+    check(|snapshot|::measure(@b) == 0u64);
+    b.scaled = true;
+    b.cpu_phase = 5u64;
+    |board|::install_rtc(@mutable b);
+    check(|snapshot|::measure(@b) == out.length);
+    check(|snapshot|::save(@c, @b, 37u64, 0x0A2320u64, @mutable out[..]));
+    let info: |snapshot|::Info = |snapshot|::inspect(@out[..]);
+    check(info.valid && info.external_media && info.read_only && info.disk == 2048u64);
+    check(out[4] == 4u8 && info.scaled && info.rtc && info.cpu_phase == 5u64 && info.step == 37u64 && info.recent == 0x0A2320u64);
+    out[4] = 5u8;
+    check(!|snapshot|::inspect(@out[..]).valid);
+    out[4] = 4u8;
+    out[32] = out[32] ^ 1u8;
+    check(!|snapshot|::inspect(@out[..]).valid);
+    out[32] = out[32] ^ 1u8;
+    |bytes|::store_u64_le(@mutable out[..], 24u64, 2560u64);
+    check(!|snapshot|::inspect(@out[..]).valid);
+    |bytes|::store_u64_le(@mutable out[..], 24u64, 0x200000800u64);
+    check(!|snapshot|::inspect(@out[..]).valid);
+    |bytes|::store_u64_le(@mutable out[..], 24u64, 2048u64);
+
+    // A same-sized image differing only in the last byte must fail atomically.
+    mutable other: [u8; 2048];
+    mutable sentinel: [u8; 8192];
+    other[0] = 1u8;
+    sentinel[0] = 19u8;
+    mutable wrong: |board|::Board = |board|::disk(@mutable sentinel[..], @mutable other[..], true);
+    wrong.scaled = true;
+    wrong.external_media = true;
+    c.pc = 7u64;
+    check(!|snapshot|::restore(@mutable c, @mutable wrong, @out[..]));
+    check(c.pc == 7u64 && !wrong.rtc.present && wrong.ram.data_bytes.length == 8192u64 && wrong.ram.data_bytes[0] == 19u8);
+    mutable next: [u8; 8192];
+    mutable media: [u8; 2048];
+    media[0] = 1u8;
+    media[2047] = 7u8;
+    mutable dest: |board|::Board = |board|::disk(@mutable next[..], @mutable media[..], true);
+    dest.scaled = true;
+    check(!|snapshot|::restore(@mutable c, @mutable dest, @out[..]));
+    dest.external_media = true;
+    out[6831] = out[6831] ^ 1u8;
+    check(!|snapshot|::restore(@mutable c, @mutable dest, @out[..]));
+    out[6831] = out[6831] ^ 1u8;
+    check(|snapshot|::restore(@mutable c, @mutable dest, @out[..]));
+    check(c.pc == |board|::RAM && dest.rtc.present && dest.cpu_phase == 5u64);
+    check(dest.ram.data_bytes.length == 8192u64 && dest.ram.data_bytes[8191] == 31u8);
+    check(|snapshot|::save(@c, @dest, 37u64, 0x0A2320u64, @mutable again[..]));
+    check(|slice|::bytes_equal(@again[..], @out[..]));
+}
+
+machine external_read_only()
+    satisfies VirtTests::run
+{
+    mutable ram: [u8; 4096];
+    mutable disk: [u8; 2048];
+    mutable b: |board|::Board = |board|::disk(@mutable ram[..], @mutable disk[..], false);
+    b.scaled = true;
+    b.external_media = true;
+    check(|snapshot|::measure(@b) == 0u64);
+}
+
 machine clock_checkpoint()
     satisfies VirtTests::run
 {

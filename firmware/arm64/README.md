@@ -189,8 +189,8 @@ The systemd profile executes 16 CPU steps per 62.5 MHz timer tick.
 This models a 1 GHz CPU at one instruction per cycle. It gives udev
 time to enumerate ttyAMA0 before systemd's 90-second device deadline.
 WFI jumps directly to the next interrupt source in whole counter ticks.
-The other profiles retain one step per tick and their 10 billion step
-limit. A systemd run or resume allows up to 100 billion steps.
+The systemd and Casper profiles allow up to 100 billion steps per run
+or resume. Other profiles retain one step per tick and a 10 billion step limit.
 
 `--systemd-login` waits for the literal `ubuntu login: ` including its
 trailing space. It sends no credentials. For other waits and inputs,
@@ -231,6 +231,74 @@ matched QEMU 11.0.2 byte for byte. Their SHA-256 was
 `f504fa84183d7b0df35b19d6aa71e5df4d1cfb36153572a42fb257fc3e5e5dd3`.
 Timestamps and service ordering earlier in the log differ between the
 two emulators.
+
+## Ubuntu Server live ISO with Casper
+
+The ARM64 profile boots the ISO's kernel and initramfs directly and
+attaches the entire ISO as a read-only VirtIO block disk. Ubuntu's
+Casper scripts discover the partition, mount the installer layers and
+build a writable overlay in RAM. `init=/bin/sh` selects a shell in
+that live root. This example stops before installation.
+
+Download the [Ubuntu 24.04.5 live server ARM64 ISO](https://cdimage.ubuntu.com/ubuntu/releases/24.04/release/ubuntu-24.04.5-live-server-arm64.iso)
+into `build/arm64/casper/`. Check the 3,825,512,448-byte file against
+[Ubuntu's SHA256SUMS](https://cdimage.ubuntu.com/ubuntu/releases/24.04/release/SHA256SUMS).
+The reference image has SHA-256
+`f12484464c7d4d73e2167e0a7dbda1e669f8fae9bcf778dc0944937034b320cb`.
+The launcher reads the complete ISO into host memory. It accepts
+whole 2,048-byte sectors up to 8 GiB and allocates 512 MiB of guest
+RAM for either kernel. Use a tar implementation with ISO support.
+
+```
+omega build --build-dir build/arm64/casper/app apps/arm64/build.omg
+cd build/arm64/casper
+shasum -a 256 ubuntu-24.04.5-live-server-arm64.iso
+tar xOf ubuntu-24.04.5-live-server-arm64.iso casper/hwe-vmlinuz >hwe-vmlinuz
+tar xOf ubuntu-24.04.5-live-server-arm64.iso casper/hwe-initrd >hwe-initrd
+app/osemu_arm64 --zstd-payload <hwe-vmlinuz >hwe.zst
+zstd -dc hwe.zst >hwe-Image
+app/osemu_arm64 --rtc "--casper-shell=uname -mr; readlink /proc/1/exe; grep ' /cdrom ' /proc/mounts; grep ' / ' /proc/mounts | cut -c1-170; cat /cdrom/.disk/info; head -2 /etc/os-release; echo CASPER-\$((6*7))" hwe-initrd ubuntu-24.04.5-live-server-arm64.iso <hwe-Image
+```
+
+The ISO's HWE kernel and initrd matched the netboot `linux` and
+`initrd` files above byte for byte. The guest reported
+`7.0.0-31-generic aarch64`, PID 1 `/usr/bin/dash`, a read-only ISO9660
+mount of `/dev/vda1` at `/cdrom`, and a writable `/cow` overlay
+including `ubuntu-server-minimal.ubuntu-server.installer.generic-hwe.squashfs`.
+The command printed `CASPER-42` and returned to the shell at
+PC `0xffff800081086bb8` after `0x459a8bcd3` retired instructions.
+
+To compare with QEMU, run the following in the same directory. Enter
+the same command at the shell prompt, with `echo CASPER-$((6*7))`
+at the end. The 610 bytes from the echoed `uname` through the next
+`# ` prompt matched QEMU byte for byte, with SHA-256
+`37b17ef4f5bead71e8292603e660c73363bd8c61ed39ed5564d5cde3e41b3c01`.
+
+```
+app/osemu_arm64 --rtc --casper-dtb hwe-initrd ubuntu-24.04.5-live-server-arm64.iso <hwe-Image >hwe.dtb
+qemu-system-aarch64 -machine virt,accel=tcg,gic-version=2 -cpu cortex-a53 -smp 1 -m 512M -nodefaults -display none -serial mon:stdio -rtc base=2026-01-01T00:00:00,clock=vm -kernel hwe-Image -initrd hwe-initrd -dtb hwe.dtb -drive if=none,file=ubuntu-24.04.5-live-server-arm64.iso,readonly=on,format=raw,id=disk -device virtio-blk-device,drive=disk,bus=virtio-mmio-bus.0 -append 'earlycon=pl011,0x09000000 console=ttyAMA0 nokaslr rootfstype=ramfs boot=casper ro init=/bin/sh'
+```
+
+### Reusing a live shell
+
+Casper checkpoints use OSAV v4. They retain v3 timing, optional RTC,
+device state and sparse RAM. The disk field records the ISO byte length
+and the payload stores a little-endian 64-bit FNV-1a fingerprint of all
+ISO bytes. The checkpoint contains no separate copy of the ISO.
+Pass the original ISO again on resume. The loader checks its size and
+fingerprint before changing guest state. Verify downloads against
+Ubuntu's SHA-256 list separately. Keep the checkpoint private.
+
+```
+app/osemu_arm64 --rtc --save-casper-prompt hwe-initrd ubuntu-24.04.5-live-server-arm64.iso <hwe-Image >shell.osav
+app/osemu_arm64 '--load-casper-shell=uname -mr; cat /cdrom/.disk/info' ubuntu-24.04.5-live-server-arm64.iso <shell.osav
+```
+
+For an intermediate checkpoint use `--save-casper-at=STEP` in place of
+`--save-casper-prompt`. Resume with `--resave-casper-at=STEP` for a
+later absolute step or `--resave-casper-prompt` to reach the live shell.
+Each save writes the binary record to stdout and sends console output
+and status to stderr. The RTC setting is inherited on resume.
 
 ## Debian 13 netboot and serial check
 

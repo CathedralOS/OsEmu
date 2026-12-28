@@ -154,6 +154,58 @@ named and stdout export. An independent two-disk run saved at
 `BdsDxe: starting` and restored to GRUB with mapped media. It produced
 the same 64 MiB bank and OSAD as an uninterrupted copied-media run.
 
+### Reboot through EDK2
+
+By default, PSCI reset stops the runner. Put `--reboot` after any
+RAM and clock options and before any `--map-iso` or target options
+to return to firmware within the same step budget. Pass the flag
+again when restoring a checkpoint. Direct Linux mode has no firmware
+to restart and rejects the option.
+
+The board preserves RAM, variable bytes, disk contents, counter time,
+RTC time and clock phases. It regenerates the DTB at the base of RAM
+and resets CPU registers, pending interrupts, UART, timer comparators,
+VirtIO queues and NOR command state. An active serial wait continues,
+but a partial match cannot span the reset. The runner stops if a
+reset interrupts a partially submitted input line.
+
+The PSCI conduit still reports version 0.2. In addition to
+`SYSTEM_RESET`, it accepts the architectural warm reset requested by
+[EDK2 ResetWarm](https://github.com/tianocore/edk2/blob/edk2-stable202408/ArmPkg/Library/ArmPsciResetSystemLib/ArmPsciResetSystemLib.c)
+through `SYSTEM_RESET2`. Other reset types return invalid parameters.
+
+Use `first.fd` from the boot order lab. Move the ISO to the front and
+request a warm reset at the second shell prompt.
+
+```
+app/osemu_arm64 --reboot --map-iso $'--uefi-dialog=Shell> \nbcfg boot mv 2 0\nShell> \nreset -w\nGNU GRUB' first.fd "$ISO" <"$ROM" >warm.serial
+```
+
+The shell started from `Boot0001`. The runner reported a firmware
+restart after `0x2d9a60c0` retired instructions and reached GRUB
+from `Boot0002` after `0x47543f52`. With the QEMU command from the
+boot order lab using `first.fd`, enter `bcfg boot mv 2 0`, then
+`reset -w`. The first 4,028 serial bytes through `GNU GRUB` matched
+in QEMU 11.0.2 and OsEmu. Their SHA-256 was
+`92d89cb7df34834368a5b4a2d0a1fbace687a8964b6c43d31e97d4c111f975b7`.
+
+Resuming from `--save-uefi-dialog=Shell> ` at the first prompt and
+sending the same two lines with `--reboot` and `--load-uefi-send`
+reproduced the final 1,441 bytes and both retirement counts. Omitting
+`--reboot` on the same resume stopped with status 1 at the reset HVC.
+
+The following test requests a reboot from inside the Alpine Linux
+initramfs. It uses the original EDK2 variable template.
+
+```
+app/osemu_arm64 --reboot --map-iso $'--uefi-dialog=The highlighted entry will be executed automatically\nc\ngrub> \nlinux /boot/vmlinuz-virt earlycon=pl011,0x09000000 console=ttyAMA0 nokaslr rdinit=/bin/sh\ngrub> \ninitrd /boot/initramfs-virt\ngrub> \nboot\n~ # \n/bin/busybox reboot -f\nGNU GRUB' "$VARS" "$ISO" <"$ROM" >linux-reboot.serial
+```
+
+Linux printed `reboot: Restarting system`. The runner reported the
+restart at `0x6bd1d33f` retired instructions, then started `Boot0001`
+again and reached GRUB at `0x858a0c20`. Linux used the firmware
+device tree in this test and reported the ACPI interpreter disabled.
+
 ### Saving and restoring firmware
 
 Use an absolute step number. Each save writes the checkpoint to stdout

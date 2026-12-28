@@ -264,6 +264,31 @@ machine saved_steps()
     check(|app|::target ("--save-root-at=9") == 9u64 && |app|::target ("--save-at=10") == 10u64);
 }
 
+machine reset_serial_boundary()
+    satisfies ArmLaunchTests::run
+{
+    mutable ram: [u8; 8192];
+    ram[0] = 42u8;
+    ram[4096] = 99u8;
+    mutable b: |board|::Board = |board|::create(@mutable ram[..]);
+    mutable s: |shell|::Session = |shell|::Session { command: "AB", .. };
+    check(|shell|::start_dialog(@mutable s));
+    |shell|::observe(@mutable s, 65u8);
+    s.active = true;
+    check(!|app|::renew_boot_tree(@mutable b, @mutable s));
+    check(b.ram.data_bytes.length == 8192u64 && b.ram.data_bytes[0] == 42u8);
+    s.active = false;
+    check(|app|::renew_boot_tree(@mutable b, @mutable s));
+    check(b.ram.data_bytes.length == 8192u64 && b.ram.data_bytes[4096] == 99u8);
+    check(b.ram.data_bytes.length >= 4u64 && |bytes|::load_u32_le(@b.ram.data_bytes[..], 0u64) == 0xEDFE0DD0u32);
+    check(s.recent == 0u64);
+    |shell|::observe(@mutable s, 66u8);
+    check(!s.done);
+    |shell|::observe(@mutable s, 65u8);
+    |shell|::observe(@mutable s, 66u8);
+    check(s.done);
+}
+
 machine dialog_validation()
     satisfies ArmLaunchTests::run
 {

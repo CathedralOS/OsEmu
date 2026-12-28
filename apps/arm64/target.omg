@@ -19,12 +19,17 @@ use {osemu_ata}/sparse.omg;
 use {osemu_ata_stream}/paged.omg;
 use {osemu_ata_stream}/stream.omg;
 
-// Three u64 disk fields and one host output selector. No host paths
+// Three u64 disk fields and two run policy bytes. No host paths
 // are exposed to the board or saved in guest snapshots.
 public const HEADER: u64 = 32u64;
 public const STDOUT: u8 = 1u8;
 public const NAMED: u8 = 2u8;
 public const INVALID: u8 = 255u8;
+
+public data Policy [copy] {
+    store: u8;
+    reboot: bool8;
+}
 
 public machine variables(
     text: @[u8]
@@ -151,7 +156,8 @@ public machine launch<const Engine: |input|::Guest, const Reader: |mapped|::Read
     options: @[u8],
     limit: u64,
     view: bool8,
-    store: @[u8]
+    store: @[u8],
+    reboot: bool8
 ) -> i32
     blocks?
     terminates?
@@ -198,7 +204,8 @@ public machine launch<const Engine: |input|::Guest, const Reader: |mapped|::Read
                 second > 0u64 && (size < 2048u64 || (size & 511u64) != 0u64 || size > 0x200000000u64) ->
                     fail("expected a boot disk of 4 or more sectors up to 8 GiB"),
                 _ -> {
-                    blocks? reserve::<Engine, Reader>(source, @a[..file.length], @b[..second], size, path, options, limit, view, kind, dest)
+                    let policy: Policy = Policy { store: kind, reboot: reboot };
+                    blocks? reserve::<Engine, Reader>(source, @a[..file.length], @b[..second], size, path, options, limit, view, policy, dest)
                 }
             };
             blocks? |arena|::close(source);
@@ -218,7 +225,7 @@ machine reserve<const Engine: |input|::Guest, const Reader: |mapped|::ReadOnlyGu
     options: @[u8],
     limit: u64,
     view: bool8,
-    kind: u8,
+    policy: Policy,
     destination: @[u8]
 ) -> i32
     blocks?
@@ -250,7 +257,11 @@ machine reserve<const Engine: |input|::Guest, const Reader: |mapped|::ReadOnlyGu
                             |bytes|::store_u64_le(data, 0u64, decoded.layout.sectors);
                             |bytes|::store_u64_le(data, 8u64, decoded.layout.capacity);
                             |bytes|::store_u64_le(data, 16u64, decoded.layout.allocated);
-                            data[24] = kind;
+                            data[24] = policy.store;
+                            data[25] = match policy.reboot {
+                                true -> 1u8,
+                                false -> 0u8
+                            };
                             let loaded: bool8 = match decoded.status in |stream|::Status::Ok && size > 0u64 {
                                 true -> blocks? |input|::read_image(boot, @mutable data[cut..total]),
                                 false -> size == 0u64

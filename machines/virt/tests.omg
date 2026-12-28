@@ -513,6 +513,80 @@ machine psci_conduit()
     check(|board|::step(@mutable state, @mutable b) in |board|::Event::Reset);
 }
 
+machine firmware_restart()
+    satisfies VirtTests::run
+{
+    mutable ram: [u8; 4096];
+    mutable vars: [u8; 128];
+    mutable code: [u8; 8];
+    mutable boot: [u8; 512];
+    mutable arena: [u8; 65544];
+    let layout: |sparse|::Layout = |sparse|::create(@mutable arena[..], 256u64);
+    ram[4095] = 33u8;
+    vars[5] = 44u8;
+    boot[14] = 55u8;
+    |bytes|::store_u32_le(@mutable code[..], 0u64, 0xD4000002u32);
+    mutable b: |board|::Board = |board|::disk(@mutable ram[..], @mutable boot[..], true);
+    mutable c: |cpu|::Cpu = |board|::firmware_cpu();
+    c.x[0] = 0x84000009u64;
+    check(!|board|::restart(@mutable c, @mutable b) && c.x[0] == 0x84000009u64);
+    b.flash = |nor|::Socket::Pair {
+        code: @code[..],
+        variables: @mutable vars[..],
+        state: |nor|::State { phase: |nor|::Phase::Erase, .. }
+    };
+    b.target = |mmio|::attach_target(@mutable arena[..], layout);
+    b.scaled = true;
+    b.cpu_phase = 7u64;
+    b.uart_phase = 92u64;
+    b.transport.ring.isr = 1u8;
+    b.target_transport.ring.sequence = 41u16;
+    |board|::install_rtc(@mutable b);
+    b.rtc.phase = 100u64;
+    b.rtc.enabled = true;
+    b.rtc.raw = true;
+    c.retired = 27u64;
+    c.sys.clock.count = 280u64;
+    c.sys.clock.virtual.control = 1u64;
+    c.exclusive_bytes = 8u64;
+    check(|board|::step(@mutable c, @mutable b) in |board|::Event::Reset);
+    b.pending = true;
+    b.byte = 42u8;
+    check(|board|::restart(@mutable c, @mutable b));
+    check(c.pc == 0u64 && c.x[0] == 0u64 && c.nzcv == 0x40000000u64 && c.exclusive_bytes == 0u64);
+    check(c.retired == 27u64 && c.cycles == 1u64 && c.sys.clock.count == 280u64 && c.sys.clock.virtual.control == 0u64);
+    check(b.cpu_phase == 7u64 && b.scaled && b.uart_phase == 92u64 && !b.pending && b.byte == 0u8);
+    check(b.rtc.counter == |clock|::EPOCH && b.rtc.phase == 100u64 && !b.rtc.enabled && !b.rtc.raw);
+    check(b.ram.data_bytes.length == 4096u64 && b.ram.data_bytes[4095] == 33u8);
+    check(b.flash in |nor|::Socket::Pair && b.flash.state.phase in |nor|::Phase::Array && b.flash.variables.length == 128u64 && b.flash.variables[5] == 44u8);
+    check(b.transport.ring.isr == 0u8 && b.target_transport.ring.sequence == 0u16);
+    check(b.socket in |mmio|::Socket::Disk && b.socket.image.storage.length == 512u64 && b.socket.image.storage[14] == 55u8);
+    check(b.target in |mmio|::Socket::Disk && b.target.layout.sectors == 256u64);
+}
+
+machine reset2_types()
+    satisfies VirtTests::run
+{
+    mutable ram: [u8; 12];
+    |bytes|::store_u32_le(@mutable ram[..], 0u64, 0xD4000002u32);
+    |bytes|::store_u32_le(@mutable ram[..], 4u64, 0xD4000002u32);
+    |bytes|::store_u32_le(@mutable ram[..], 8u64, 0xD4000002u32);
+    mutable b: |board|::Board = |board|::create(@mutable ram[..]);
+    mutable c: |cpu|::Cpu = |cpu|::create(|board|::RAM);
+    c.x[0] = 0xC4000012u64;
+    c.x[1] = 1u64;
+    check(|board|::step(@mutable c, @mutable b) in |board|::Event::Continue && c.x[0] == 0xFFFFFFFFFFFFFFFEu64);
+    c.x[0] = 0x84000012u64;
+    c.x[1] = 0x80000000u64;
+    check(|board|::step(@mutable c, @mutable b) in |board|::Event::Continue && c.x[0] == 0xFFFFFFFFFFFFFFFEu64);
+    c.x[0] = 0xC4000012u64;
+    c.x[1] = 0u64;
+    check(|board|::step(@mutable c, @mutable b) in |board|::Event::Reset);
+    c.x[0] = 0x84000012u64;
+    c.x[1] = 0x123400000000u64;
+    check(|board|::step(@mutable c, @mutable b) in |board|::Event::Reset && c.retired == 2u64);
+}
+
 machine timer_vector()
     satisfies VirtTests::run
 {

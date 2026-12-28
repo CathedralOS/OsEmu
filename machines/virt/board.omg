@@ -72,6 +72,54 @@ public machine install_rtc<'a>(
     b.rtc = |clock|::create(|clock|::EPOCH);
 }
 
+public machine firmware_cpu(
+) -> |cpu|::Cpu
+    reaches none
+{
+    mutable state: |cpu|::Cpu = |cpu|::create(0u64);
+    state.nzcv = 0x40000000u64;
+    state.deliver_exceptions = true;
+    |cpu|::set_tlb(@mutable state, true);
+    state
+}
+
+// Follow a firmware guest's PSCI SYSTEM_RESET. The caller reinstalls
+// the boot DTB. The system counter, elapsed RTC ticks, RAM and storage
+// survive. Device registers, queued DMA, interrupts and partial NOR
+// commands do not. A reset HVC consumes a step and never returns.
+public machine restart<'a>(
+    state: @mutable |cpu|::Cpu,
+    b: @mutable Board<'a>
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match b.flash in |nor|::Socket::Pair {
+        false -> false,
+        true -> {
+            b.flash.state = |nor|::State { phase: |nor|::Phase::Array, .. };
+            mutable fresh: |cpu|::Cpu = firmware_cpu();
+            fresh.retired = state.retired;
+            fresh.cycles = state.cycles;
+            fresh.sys.clock.count = state.sys.clock.count;
+            $state = fresh;
+            b.uart = |serial|::reset();
+            b.controller = |gic|::reset();
+            b.transport = |mmio|::State { .. };
+            b.target_transport = |mmio|::State { .. };
+            b.rtc = |clock|::Clock {
+                present: b.rtc.present,
+                counter: b.rtc.counter,
+                phase: b.rtc.phase,
+                ..
+            };
+            b.pending = false;
+            b.byte = 0u8;
+            true
+        }
+    };
+    ok
+}
+
 public machine disk<'a>(
     ram: @'a mutable [u8],
     storage: @'a mutable [u8],
@@ -502,10 +550,15 @@ public machine step<'a>(
         |cpu|::Exit::HypervisorCall { hvc } -> hvc == 0u16,
         _ -> false
     };
+    // EDK2's ResetWarm issues SYSTEM_RESET2 directly. Accept only
+    // the architectural warm reset, without vendor reset operations.
+    let reset2: bool8 = psci && (state.x[0] == 0xC4000012u64 || state.x[0] == 0x84000012u64);
     transition {
         reason in |cpu|::Exit::Budget -> Event::Continue,
         psci && state.x[0] == 0x84000008u64 -> Event::Off,
         psci && state.x[0] == 0x84000009u64 -> Event::Reset,
+        reset2 && (state.x[1] & 0xFFFFFFFFu64) == 0u64 -> Event::Reset,
+        reset2 -> resume(state, 0xFFFFFFFFFFFFFFFEu64),
         // PSCI v0.2 with no SMCCC version service or optional TRNG.
         psci && (state.x[0] == 0x80000000u64 || state.x[0] == 0x84000050u64) -> resume(state, 0xFFFFFFFFFFFFFFFFu64),
         psci && state.x[0] == 0x84000000u64 -> resume(state, 2u64),

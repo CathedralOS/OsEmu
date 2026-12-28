@@ -124,7 +124,8 @@ loaded both kernel and initramfs. Linux found `sda1 sda2`, mounted
 installed root read/write. Starting again at midnight caused a clock
 skew warning. The runner returned zero at `AHCISETUP login:` after
 450 AHCI commands, zero errors and zero MSI refusals. Writes during
-this second run stayed private. This is an offline test image with
+this second run stayed private. A second boot with `--rtc=2026-12-29`
+reached the same login without the warning. This is an offline test image with
 no account provisioning or package upgrade setup.
 
 ## Compare with QEMU

@@ -3,6 +3,7 @@
 use acpi.omg;
 use linker.omg;
 use smbios.omg;
+use order.omg;
 
 public const SELECTOR: u16 = 0x510u16;
 public const DATA: u16 = 0x511u16;
@@ -13,6 +14,7 @@ public const LOADER: u16 = 0x22u16;
 public const RSDP: u16 = 0x23u16;
 public const SMBIOS_ANCHOR: u16 = 0x24u16;
 public const SMBIOS_TABLES: u16 = 0x25u16;
+public const BOOT_ORDER: u16 = 0x26u16;
 const DIRECTORY_BYTES: u64 = 4u64 + 6u64 * 64u64;
 const ROM_BASE: u64 = 0xFF80_0000u64;
 const ROM_SIZE: u64 = 0x0080_0000u64;
@@ -21,6 +23,7 @@ const E820_BYTES: u64 = 40u64;
 public data Device [copy] {
     valid: bool8;
     network: bool8;
+    boot: u8;
     ram_bytes: u64;
     high_bytes: u64;
     selector: u16;
@@ -91,12 +94,17 @@ public machine valid_cursor(
 ) -> bool8
     reaches none
 {
-    device.valid && (device.selector & 0x4000u16) == 0u16 && device.cursor <= size(device.selector, device.high_bytes)
+    device.valid && |order|::valid(device.boot) && (device.selector & 0x4000u16) == 0u16 && device.cursor <= size(
+        device.selector,
+        device.high_bytes,
+        device.boot
+    )
 }
 
 machine size(
     key: u16,
-    high: u64
+    high: u64,
+    boot: u8
 ) -> u64
     reaches none
 {
@@ -104,6 +112,7 @@ machine size(
         key == 0u16 || key == 1u16 -> 4u64,
         key == 3u16 -> 8u64,
         key == 4u16 || key == 5u16 || key == 15u16 -> 2u64,
+        key == DIRECTORY && boot != 0u8 -> DIRECTORY_BYTES + 64u64,
         key == DIRECTORY -> DIRECTORY_BYTES,
         key == E820 && high != 0u64 -> E820_BYTES + 20u64,
         key == E820 -> E820_BYTES,
@@ -112,6 +121,7 @@ machine size(
         key == RSDP -> |acpi|::RSDP_SIZE,
         key == SMBIOS_ANCHOR -> |smbios|::ANCHOR_SIZE,
         key == SMBIOS_TABLES -> |smbios|::size(high),
+        key == BOOT_ORDER -> |order|::size(boot),
         _ -> 0u64
     }
 }
@@ -120,18 +130,21 @@ machine size(
 // are an ASCII name padded with zeroes, including its NUL terminator.
 machine directory(
     at: u64,
-    high: u64
+    high: u64,
+    boot: u8
 ) -> u8
     reaches none
 {
     let index: u64 = at -% 4u64;
     let key: u16 = E820 +% (((index >> 6u64) & 7u64) as u16);
     let field: u64 = index & 63u64;
-    let length: u64 = size(key, high);
+    let length: u64 = size(key, high, boot);
+    let total: u64 = size(DIRECTORY, high, boot);
     let name: u64 = field -% 8u64;
     transition {
+        at == 3u64 && boot != 0u8 -> 7u8,
         at == 3u64 -> 6u8,
-        at < 4u64 || at >= DIRECTORY_BYTES -> 0u8,
+        at < 4u64 || at >= total -> 0u8,
         field < 4u64 -> |acpi|::little(length, 3u64 -% field),
         field < 6u64 -> |acpi|::little(key as u64, 5u64 -% field),
         key == E820 -> |acpi|::literal("etc/e820", name),
@@ -139,6 +152,7 @@ machine directory(
         key == LOADER -> |acpi|::literal("etc/table-loader", name),
         key == RSDP -> |acpi|::literal("etc/acpi/rsdp", name),
         key == SMBIOS_ANCHOR -> |acpi|::literal("etc/smbios/smbios-anchor", name),
+        key == BOOT_ORDER -> |acpi|::literal("bootorder", name),
         _ -> |acpi|::literal("etc/smbios/smbios-tables", name)
     }
 }
@@ -181,7 +195,8 @@ machine item(
         key == 1u16 -> |acpi|::little(1u64, at),
         key == 3u16 -> |acpi|::little(device.ram_bytes, at),
         key == 4u16 || key == 5u16 || key == 15u16 -> |acpi|::little(1u64, at),
-        key == DIRECTORY -> directory(at, device.high_bytes),
+        key == DIRECTORY -> directory(at, device.high_bytes, device.boot),
+        key == BOOT_ORDER -> |order|::byte(device.boot, at),
         key == E820 -> e820(low, device.high_bytes, at),
         key == TABLES -> |acpi|::profile(low, at, device.network),
         key == LOADER -> |linker|::profile(at, device.network),
@@ -203,7 +218,7 @@ public machine read(
         true -> {
             let value: u8 = item(device);
             // Saturate at EOF so arbitrary over-reads always return zero.
-            match device.cursor < size(device.selector, device.high_bytes) {
+            match device.cursor < size(device.selector, device.high_bytes, device.boot) {
                 true -> {
                     device.cursor = device.cursor + 1u64;
                 },

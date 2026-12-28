@@ -5,6 +5,7 @@ use {omega}/language/core/collections/byte_observation.omg as b;
 use wire.omg as w;
 use events.omg;
 use {osemu_pc}/pc.omg;
+use {osemu_uhci}/uhci.omg;
 
 const MAGIC: u32 = 0x4e49_534fu32;
 const VERSION: u32 = 0x0020_0001u32;
@@ -39,7 +40,7 @@ public machine append<'a>(
     item.step = log.step;
     match log.recording && !log.failed {
         true -> {
-            let ok: bool8 = |w|::input(item) && log.cursor < |w|::MAX_EVENTS - 1u64 && |w|::put(log.buffer, log.cursor, item);
+            let ok: bool8 = (|w|::input(item) || item.kind == |w|::POINT) && log.cursor < |w|::MAX_EVENTS - 1u64 && |w|::put(log.buffer, log.cursor, item);
             log.failed = !ok;
             log.cursor = log.cursor +% 1u64;
         },
@@ -136,7 +137,7 @@ machine parse(
         reaches none
     {
         let e: |w|::Event = |w|::get(data, left -% 1u64);
-        let ok: bool8 = e.step <= upper && |w|::input(e) && |w|::valid(e);
+        let ok: bool8 = e.step <= upper && (|w|::input(e) || e.kind == |w|::POINT) && |w|::valid(e);
         transition {
             left == 0u64 -> true,
             !ok -> false,
@@ -154,24 +155,37 @@ public machine deliver<'a>(
 ) -> bool8
     reaches none
 {
+    mutable absent: |uhci|::Device = |uhci|::Device { .. };
+    deliver_cold(log, board, @mutable absent, step)
+}
+
+public machine deliver_cold<'a>(
+    log: @mutable Log<'a>,
+    board: @mutable |pc|::Pc,
+    usb: @mutable |uhci|::Device,
+    step: u64
+) -> bool8
+    reaches none
+{
     log.step = step;
     let count: u64 = log.plan.count;
     transition {
         !log.plan.valid || log.recording -> !log.failed,
         log.cursor > count || step > log.plan.limit -> false,
-        _ -> due(log, board, count - log.cursor)
+        _ -> due(log, board, usb, count - log.cursor)
     }
 
     machine due<'b>(
         log: @mutable Log<'b>,
         board: @mutable |pc|::Pc,
+        usb: @mutable |uhci|::Device,
         left: u64
     ) -> bool8
         terminates by left
         reaches none
     {
         let e: |w|::Event = |w|::get(@log.buffer[..], log.cursor);
-        let sent: bool8 = left != 0u64 && e.step == log.step && |events|::inject(board, e);
+        let sent: bool8 = left != 0u64 && e.step == log.step && |events|::inject_cold(board, usb, e);
         match sent {
             true -> {
                 log.cursor = log.cursor +% 1u64;
@@ -181,7 +195,7 @@ public machine deliver<'a>(
         transition {
             left == 0u64 || e.step > log.step -> true,
             !sent -> false,
-            _ -> due(log, board, left - 1u64)
+            _ -> due(log, board, usb, left - 1u64)
         }
     }
 }

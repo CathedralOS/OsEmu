@@ -139,6 +139,14 @@ final checksum in the argument and bit 1 enables guest reboots. All
 other bits and unused fields are zero. A release on close can share the
 terminal timestamp. The journal fits at most 1,048,575 inputs.
 
+OSIN alone accepts kind 9 for an absolute USB tablet sample. The
+tag holds the left, right and middle button bits. The low and high
+16-bit halves of the low argument word hold X and Y from 0 to 32767.
+The upper 32 bits and RIP are zero. Detail holds the signed wheel
+delta from −127 to 127 biased by 2³¹. Use `deliver_cold` with the
+machine's UHCI controller. An absent controller refuses the event.
+Cold schedules accept `STEP:point:X:Y:BUTTONS[:WHEEL]`.
+
 Call `inspect` with the initial checksum and an independent step ceiling
 before playback. On each boundary, `deliver` applies due inputs and
 `budget` bounds the next execution slice. A refusal leaves the cursor

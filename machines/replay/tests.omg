@@ -1,4 +1,5 @@
 use wire.omg;
+use {osemu_uhci}/uhci.omg;
 use inputs.omg;
 use events.omg;
 use replay.omg as engine;
@@ -49,6 +50,31 @@ machine journal()
     expect(board.devices.input.queue.count == 5u64 && board.devices.input.pointer.buttons == 24u8);
     expect(|inputs|::budget(@log, 9u64) == 4u64);
     expect(|inputs|::deliver(@mutable log, @mutable board, 9u64) && log.cursor == 3u64 && board.devices.input.queue.count == 7u64);
+}
+
+machine tablet_journal()
+    satisfies ReplayTests::run
+{
+    mutable buf: [u8; 88];
+    mutable log: |inputs|::Log = |inputs|::Log { buffer: @mutable buf[..], recording: true, step: 3u64, .. };
+    |inputs|::append(@mutable log, |wire|::point(0u64, 32767u16, 2049u16, 7u8, -127i32));
+    let plan: |inputs|::Plan = |inputs|::Plan { limit: 3u64, count: 1u64, .. };
+    expect(!log.failed && log.cursor == 1u64 && |inputs|::seal(log.buffer, plan) == 88u64);
+    log.plan = |inputs|::inspect(@log.buffer[..], 0u64, 3u64);
+    expect(log.plan.valid);
+    log.recording = false;
+    log.cursor = 0u64;
+    mutable board: |pc|::Pc = |pc|::power_on();
+    mutable usb: |uhci|::Device = |uhci|::cold(true);
+    expect(!|inputs|::deliver(@mutable log, @mutable board, 3u64) && log.cursor == 0u64);
+    expect(|inputs|::deliver_cold(@mutable log, @mutable board, @mutable usb, 3u64) && log.cursor == 1u64);
+    expect(usb.host.tablet.x == 32767u16 && usb.host.tablet.y == 2049u16 && usb.host.tablet.pending);
+    expect(usb.host.tablet.buttons == 7u8 && usb.host.tablet.wheel == -127i32);
+    expect(!|wire|::valid(|wire|::point(0u64, 32768u16, 0u16, 0u8, 0i32)));
+    expect(!|wire|::valid(|wire|::point(0u64, 0u16, 32768u16, 0u8, 0i32)));
+    expect(!|wire|::valid(|wire|::point(0u64, 0u16, 0u16, 8u8, 0i32)));
+    expect(!|wire|::valid(|wire|::point(0u64, 0u16, 0u16, 0u8, 128i32)));
+    expect(!|wire|::valid(|wire|::point(0u64, 0u16, 0u16, 0u8, -128i32)));
 }
 
 machine invalid_journal()

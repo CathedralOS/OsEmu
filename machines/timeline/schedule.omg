@@ -1,7 +1,9 @@
-// Text input for the same PS/2 and COM1 events used by the replay stream.
+// Text input for PS/2, COM1 and cold PC USB tablet events.
+// Cold only: STEP:point:X:Y:BUTTONS[:WHEEL]
 // STEPS[,STEP:mouse:DX:DY:BUTTONS|,STEP:wheel:DZ:BUTTONS|,STEP:key:SCAN:EXTENDED:PRESSED|,STEP:serial:BYTE]...
 use {omega}/language/core/collections/slice.omg;
 use {osemu_pc}/pc.omg;
+use {osemu_uhci}/uhci.omg;
 use {osemu_replay}/wire.omg;
 use {osemu_replay}/events.omg;
 
@@ -84,6 +86,29 @@ machine separator(
     }
 }
 
+machine point(
+    text: @[u8],
+    step: u64,
+    b: u64,
+    c: u64,
+    d: u64
+) -> |wire|::Event
+    reaches none
+{
+    let end: u64 = separator(text, d +% 1u64);
+    let x: u64 = decimal(text, b +% 1u64, c);
+    let y: u64 = decimal(text, c +% 1u64, d);
+    let buttons: u64 = decimal(text, d +% 1u64, end);
+    let wheel: i32 = match end < text.length {
+        true -> component(text, end + 1u64, text.length),
+        false -> 0i32
+    };
+    transition x <= 32767u64 && y <= 32767u64 && buttons < 8u64 && wheel >= -127i32 && wheel <= 127i32 {
+        true -> |wire|::point(step, x as u16, y as u16, buttons as u8, wheel),
+        false -> |wire|::Event { .. }
+    }
+}
+
 machine event(
     text: @[u8]
 ) -> |wire|::Event
@@ -101,7 +126,8 @@ machine event(
     let buttons: u64 = decimal(text, c +% 1u64, text.length);
     let serial: bool8 = a < b && b < c && c == text.length && |slice|::bytes_equal(@text[a + 1u64..b], "serial");
     let byte: u64 = decimal(text, b +% 1u64, c);
-    let result: |wire|::Event = match a < b && b < c && c < d && d < text.length && x <= 255i32 && y <= 255i32 && z < 32u64 {
+    let absolute: bool8 = a < b && b < c && c < d && d < text.length && |slice|::bytes_equal(@text[a + 1u64..b], "point");
+    let result: |wire|::Event = match !absolute && a < b && b < c && c < d && d < text.length && x <= 255i32 && y <= 255i32 && z < 32u64 {
         true -> {
             let kind: @[u8] = @text[a + 1u64..b];
             match {
@@ -112,6 +138,7 @@ machine event(
         },
         false ->
             match {
+                absolute -> point(text, step, b, c, d),
                 wheel && x >= -7i32 && x <= 7i32 && buttons < 32u64 -> |wire|::wheel(step, x, buttons as u8),
                 serial && byte <= 255u64 -> |wire|::receive(step, byte as u8),
                 _ -> |wire|::Event { .. }
@@ -162,7 +189,7 @@ machine configure(
     transition {
         limit == INVALID || limit == 0u64 || (!extended && limit > 10000000000u64) -> false,
         end == text.length -> true,
-        _ -> entries(text, end + 1u64, plan, 0u64, 0u64)
+        _ -> entries(text, end + 1u64, plan, 0u64, 0u64, extended)
     }
 
     machine frames(
@@ -199,7 +226,8 @@ machine configure(
         start: u64,
         plan: @mutable Plan,
         index: u64,
-        last: u64
+        last: u64,
+        extended: bool8
     ) -> bool8
         requires start <= text.length && index < 64u64
         terminates by 64u64 - index
@@ -210,7 +238,8 @@ machine configure(
             true -> event(@text[start..end]),
             false -> |wire|::Event { .. }
         };
-        let valid: bool8 = |wire|::valid(e) && |wire|::input(e) && e.step < plan.limit && (index == 0u64 || last < e.step);
+        let valid: bool8 = |wire|::valid(e) && (|wire|::input(e) || (extended && e.kind == |wire|::POINT)) && e.step < plan.limit && (index == 0u64
+            || last < e.step);
         match valid {
             true -> {
                 plan.items[index] = e;
@@ -227,7 +256,7 @@ machine configure(
         transition {
             !valid -> false,
             end == text.length -> true,
-            end < text.length && index < 63u64 -> entries(text, end + 1u64, plan, index + 1u64, e.step),
+            end < text.length && index < 63u64 -> entries(text, end + 1u64, plan, index + 1u64, e.step, extended),
             _ -> false
         }
     }
@@ -254,8 +283,19 @@ public machine deliver(
 ) -> bool8
     reaches none
 {
+    mutable absent: |uhci|::Device = |uhci|::Device { .. };
+    deliver_cold(plan, board, @mutable absent)
+}
+
+public machine deliver_cold(
+    plan: @mutable Plan,
+    board: @mutable |pc|::Pc,
+    usb: @mutable |uhci|::Device
+) -> bool8
+    reaches none
+{
     let i: u64 = plan.cursor;
-    let ok: bool8 = i < plan.count && i < 64u64 && |events|::inject(board, plan.items[i]);
+    let ok: bool8 = i < plan.count && i < 64u64 && |events|::inject_cold(board, usb, plan.items[i]);
     let next: u64 = i +% 1u64;
     match ok {
         true -> {

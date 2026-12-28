@@ -1,4 +1,5 @@
 use schedule.omg;
+use {osemu_uhci}/uhci.omg;
 use {osemu_pc}/pc.omg;
 use {osemu_devices}/ports.omg;
 
@@ -38,6 +39,27 @@ machine test_limits_and_order()
     check(!|schedule|::parse("100,99:key:28:0:1,0:key:28:0:0", @mutable plan));
     check(|schedule|::parse("100,0:key:28:0:1,99:key:28:0:0", @mutable plan));
     check(plan.count == 2u64 && plan.remaining == 100u64);
+}
+
+machine cold_tablet()
+    satisfies TimelineTests::run
+{
+    mutable plan: |schedule|::Plan = |schedule|::Plan { .. };
+    check(!|schedule|::parse("8,0:point:0:0:0", @mutable plan));
+    check(!|schedule|::cold("8,0:point:32768:0:0", @mutable plan));
+    check(!|schedule|::cold("8,0:point:0:-1:0", @mutable plan));
+    check(!|schedule|::cold("8,0:point:0:0:8", @mutable plan));
+    check(!|schedule|::cold("8,0:point:0:0:1:", @mutable plan));
+    check(!|schedule|::cold("8,0:point:0:0:1:-128", @mutable plan));
+    check(!|schedule|::cold("8,0:point:0:0:1:127:9", @mutable plan));
+    check(|schedule|::cold("8,0:point:2:4:1,6:point:257:32767:0:-3", @mutable plan));
+    mutable board: |pc|::Pc = |pc|::power_on();
+    mutable usb: |uhci|::Device = |uhci|::cold(true);
+    check(!|schedule|::deliver(@mutable plan, @mutable board) && plan.cursor == 0u64);
+    check(|schedule|::deliver_cold(@mutable plan, @mutable board, @mutable usb) && plan.remaining == 2u64);
+    check(usb.host.tablet.x == 2u16 && usb.host.tablet.y == 4u16 && usb.host.tablet.buttons == 1u8);
+    check(|schedule|::deliver_cold(@mutable plan, @mutable board, @mutable usb) && plan.remaining == 0u64);
+    check(usb.host.tablet.x == 257u16 && usb.host.tablet.y == 32767u16 && usb.host.tablet.buttons == 0u8 && usb.host.tablet.wheel == -3i32);
 }
 
 machine test_cold_frame_order()

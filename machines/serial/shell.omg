@@ -73,6 +73,73 @@ machine begin<'s>(
     valid
 }
 
+// On a fresh, validated dialog skip completed fields and reconstruct
+// the longest matching suffix. The caller supplies the original plan.
+// Never replay a send or accept a position inside a field.
+public machine resume_wait<'s>(
+    session: @mutable Session<'s>,
+    offset: u64,
+    prefix: u64
+) -> bool8
+    reaches none
+{
+    let plan: @[u8] = session.command;
+    let found: bool8 = session.dialog.enabled && !session.done && session.cursor == 0u64 && session.dialog.start == 0u64 && session.dialog.count == 0u64
+        && offset < plan.length && prefix < 128u64 && wait_at(plan, !session.active, offset, 0u64);
+    mutable pending: |dialog|::State = |dialog|::State { raw: session.dialog.raw, .. };
+    let ok: bool8 = match found && offset < plan.length {
+        true -> {
+            |dialog|::begin(@mutable pending, plan, offset);
+            prefix < pending.end -% offset && seed(@mutable pending, plan, offset, prefix)
+        },
+        false -> false
+    };
+    match ok {
+        true -> {
+            session.dialog = pending;
+            session.cursor = offset;
+            session.active = false;
+            session.submitted = offset != 0u64;
+        },
+        false -> {}
+    };
+    ok
+
+    machine wait_at(
+        plan: @[u8],
+        wait: bool8,
+        offset: u64,
+        i: u64
+    ) -> bool8
+        requires i <= offset && offset < plan.length
+        terminates by offset - i
+        reaches none
+    {
+        transition {
+            i == offset -> wait && (i == 0u64 || plan[i - 1u64] == 10u8),
+            plan[i] == 10u8 -> wait_at(plan, !wait, offset, i + 1u64),
+            _ -> wait_at(plan, wait, offset, i + 1u64)
+        }
+    }
+
+    machine seed(
+        pending: @mutable |dialog|::State,
+        plan: @[u8],
+        i: u64,
+        left: u64
+    ) -> bool8
+        terminates by left
+        reaches none
+    {
+        let hit: bool8 = left != 0u64 && i < plan.length && |dialog|::observe(pending, plan, plan[i]);
+        transition {
+            left == 0u64 -> true,
+            hit || i >= plan.length -> false,
+            _ -> seed(pending, plan, i + 1u64, left - 1u64)
+        }
+    }
+}
+
 public machine observe<'s>(
     session: @mutable Session<'s>,
     byte: u8

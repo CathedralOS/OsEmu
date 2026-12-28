@@ -1,6 +1,6 @@
 # ARM64 virt lab
 
-Use Silicon `6a09ca4` or later. The single-core board has a 256 MiB RAM
+Use Silicon `a8c56b6` or later. The single-core board has a 256 MiB RAM
 bank at 0x40000000 and a PL011 UART at 0x09000000. Binary mode loads a
 flat guest at 0x40200000. Linux mode follows the
 [arm64 Image boot protocol](https://docs.kernel.org/arch/arm64/booting.html).
@@ -45,9 +45,16 @@ gzip -dc build/arm64/Image.gz > build/arm64/Image
 | Image | `a96131e456fda5da3dd8bd0d99a36de4143026250ea8b71fa96ebff672f4afab` |
 | virt.dtb | `3774ac219728e142ae0a48fb7cbfbec2b29b60ae71b4622e901c1cb209247d04` |
 
-With Silicon `6a09ca4`, OsEmu executed through MMU enable and stopped at
-`0x40de37b0`, unsupported word `0xdac00c84`, after `0xe24d0` retired
-instructions. Linux had yet to print its first line.
+The board supplies a single-CPU PSCI 0.2 subset over HVC and a
+[GICv2](../devices/gic/). The runner advances the 62.5 MHz counter by
+one tick per step. WFI can advance to a timer deadline. The virtual
+timer uses INTID 27, the physical timer 30 and PL011 33.
+
+With Silicon `a8c56b6`, OsEmu booted through the MMU switch, earlycon,
+`gic_handle_irq`, timer setup, ttyAMA0 and initramfs unpacking. Linux
+printed `Freeing initrd memory: 8704K` at 11.202128 guest seconds. The
+next stop was unsupported word `0xf800081f` at `0xffff800080be01e0`
+after `0x3025651c` retired instructions.
 
 ## Independent tree check
 

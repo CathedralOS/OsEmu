@@ -1,0 +1,373 @@
+// GICv2, one CPU interface, no security extensions, 64 INTIDs.
+// Offsets relative to the distributor. CPU interface starts at 64 KiB.
+public const CPU: u64 = 0x10000u64;
+public const NONE: u64 = 1023u64;
+const ALL: u64 = 0xFFFFFFFFFFFFFFFFu64;
+const WIRED: u64 = 0xFFFFFFFFFFFF0000u64;
+
+public data Controller [copy] {
+    distributor: bool8;
+    control: u64;
+    mask: u64;
+    binary: u64;
+    enable: u64;
+    pending: u64;
+    active: u64;
+    pins: u64;
+    edge: u64;
+    routed: u64;
+    priority: [u8; 64];
+    depth: u64;
+    stack: [u8; 32];
+    running: [u8; 32];
+}
+
+public data Reply [copy] {
+    handled: bool8;
+    value: u64;
+}
+
+public machine reset(
+) -> Controller
+    reaches none
+{
+    Controller { enable: 65535u64, edge: 65535u64, routed: 0xFFFFFFFFu64, .. }
+}
+
+// Input pins 16..31 are PPIs and 32..63 are SPIs.
+// Edge requests latch on rising transitions even if masked.
+public machine sample(
+    c: @mutable Controller,
+    pins: u64
+)
+    reaches none
+{
+    c.pending = c.pending | (pins & WIRED & c.edge & (c.pins ^ ALL));
+    c.pins = pins & WIRED;
+}
+
+machine pending(
+    c: @Controller
+) -> u64
+    reaches none
+{
+    c.pending | (c.pins & (c.edge ^ ALL))
+}
+
+machine running(
+    c: @Controller
+) -> u64
+    reaches none
+{
+    transition c.depth > 0u64 && c.depth <= 32u64 {
+        true -> c.running[c.depth - 1u64] as u64,
+        false -> 255u64
+    }
+}
+
+public machine highest(
+    c: @Controller
+) -> u64
+    reaches none
+{
+    let candidates: u64 = pending(c) & c.enable & c.routed & (c.active ^ ALL);
+    transition c.distributor && (c.control & 1u64) != 0u64 && candidates != 0u64 {
+        true -> select(c, candidates, 0u64, NONE, c.mask),
+        false -> NONE
+    }
+
+    machine select(
+        c: @Controller,
+        live: u64,
+        id: u64,
+        best: u64,
+        limit: u64
+    ) -> u64
+        terminates by 64u64 - id
+        requires id <= 64u64
+        reaches none
+    {
+        let priority: u64 = match id < 64u64 {
+            true -> c.priority[id] as u64,
+            false -> 255u64
+        };
+        let accept: bool8 = (live & 1u64) != 0u64 && priority < limit;
+        let current: u64 = running(c);
+        let shift: u64 = (c.binary & 7u64) + 1u64;
+        let answer: u64 = match c.depth == 0u64 || (limit >> shift) < (current >> shift) {
+            true -> best,
+            false -> NONE
+        };
+        transition {
+            live == 0u64 || id >= 64u64 -> answer,
+            accept -> select(c, live >> 1u64, id + 1u64, id, priority),
+            _ -> select(c, live >> 1u64, id + 1u64, best, limit)
+        }
+    }
+}
+
+machine acknowledge(
+    c: @mutable Controller
+) -> u64
+    reaches none
+{
+    let id: u64 = highest(c);
+    let depth: u64 = c.depth;
+    match id < 64u64 && depth < 32u64 {
+        true -> {
+            let bit: u64 = 1u64 <<% id;
+            c.pending = c.pending & (ALL ^ bit);
+            c.active = c.active | bit;
+            c.stack[depth] = id as u8;
+            c.running[depth] = c.priority[id];
+            c.depth = depth + 1u64;
+        },
+        false -> {}
+    };
+    id
+}
+
+machine complete(
+    c: @mutable Controller,
+    id: u64
+)
+    reaches none
+{
+    let depth: u64 = c.depth;
+    match depth > 0u64 && depth <= 32u64 && id == (c.stack[depth - 1u64] as u64) {
+        true -> {
+            c.depth = depth - 1u64;
+            match (c.control & 512u64) == 0u64 {
+                true -> {
+                    c.active = c.active & (ALL ^ (1u64 <<% id));
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+machine ok(
+    value: u64
+) -> Reply
+    reaches none
+{
+    Reply { handled: true, value: value }
+}
+
+machine lanes(
+    offset: u64,
+    width: u64
+) -> bool8
+    reaches none
+{
+    let array: bool8 = (offset >= 0x400u64 && offset < 0x440u64) || (offset >= 0x800u64 && offset < 0x840u64);
+    array && (width == 1u64 || (width == 4u64 && (offset & 3u64) == 0u64))
+}
+
+machine read_lanes(
+    c: @Controller,
+    off: u64,
+    left: u64,
+    shift: u64,
+    bits: u64
+) -> u64
+    terminates by left
+    reaches none
+{
+    let id: u64 = off & 63u64;
+    let item: u64 = match {
+        off < 0x800u64 -> c.priority[id] as u64,
+        _ -> (c.routed >> id) & 1u64
+    };
+    transition left > 0u64 {
+        true -> read_lanes(c, off +% 1u64, left - 1u64, shift +% 8u64, bits | (item <<% shift)),
+        false -> bits
+    }
+}
+
+machine write_lanes(
+    c: @mutable Controller,
+    off: u64,
+    left: u64,
+    value: u64
+)
+    terminates by left
+    reaches none
+{
+    let id: u64 = off & 63u64;
+    let bit: u64 = 1u64 <<% id;
+    match {
+        off < 0x800u64 -> {
+            c.priority[id] = (value & 248u64) as u8;
+        },
+        id >= 32u64 -> {
+            c.routed = (c.routed & (ALL ^ bit)) | ((value & 1u64) <<% id);
+        },
+        _ -> {}
+    };
+    transition left > 1u64 {
+        true -> write_lanes(c, off +% 1u64, left - 1u64, value >> 8u64),
+        false -> {}
+    }
+}
+
+// Scatter 16 edge bits to ICFGR<n> or one SGI source bit per byte.
+machine scatter(
+    bits: u64,
+    stride: u64,
+    left: u64,
+    result: u64
+) -> u64
+    terminates by left
+    reaches none
+{
+    transition left > 0u64 {
+        true -> scatter(bits <<% 1u64, stride, left - 1u64, (result <<% stride) | (bits >> 63u64)),
+        false -> result
+    }
+}
+
+machine gather(
+    value: u64,
+    stride: u64,
+    left: u64,
+    result: u64
+) -> u64
+    terminates by left
+    reaches none
+{
+    transition left > 0u64 {
+        true -> gather(value >>% stride, stride, left - 1u64, result | ((value & 1u64) <<% (16u64 -% left))),
+        false -> result
+    }
+}
+
+public machine read(
+    c: @mutable Controller,
+    offset: u64,
+    width: u64
+) -> Reply
+    reaches none
+{
+    let bytes: bool8 = lanes(offset, width);
+    let pair: u64 = offset & 0xFFFFFFFFFFFFFFFBu64;
+    let shift: u64 = (offset & 4u64) << 3u64;
+    let packed: u64 = match bytes {
+        true -> read_lanes(c, offset, width, 0u64, 0u64),
+        false -> 0u64
+    };
+    let result: Reply = match {
+        bytes -> ok(packed),
+        width != 4u64 || (offset & 3u64) != 0u64 -> Reply { .. },
+        offset == 0u64 ->
+            ok(
+                match c.distributor {
+                    true -> 1u64,
+                    false -> 0u64
+                }
+            ),
+        offset == 4u64 -> ok(1u64),
+        offset == 8u64 -> ok(0x43Bu64),
+        pair == 0x80u64 -> ok(0u64),
+        pair == 0x100u64 || pair == 0x180u64 -> ok((c.enable >> shift) & 0xFFFFFFFFu64),
+        pair == 0x200u64 || pair == 0x280u64 -> ok((pending(c) >> shift) & 0xFFFFFFFFu64),
+        pair == 0x300u64 || pair == 0x380u64 -> ok((c.active >> shift) & 0xFFFFFFFFu64),
+        offset >= 0xC00u64 && offset <= 0xC0Cu64 -> ok(scatter(c.edge <<% (48u64 -% ((offset & 12u64) << 2u64)), 2u64, 16u64, 0u64) <<% 1u64),
+        offset >= 0xF10u64 && offset < 0xF30u64 -> ok(scatter(c.pending <<% (60u64 -% (offset & 12u64)), 8u64, 4u64, 0u64)),
+        offset == 0xFE8u64 -> ok(0x20u64),
+        offset == CPU -> ok(c.control),
+        offset == CPU + 4u64 -> ok(c.mask),
+        offset == CPU + 8u64 -> ok(c.binary),
+        offset == CPU + 12u64 -> ok(acknowledge(c)),
+        offset == CPU + 20u64 -> ok(running(c)),
+        offset == CPU + 24u64 -> ok(highest(c)),
+        offset == CPU + 252u64 -> ok(0x0202043Bu64),
+        _ -> Reply { .. }
+    };
+    result
+}
+
+public machine write(
+    c: @mutable Controller,
+    offset: u64,
+    width: u64,
+    value: u64
+) -> bool8
+    reaches none
+{
+    let bytes: bool8 = lanes(offset, width);
+    let pair: u64 = offset & 0xFFFFFFFFFFFFFFFBu64;
+    let shift: u64 = (offset & 4u64) << 3u64;
+    let bits: u64 = (value & 0xFFFFFFFFu64) <<% shift;
+    mutable handled: bool8 = true;
+    match {
+        bytes -> write_lanes(c, offset, width, value),
+        width != 4u64 || (offset & 3u64) != 0u64 -> {
+            handled = false;
+        },
+        offset == 0u64 -> {
+            c.distributor = (value & 1u64) != 0u64;
+        },
+        pair == 0x80u64 -> {},
+        pair == 0x100u64 -> {
+            c.enable = c.enable | bits;
+        },
+        pair == 0x180u64 -> {
+            c.enable = c.enable & (ALL ^ (bits & WIRED));
+        },
+        pair == 0x200u64 -> {
+            c.pending = c.pending | (bits & WIRED);
+        },
+        pair == 0x280u64 -> {
+            c.pending = c.pending & (ALL ^ (bits & WIRED));
+        },
+        pair == 0x300u64 -> {
+            c.active = c.active | bits;
+        },
+        pair == 0x380u64 -> {
+            c.active = c.active & (ALL ^ bits);
+        },
+        offset == 0xC00u64 || offset == 0xC04u64 -> {},
+        offset == 0xC08u64 || offset == 0xC0Cu64 -> {
+            let start: u64 = (offset & 12u64) << 2u64;
+            let triggers: u64 = gather(value >> 1u64, 2u64, 16u64, 0u64);
+            c.edge = (c.edge & (ALL ^ (65535u64 <<% start))) | (triggers <<% start);
+        },
+        offset == 0xF00u64 -> {
+            let filter: u64 = (value >> 24u64) & 3u64;
+            match filter == 2u64 || (filter == 0u64 && (value & 65536u64) != 0u64) {
+                true -> {
+                    c.pending = c.pending | (1u64 <<% (value & 15u64));
+                },
+                false -> {}
+            };
+        },
+        offset >= 0xF10u64 && offset < 0xF30u64 -> {
+            let sources: u64 = (gather(value, 8u64, 4u64, 0u64) >> 12u64) <<% (offset & 12u64);
+            c.pending = match offset < 0xF20u64 {
+                true -> c.pending & (ALL ^ sources),
+                false -> c.pending | sources
+            };
+        },
+        offset == CPU -> {
+            c.control = value & 0x3E1u64;
+        },
+        offset == CPU + 4u64 -> {
+            c.mask = value & 248u64;
+        },
+        offset == CPU + 8u64 -> {
+            c.binary = value & 7u64;
+        },
+        offset == CPU + 16u64 -> complete(c, value & 1023u64),
+        offset == CPU + 4096u64 && (c.control & 512u64) != 0u64 && (value & 1023u64) < 64u64 -> {
+            c.active = c.active & (ALL ^ (1u64 <<% (value & 63u64)));
+        },
+        offset >= CPU + 208u64 && offset <= CPU + 220u64 && value == 0u64 && c.depth == 0u64 -> {},
+        _ -> {
+            handled = false;
+        }
+    };
+    handled
+}

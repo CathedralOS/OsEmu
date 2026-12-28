@@ -1,0 +1,119 @@
+use gic.omg;
+
+public trait GicTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine put(
+    c: @mutable |gic|::Controller,
+    off: u64,
+    value: u64
+)
+    crashes? Trap
+{
+    check(|gic|::write(c, off, 4u64, value));
+}
+
+machine get(
+    c: @mutable |gic|::Controller,
+    off: u64
+) -> u64
+    crashes? Trap
+{
+    let reply: |gic|::Reply = |gic|::read(c, off, 4u64);
+    check(reply.handled);
+    reply.value
+}
+
+machine enable(
+    c: @mutable |gic|::Controller
+)
+    crashes? Trap
+{
+    put(c, 0u64, 1u64);
+    put(c, 0x10000u64, 1u64);
+    put(c, 0x10004u64, 255u64);
+}
+
+machine timer_level()
+    satisfies GicTests::run
+{
+    mutable c: |gic|::Controller = |gic|::reset();
+    check(get(@mutable c, 4u64) == 1u64 && get(@mutable c, 0xC00u64) == 0xAAAAAAAAu64);
+    |gic|::sample(@mutable c, 1u64 << 27u64);
+    check(get(@mutable c, 0x1000Cu64) == 1023u64);
+    enable(@mutable c);
+    check(|gic|::highest(@c) == 1023u64);
+    put(@mutable c, 0x100u64, 0x08000000u64);
+    check(get(@mutable c, 0x10018u64) == 27u64 && c.active == 0u64);
+    check(get(@mutable c, 0x1000Cu64) == 27u64 && c.active == 0x08000000u64);
+    check(get(@mutable c, 0x1000Cu64) == 1023u64);
+    put(@mutable c, 0x10010u64, 27u64);
+    check(|gic|::highest(@c) == 27u64);
+    |gic|::sample(@mutable c, 0u64);
+    check(|gic|::highest(@c) == 1023u64);
+}
+
+machine uart_edge()
+    satisfies GicTests::run
+{
+    mutable c: |gic|::Controller = |gic|::reset();
+    enable(@mutable c);
+    put(@mutable c, 0xC08u64, 8u64);
+    check(get(@mutable c, 0xC08u64) == 8u64);
+    |gic|::sample(@mutable c, 1u64 << 33u64);
+    |gic|::sample(@mutable c, 0u64);
+    put(@mutable c, 0x104u64, 2u64);
+    check(get(@mutable c, 0x204u64) == 2u64 && |gic|::highest(@c) == 1023u64);
+    check(|gic|::write(@mutable c, 0x821u64, 1u64, 255u64));
+    check(get(@mutable c, 0x820u64) == 0x100u64);
+    put(@mutable c, 0x10000u64, 513u64);
+    check(get(@mutable c, 0x1000Cu64) == 33u64);
+    put(@mutable c, 0x10010u64, 33u64);
+    check(c.depth == 0u64 && c.active != 0u64);
+    put(@mutable c, 0x11000u64, 33u64);
+    check(c.active == 0u64 && |gic|::highest(@c) == 1023u64);
+}
+
+machine software_preemption()
+    satisfies GicTests::run
+{
+    mutable c: |gic|::Controller = |gic|::reset();
+    enable(@mutable c);
+    put(@mutable c, 0x400u64, 0x2020A4A4u64);
+    check(get(@mutable c, 0x400u64) == 0x2020A0A0u64);
+    put(@mutable c, 0xF00u64, 0x02000001u64);
+    put(@mutable c, 0x10004u64, 0xA0u64);
+    check(|gic|::highest(@c) == 1023u64);
+    put(@mutable c, 0x10004u64, 255u64);
+    check(get(@mutable c, 0x1000Cu64) == 1u64);
+    put(@mutable c, 0xF20u64, 0x01010000u64);
+    check(get(@mutable c, 0xF10u64) == 0x01010000u64 && get(@mutable c, 0x1000Cu64) == 2u64);
+    check(get(@mutable c, 0x10014u64) == 0x20u64 && |gic|::highest(@c) == 1023u64);
+    put(@mutable c, 0x10010u64, 1u64);
+    check(c.depth == 2u64);
+    put(@mutable c, 0x10010u64, 2u64);
+    check(get(@mutable c, 0x10014u64) == 0xA0u64 && |gic|::highest(@c) == 3u64);
+    put(@mutable c, 0xF10u64, 0x01000000u64);
+    put(@mutable c, 0x10010u64, 1u64);
+    check(c.depth == 0u64 && |gic|::highest(@c) == 1023u64);
+    check(!|gic|::write(@mutable c, 3u64, 4u64, 1u64) && !|gic|::read(@mutable c, 0x1000Cu64, 1u64).handled);
+}

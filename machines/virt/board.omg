@@ -5,14 +5,17 @@ use {silicon_core}/bus.omg;
 use {silicon_core}/fault.omg;
 use {osemu_core}/memory.omg as mem;
 use {osemu_pl011}/pl011.omg as serial;
+use {osemu_gic}/gic.omg;
 
 public const RAM: u64 = 0x40000000u64;
 public const UART: u64 = 0x09000000u64;
+public const GIC: u64 = 0x08000000u64;
 public const ENTRY: u64 = 0x40200000u64;
 
 public data Board<'a> {
     ram: |mem|::Ram<'a>;
     uart: |serial|::Uart;
+    controller: |gic|::Controller;
     pending: bool8;
     byte: u8;
 }
@@ -25,6 +28,7 @@ public machine create<'a>(
     Board {
         ram: |mem|::Ram { base: RAM, data_bytes: ram },
         uart: |serial|::reset(),
+        controller: |gic|::reset(),
         pending: false,
         byte: 0u8
     }
@@ -50,21 +54,40 @@ machine mask(
     }
 }
 
+machine gic_width(
+    access: |bus|::BusAccess64
+) -> u64
+    reaches none
+{
+    transition access.width {
+        |bus|::BusWidth::Byte8 -> 1u64,
+        |bus|::BusWidth::Word32 -> 4u64,
+        _ -> 0u64
+    }
+}
+
 public machine read<'a>(
     b: @mutable Board<'a>,
     access: |bus|::BusAccess64
 ) -> |bus|::BusReadResult64
     reaches none
 {
-    let result: |bus|::BusReadResult64 = match register(access) && access.kind == |bus|::BusAccessKind::DataRead {
-        true -> {
+    let result: |bus|::BusReadResult64 = match {
+        access.address >= GIC && access.address < GIC + 0x20000u64 && access.kind == |bus|::BusAccessKind::DataRead -> {
+            let reply: |gic|::Reply = |gic|::read(@mutable b.controller, access.address - GIC, gic_width(access));
+            match reply.handled {
+                true -> |bus|::ok_read64(reply.value, 0u32),
+                false -> |bus|::fault_read64(|fault|::HardwareFaultKind::UnmappedRead, 0u64, 0u32)
+            }
+        },
+        register(access) && access.kind == |bus|::BusAccessKind::DataRead -> {
             let reply: |serial|::Read = |serial|::read(@mutable b.uart, access.address -% UART);
             match reply.handled {
                 true -> |bus|::ok_read64((reply.value as u64) & mask(access.width), 0u32),
                 false -> |bus|::fault_read64(|fault|::HardwareFaultKind::UnmappedRead, 0u64, 0u32)
             }
         },
-        false -> |mem|::read(@b.ram, access)
+        _ -> |mem|::read(@b.ram, access)
     };
     result
 }
@@ -78,6 +101,13 @@ public machine write<'a>(
 {
     let narrow: u64 = value & mask(access.width);
     let result: |bus|::BusWriteResult = match {
+        access.address >= GIC && access.address < GIC + 0x20000u64 && access.kind == |bus|::BusAccessKind::DataWrite -> {
+            let accepted: bool8 = |gic|::write(@mutable b.controller, access.address - GIC, gic_width(access), narrow);
+            match accepted {
+                true -> |bus|::ok_write(0u32),
+                false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
+            }
+        },
         !register(access) || access.kind != |bus|::BusAccessKind::DataWrite -> |mem|::write(@mutable b.ram, access, value),
         access.address == UART && b.pending -> |bus|::fault_write(|fault|::HardwareFaultKind::BusLockup, 0u32),
         _ -> {
@@ -126,12 +156,76 @@ public data Event [copy] {
     case Stop(reason: |cpu|::Exit);
 }
 
+// The virtual timer drives PPI 11, the physical timer PPI 14 and
+// PL011 SPI 1. IRQ delivery does not implicitly acknowledge the GIC.
+public machine synchronize<'a>(
+    state: @|cpu|::Cpu,
+    b: @mutable Board<'a>
+) -> bool8
+    reaches none
+{
+    let physical: u64 = match |cpu|::physical_timer(state) {
+        true -> 0x40000000u64,
+        false -> 0u64
+    };
+    let virtual: u64 = match |cpu|::virtual_timer(state) {
+        true -> 0x08000000u64,
+        false -> 0u64
+    };
+    let uart: u64 = match |serial|::interrupt(@b.uart) {
+        true -> 0x200000000u64,
+        false -> 0u64
+    };
+    |gic|::sample(@mutable b.controller, physical | virtual | uart);
+    |gic|::highest(@b.controller) != |gic|::NONE
+}
+
+// While idle, advance only as far as the next timer expiration.
+// Leave unrelated waits visible to the application.
+public machine wake<'a>(
+    state: @mutable |cpu|::Cpu,
+    b: @mutable Board<'a>
+) -> bool8
+    reaches none
+{
+    advance(state, b, 2u64)
+
+    // A masked PPI may expire before the timer Linux actually uses.
+    // Each of the two comparators can cross its deadline at most once.
+    machine advance<'m>(
+        state: @mutable |cpu|::Cpu,
+        b: @mutable Board<'m>,
+        left: u64
+    ) -> bool8
+        terminates by left
+        reaches none
+    {
+        let now: bool8 = synchronize(state, b);
+        let delay: u64 = |cpu|::until_timer(state);
+        let run: bool8 = !now && delay != 0u64 && left > 0u64;
+        match run {
+            true -> |cpu|::tick(state, delay),
+            false -> {}
+        };
+        transition run && left > 0u64 {
+            true -> advance(state, b, left - 1u64),
+            false -> now
+        }
+    }
+}
+
 public machine step<'a>(
     state: @mutable |cpu|::Cpu,
     b: @mutable Board<'a>
 ) -> Event
     reaches none
 {
+    match synchronize(state, b) {
+        true -> {
+            _ = |cpu|::irq(state);
+        },
+        false -> {}
+    };
     let reason: |cpu|::Exit = |cpu|::step::<Board<'a>, VirtBus::<'a>>(state, b);
     let psci: bool8 = match reason {
         |cpu|::Exit::HypervisorCall { hvc } -> hvc == 0u16,
@@ -141,6 +235,25 @@ public machine step<'a>(
         reason in |cpu|::Exit::Budget -> Event::Continue,
         psci && state.x[0] == 0x84000008u64 -> Event::Off,
         psci && state.x[0] == 0x84000009u64 -> Event::Reset,
+        psci && state.x[0] == 0x84000000u64 -> resume(state, 2u64),
+        psci && state.x[0] == 0x84000006u64 -> resume(state, 2u64),
+        psci && (state.x[0] == 0x84000004u64 || state.x[0] == 0xC4000004u64) && state.x[1] == 0u64 && state.x[2] <= 3u64 -> resume(state, 0u64),
+        psci && (state.x[0] == 0x84000004u64 || state.x[0] == 0xC4000004u64) -> resume(state, 0xFFFFFFFFFFFFFFFEu64),
+        psci && state.x[0] >= 0x84000001u64 && state.x[0] <= 0x8400000Au64 -> resume(state, 0xFFFFFFFFFFFFFFFFu64),
         _ -> Event::Stop { reason: reason }
+    }
+
+    // HVC exits at the issuing instruction. Only retire it after a
+    // recognized firmware call actually returns to the guest.
+    machine resume(
+        state: @mutable |cpu|::Cpu,
+        value: u64
+    ) -> Event
+        reaches none
+    {
+        state.x[0] = value;
+        state.pc = state.pc +% 4u64;
+        state.retired = state.retired +% 1u64;
+        Event::Continue
     }
 }

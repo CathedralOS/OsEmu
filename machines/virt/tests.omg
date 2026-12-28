@@ -4,6 +4,7 @@ use {silicon_arm64}/cpu.omg;
 use {silicon_core}/bus.omg;
 use {silicon_core}/fault.omg;
 use {osemu_pl011}/pl011.omg as serial;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
 
 public trait VirtTests {
     machine run()
@@ -83,4 +84,81 @@ machine device_refusals()
     a.kind = |bus|::BusAccessKind::DataWrite;
     check(|board|::write(@mutable b, a, 0x142u64).fault_kind == |fault|::HardwareFaultKind::None);
     check(|board|::write(@mutable b, a, 0x77u64).fault_kind == |fault|::HardwareFaultKind::BusLockup && b.byte == 66u8);
+}
+
+machine psci_conduit()
+    satisfies VirtTests::run
+{
+    mutable ram: [u8; 16];
+    |bytes|::store_u32_le(@mutable ram[..], 0u64, 0xD4000002u32);
+    |bytes|::store_u32_le(@mutable ram[..], 4u64, 0xD4000002u32);
+    |bytes|::store_u32_le(@mutable ram[..], 8u64, 0xD4000002u32);
+    mutable b: |board|::Board = |board|::create(@mutable ram[..]);
+    mutable state: |cpu|::Cpu = |cpu|::create(|board|::RAM);
+    state.x[0] = 0x84000000u64;
+    check(|board|::step(@mutable state, @mutable b) in |board|::Event::Continue);
+    check(state.retired == 1u64 && state.pc == |board|::RAM + 4u64 && state.x[0] == 2u64);
+    state.x[0] = 0x84000004u64;
+    state.x[1] = 2u64;
+    check(|board|::step(@mutable state, @mutable b) in |board|::Event::Continue && state.x[0] == 0xFFFFFFFFFFFFFFFEu64);
+    state.x[0] = 0x12345678u64;
+    check(|board|::step(@mutable state, @mutable b) in |board|::Event::Stop && state.retired == 2u64);
+    state.x[0] = 0x84000009u64;
+    check(|board|::step(@mutable state, @mutable b) in |board|::Event::Reset);
+}
+
+machine timer_vector()
+    satisfies VirtTests::run
+{
+    mutable ram: [u8; 1024];
+    |bytes|::store_u32_le(@mutable ram[..], 0u64, 0xD503207Fu32); // WFI
+    |bytes|::store_u32_le(@mutable ram[..], 640u64, 0xD503201Fu32); // NOP at VBAR+0x280
+    mutable b: |board|::Board = |board|::create(@mutable ram[..]);
+    mutable state: |cpu|::Cpu = |cpu|::create(|board|::RAM);
+    state.deliver_exceptions = true;
+    state.sys.daif = 0u64;
+    state.sys.vbar = |board|::RAM;
+    check(!|board|::wake(@mutable state, @mutable b));
+    put(@mutable b, 0u64, 1u64);
+    put(@mutable b, 0x10000u64, 1u64);
+    put(@mutable b, 0x10004u64, 255u64);
+    put(@mutable b, 0x100u64, 0x08000000u64);
+    state.sys.clock.physical.control = 1u64;
+    state.sys.clock.physical.compare = 10u64;
+    state.sys.clock.virtual.control = 1u64;
+    state.sys.clock.virtual.compare = 25u64;
+    let wait: |board|::Event = |board|::step(@mutable state, @mutable b);
+    check(wait in |board|::Event::Stop && wait.reason in |cpu|::Exit::Waiting && state.pc == |board|::RAM + 4u64);
+    check(|board|::wake(@mutable state, @mutable b) && state.sys.clock.count == 25u64);
+    check(|board|::step(@mutable state, @mutable b) in |board|::Event::Continue);
+    check(state.sys.elr == |board|::RAM + 4u64 && state.pc == |board|::RAM + 644u64 && state.retired == 2u64);
+    let a: |bus|::BusAccess64 = |bus|::BusAccess64 {
+        address: |board|::GIC + 0x1000Cu64,
+        width: |bus|::BusWidth::Word32,
+        kind: |bus|::BusAccessKind::DataRead,
+        privilege: |bus|::BusPrivilege::Supervisor,
+        ..
+    };
+    check(|board|::read(@mutable b, a).value == 27u64);
+    check(|board|::read(@mutable b, a).value == 1023u64);
+    state.sys.clock.virtual.control = 0u64;
+    put(@mutable b, 0x10010u64, 27u64);
+    check(!|board|::synchronize(@state, @mutable b));
+
+    machine put<'a>(
+        b: @mutable |board|::Board<'a>,
+        off: u64,
+        value: u64
+    )
+        crashes? Trap
+    {
+        let a: |bus|::BusAccess64 = |bus|::BusAccess64 {
+            address: |board|::GIC +% off,
+            width: |bus|::BusWidth::Word32,
+            kind: |bus|::BusAccessKind::DataWrite,
+            privilege: |bus|::BusPrivilege::Supervisor,
+            ..
+        };
+        check(|board|::write(b, a, value).fault_kind == |fault|::HardwareFaultKind::None);
+    }
 }

@@ -1,0 +1,258 @@
+use {omega}/language/core/collections/slice.omg;
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use flash.omg;
+
+public trait FlashTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine test_layout()
+    satisfies FlashTests::run
+{
+    let map: |flash|::Layout = |flash|::layout(3653632u64, 540672u64);
+    check(map.valid && map.code_base == 0xFFC8_4000u64 && map.vars_base == 0xFFC0_0000u64 && map.legacy_base == 0xE_0000u64);
+}
+
+machine at(
+    address: u64,
+    size: |bus|::BusWidth
+) -> |bus|::BusAccess64
+    reaches none
+{
+    |bus|::BusAccess64 {
+        address: address,
+        width: size,
+        kind: |bus|::BusAccessKind::InstructionFetch,
+        privilege: |bus|::BusPrivilege::Supervisor,
+        sequential: false,
+        master_cycle: 0u64
+    }
+}
+
+machine fetch_reset<Board, const DeviceBus: |bus|::HardwareBus64<Board>>(
+    board: @mutable Board
+) -> |bus|::BusReadResult64
+    reaches none
+{
+    DeviceBus::read64(board, at(|flash|::RESET_VECTOR, |bus|::BusWidth::Word32))
+}
+
+machine reset_vector<'mem>(
+    device: @mutable |flash|::Flash<'mem>
+) -> |bus|::BusReadResult64
+    reaches none
+{
+    fetch_reset::<|flash|::Flash<'mem>, |flash|::FlashBus::<'mem>>(device)
+}
+
+machine test_reset()
+    satisfies FlashTests::run
+{
+    mutable rom: [u8; 4096];
+    mutable vars: [u8; 4096];
+    |slice|::fill_bytes(@mutable rom[..], 0u8);
+    |slice|::fill_bytes(@mutable vars[..], 0xFFu8);
+    rom[4080] = 0x0Fu8;
+    rom[4081] = 0x20u8;
+    rom[4082] = 0xC0u8;
+    rom[4083] = 0xA8u8;
+    mutable device: |flash|::Flash = |flash|::Flash { code: @rom[..], vars: @mutable vars[..], legacy: true, .. };
+    let first: |bus|::BusReadResult64 = reset_vector(@mutable device);
+    check(!first.open_bus && first.value == 0xA8C0_200Fu64);
+    check(|flash|::read(@device, at(0xFFFF0u64, |bus|::BusWidth::Word32)).value == first.value);
+}
+
+machine test_bad_and_extreme_lengths()
+    satisfies FlashTests::run
+{
+    check(!|flash|::layout(0u64, 4096u64).valid);
+    check(!|flash|::layout(4096u64, 0u64).valid);
+    check(!|flash|::layout(4095u64, 4096u64).valid);
+    check(!|flash|::layout(4096u64, 4097u64).valid);
+    check(!|flash|::layout(0xFFFF_FFFF_FFFF_F000u64, 8192u64).valid);
+    check(!|flash|::layout(8192u64, 0xFFFF_FFFF_FFFF_F000u64).valid);
+    check(!|flash|::layout(0x80_0000u64, 4096u64).valid);
+    let max: |flash|::Layout = |flash|::layout(0x7F_F000u64, 4096u64);
+    check(max.valid && max.vars_base == 0xFF80_0000u64);
+    let small: |flash|::Layout = |flash|::layout(4096u64, 4096u64);
+    check(small.valid && small.legacy_base == 0xFF000u64);
+    mutable vars: [u8; 4096];
+    |slice|::fill_bytes(@mutable vars[..], 0xABu8);
+    mutable broken: |flash|::Flash = |flash|::Flash { code: "invalid", vars: @mutable vars[..], legacy: true, .. };
+    let fetch: |bus|::BusAccess64 = at(0xFFFF_FFFFu64, |bus|::BusWidth::Byte8);
+    check(!|flash|::claims(@broken, fetch));
+    check(|flash|::read(@broken, fetch).fault_kind == |fault|::HardwareFaultKind::UnmappedInstructionFetch);
+    check(|flash|::write(@mutable broken, at(0xFFFF_E000u64, |bus|::BusWidth::Byte8), 0x40u64).fault_kind == |fault|::HardwareFaultKind::UnmappedWrite);
+    check(broken.command == 0u8 && broken.vars[0] == 0xABu8);
+}
+
+machine test_fetch_windows_and_edges()
+    satisfies FlashTests::run
+{
+    mutable rom: [u8; 8192];
+    mutable vars: [u8; 4096];
+    |slice|::fill_bytes(@mutable rom[..], 0u8);
+    |slice|::fill_bytes(@mutable vars[..], 0xFFu8);
+    rom[0] = 0x80u8;
+    rom[1] = 0x91u8;
+    rom[4095] = 0x23u8;
+    rom[4096] = 0x45u8;
+    rom[8191] = 0x67u8;
+    vars[4095] = 0x12u8;
+    mutable device: |flash|::Flash = |flash|::Flash { code: @rom[..], vars: @mutable vars[..], legacy: true, .. };
+    let span: |bus|::BusAccess64 = at(0xFFFF_DFFDu64, |bus|::BusWidth::Doubleword64);
+    check(|flash|::claims(@device, span));
+    check(|flash|::read(@device, span).value == 0x0000_0091_8012_FFFFu64);
+    check(|flash|::read(@device, at(0xFFFF_EFFFu64, |bus|::BusWidth::Halfword16)).value == 0x4523u64);
+    check(|flash|::read(@device, at(0x000F_EFFFu64, |bus|::BusWidth::Halfword16)).value == 0x4523u64);
+    check(|flash|::read(@device, at(0xFFFF_FFFCu64, |bus|::BusWidth::Word32)).value == 0x6700_0000u64);
+    check(|flash|::read(@device, at(0x000F_FFFFu64, |bus|::BusWidth::Byte8)).value == 0x67u64);
+    let before: |bus|::BusAccess64 = at(0xFFFF_CFFFu64, |bus|::BusWidth::Word32);
+    let low: |bus|::BusAccess64 = at(0x000F_DFFFu64, |bus|::BusWidth::Word32);
+    let over: |bus|::BusAccess64 = at(0xFFFF_FFFFu64, |bus|::BusWidth::Halfword16);
+    let low_over: |bus|::BusAccess64 = at(0x000F_FFFFu64, |bus|::BusWidth::Halfword16);
+    check(|flash|::claims(@device, before) && |flash|::claims(@device, low));
+    check(|flash|::claims(@device, over) && |flash|::claims(@device, low_over));
+    check(|flash|::read(@device, before).fault_kind == |fault|::HardwareFaultKind::UnmappedInstructionFetch);
+    check(|flash|::read(@device, low).open_bus);
+    check(|flash|::read(@device, over).open_bus);
+    check(|flash|::read(@device, low_over).open_bus);
+    let wrap: |bus|::BusAccess64 = at(0xFFFF_FFFF_FFFF_FFFFu64, |bus|::BusWidth::Doubleword64);
+    check(!|flash|::claims(@device, wrap) && |flash|::read(@device, wrap).open_bus);
+    check(!|flash|::claims(@device, at(0x1_FFFF_FFF0u64, |bus|::BusWidth::Byte8)));
+    device.legacy = false;
+    check(!|flash|::claims(@device, low));
+    mutable missing: |bus|::BusAccess64 = at(0x000F_FFF0u64, |bus|::BusWidth::Byte8);
+    missing.kind = |bus|::BusAccessKind::DataRead;
+    check(!|flash|::claims(@device, missing));
+    check(|flash|::read(@device, missing).fault_kind == |fault|::HardwareFaultKind::UnmappedRead);
+}
+
+machine send<'mem>(
+    device: @mutable |flash|::Flash<'mem>,
+    address: u64,
+    value: u64
+) -> |fault|::HardwareFaultKind
+    reaches none
+{
+    mutable access: |bus|::BusAccess64 = at(address, |bus|::BusWidth::Byte8);
+    access.kind = |bus|::BusAccessKind::DataWrite;
+    |flash|::write(device, access, value).fault_kind
+}
+
+machine put<'mem>(
+    device: @mutable |flash|::Flash<'mem>,
+    address: u64,
+    value: u64
+)
+    crashes? Trap
+{
+    check(send(device, address, value) == |fault|::HardwareFaultKind::None);
+}
+
+machine get<'mem>(
+    device: @|flash|::Flash<'mem>,
+    address: u64
+) -> u64
+    reaches none
+{
+    mutable access: |bus|::BusAccess64 = at(address, |bus|::BusWidth::Byte8);
+    access.kind = |bus|::BusAccessKind::DataRead;
+    |flash|::read(device, access).value
+}
+
+machine test_write_boundaries()
+    satisfies FlashTests::run
+{
+    mutable rom: [u8; 4096];
+    mutable vars: [u8; 4096];
+    |slice|::fill_bytes(@mutable rom[..], 0xA5u8);
+    |slice|::fill_bytes(@mutable vars[..], 0xFFu8);
+    mutable device: |flash|::Flash = |flash|::Flash { code: @rom[..], vars: @mutable vars[..], legacy: true, .. };
+    check(send(@mutable device, 0xFFFF_F000u64, 0x10u64) == |fault|::HardwareFaultKind::MmuPermissionViolation);
+    check(send(@mutable device, 0x000F_FFF0u64, 0x40u64) == |fault|::HardwareFaultKind::MmuPermissionViolation);
+    check(send(@mutable device, 0x1_FFFF_E000u64, 0x70u64) == |fault|::HardwareFaultKind::UnmappedWrite);
+    check(send(@mutable device, 0xFFFF_E000u64, 0x99u64) == |fault|::HardwareFaultKind::UnmappedWrite);
+    check(device.command == 0u8 && get(@device, 0xFFFF_E000u64) == 0xFFu64);
+    put(@mutable device, 0xFFFF_EFFFu64, 0x40u64);
+    let cross: |bus|::BusAccess64 = at(0xFFFF_EFFFu64, |bus|::BusWidth::Halfword16);
+    check(|flash|::write(@mutable device, cross, 0u64).fault_kind == |fault|::HardwareFaultKind::UnmappedWrite);
+    check(device.command == 0x40u8 && device.vars[4095] == 0xFFu8);
+    |flash|::reset(@mutable device);
+    check(get(@device, 0xFFFF_EFFFu64) == 0xFFu64 && get(@device, 0xFFFF_F000u64) == 0xA5u64);
+}
+
+machine test_ovmf_probe_and_program()
+    satisfies FlashTests::run
+{
+    mutable rom: [u8; 4096];
+    mutable vars: [u8; 4096];
+    |slice|::fill_bytes(@mutable rom[..], 0xC3u8);
+    |slice|::fill_bytes(@mutable vars[..], 0xFFu8);
+    vars[16] = 0x8Du8;
+    mutable device: |flash|::Flash = |flash|::Flash { code: @rom[..], vars: @mutable vars[..], legacy: true, .. };
+    let ptr: u64 = 0xFFFF_E010u64;
+    // OVMF distinguishes persistent flash from RAM/ROM by probing the
+    // cleared status and programming the original byte back unchanged.
+    put(@mutable device, ptr, 0x50u64);
+    check(get(@device, ptr) == 0x8Du64);
+    put(@mutable device, ptr, 0x70u64);
+    check(get(@device, ptr) == 0x80u64 && get(@device, |flash|::RESET_VECTOR) == 0xC3u64);
+    put(@mutable device, ptr, 0x10u64);
+    put(@mutable device, ptr, 0x8Du64);
+    put(@mutable device, ptr, 0x70u64);
+    check(get(@device, ptr) == 0x80u64);
+    put(@mutable device, ptr, 0xFFu64);
+    check(get(@device, ptr) == 0x8Du64);
+    put(@mutable device, ptr, 0x40u64);
+    put(@mutable device, ptr, 0x05u64);
+    put(@mutable device, ptr, 0xFFu64);
+    check(get(@device, ptr) == 0x05u64 && get(@device, ptr + 1u64) == 0xFFu64);
+    put(@mutable device, ptr, 0x40u64);
+    put(@mutable device, ptr, 0xFFu64);
+    check(get(@device, ptr) == 0x90u64);
+    put(@mutable device, ptr, 0x50u64);
+    put(@mutable device, ptr, 0x70u64);
+    check(get(@device, ptr) == 0x80u64);
+    |flash|::reset(@mutable device);
+    check(get(@device, ptr) == 0x05u64);
+}
+
+machine test_sector_erase_requires_matching_confirmation()
+    satisfies FlashTests::run
+{
+    mutable rom: [u8; 4096];
+    mutable vars: [u8; 8192];
+    |slice|::fill_bytes(@mutable rom[..], 0xC3u8);
+    |slice|::fill_bytes(@mutable vars[..], 0u8);
+    mutable device: |flash|::Flash = |flash|::Flash { code: @rom[..], vars: @mutable vars[..], legacy: true, .. };
+    let ptr: u64 = 0xFFFF_E000u64;
+    put(@mutable device, ptr, 0x20u64);
+    check(device.vars[4096] == 0u8);
+    put(@mutable device, ptr - 1u64, 0xD0u64);
+    check(get(@device, ptr) == 0xA0u64 && device.vars[4096] == 0u8 && device.vars[4095] == 0u8);
+    put(@mutable device, ptr, 0x50u64);
+    put(@mutable device, ptr, 0x20u64);
+    put(@mutable device, ptr, 0xD0u64);
+    check(get(@device, ptr) == 0xFFu64 && get(@device, ptr + 4095u64) == 0xFFu64);
+    check(get(@device, ptr - 1u64) == 0u64 && get(@device, ptr + 4096u64) == 0xC3u64);
+}

@@ -1,0 +1,255 @@
+// PC pflash mapping for an OVMF CODE/VARS pair. All addresses are physical.
+// A board must call claims before RAM when the low ISA alias is enabled.
+// The caller owns both images and decides whether to persist VARS.
+use {omega}/language/core/collections/slice.omg;
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+
+public const RESET_VECTOR: u64 = 0xFFFF_FFF0u64;
+public const SECTOR_SIZE: u64 = 4096u64;
+public const MAX_SIZE: u64 = 0x80_0000u64;
+const TOP: u64 = 0x1_0000_0000u64;
+const ISA_TOP: u64 = 0x10_0000u64;
+const ISA_LIMIT: u64 = 0x2_0000u64;
+
+public data Layout [copy] {
+    valid: bool8;
+    code_base: u64;
+    vars_base: u64;
+    legacy_base: u64;
+}
+
+public machine layout(
+    code_size: u64,
+    vars_size: u64
+) -> Layout
+    reaches none
+{
+    let alias_size: u64 = match code_size < ISA_LIMIT {
+        true -> code_size,
+        false -> ISA_LIMIT
+    };
+    transition {
+        code_size == 0u64 || vars_size == 0u64 || code_size > MAX_SIZE || vars_size > MAX_SIZE -% code_size -> Layout { .. },
+        ((code_size | vars_size) & 0xFFFu64) != 0u64 -> Layout { .. },
+        _ -> Layout {
+                valid: true,
+                code_base: TOP -% code_size,
+                vars_base: TOP -% code_size -% vars_size,
+                legacy_base: ISA_TOP - alias_size
+            }
+    }
+}
+
+// Zero-initialized command state selects read-array mode. Errors stay
+// latched until clear-status, including across a return to array mode.
+public data Flash<'mem> {
+    code: @'mem [u8];
+    vars: @'mem mutable [u8];
+    legacy: bool8;
+    command: u8;
+    errors: u8;
+    target: u64;
+}
+
+public machine reset<'mem>(
+    flash: @mutable Flash<'mem>
+)
+    reaches none
+{
+    flash.command = 0u8;
+    flash.errors = 0u8;
+    flash.target = 0u64;
+}
+
+machine width(
+    size: |bus|::BusWidth
+) -> u64
+    reaches none
+{
+    transition size {
+        |bus|::BusWidth::Byte8 -> 1u64,
+        |bus|::BusWidth::Halfword16 -> 2u64,
+        |bus|::BusWidth::Word32 -> 4u64,
+        |bus|::BusWidth::Doubleword64 -> 8u64
+    }
+}
+
+// Route partial overlaps here, too. A RAM transaction may not silently
+// shadow either end of ROM, even if its starting byte would be in RAM.
+public machine claims<'mem>(
+    flash: @Flash<'mem>,
+    access: |bus|::BusAccess64
+) -> bool8
+    reaches none
+{
+    let map: Layout = layout(flash.code.length, flash.vars.length);
+    let end: u64 = access.address +% width(access.width);
+    map.valid && ((access.address < TOP && end > map.vars_base) || (flash.legacy && access.address < ISA_TOP && end > map.legacy_base))
+}
+
+machine fault_read(
+    kind: |bus|::BusAccessKind
+) -> |bus|::BusReadResult64
+    reaches none
+{
+    let why: |fault|::HardwareFaultKind = match kind == |bus|::BusAccessKind::InstructionFetch {
+        true -> |fault|::HardwareFaultKind::UnmappedInstructionFetch,
+        false -> |fault|::HardwareFaultKind::UnmappedRead
+    };
+    |bus|::fault_read64(why, 0u64, 0u32)
+}
+
+public machine read<'mem>(
+    flash: @Flash<'mem>,
+    access: |bus|::BusAccess64
+) -> |bus|::BusReadResult64
+    reaches none
+{
+    let map: Layout = layout(flash.code.length, flash.vars.length);
+    let count: u64 = width(access.width);
+    let end: u64 = access.address +% count;
+    transition {
+        !map.valid || end <= access.address || count > 8u64 -> fault_read(access.kind),
+        access.address >= map.vars_base && end <= TOP -> collect(flash, map, access.address, count, 0u64, access.kind),
+        flash.legacy && access.address >= map.legacy_base && end <= ISA_TOP -> collect(flash, map, TOP - ISA_TOP +% access.address, count, 0u64, access.kind),
+        _ -> fault_read(access.kind)
+    }
+
+    // Assemble from the high byte downward. A single unaligned read or
+    // fetch may straddle the VARS/CODE boundary of the contiguous mapping.
+    machine collect<'mem>(
+        flash: @Flash<'mem>,
+        map: Layout,
+        address: u64,
+        count: u64,
+        value: u64,
+        kind: |bus|::BusAccessKind
+    ) -> |bus|::BusReadResult64
+        terminates by count
+        reaches none
+    {
+        let current: u64 = address +% count -% 1u64;
+        let code_offset: u64 = current -% map.code_base;
+        let var_offset: u64 = current -% map.vars_base;
+        let shifted: u64 = value <<% 8u64;
+        transition {
+            count == 0u64 -> |bus|::ok_read64(value, 0u32),
+            code_offset < flash.code.length -> collect(flash, map, address, count - 1u64, shifted | (flash.code[code_offset] as u64), kind),
+            var_offset >= flash.vars.length -> fault_read(kind),
+            flash.command != 0u8 -> collect(flash, map, address, count - 1u64, shifted | (flash.errors as u64) | 0x80u64, kind),
+            _ -> collect(flash, map, address, count - 1u64, shifted | (flash.vars[var_offset] as u64), kind)
+        }
+    }
+}
+
+// OVMF uses an 8-bit Intel command interface. Only the variable chip
+// accepts commands. Erase/program complete synchronously. Wide writes
+// and unsupported commands fault before modifying the backing.
+public machine write<'mem>(
+    flash: @mutable Flash<'mem>,
+    access: |bus|::BusAccess64,
+    value: u64
+) -> |bus|::BusWriteResult
+    reaches none
+{
+    let map: Layout = layout(flash.code.length, flash.vars.length);
+    let offset: u64 = access.address -% map.vars_base;
+    let end: u64 = access.address +% width(access.width);
+    transition {
+        !map.valid || end <= access.address -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32),
+        access.address >= map.code_base && end <= TOP -> |bus|::fault_write(|fault|::HardwareFaultKind::MmuPermissionViolation, 0u32),
+        flash.legacy && access.address >= map.legacy_base && end <= ISA_TOP -> |bus|::fault_write(|fault|::HardwareFaultKind::MmuPermissionViolation, 0u32),
+        offset >= flash.vars.length || access.width != |bus|::BusWidth::Byte8 -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32),
+        _ -> issue(flash, offset, (value & 255u64) as u8)
+    }
+}
+
+machine issue<'mem>(
+    flash: @mutable Flash<'mem>,
+    offset: u64,
+    byte: u8
+) -> |bus|::BusWriteResult
+    requires offset < flash.vars.length
+    reaches none
+{
+    let block: u64 = offset & 0xFFFF_FFFF_FFFF_F000u64;
+    let limit: u64 = block +% SECTOR_SIZE;
+    let accepted: bool8 = match {
+        flash.command == 0x40u8 -> {
+            // NOR can only clear bits without a sector erase.
+            let old: u8 = flash.vars[offset];
+            match offset == flash.target && (old & byte) == byte {
+                true -> {
+                    flash.vars[offset] = byte;
+                },
+                false -> {
+                    flash.errors = flash.errors | 0x10u8;
+                }
+            };
+            flash.command = 0x70u8;
+            true
+        },
+        flash.command == 0x20u8 -> {
+            match byte == 0xD0u8 && block == flash.target && limit > block && limit <= flash.vars.length {
+                true -> {
+                    |slice|::fill_bytes(@mutable flash.vars[block..limit], 0xFFu8);
+                    flash.command = 0u8;
+                },
+                false -> {
+                    flash.errors = flash.errors | 0x20u8;
+                    flash.command = 0x70u8;
+                }
+            };
+            true
+        },
+        byte == 0xFFu8 -> {
+            flash.command = 0u8;
+            true
+        },
+        byte == 0x50u8 -> {
+            reset(flash);
+            true
+        },
+        byte == 0x70u8 -> {
+            flash.command = 0x70u8;
+            true
+        },
+        byte == 0x10u8 || byte == 0x40u8 -> {
+            flash.command = 0x40u8;
+            flash.target = offset;
+            true
+        },
+        byte == 0x20u8 -> {
+            flash.command = 0x20u8;
+            flash.target = block;
+            true
+        },
+        _ -> false
+    };
+    transition accepted {
+        true -> |bus|::ok_write(0u32),
+        false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
+    }
+}
+
+public FlashBus<'mem> satisfies |bus|::HardwareBus64<Flash<'mem>> {
+    machine read64(
+        board: @mutable Flash<'mem>,
+        access: |bus|::BusAccess64
+    ) -> |bus|::BusReadResult64
+        reaches none
+    {
+        read(board, access)
+    }
+
+    machine write64(
+        board: @mutable Flash<'mem>,
+        access: |bus|::BusAccess64,
+        value: u64
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        write(board, access, value)
+    }
+}

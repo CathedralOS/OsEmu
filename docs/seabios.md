@@ -1,4 +1,4 @@
-# Boot Alpine through SeaBIOS and ISOLINUX
+# Boot Alpine and Ubuntu through SeaBIOS
 
 This run starts at the x86 reset vector with a stock 256 KiB SeaBIOS ROM.
 SeaBIOS discovers the PIIX IDE controller, reads the El Torito catalog
@@ -187,6 +187,29 @@ checkpoint for 4,000,000 steps in either runner matched a cold
 27,000,000-step run byte for byte. For the desktop use
 `--hidden --steps=4000000 --save build/prompt.osfc "$ISO"` and redirect
 stdout to a new file.
+
+## Ubuntu Server through GRUB and PIIX
+
+Use the combined `display.rom` above and the private
+[Ubuntu 24.04.4 system.iso](ubuntu-iso.md#boot-the-live-system-through-systemd).
+Only the disc's GRUB configuration changes. Leave both hard disks absent.
+
+```
+build/reset/osemu_reset --ram=4096 --tsc-per-pit=1024 --rtc=2026-12-28 \
+  --progress=1000000000 --steps=140000000000 \
+  '--dialog=Ubuntu 24.04.4 LTS ubuntu-server ttyS0' \
+  --map-iso system.iso <build/display.rom >build/ubuntu.serial 2>build/ubuntu.log
+```
+
+Linux `6.8.0-100-generic` found the PIIX CD as `ata2.00` using PIO.
+Casper started the live root, systemd found `dev-ttyS0.device`, and
+`serial-getty@ttyS0.service` printed the requested installer banner
+between 84 and 85 billion guest steps. This checks live media startup.
+There is no installation target in this run.
+
+With the default ratio, the device job timed out even though systemd
+later reported `Login Prompts.`. Wait for the actual banner to check
+the serial path.
 
 ## Scope
 

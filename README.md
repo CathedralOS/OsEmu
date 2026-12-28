@@ -54,7 +54,7 @@ initramfs shell and [Ubuntu Base on disk](docs/arm64.md#ubuntu-base-on-arm64)
 runs dash as PID 1. [Ubuntu Minimal 24.04.5 LTS](firmware/arm64/#ubuntu-minimal-with-systemd)
 starts systemd and reaches the serial login prompt across four checkpoints.
 The [isolated network lab](docs/net.md) runs an x86 Linux guest against
-an in-memory DHCPv4, ARP and ICMP peer. Cold PCs can use VirtIO
+an in-memory DHCPv4, DNS, ARP and ICMP peer. Cold PCs can use VirtIO
 (`--net`) or the [Intel 82540EM](devices/e1000/) (`--e1000`).
 
 ## Develop

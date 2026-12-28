@@ -19,8 +19,8 @@ The peer responds to Ethernet ARP requests and unicast IPv4 ICMP
 echo requests from the guest for those addresses. It checks the
 IPv4 and ICMP checksums, rejects fragments and IP options, and
 returns the identifier, sequence and payload. It also handles DHCPv4
-for this single interface. Other traffic, including IPv6, is ignored.
-There is no DNS or default route.
+and [local DNS](#resolve-the-two-endpoints) for this single interface.
+Other traffic, including IPv6, is ignored. There is no default route.
 
 ## Configure the guest automatically
 
@@ -41,6 +41,44 @@ report success even when its configuration script is missing.
 With Alpine 3.22.2 and BusyBox 1.37.0 the guest acquired `192.0.2.2`
 for 86,400 seconds, installed the local /24 route and received both
 ping replies. The peer delivered five frames with zero misses.
+
+### Resolve the two endpoints
+
+Request the [DNS server option](https://www.rfc-editor.org/rfc/rfc2132#section-3.8)
+with `-O dns`. The peer supplies `192.0.2.1` when the DHCP parameter
+request list includes option 6. On a statically configured guest, pass
+that address as the second argument to `nslookup`.
+
+```
+build/linux-app/osemu_linux \
+  '--net-shell=b=/bin/busybox; $b mkdir -p /usr/bin /usr/sbin; $b --install -s; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b mount -t devtmpfs devtmpfs /dev; $b modprobe virtio_net; $b ip link set eth0 up; $b udhcpc -i eth0 -n -q -t 3 -O dns; $b cat /etc/resolv.conf; $b nslookup peer.osemu.test 192.0.2.1; $b ping -c 2 -W 2 peer.osemu.test; $b nslookup guest.osemu.test; $b nslookup 192.0.2.1; $b nslookup absent.osemu.test; echo NX-$?; $b ip route' \
+  build/linux/initramfs-virt <build/linux/vmlinuz-virt
+```
+
+Alpine 3.22.2 wrote `nameserver 192.0.2.1` in `/etc/resolv.conf`.
+The guest resolved `peer.osemu.test` to `192.0.2.1` and
+`guest.osemu.test` to `192.0.2.2`. Both pings succeeded. The reverse
+lookup returned `peer.osemu.test` and the absent name produced
+`NXDOMAIN` and `NX-1`. The sole route was `192.0.2.0/24`. VirtIO
+reported 17 transmitted frames, 14 received and zero misses.
+
+The [cold Intel profile](#exercise-the-intel-driver) gave the same
+forward lookups, ping results, NXDOMAIN and route. Its reverse query
+for `192.0.2.2` returned `guest.osemu.test`. The e1000 reported 20
+transmitted frames, 14 received, zero misses and zero DMA errors.
+
+The [peer](../machines/pc/dns.omg) recognizes just those two names in
+the [reserved test domain](https://www.rfc-editor.org/rfc/rfc2606#section-2)
+and their reverse names. It answers A and PTR requests with a 60-second
+TTL. For a known name with another type such as AAAA it returns an empty
+successful answer. Unknown names always receive a local NXDOMAIN.
+The peer makes no host lookups and forwards no packets.
+
+Queries use [DNS over UDP](https://www.rfc-editor.org/rfc/rfc1035#section-4)
+on port 53, one uncompressed IN question, up to 512 bytes and at most
+one [EDNS version 0 record](https://www.rfc-editor.org/rfc/rfc6891#section-6).
+The peer ignores malformed queries and unrecognized EDNS options. It
+implements no TCP fallback, recursive resolution, DNSSEC or cache.
 
 ### Carry the lease across a cold-boot checkpoint
 
@@ -236,4 +274,5 @@ The PC tests probe PCI using guest instructions, send an ARP request
 through the emulated queues and check the IRQ10 line through ISR
 acknowledgment. They also exercise odd-length ICMP payloads, padding,
 incorrect checksums, truncated datagrams, fragments and missing RX
-buffers.
+buffers. DNS coverage includes DHCP option selection, mixed-case A
+queries, PTR, AAAA, NXDOMAIN, short reply buffers and malformed EDNS.

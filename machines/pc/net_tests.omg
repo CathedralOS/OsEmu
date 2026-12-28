@@ -104,6 +104,26 @@ machine dhcp_offer_and_renew()
     check(|peer|::reply(@mutable p[..], 342u64) == 342u64 && p[5] == 1u8 && p[284] == 5u8);
 }
 
+machine dhcp_requested_dns_only()
+    satisfies NetTests::run
+{
+    mutable p: [u8; 600];
+    let list: [u8; 6] = [55, 3, 1, 6, 3, 255];
+    let dns: [u8; 7] = [6, 4, 192, 0, 2, 1, 255];
+    discover(@mutable p, false);
+    _ = |slice|::copy_bytes_range(@list[..], @mutable p[..], 0u64, 292u64, 6u64);
+    check(|peer|::reply(@mutable p[..], 342u64) == 342u64 && p[284] == 2u8);
+    check(|slice|::bytes_equal(@p[309..316], @dns[..]));
+    discover(@mutable p, true);
+    _ = |slice|::copy_bytes_range(@list[..], @mutable p[..], 0u64, 292u64, 6u64);
+    check(|peer|::reply(@mutable p[..], 342u64) == 342u64 && p[284] == 5u8);
+    check(|slice|::bytes_equal(@p[309..316], @dns[..]));
+    discover(@mutable p, true);
+    _ = |slice|::copy_bytes_range(@list[..], @mutable p[..], 0u64, 292u64, 6u64);
+    p[295] = 15u8;
+    check(|peer|::reply(@mutable p[..], 342u64) == 342u64 && p[309] == 255u8);
+}
+
 machine stale_dhcp_address()
     satisfies NetTests::run
 {
@@ -159,6 +179,114 @@ machine invalid_dhcp_is_ignored()
     p[295] = 255u8;
     check(|peer|::reply(@mutable p[..], 342u64) == 0u64);
     check(p[0] == 255u8 && p[35] == 68u8 && p[42] == 1u8 && p[284] == 1u8 && p[292] == 53u8);
+}
+
+// Unicast DNS from port 63844 to port 53. The payload starts at byte 42.
+machine question(
+    p: @mutable [u8; 600],
+    length: u8
+)
+    requires length >= 75u8
+    reaches none
+{
+    discover(p, true);
+    p[16] = 0u8;
+    p[17] = length - 14u8;
+    p[24] = 0u8;
+    p[25] = 0u8;
+    let ip: u16 = |peer|::checksum(@p[14..34]);
+    p[24] = (ip >> 8u16) as u8;
+    p[25] = (ip & 255u16) as u8;
+    p[34] = 249u8;
+    p[35] = 100u8;
+    p[37] = 53u8;
+    p[38] = 0u8;
+    p[39] = length - 34u8;
+    |slice|::fill_bytes(@mutable p[40..], 0u8);
+    let payload: [u8; 33] = [
+        170, 187, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 4, 80, 101, 101, 114, 5, 111, 115, 101, 109, 117, 4, 116, 101, 115, 116, 0, 0, 1, 0, 1
+    ];
+    _ = |slice|::copy_bytes_range(@payload[..], @mutable p[..], 0u64, 42u64, 33u64);
+}
+
+machine dns_lookup()
+    satisfies NetTests::run
+{
+    mutable p: [u8; 600];
+    question(@mutable p, 75u8);
+    let udp: u16 = |peer|::udp_checksum(@p[14..34], @p[34..75]);
+    p[40] = (udp >> 8u16) as u8;
+    p[41] = (udp & 255u16) as u8;
+    check(|peer|::reply(@mutable p[..91], 75u64) == 91u64);
+    check(p[5] == 1u8 && p[11] == 2u8 && p[29] == 1u8 && p[33] == 2u8);
+    check(p[34] == 0u8 && p[35] == 53u8 && p[36] == 249u8 && p[37] == 100u8 && p[39] == 57u8);
+    check(p[42] == 170u8 && p[43] == 187u8 && p[44] == 133u8 && p[45] == 0u8 && p[49] == 1u8 && p[55] == 80u8);
+    let record: [u8; 16] = [192, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1];
+    check(|slice|::bytes_equal(@p[75..91], @record[..]));
+    check(|peer|::checksum(@p[14..34]) == 0u16 && |peer|::udp_checksum(@p[14..34], @p[34..91]) == 0u16);
+    question(@mutable p, 75u8);
+    p[72] = 28u8;
+    check(|peer|::reply(@mutable p[..], 75u64) == 75u64 && p[45] == 0u8 && p[49] == 0u8);
+    question(@mutable p, 75u8);
+    p[55] = 90u8;
+    check(|peer|::reply(@mutable p[..], 75u64) == 75u64 && p[45] == 3u8 && p[49] == 0u8);
+}
+
+machine dns_reverse_and_edns()
+    satisfies NetTests::run
+{
+    mutable p: [u8; 600];
+    question(@mutable p, 97u8);
+    p[53] = 1u8;
+    let ptr: [u8; 28] = [
+        1, 50, 1, 50, 1, 48, 3, 49, 57, 50, 7, 105, 110, 45, 97, 100, 100, 114, 4, 97, 114, 112, 97, 0, 0, 12, 0, 1
+    ];
+    _ = |slice|::copy_bytes_range(@ptr[..], @mutable p[..], 0u64, 54u64, 28u64);
+    let opt: [u8; 15] = [0, 0, 41, 4, 208, 0, 0, 128, 0, 0, 4, 0, 12, 0, 0];
+    _ = |slice|::copy_bytes_range(@opt[..], @mutable p[..], 0u64, 82u64, 15u64);
+    p[96] = 1u8;
+    check(|peer|::reply(@mutable p[..], 97u64) == 0u64 && p[44] == 1u8);
+    p[96] = 0u8;
+    p[88] = 1u8;
+    check(|peer|::reply(@mutable p[..], 97u64) == 0u64 && p[44] == 1u8);
+    p[88] = 0u8;
+    check(|peer|::reply(@mutable p[..], 97u64) == 123u64 && p[49] == 1u8 && p[53] == 1u8);
+    let guest: [u8; 18] = [
+        5, 103, 117, 101, 115, 116, 5, 111, 115, 101, 109, 117, 4, 116, 101, 115, 116, 0
+    ];
+    check(p[85] == 12u8 && p[93] == 18u8 && |slice|::bytes_equal(@p[94..112], @guest[..]));
+    let response: [u8; 11] = [0, 0, 41, 2, 0, 0, 0, 128, 0, 0, 0];
+    check(|slice|::bytes_equal(@p[112..123], @response[..]));
+    check(|peer|::udp_checksum(@p[14..34], @p[34..123]) == 0u16);
+}
+
+machine invalid_dns_is_ignored()
+    satisfies NetTests::run
+{
+    mutable p: [u8; 600];
+    question(@mutable p, 75u8);
+    check(|peer|::reply(@mutable p[..90], 75u64) == 0u64);
+    check(|peer|::reply(@mutable p[..], 74u64) == 0u64);
+    p[41] = 1u8;
+    check(|peer|::reply(@mutable p[..], 75u64) == 0u64);
+    p[41] = 0u8;
+    p[44] = 129u8;
+    check(|peer|::reply(@mutable p[..], 75u64) == 0u64);
+    p[44] = 1u8;
+    p[54] = 192u8;
+    p[55] = 12u8;
+    check(|peer|::reply(@mutable p[..], 75u64) == 0u64);
+    p[54] = 63u8;
+    check(|peer|::reply(@mutable p[..], 75u64) == 0u64);
+    p[54] = 4u8;
+    p[47] = 2u8;
+    check(|peer|::reply(@mutable p[..], 75u64) == 0u64);
+    p[47] = 1u8;
+    p[74] = 3u8;
+    check(|peer|::reply(@mutable p[..], 75u64) == 0u64);
+    check(p[5] == 2u8 && p[34] == 249u8 && p[37] == 53u8 && p[44] == 1u8 && p[49] == 0u8);
+    question(@mutable p, 76u8);
+    check(|peer|::reply(@mutable p[..], 76u64) == 0u64);
 }
 
 machine guest_net_probe()

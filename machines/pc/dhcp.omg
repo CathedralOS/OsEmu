@@ -6,6 +6,7 @@ const CLIENT: [u8; 4] = [192, 0, 2, 2];
 const SERVER: [u8; 4] = [192, 0, 2, 1];
 const ZERO: [u8; 4] = [0, 0, 0, 0];
 const MAGIC: [u8; 4] = [99, 130, 83, 99];
+const DNS: [u8; 6] = [6, 4, 192, 0, 2, 1];
 // Message type, server identifier, one day lease and subnet mask.
 const OFFER: [u8; 21] = [
     53, 1, 2, 54, 4, 192, 0, 2, 1, 51, 4, 0, 1, 81, 128, 1, 4, 255, 255, 255, 0
@@ -14,6 +15,7 @@ const OFFER: [u8; 21] = [
 data Request [copy] {
     kind: u8;
     server: bool8;
+    dns: bool8;
     asked: bool8;
     matches: bool8;
     client: u64;
@@ -55,6 +57,10 @@ machine scan(
         tag == 54u8 && !r.server -> {
             next.server = true;
             |slice|::bytes_equal(@src[start..end], @SERVER[..])
+        },
+        tag == 55u8 -> {
+            next.dns = r.dns || |slice|::find_byte(@src[start..end], 6u8, 0u64) < n;
+            n > 0u64
         },
         tag == 50u8 && n == 4u64 && !r.asked -> {
             next.asked = true;
@@ -102,17 +108,21 @@ public machine answer(
         renewal -> r.kind == 3u8 && !r.server && !r.asked && |slice|::bytes_equal(@data[12..16], @CLIENT[..]),
         _ -> |slice|::bytes_equal(@data[12..16], @ZERO[..]) && ((r.kind == 1u8 && !r.server) || (r.kind == 3u8 && r.matches))
     };
-    let end: u64 = match r.length == 0u64 {
+    let extra: u64 = match r.length == 0u64 {
         true -> 261u64,
         false -> 263u64 +% r.length
+    };
+    let end: u64 = match r.dns {
+        true -> extra +% 6u64,
+        false -> extra
     };
     let size: u64 = match end < 300u64 {
         true -> 300u64,
         false -> end +% 1u64
     };
-    let sent: u64 = match choice && data.length >= 300u64 && end < 520u64 && size <= data.length && size <= 520u64 && r.length <= 255u64 {
+    let sent: u64 = match choice && data.length >= 300u64 && end < 525u64 && size <= data.length && size <= 525u64 && r.length <= 255u64 {
         true -> {
-            mutable reply: [u8; 520];
+            mutable reply: [u8; 525];
             |slice|::fill_bytes(@mutable reply[..], 0u8);
             _ = |slice|::copy_bytes_range(@data[..], @mutable reply[..], 0u64, 0u64, 8u64);
             reply[0] = 2u8;
@@ -133,6 +143,12 @@ public machine answer(
                     reply[261] = 61u8;
                     reply[262] = r.length as u8;
                     _ = |slice|::copy_bytes_range(@data[..], @mutable reply[..], r.client, 263u64, r.length);
+                },
+                false -> {}
+            };
+            match r.dns {
+                true -> {
+                    _ = |slice|::copy_bytes_range(@DNS[..], @mutable reply[..], 0u64, extra, 6u64);
                 },
                 false -> {}
             };

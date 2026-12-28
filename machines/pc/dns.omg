@@ -1,0 +1,219 @@
+// One isolated DNS namespace. No recursion, host lookup, network or cache.
+use {omega}/language/core/collections/slice.omg;
+
+// peer.osemu.test. and guest.osemu.test. in DNS label format.
+const PEER: [u8; 17] = [
+    4, 112, 101, 101, 114, 5, 111, 115, 101, 109, 117, 4, 116, 101, 115, 116, 0
+];
+const GUEST: [u8; 18] = [
+    5, 103, 117, 101, 115, 116, 5, 111, 115, 101, 109, 117, 4, 116, 101, 115, 116, 0
+];
+// Reverse names share the suffix 2.0.192.in-addr.arpa.
+const REVERSE: [u8; 22] = [
+    1, 50, 1, 48, 3, 49, 57, 50, 7, 105, 110, 45, 97, 100, 100, 114, 4, 97, 114, 112, 97, 0
+];
+
+// A single uncompressed question cannot point to any earlier name.
+machine name_end(
+    src: @[u8],
+    at: u64
+) -> u64
+    requires at <= src.length
+    terminates by src.length - at
+    reaches none
+{
+    let length: u64 = match at < src.length {
+        true -> src[at] as u64,
+        false -> 64u64
+    };
+    let next: u64 = at +% 1u64 +% length;
+    transition {
+        length > 63u64 || next > 267u64 || next > src.length || next <= at -> 0u64,
+        length == 0u64 -> next,
+        _ -> name_end(src, next)
+    }
+}
+
+machine same(
+    name: @[u8],
+    lower: @[u8]
+) -> bool8
+    terminates by name.length
+    reaches none
+{
+    let byte: u8 = match {
+        name.length == 0u64 -> 0u8,
+        name[0] >= 65u8 && name[0] <= 90u8 -> name[0] | 32u8,
+        _ -> name[0]
+    };
+    transition {
+        name.length != lower.length -> false,
+        name.length == 0u64 -> true,
+        lower.length == 0u64 || lower[0] != byte -> false,
+        _ -> same(@name[1..], @lower[1..])
+    }
+}
+
+// Consume the exact span of each EDNS option. This peer has no optional
+// services and makes no use of the contents.
+machine options(
+    src: @[u8]
+) -> bool8
+    terminates by src.length
+    reaches none
+{
+    let end: u64 = match src.length >= 4u64 {
+        true -> 4u64 +% (((src[2] as u64) <<% 8u64) | (src[3] as u64)),
+        false -> 0u64
+    };
+    transition {
+        src.length == 0u64 -> true,
+        end == 0u64 || end > src.length -> false,
+        _ -> options(@src[end..])
+    }
+}
+
+machine opt(
+    src: @[u8]
+) -> bool8
+    reaches none
+{
+    src.length >= 11u64 && src[0] == 0u8 && src[1] == 0u8 && src[2] == 41u8 && src[5] == 0u8 && src[6] == 0u8 && src.length - 11u64 == (((src[9] as u64) <<% 8u64) | (src[10] as u64))
+        && options(@src[11..])
+}
+
+data Target [copy] {
+    known: bool8;
+    reverse: bool8;
+    first: bool8;
+}
+
+machine lookup(
+    name: @[u8]
+) -> Target
+    reaches none
+{
+    let reverse: bool8 = name.length == 24u64 && name[0] == 1u8 && same(@name[2..], @REVERSE[..]);
+    let first: bool8 = same(name, @PEER[..]) || (reverse && name.length >= 2u64 && name[1] == 49u8);
+    let second: bool8 = same(name, @GUEST[..]) || (reverse && name.length >= 2u64 && name[1] == 50u8);
+    Target { known: first || second, first: first, reverse: reverse }
+}
+
+// The question is already in place. Construct the answer and optional
+// OPT record in a separate bounded buffer before updating any guest bytes.
+machine respond(
+    data: @mutable [u8],
+    end: u64,
+    kind: u16,
+    dnssec: u8,
+    peer: @[u8],
+    guest: @[u8]
+) -> u64
+    requires end >= 17u64
+    requires end <= data.length
+    requires data.length >= 17u64
+    requires peer.length == 4u64
+    requires guest.length == 4u64
+    reaches none
+{
+    let target: Target = lookup(@data[12..end - 4u64]);
+    let first: bool8 = target.first;
+    let reverse: bool8 = target.reverse;
+    let known: bool8 = target.known;
+    let found: bool8 = known && ((kind == 1u16 && !reverse) || (kind == 12u16 && reverse));
+    let length: u64 = match {
+        !reverse -> 4u64,
+        first -> 17u64,
+        _ -> 18u64
+    };
+    let size: u64 = match found {
+        true -> 12u64 +% length,
+        false -> 0u64
+    };
+    let additional: bool8 = data[11] == 1u8;
+    let count: u64 = match additional {
+        true -> size +% 11u64,
+        false -> size
+    };
+    let result: u64 = match count <= data.length - end && count <= 41u64 && size <= 30u64 {
+        true -> {
+            mutable tail: [u8; 41];
+            |slice|::fill_bytes(@mutable tail[..], 0u8);
+            match found {
+                true -> {
+                    tail[0] = 192u8;
+                    tail[1] = 12u8;
+                    tail[3] = (kind & 255u16) as u8;
+                    tail[5] = 1u8;
+                    tail[9] = 60u8;
+                    tail[11] = (length & 255u64) as u8;
+                    match {
+                        !reverse && first -> {
+                            _ = |slice|::copy_bytes_range(peer, @mutable tail[..], 0u64, 12u64, length);
+                        },
+                        !reverse -> {
+                            _ = |slice|::copy_bytes_range(guest, @mutable tail[..], 0u64, 12u64, length);
+                        },
+                        first -> {
+                            _ = |slice|::copy_bytes_range(@PEER[..], @mutable tail[..], 0u64, 12u64, length);
+                        },
+                        _ -> {
+                            _ = |slice|::copy_bytes_range(@GUEST[..], @mutable tail[..], 0u64, 12u64, length);
+                        }
+                    };
+                    data[7] = 1u8;
+                },
+                false -> {}
+            };
+            match additional {
+                true -> {
+                    tail[size + 2u64] = 41u8;
+                    tail[size + 3u64] = 2u8;
+                    tail[size + 7u64] = dnssec;
+                },
+                false -> {}
+            };
+            _ = |slice|::copy_bytes_range(@tail[..], data, 0u64, end, count);
+            data[2] = 0x84u8 | (data[2] & 1u8);
+            data[3] = match known {
+                true -> data[3] & 16u8,
+                false -> (data[3] & 16u8) | 3u8
+            };
+            end + count
+        },
+        false -> 0u64
+    };
+    result
+}
+
+public machine answer(
+    data: @mutable [u8],
+    count: u64,
+    peer: @[u8],
+    guest: @[u8]
+) -> u64
+    requires peer.length == 4u64
+    requires guest.length == 4u64
+    reaches none
+{
+    let pos: u64 = match count <= data.length && count >= 17u64 && count <= 512u64 && data.length >= 17u64 && (data[2] & 254u8) == 0u8 && (data[3] & 0xcfu8) == 0u8
+            && data[4] == 0u8 && data[5] == 1u8 && (data[6] | data[7] | data[8] | data[9] | data[10]) == 0u8 && data[11] <= 1u8 {
+        true -> name_end(@data[..count], 12u64),
+        false -> 0u64
+    };
+    let end: u64 = pos +% 4u64;
+    let result: u64 = match end >= 17u64 && end <= count && end <= data.length && count <= data.length && data.length >= 17u64 && pos < data.length
+            && pos +% 1u64 < data.length && pos +% 2u64 < data.length && pos +% 3u64 < data.length && data[pos +% 2u64] == 0u8 && data[pos +% 3u64] == 1u8
+            && ((data[11] == 0u8 && count == end) || (data[11] == 1u8 && opt(@data[end..count]))) {
+        true -> {
+            let kind: u16 = ((data[pos] as u16) <<% 8u16) | (data[pos +% 1u64] as u16);
+            let dnssec: u8 = match count - end >= 11u64 && end +% 7u64 < data.length {
+                true -> data[end +% 7u64] & 128u8,
+                false -> 0u8
+            };
+            respond(data, end, kind, dnssec, peer, guest)
+        },
+        false -> 0u64
+    };
+    result
+}

@@ -3,6 +3,7 @@
 // in caller-owned buffers. Only the synthetic guest can address this peer.
 use {omega}/language/core/collections/slice.omg;
 use dhcp.omg;
+use dns.omg;
 
 const GUEST_MAC: [u8; 6] = [2, 0, 0, 0, 0, 1];
 const PEER_MAC: [u8; 6] = [2, 0, 0, 0, 0, 2];
@@ -66,12 +67,12 @@ public machine udp_checksum(
     seeded(udp, addresses +% 17u32 +% (udp.length & 65535u64) as u32)
 }
 
-machine lease(
+machine datagram(
     p: @mutable [u8],
     received: u64,
     local: bool8
 ) -> u64
-    requires p.length >= 342u64
+    requires p.length >= 60u64
     reaches none
 {
     let any: [u8; 4] = [0, 0, 0, 0];
@@ -83,16 +84,19 @@ machine lease(
         true -> renewing && |slice|::bytes_equal(@p[30..34], @PEER_IP[..]),
         false -> |slice|::bytes_equal(@p[30..34], @BROADCAST[..4]) && (renewing || |slice|::bytes_equal(@p[26..30], @any[..]))
     };
-    let ok: bool8 = address && p[14] == 0x45u8 && total <= 1500u64 && total >= 269u64 && udp +% 20u64 == total && end <= received && end <= p.length
-        && end >= 283u64 && end <= 1514u64 && (p[20] & 0xbfu8) == 0u8 && p[21] == 0u8 && p[22] != 0u8 && p[23] == 17u8 && p[34] == 0u8 && p[35] == 68u8
-        && p[36] == 0u8 && p[37] == 67u8 && checksum(@p[14..34]) == 0u16 && ((p[40] | p[41]) == 0u8 || udp_checksum(@p[14..34], @p[34..end]) == 0u16);
-    let broadcast: bool8 = !renewing && (p[52] & 128u8) != 0u8;
-    let n: u64 = match ok {
-        true -> |dhcp|::answer(@mutable p[42..], end -% 42u64, renewing, @GUEST_MAC[..]),
-        false -> 0u64
+    let query: bool8 = local && p[37] == 53u8 && (p[34] | p[35]) != 0u8;
+    let lease: bool8 = p[37] == 67u8 && p[34] == 0u8 && p[35] == 68u8 && total >= 269u64;
+    let ok: bool8 = address && p[36] == 0u8 && (query || lease) && p[14] == 0x45u8 && total <= 1500u64 && total >= 28u64 && udp +% 20u64 == total
+        && end <= received && end <= p.length && end >= 42u64 && end <= 1514u64 && (p[20] & 0xbfu8) == 0u8 && p[21] == 0u8 && p[22] != 0u8 && p[23] == 17u8
+        && checksum(@p[14..34]) == 0u16 && ((p[40] | p[41]) == 0u8 || udp_checksum(@p[14..34], @p[34..end]) == 0u16);
+    let broadcast: bool8 = lease && !renewing && (p[52] & 128u8) != 0u8;
+    let n: u64 = match {
+        !ok -> 0u64,
+        query -> |dns|::answer(@mutable p[42..], end -% 42u64, @PEER_IP[..], @GUEST_IP[..]),
+        _ -> |dhcp|::answer(@mutable p[42..], end -% 42u64, renewing, @GUEST_MAC[..])
     };
     let size: u64 = n +% 42u64;
-    let result: u64 = match n > 0u64 && size >= 342u64 && size <= p.length && size <= 1514u64 {
+    let result: u64 = match n > 0u64 && size >= 42u64 && size <= p.length && size <= 1514u64 {
         true -> {
             let length: u64 = size - 14u64;
             let segment: u64 = size - 34u64;
@@ -110,8 +114,11 @@ machine lease(
                     _ = |slice|::copy_bytes_range(@GUEST_IP[..], p, 0u64, 30u64, 4u64);
                 }
             };
-            p[35] = 67u8;
-            p[37] = 68u8;
+            let service: u8 = p[37];
+            p[36] = p[34];
+            p[37] = p[35];
+            p[34] = 0u8;
+            p[35] = service;
             p[38] = ((segment >> 8u64) & 255u64) as u8;
             p[39] = (segment & 255u64) as u8;
             p[40] = 0u8;
@@ -209,7 +216,7 @@ public machine reply(
             let to_peer: bool8 = local || |slice|::bytes_equal(@packet[0..6], @BROADCAST[..]);
             match {
                 packet[13] == 6u8 && to_peer -> arp(packet),
-                packet[13] == 0u8 && packet[23] == 17u8 && to_peer && packet.length >= 342u64 -> lease(packet, received, local),
+                packet[13] == 0u8 && packet[23] == 17u8 && to_peer -> datagram(packet, received, local),
                 packet[13] == 0u8 && local -> echo(packet, received),
                 _ -> 0u64
             }

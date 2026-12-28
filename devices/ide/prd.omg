@@ -1,5 +1,6 @@
 // Bus-master IDE uses a physically contiguous table of eight-byte PRDs.
-// Both the table and each data region must stay inside one 64 KiB window.
+// The table must stay inside one 64 KiB window. Firmware compatibility
+// permits a contiguous data region to cross a window in the low RAM bank.
 // The caller supplies only the contiguous, DMA-visible low RAM bank.
 use {omega}/language/core/collections/byte_observation.omg as b;
 use {omega}/language/core/collections/slice.omg;
@@ -30,7 +31,7 @@ machine entry(
                 true -> 65536u64,
                 false -> count
             };
-            let valid: bool8 = (word & 0x7fff0001u32) == 0u32 && (start & 1u64) == 0u64 && (start & 65535u64) +% size <= 65536u64 && start +% size <= ram.length;
+            let valid: bool8 = (word & 0x7fff0001u32) == 0u32 && (start & 1u64) == 0u64 && start +% size <= 0x100000000u64 && start +% size <= ram.length;
             match valid {
                 true -> Entry {
                         start: start,
@@ -54,13 +55,27 @@ public machine valid(
 ) -> bool8
     reaches none
 {
+    validate(ram, table, bytes, false, false)
+}
+
+// Allow a shorter optical data-in response than the requested buffer.
+// Still validate the complete list, including any unused tail.
+public machine validate(
+    ram: @[u8],
+    table: u32,
+    bytes: u64,
+    firmware: bool8,
+    short: bool8
+) -> bool8
+    reaches none
+{
     let first: u64 = table as u64;
     let slots: u64 = (65536u64 -% (first & 65535u64)) >> 3u64;
     let limit: u64 = match (table & 3u32) == 0u32 && bytes > 0u64 && bytes <= 0x2000000u64 {
-        true -> walk(ram, first, first, first, bytes, slots),
+        true -> walk(ram, first, first, first, bytes, slots, 0u64, firmware, short),
         false -> 0u64
     };
-    limit > first && walk(ram, first, first, limit, bytes, slots) == limit
+    limit > first && walk(ram, first, first, limit, bytes, slots, 0u64, firmware, short) == limit
 
     machine walk(
         ram: @[u8],
@@ -68,18 +83,60 @@ public machine valid(
         first: u64,
         limit: u64,
         bytes: u64,
-        slots: u64
+        slots: u64,
+        total: u64,
+        firmware: bool8,
+        short: bool8
     ) -> u64
         terminates by slots
         reaches none
     {
         let e: Entry = entry(ram, at);
+        let next: u64 = total +% e.size;
         transition {
-            slots == 0u64 || e.size == 0u64 || e.size > bytes -> 0u64,
+            slots == 0u64 || e.size == 0u64 || next > 0x2000000u64 || (!short && next > bytes) -> 0u64,
+            !firmware && (e.start & 65535u64) +% e.size > 65536u64 -> 0u64,
             limit > first && e.start < limit && e.start +% e.size > first -> 0u64,
-            e.last && e.size == bytes -> at +% 8u64,
-            e.last || e.size == bytes -> 0u64,
-            _ -> walk(ram, at +% 8u64, first, limit, bytes - e.size, slots - 1u64)
+            e.last && next >= bytes -> at +% 8u64,
+            e.last || (!short && next == bytes) -> 0u64,
+            _ -> walk(ram, at +% 8u64, first, limit, bytes, slots - 1u64, next, firmware, short)
+        }
+    }
+}
+
+// Scatter a read-only packet reply through a validated PRD list, leaving
+// all bytes after the end of the reply in their original state.
+public machine scatter(
+    ram: @mutable [u8],
+    table: u32,
+    data: @[u8]
+) -> bool8
+    reaches none
+{
+    step(ram, table as u64, data, 0u64)
+
+    machine step(
+        ram: @mutable [u8],
+        at: u64,
+        data: @[u8],
+        pos: u64
+    ) -> bool8
+        requires pos <= data.length
+        terminates by data.length - pos
+        reaches none
+    {
+        let e: Entry = entry(@ram[..], at);
+        let left: u64 = data.length - pos;
+        let n: u64 = match e.size < left {
+            true -> e.size,
+            false -> left
+        };
+        let copied: bool8 = n > 0u64 && |slice|::copy_bytes_range(data, ram, pos, e.start, n);
+        transition {
+            !copied || n == 0u64 || n > left -> false,
+            n == left -> true,
+            e.last -> false,
+            _ -> step(ram, at +% 8u64, data, pos + n)
         }
     }
 }

@@ -85,8 +85,19 @@ machine data_in(
         },
         _ -> false
     };
-    t.count == 2u8 && (t.features & 3u8) == 0u8 && t.remaining > 0u64 && t.remaining <= burst && start <= t.cursor && t.cursor < t.reply.length
-        && valid_start && amount == burst && medium.change == t.medium.change && replay
+    let valid: bool8 = match |atapi|::pending(t) {
+        true -> !t.irq && t.cursor == 0u64 && t.remaining == t.reply.length && limit_matches(t),
+        false -> (t.features & 3u8) == 0u8 && t.remaining <= burst && start <= t.cursor && t.cursor < t.reply.length && valid_start && amount == burst
+    };
+    valid && t.count == 2u8 && t.remaining > 0u64 && medium.change == t.medium.change && replay
+}
+
+machine limit_matches(
+    t: @|atapi|::Controller
+) -> bool8
+    reaches none
+{
+    t.limit == t.cylinder as u64 || (t.cylinder == 65535u16 && t.limit == 65534u64)
 }
 
 machine sense(
@@ -132,6 +143,8 @@ public machine valid_task(
                 && r.bytes[1] == 2u8))
     };
     let reset: bool8 = (t.control & 4u8) != 0u8;
+    let mode: bool8 = t.transfer == 0u8 || (t.bus_master && !reset && |atapi|::mode(t.transfer, true));
+    let request: bool8 = (t.features & 3u8) == 0u8 || (t.bus_master && (t.features & 3u8) == 1u8);
     let active: bool8 = !reset && t.status == 0x58u8 && t.error == 0u8 && (t.head & 16u8) == 0u8 && (t.cursor & 1u64) == 0u64;
     let phase: bool8 = match t.phase {
         |atapi|::Phase::Idle -> {
@@ -142,12 +155,10 @@ public machine valid_task(
             status && t.remaining == 0u64 && (t.cursor == 0u64 || t.cursor == 512u64 || t.cursor == r.length)
         },
         |atapi|::Phase::Identify -> active && t.cursor < 512u64 && t.remaining == 512u64 -% t.cursor,
-        |atapi|::Phase::Packet ->
-            active && !t.irq && t.count == 1u8 && (t.features & 3u8) == 0u8 && t.cursor < 12u64 && t.remaining == 0u64 && (t.limit == t.cylinder as u64
-                || (t.cylinder == 65535u16 && t.limit == 65534u64)),
+        |atapi|::Phase::Packet -> active && !t.irq && t.count == 1u8 && request && t.cursor < 12u64 && t.remaining == 0u64 && limit_matches(t),
         |atapi|::Phase::DataIn -> active && data_in(t, length)
     };
-    (length == 0u64 || |atapi|::valid_media(length)) && bounds && phase && t.limit <= 65534u64 && r.sense == 0u8 && r.asc == 0u8 && sense(
+    mode && (length == 0u64 || |atapi|::valid_media(length)) && bounds && phase && t.limit <= 65534u64 && r.sense == 0u8 && r.asc == 0u8 && sense(
         t.medium.sense,
         t.medium.asc
     ) && (t.medium.change == 0u8 || t.medium.change == 2u8 || t.medium.change == 3u8) && (!t.medium.attention || (!t.medium.tray_open && length > 0u64))
@@ -211,6 +222,8 @@ machine encode(
     out[86] = t.medium.change;
     out[87] = t.medium.sense;
     out[88] = t.medium.asc;
+    out[89] = bit(t.bus_master);
+    out[90] = t.transfer;
     _ = |slice|::copy_bytes_range(@t.packet[..], out, 0u64, 96u64, 12u64);
     _ = |slice|::copy_bytes_range(@t.reply.bytes[..], out, 0u64, 112u64, 64u64);
 }
@@ -221,6 +234,17 @@ public machine save<'d>(
 ) -> bool8
     reaches none
 {
+    save_task(disk, out, false)
+}
+
+// The enclosing OSST record serializes the bus-master engine separately.
+public machine save_task<'d>(
+    disk: @|ide|::Controller<'d>,
+    out: @mutable [u8],
+    allow_dma: bool8
+) -> bool8
+    reaches none
+{
     let s: Optical = Optical {
         command: disk.command,
         timing: disk.timing,
@@ -228,7 +252,7 @@ public machine save<'d>(
         fixed: disk.fixed_ports,
         task: disk.cd.controller
     };
-    let ok: bool8 = supported(disk) && valid(@s, disk.cd.media.length);
+    let ok: bool8 = supported(disk) && (!s.task.bus_master || allow_dma) && valid(@s, disk.cd.media.length);
     match ok && out.length == SIZE {
         true -> encode(@s, disk.cd.media.length, out),
         false -> {}
@@ -242,8 +266,18 @@ public machine restore<'d>(
 ) -> bool8
     reaches none
 {
+    restore_task(disk, src, false)
+}
+
+public machine restore_task<'d>(
+    disk: @mutable |ide|::Controller<'d>,
+    src: @[u8],
+    allow_dma: bool8
+) -> bool8
+    reaches none
+{
     let ok: bool8 = supported(@$disk);
-    transition ok && src.length == SIZE {
+    transition ok && src.length == SIZE && (allow_dma || src[89] == 0u8) {
         true -> decode(disk, src),
         false -> false
     }
@@ -263,6 +297,8 @@ machine decode<'d>(
         _ -> |atapi|::Phase::Idle
     };
     mutable t: |atapi|::Controller = |atapi|::Controller {
+        bus_master: src[89] == 1u8,
+        transfer: src[90],
         control: src[30],
         features: src[31],
         count: src[32],

@@ -27,7 +27,7 @@ timers or memory allocation are needed.
 After reset the sector count and number are 1, and the cylinder bytes
 are 14h and EBh. IDENTIFY DEVICE aborts with that signature. IDENTIFY
 PACKET DEVICE returns 256 words, including the CD-ROM type, removable
-bit, polled 12-byte packet protocol and PIO-only capabilities.
+bit, polled 12-byte packet protocol and transfer capabilities.
 
 Set features to zero and write the host's maximum transfer size to the
 cylinder registers before PACKET (A0h). The command sets DRQ and reason
@@ -36,7 +36,7 @@ cylinder registers before PACKET (A0h). The command sets DRQ and reason
 The first command byte occupies the low byte of the first word. Within
 the CDB and response, multibyte SCSI fields use big-endian order.
 
-Each data phase raises an IRQ with DRQ, reason 2 and the exact byte
+Each PIO data phase raises an IRQ with DRQ, reason 2 and the exact byte
 count. The implementation rounds a non-final phase down to a whole word.
 An odd final byte is followed by zero padding. A dword access finishes
 within its current phase. A zero limit permits commands without data.
@@ -45,6 +45,15 @@ nIEN masks the output pin without discarding pending state. Software
 reset or DEVICE RESET discards partial transfers. See the
 [QEMU ATAPI transfer implementation](https://github.com/qemu/qemu/blob/master/hw/ide/atapi.c)
 for the reference byte-count behavior.
+
+With [PIIX bus mastering](../ide/#bus-master-ide), IDENTIFY also
+reports MWDMA0–2 and UDMA0–2. SET FEATURES selects a mode. Set
+features bit 0 for PACKET DMA. The guest sends the same six PIO
+command words. A data-in reply waits for bus-master START without
+raising an intermediate IRQ. The descriptor list supplies the buffer
+size independently of the PIO cylinder limit. Completion raises one
+IRQ with reason 3. The [cold Alpine check](../ide/#cold-linux-check)
+reads the primary volume descriptor after resuming a checkpoint.
 
 ## Command coverage
 
@@ -72,7 +81,7 @@ nibble and details through REQUEST SENSE. These include no medium,
 invalid fields, unsupported commands, out-of-range blocks and write
 protection. Successful REQUEST SENSE completion clears the saved sense.
 No guest write can modify the image. The [SATA optical port](../ahci/#optical-port)
-uses the same packet replies with DMA. The IDE profile omits DMA, overlapping
+uses the same packet replies with DMA. The IDE profile omits overlapping
 commands, audio, raw sector headers, subchannels, multi-track media,
 drive latency and replacing the image while attached.
 

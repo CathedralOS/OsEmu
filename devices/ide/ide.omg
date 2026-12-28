@@ -103,7 +103,7 @@ public machine attach_cd<'disk>(
     }
 }
 
-// Opt in before exposing the function to the guest. ATAPI stays PIO.
+// Opt in before exposing the function to the guest.
 public machine offer_dma<'d>(
     ctl: @mutable Controller<'d>
 )
@@ -111,6 +111,7 @@ public machine offer_dma<'d>(
 {
     ctl.master = |bm|::Adapter { present: true, base: |bm|::BASE, .. };
     ctl.drive.bus_master = true;
+    ctl.cd.controller.bus_master = ctl.has_cd;
     match ctl.second in Secondary::Disk {
         true -> {
             ctl.second.data.bus_master = true;
@@ -451,10 +452,11 @@ public machine write_with_ram<'d>(
     let enabled: bool8 = ctl.master.enabled && (ctl.command & 1u32) != 0u32;
     match handled && ctl.master.present {
         true -> {
-            |bm|::run(@mutable ctl.master.first, @mutable ctl.drive, ram, enabled);
-            match ctl.second in Secondary::Disk {
-                true -> |bm|::run(@mutable ctl.master.second, @mutable ctl.second.data, ram, enabled),
-                false -> {}
+            |bm|::run(@mutable ctl.master.first, @mutable ctl.drive, ram, enabled, ctl.fixed_ports);
+            match {
+                ctl.second in Secondary::Disk -> |bm|::run(@mutable ctl.master.second, @mutable ctl.second.data, ram, enabled, ctl.fixed_ports),
+                ctl.has_cd -> |bm|::run_cd(@mutable ctl.master.second, @mutable ctl.cd, ram, enabled, ctl.fixed_ports),
+                _ -> {}
             };
         },
         false -> {}

@@ -20,6 +20,8 @@ public data Phase [copy] {
 }
 
 public data Controller [copy] {
+    bus_master: bool8;
+    transfer: u8;
     control: u8;
     features: u8;
     count: u8;
@@ -59,7 +61,8 @@ public machine valid_media(
 
 machine reset(
     control: u8,
-    open: bool8
+    open: bool8,
+    bus_master: bool8
 ) -> Controller
     reaches none
 {
@@ -68,6 +71,7 @@ machine reset(
         false -> READY
     };
     Controller {
+        bus_master: bus_master,
         control: control,
         head: 0xA0u8,
         count: 1u8,
@@ -87,7 +91,7 @@ public machine attach<'disc>(
 ) -> Drive<'disc>
     reaches none
 {
-    Drive { controller: reset(0u8, false), media: media }
+    Drive { controller: reset(0u8, false, false), media: media }
 }
 
 public machine interrupt<'disc>(
@@ -158,6 +162,44 @@ machine check_condition(
     t.remaining = 0u64;
 }
 
+public machine mode(
+    count: u8,
+    dma: bool8
+) -> bool8
+    reaches none
+{
+    count <= 1u8 || (count >= 8u8 && count <= 12u8) || (dma && ((count >= 32u8 && count <= 34u8) || (count >= 64u8 && count <= 66u8)))
+}
+
+// Delivery waits for both the packet and the controller's START bit.
+// PIO accesses never consume bytes from the pending DMA response.
+public machine pending(
+    t: @Controller
+) -> bool8
+    reaches none
+{
+    t.bus_master && t.phase == Phase::DataIn && (t.features & 3u8) == 1u8
+}
+
+public machine complete_dma(
+    t: @mutable Controller,
+    ok: bool8
+)
+    reaches none
+{
+    match {
+        !pending(@$t) -> {},
+        ok -> {
+            t.cursor = t.reply.length;
+            complete(t);
+        },
+        _ -> {
+            abort(t);
+            t.count = 3u8;
+        }
+    };
+}
+
 machine begin(
     t: @mutable Controller,
     cmd: u8
@@ -168,7 +210,7 @@ machine begin(
     t.error = 0u8;
     t.status = READY;
     t.irq = true;
-    let pio: bool8 = t.count <= 1u8 || (t.count >= 8u8 && t.count <= 12u8);
+    let packet: bool8 = (t.features & 3u8) == 0u8 || (t.bus_master && (t.features & 3u8) == 1u8);
     match {
         cmd == 0xECu8 -> {
             // Failed ATA IDENTIFY must leave the ATAPI signature.
@@ -182,7 +224,7 @@ machine begin(
             t.status = DRQ;
             t.remaining = 512u64;
         },
-        cmd == 0xA0u8 && (t.features & 3u8) == 0u8 -> {
+        cmd == 0xA0u8 && packet -> {
             // Polled packet DRQ. No interrupt until the CDB is complete.
             t.phase = Phase::Packet;
             t.status = DRQ;
@@ -194,10 +236,15 @@ machine begin(
             };
         },
         cmd == 0x90u8 -> {
-            $t = reset(t.control, t.medium.tray_open);
+            $t = reset(t.control, t.medium.tray_open, t.bus_master);
             t.irq = true;
         },
-        cmd == 0xEFu8 && t.features == 3u8 && pio -> {},
+        cmd == 0xEFu8 && t.features == 3u8 && mode(t.count, t.bus_master) -> {
+            t.transfer = match t.bus_master {
+                true -> t.count,
+                false -> 0u8
+            };
+        },
         cmd == 0xE5u8 -> {
             t.count = 0xFFu8;
         },
@@ -244,6 +291,16 @@ machine dispatch(
         response.sense != 0u8 -> {
             t.medium = medium;
             check_condition(t, response.sense, response.asc);
+        },
+        response.length > 0u64 && t.bus_master && (t.features & 3u8) == 1u8 -> {
+            // The PIO byte-count limit has no effect on DMA.
+            t.medium = medium;
+            t.reply = response;
+            t.phase = Phase::DataIn;
+            t.remaining = response.length;
+            t.status = DRQ;
+            t.count = 2u8;
+            t.irq = false;
         },
         response.length > 0u64 && (t.limit == 0u64 || (t.limit == 1u64 && response.length > 1u64)) -> check_condition(t, 5u8, 0x24u8),
         _ -> {
@@ -300,7 +357,10 @@ machine receive(
 {
     let value: u16 = match {
         t.phase == Phase::Identify && t.remaining >= 2u64 -> {
-            let result: u16 = |identify|::word(t.cursor >> 1u64);
+            let result: u16 = match t.bus_master {
+                true -> |identify|::dma_word(t.cursor >> 1u64, t.transfer),
+                false -> |identify|::word(t.cursor >> 1u64)
+            };
             t.cursor = t.cursor +% 2u64;
             t.remaining = t.remaining -% 2u64;
             match t.remaining == 0u64 {
@@ -312,7 +372,7 @@ machine receive(
             };
             result
         },
-        t.phase == Phase::DataIn && t.remaining > 0u64 -> {
+        t.phase == Phase::DataIn && t.remaining > 0u64 && !pending(@$t) -> {
             let lo: u16 = byte(@t.reply, media, t.cursor);
             let hi: u16 = byte(@t.reply, media, t.cursor +% 1u64);
             let amount: u64 = match t.remaining == 1u64 {
@@ -346,7 +406,7 @@ machine register_write(
         port == ALT_STATUS -> {
             match ((value ^ t.control) & 4u8) != 0u8 {
                 true -> {
-                    $t = reset(value, t.medium.tray_open);
+                    $t = reset(value, t.medium.tray_open, t.bus_master);
                 },
                 false -> {
                     t.control = value;
@@ -355,7 +415,7 @@ machine register_write(
         },
         (t.control & 4u8) != 0u8 -> {},
         port == STATUS && value == 8u8 && (t.head & 16u8) == 0u8 -> {
-            $t = reset(t.control, t.medium.tray_open);
+            $t = reset(t.control, t.medium.tray_open, t.bus_master);
         },
         t.phase != Phase::Idle -> abort(t),
         port == 0x176u16 -> {

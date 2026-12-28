@@ -6,6 +6,7 @@ use {omega}/language/core/collections/byte_observation.omg as b;
 machine encode(
     ch: @|bm|::Channel,
     pending: bool8,
+    optical: bool8,
     out: @mutable [u8]
 ) -> bool8
     requires out.length == 32u64
@@ -19,14 +20,19 @@ machine encode(
     |b|::store_u64_le(out, 24u64, ch.errors);
     // A synchronous transfer cannot be captured with both START active
     // and a waiting DMA task. Either side may be ready independently.
-    (ch.command & 9u8) == ch.command && (ch.status & 0x67u8) == ch.status && (ch.table & 3u32) == 0u32 && ((ch.reads | ch.writes) & 511u64) == 0u64
-        && ((ch.status & 1u8) == 0u8 || ((ch.command & 1u8) != 0u8 && !pending))
+    let counts: bool8 = match optical {
+        true -> (ch.reads & 1u64) == 0u64 && ch.writes == 0u64,
+        false -> ((ch.reads | ch.writes) & 511u64) == 0u64
+    };
+    counts && (ch.command & 9u8) == ch.command && (ch.status & 0x67u8) == ch.status && (ch.table & 3u32) == 0u32 && ((ch.status & 1u8) == 0u8
+        || ((ch.command & 1u8) != 0u8 && !pending))
 }
 
 public machine pack(
     dma: @|bm|::Adapter,
     first: bool8,
     second: bool8,
+    optical: bool8,
     out: @mutable [u8; 2048]
 ) -> bool8
     reaches none
@@ -39,11 +45,8 @@ public machine pack(
             };
             |b|::store_u32_le(@mutable out[..], 1924u64, dma.base as u32);
             |b|::store_u32_le(@mutable out[..], 1928u64, dma.timing);
-            (dma.base & 15u16) == 0u16 && (dma.timing & 0x3333000fu32) == dma.timing && encode(@dma.first, first, @mutable out[1936..1968]) && encode(
-                @dma.second,
-                second,
-                @mutable out[1968..2000]
-            )
+            (dma.base & 15u16) == 0u16 && (dma.timing & 0x3333000fu32) == dma.timing && encode(@dma.first, first, false, @mutable out[1936..1968])
+                && encode(@dma.second, second, optical, @mutable out[1968..2000])
         },
         false -> !first && !second && !dma.enabled && dma.base == 0u16 && dma.timing == 0u32 && empty(@dma.first) && empty(@dma.second)
     };

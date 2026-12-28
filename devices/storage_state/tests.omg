@@ -275,6 +275,64 @@ machine extended_task_file()
     }
 }
 
+machine packet_dma_resume()
+    satisfies StorageStateTests::run
+{
+    mutable disc: [u8; 2048];
+    mutable empty: [u8; 1];
+    mutable disk: |ide|::Controller = |ide|::attach_cd(@mutable empty[..0], @disc[..]);
+    mutable sata: |ahci|::Controller = |ahci|::reset(false);
+    mutable optical: |ahci|::Controller = |pair|::optical(false);
+    mutable ram: [u8; 4096];
+    mutable saved: [u8; 2048];
+    mutable again: [u8; 2048];
+    disk.fixed_ports = true;
+    |ide|::offer_dma(@mutable disk);
+    check(|ide|::config_write(@mutable disk, 4u8, 2u8, 5u32));
+    |bytes|::store_u32_le(@mutable ram[..], 0u64, 2048u32);
+    |bytes|::store_u32_le(@mutable ram[..], 4u64, 0x80000060u32);
+    check(|ide|::write(@mutable disk, 0x171u16, 1u8, 3u32));
+    check(|ide|::write(@mutable disk, 0x172u16, 1u8, 0x42u32));
+    check(|ide|::write(@mutable disk, 0x177u16, 1u8, 0xefu32));
+    check(|ide|::write(@mutable disk, 0x171u16, 1u8, 1u32));
+    check(|ide|::write(@mutable disk, 0x177u16, 1u8, 0xa0u32));
+    check(|ide|::write(@mutable disk, 0x170u16, 4u8, 0x12u32));
+    check(|record|::save(@disk, @sata, @optical, 2048u64, @mutable saved[..]));
+    check(saved[153] == 1u8 && saved[154] == 0x42u8);
+    check(|ide|::write(@mutable disk, 0x177u16, 1u8, 8u32));
+    check(|record|::restore(@mutable disk, @mutable sata, @mutable optical, 2048u64, @saved[..]));
+    check(disk.cd.controller.transfer == 0x42u8 && disk.cd.controller.cursor == 4u64);
+    check(|ide|::write(@mutable disk, 0x170u16, 4u8, 96u32));
+    check(|ide|::write(@mutable disk, 0x170u16, 4u8, 0u32));
+    check(disk.cd.controller.remaining == 36u64 && !|ide|::secondary_interrupt(@disk));
+    check(|record|::save(@disk, @sata, @optical, 2048u64, @mutable saved[..]));
+    check(|ide|::write(@mutable disk, 0x177u16, 1u8, 8u32));
+    // Mismatched packet data, invalid transfer mode, missing DMA
+    // capability, or an already running engine cannot be replayed.
+    saved[176] = 0u8;
+    check(!|record|::restore(@mutable disk, @mutable sata, @mutable optical, 2048u64, @saved[..]));
+    saved[176] = 5u8;
+    saved[154] = 0x43u8;
+    check(!|record|::restore(@mutable disk, @mutable sata, @mutable optical, 2048u64, @saved[..]));
+    saved[154] = 0x42u8;
+    saved[153] = 0u8;
+    check(!|record|::restore(@mutable disk, @mutable sata, @mutable optical, 2048u64, @saved[..]));
+    saved[153] = 1u8;
+    saved[1968] = 9u8;
+    saved[1969] = 5u8;
+    check(!|record|::restore(@mutable disk, @mutable sata, @mutable optical, 2048u64, @saved[..]));
+    check(disk.cd.controller.remaining == 0u64 && ram[2048] == 0u8);
+    saved[1968] = 0u8;
+    saved[1969] = 4u8;
+    check(|record|::restore(@mutable disk, @mutable sata, @mutable optical, 2048u64, @saved[..]));
+    check(|ide|::write_with_ram(@mutable disk, @mutable ram[..], 0xc088u16, 1u8, 9u32));
+    check(disk.master.second.reads == 36u64 && ram[2048] == 5u8 && |ide|::secondary_interrupt(@disk));
+    check(|record|::save(@disk, @sata, @optical, 2048u64, @mutable saved[..]));
+    |ide|::offer_dma(@mutable disk);
+    check(|record|::restore(@mutable disk, @mutable sata, @mutable optical, 2048u64, @saved[..]));
+    check(|record|::save(@disk, @sata, @optical, 2048u64, @mutable again[..]) && |slice|::bytes_equal(@saved[..], @again[..]));
+}
+
 machine bus_master_resume()
     satisfies StorageStateTests::run
 {

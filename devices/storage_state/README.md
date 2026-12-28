@@ -145,6 +145,15 @@ and 1968–1999 contain the two channel registers, descriptor pointers
 and counters. ATA slot byte 57 distinguishes a pending DMA request
 from a PIO transfer. The standalone OSCD record excludes bus mastering.
 
+Inside OSST, embedded OSCD bytes 89 and 90 preserve the optical
+drive's DMA capability and selected transfer mode. A zero pair keeps
+an earlier PIO-only optical drive attached to a DMA-capable PIIX.
+The secondary engine records optical reads in whole words, including
+the pad byte on odd replies, and accepts no optical writes.
+The [optical validator](../ide/optical_state.omg) replays an active
+packet against the bound disc size and saved medium state before
+accepting a waiting reply. START resumes that reply exactly once.
+
 The controller waits for START or the ATA command. Once both have
 arrived the transfer is synchronous. Restore rejects a state with
 both sides waiting on one channel or any partially transferred DMA

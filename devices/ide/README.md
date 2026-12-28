@@ -57,8 +57,8 @@ to [1 for LBA translation](https://github.com/coreboot/seabios/blob/master/src/b
 ## Bus-master IDE
 
 Call `ide.offer_dma` once before boot for a PIIX4 with bus mastering.
-Both attached ATA masters then support MWDMA0–2 and UDMA0–2.
-An ATAPI drive still transfers data through PIO. Use `ide.read` and
+Both attached ATA masters and the optional [ATAPI drive](../atapi/#packet-protocol)
+then support MWDMA0–2 and UDMA0–2. Use `ide.read` and
 `ide.write_with_ram` for *all* accesses in this profile. Supply the
 contiguous DMA-visible guest RAM at physical address zero. This
 controller has a 32-bit address space. Do not include a packed high
@@ -82,8 +82,16 @@ checks the complete transfer before copying. Each descriptor holds a
 32-bit address, a 16-bit even byte count with zero meaning 64 KiB,
 and an end marker at bit 31 of the second dword. The table must fit
 within one 64 KiB window. Each data region must be word-aligned and
-stay in its own 64 KiB window. The regions must total the entire
-request, at most 32 MiB, without touching the descriptor table.
+fit in 32-bit low RAM. Direct entry also enforces a 64 KiB window
+per data region. The cold board's `fixed_ports` compatibility mode
+accepts contiguous spans across that boundary. OVMF issued a single
+32 KiB read at guest address `0x1bf08600` during disk probing.
+
+ATA regions must total the exact request. Optical commands may return
+a short response such as a 36-byte INQUIRY in a 96-byte buffer.
+The controller validates the entire buffer, writes just the returned
+words, and pads an odd final byte with zero. In either mode the buffer
+is limited to 32 MiB and may never touch the descriptor table.
 Invalid descriptors, wrong direction or a disabled bus master leave
 RAM and disk data unchanged. The bus-master interrupt latch and ATA
 interrupt acknowledgement are independent.
@@ -109,6 +117,33 @@ Alpine reported `ata_piix`, UDMA/33, bus-master ports `0xc080` and
 page cache drop, the guest read back `MASTER-42` and LF. The controller
 transferred 12,288 bytes to memory and 4,096 bytes to disk with zero
 errors. The UDMA control and timing register was `0x00020001`.
+
+### Cold Linux check
+
+Place `--piix-dma` after the optional RAM and CPU options on a fresh
+boot. Keep the normal PIIX media arguments. On `--load`, the saved
+[OSST controller state](../storage_state/#piix-dma-recovery) selects
+the adapter. Use the firmware, APIC Alpine ISO and 256 GiB sparse disk
+with the final-sector marker from the
+[extended addressing check](../ata_stream/#cross-the-28-bit-boundary).
+
+```
+omega build --build-dir build/reset apps/reset/build.omg
+build/reset/osemu_reset --ram=512 --piix-dma --save-at=2400000011 \
+  --sparse=256,4 --cdrom build/apic.iso "$VARS" build/piix.osad \
+  < "$CODE" > build/dma.osfc 2> build/dma-save.log
+build/reset/osemu_reset --ram=512 --load \
+  '--shell=b=/bin/busybox; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b mount -t devtmpfs devtmpfs /dev; $b modprobe sd_mod; $b modprobe sr_mod; $b cat /proc/partitions; $b dd if=/dev/sr0 bs=2048 skip=16 count=1 | $b hexdump -C | $b head -3; if [ -b /dev/sda ]; then $b dd if=/dev/sda bs=512 skip=536870911 count=1 | $b hexdump -C; echo MASTER-$((6*7)) | $b dd of=/dev/sda bs=512 seek=536870911; $b sync; echo 3 > /proc/sys/vm/drop_caches; $b dd if=/dev/sda bs=512 skip=536870911 count=1 | $b hexdump -C; fi; $b poweroff -fn' \
+  --cdrom build/apic.iso < build/dma.osfc > build/dma.serial 2> build/dma-resume.log
+```
+
+OVMF assigned ports `0xc000` and `0xc008`. Alpine reported UDMA/33
+on both drives before the checkpoint. The resumed guest read `CD001`
+at optical block 16 and `LBA-48` in disk sector 536,870,911. After
+sync and cache eviction it read back `MASTER-42` and entered ACPI S5.
+In this run the counters including firmware were 94,318 bytes read,
+4,096 written and zero errors. The timing dword was `0x02020005`.
+The write stayed in the guest's private disk.
 
 ## Scope and checks
 

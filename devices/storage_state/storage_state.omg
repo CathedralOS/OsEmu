@@ -43,6 +43,7 @@ machine empty_drive<'d>(
 machine piix<'d>(
     ctl: @|ide|::Controller<'d>,
     has_cd: bool8,
+    master: bool8,
     out: @mutable [u8]
 ) -> bool8
     reaches none
@@ -54,7 +55,7 @@ machine piix<'d>(
     idle.timing = ctl.timing;
     idle.slave_timing = ctl.slave_timing;
     idle.fixed_ports = ctl.fixed_ports;
-    |cd|::save(ctl, out) && (has_cd || (|cd|::save(@idle, @mutable canonical[..]) && |slice|::bytes_equal(@out[..], @canonical[..])))
+    |cd|::save_task(ctl, out, has_cd && master) && (has_cd || (|cd|::save(@idle, @mutable canonical[..]) && |slice|::bytes_equal(@out[..], @canonical[..])))
 }
 
 machine header<'d>(
@@ -139,11 +140,16 @@ public machine save<'d>(
         true -> |pio|::capture(@disk.second.data),
         false -> |pio|::State { .. }
     };
-    let ok: bool8 = out.length == SIZE && header(disk, sata, optical, disc_bytes, @mutable record) && piix(@ctl, disk.has_cd, @mutable record[64..240])
-        && drives(disk, sata.present, @primary, @secondary, @mutable record) && |ports|::encode(sata, optical, disc_bytes, @mutable record) && |ide_dma|::pack(
+    let ok: bool8 = out.length == SIZE && header(disk, sata, optical, disc_bytes, @mutable record) && piix(
+        @ctl,
+        disk.has_cd,
+        disk.master.present,
+        @mutable record[64..240]
+    ) && drives(disk, sata.present, @primary, @secondary, @mutable record) && |ports|::encode(sata, optical, disc_bytes, @mutable record) && |ide_dma|::pack(
         @disk.master,
         primary.task.dma,
-        secondary.task.dma,
+        secondary.task.dma || |atapi|::pending(@ctl.cd.controller),
+        ctl.cd.controller.bus_master,
         @mutable record
     );
     ok && |slice|::copy_bytes_range(@record[..], out, 0u64, 0u64, SIZE)
@@ -180,8 +186,11 @@ public machine restore<'d>(
     let master: |bm|::Adapter = |ide_dma|::unpack(src);
     let topology: bool8 = master.present == disk.master.present && first.present == sata.present && first.wide == sata.wide && first.msi.present == sata.msi.present
         && second.present == optical.present;
-    let ok: bool8 = src.length == SIZE && header(@$disk, @$sata, @$optical, disc_bytes, @mutable record) && |cd|::restore(@mutable ctl, @src[64..240])
-        && ctl.fixed_ports == disk.fixed_ports && piix(@ctl, disk.has_cd, @mutable record[64..240]) && drives(
+    let ok: bool8 = src.length == SIZE && header(@$disk, @$sata, @$optical, disc_bytes, @mutable record) && |cd|::restore_task(
+        @mutable ctl,
+        @src[64..240],
+        disk.has_cd && master.present
+    ) && ctl.fixed_ports == disk.fixed_ports && piix(@ctl, disk.has_cd, master.present, @mutable record[64..240]) && drives(
         @$disk,
         sata.present,
         @primary,
@@ -190,7 +199,8 @@ public machine restore<'d>(
     ) && topology && |ports|::encode(@first, @second, disc_bytes, @mutable record) && |ide_dma|::pack(
         @master,
         primary.task.dma,
-        secondary.task.dma,
+        secondary.task.dma || |atapi|::pending(@ctl.cd.controller),
+        ctl.cd.controller.bus_master,
         @mutable record
     ) && |slice|::bytes_equal(src, @record[..]);
     match ok {

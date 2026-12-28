@@ -220,6 +220,42 @@ machine firmware_identify_inquiry_and_unit_ready()
     done(@mutable d)
 }
 
+machine dma_request_waits_for_master()
+    satisfies AtapiTests::run
+{
+    mutable image: [u8; 2048];
+    mutable d: |cd|::Drive = |cd|::attach(@image[..]);
+    put(@mutable d, 0x171u16, 1u32);
+    put(@mutable d, 0x177u16, 0xa0u32);
+    check(get(@mutable d, 0x177u16) == 0x51u32);
+    d.controller.bus_master = true;
+    put(@mutable d, 0x171u16, 3u32);
+    put(@mutable d, 0x172u16, 0x43u32);
+    put(@mutable d, 0x177u16, 0xefu32);
+    check(get(@mutable d, 0x177u16) == 0x51u32);
+    put(@mutable d, 0x172u16, 0x42u32);
+    put(@mutable d, 0x177u16, 0xefu32);
+    check(get(@mutable d, 0x177u16) == 0x50u32);
+    put(@mutable d, 0x177u16, 0xa1u32);
+    drain(@mutable d, 24u64);
+    check(pair(@mutable d) == 0x0b00_0000u32);
+    drain(@mutable d, 19u64);
+    check(word(@mutable d) == 0x0407u32);
+    put(@mutable d, 0x177u16, 8u32);
+    check(d.controller.bus_master && d.controller.transfer == 0u8);
+    put(@mutable d, 0x171u16, 1u32);
+    put(@mutable d, 0x174u16, 0u32);
+    put(@mutable d, 0x175u16, 0u32);
+    put(@mutable d, 0x177u16, 0xa0u32);
+    check(|cd|::write(@mutable d, 0x170u16, 4u8, 0x28u32));
+    check(|cd|::write(@mutable d, 0x170u16, 4u8, 0u32));
+    check(|cd|::write(@mutable d, 0x170u16, 4u8, 1u32));
+    check(|cd|::pending(@d.controller) && d.controller.remaining == 2048u64 && !|cd|::interrupt(@d));
+    |cd|::complete_dma(@mutable d.controller, true);
+    done(@mutable d);
+    check(d.controller.cursor == 2048u64 && !|cd|::pending(@d.controller));
+}
+
 machine pio_read10_across_blocks_and_read12()
     satisfies AtapiTests::run
 {

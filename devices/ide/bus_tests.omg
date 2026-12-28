@@ -243,6 +243,86 @@ machine dma_refusal()
     check(d.drive.media.length == 2048u64 && d.drive.media[0] == 0x44u8);
 }
 
+machine optical<'d>(
+    d: @mutable |ide|::Controller<'d>,
+    ram: @mutable [u8],
+    a: u32,
+    b1: u32,
+    c: u32
+)
+    crashes? Trap
+{
+    put(d, ram, 0x171u16, 1u32);
+    put(d, ram, 0x174u16, 0u32);
+    put(d, ram, 0x175u16, 0u32);
+    put(d, ram, 0x177u16, 0xa0u32);
+    check(|ide|::write_with_ram(d, ram, 0x170u16, 4u8, a));
+    check(|ide|::write_with_ram(d, ram, 0x170u16, 4u8, b1));
+    check(!|ide|::secondary_interrupt(d));
+    check(|ide|::write_with_ram(d, ram, 0x170u16, 4u8, c));
+}
+
+machine dma_packet_data()
+    satisfies DmaTests::run
+{
+    mutable empty: [u8; 1];
+    mutable disc: [u8; 4096];
+    mutable ram: [u8; 8192];
+    disc[2048] = 0xfcu8;
+    disc[2050] = 0xe1u8;
+    disc[4095] = 0xaeu8;
+    mutable d: |ide|::Controller = |ide|::attach_cd(@mutable empty[..0], @disc[..]);
+    configure(@mutable d);
+    |b|::store_u32_le(@mutable ram[..], 0u64, 4096u32);
+    |b|::store_u32_le(@mutable ram[..], 4u64, 2u32);
+    |b|::store_u32_le(@mutable ram[..], 8u64, 2048u32);
+    |b|::store_u32_le(@mutable ram[..], 12u64, 0x800007feu32);
+    optical(@mutable d, @mutable ram[..], 0x28u32, 0x100u32, 1u32);
+    check(!|ide|::secondary_interrupt(@d) && ram[4096] == 0u8 && d.cd.controller.remaining == 2048u64);
+    put(@mutable d, @mutable ram[..], 0xc088u16, 9u32);
+    check(ram[4096] == 0xfcu8 && ram[2048] == 0xe1u8 && ram[4093] == 0xaeu8);
+    check(|ide|::secondary_interrupt(@d) && !|ide|::interrupt(@d) && d.master.second.status == 4u8);
+    check(|ide|::read(@mutable d, 0x177u16, 1u8).value == 0x50u32 && !|ide|::secondary_interrupt(@d));
+    put(@mutable d, @mutable ram[..], 0xc088u16, 0u32);
+    put(@mutable d, @mutable ram[..], 0xc08au16, 4u32);
+    // DMA START precedes the packet. A seven-byte INQUIRY needs just
+    // four words of the allocated buffer, including a zero pad byte.
+    ram[2052] = 0xffu8;
+    ram[2053] = 0xffu8;
+    ram[2054] = 0xffu8;
+    put(@mutable d, @mutable ram[..], 0xc088u16, 9u32);
+    optical(@mutable d, @mutable ram[..], 0x12u32, 7u32, 0u32);
+    check(ram[4096] == 5u8 && ram[4097] == 0x80u8 && ram[2052] == 0u8 && ram[2053] == 0u8 && ram[2054] == 0xffu8);
+    check(d.master.second.reads == 2056u64 && d.master.second.errors == 0u64 && d.master.first.reads == 0u64);
+}
+
+machine dma_packet_reject()
+    satisfies DmaTests::run
+{
+    mutable empty: [u8; 1];
+    mutable disc: [u8; 2048];
+    mutable ram: [u8; 4096];
+    mutable d: |ide|::Controller = |ide|::attach_cd(@mutable empty[..0], @disc[..]);
+    configure(@mutable d);
+    |b|::store_u32_le(@mutable ram[..], 0u64, 2048u32);
+    |b|::store_u32_le(@mutable ram[..], 4u64, 0x800007feu32);
+    ram[2048] = 0x99u8;
+    optical(@mutable d, @mutable ram[..], 0x28u32, 0u32, 1u32);
+    put(@mutable d, @mutable ram[..], 0xc088u16, 9u32);
+    check(d.master.second.errors == 1u64 && ram[2048] == 0x99u8 && d.master.second.status == 6u8);
+    check(|ide|::read(@mutable d, 0x177u16, 1u8).value == 0x51u32);
+    put(@mutable d, @mutable ram[..], 0xc088u16, 0u32);
+    |b|::store_u32_le(@mutable ram[..], 4u64, 0x80000800u32);
+    optical(@mutable d, @mutable ram[..], 0x28u32, 0u32, 1u32);
+    put(@mutable d, @mutable ram[..], 0xc088u16, 1u32);
+    check(d.master.second.errors == 2u64 && ram[2048] == 0x99u8 && d.master.second.writes == 0u64 && d.master.second.reads == 0u64);
+    // Validate the unused suffix even for a short optical response.
+    |b|::store_u32_le(@mutable ram[..], 4u64, 1024u32);
+    |b|::store_u32_le(@mutable ram[..], 8u64, 4096u32);
+    |b|::store_u32_le(@mutable ram[..], 12u64, 0x80000400u32);
+    check(!|prd|::validate(@ram[..], 0u32, 36u64, false, true));
+}
+
 machine physical_regions()
     satisfies DmaTests::run
 {
@@ -255,6 +335,14 @@ machine physical_regions()
     check(!|prd|::valid(@ram[..], 10u32, 65536u64) && !|prd|::valid(@ram[..], 0xfffffffcu32, 65536u64));
     |b|::store_u32_le(@mutable ram[..], 8u64, 65534u32);
     check(!|prd|::valid(@ram[..], 8u32, 65536u64));
+    // OVMF submitted a single 32 KiB read at 1bf08600h. Preserve
+    // the low address bits and a crossing of the same 64 KiB window.
+    |b|::store_u32_le(@mutable ram[..], 8u64, 0x8600u32);
+    |b|::store_u32_le(@mutable ram[..], 12u64, 0x80008000u32);
+    check(!|prd|::valid(@ram[..], 8u32, 32768u64));
+    check(|prd|::validate(@ram[..], 8u32, 32768u64, true, false));
+    check(!|prd|::validate(@ram[..0x105ff], 8u32, 32768u64, true, false));
+    check(!|prd|::validate(@ram[..], 8u32, 512u64, true, false));
     |b|::store_u32_le(@mutable ram[..], 8u64, 65537u32);
     |b|::store_u32_le(@mutable ram[..], 12u64, 0x80000200u32);
     check(!|prd|::valid(@ram[..], 8u32, 512u64));

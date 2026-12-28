@@ -169,9 +169,16 @@ public machine main()
     mutable reboot_arg: [u8; 8];
     let request: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(policy, @mutable reboot_arg[..]);
     let follow: bool8 = request in |args|::ArgumentRead::Ok && request.length == 8u64 && |slice|::bytes_equal(@reboot_arg[..], "--reboot");
-    let cores: u64 = match follow {
+    let translation: u64 = match follow {
         true -> policy +% 1u64,
         false -> policy
+    };
+    mutable tlb_arg: [u8; 10];
+    let cache_arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(translation, @mutable tlb_arg[..]);
+    let boot_tlb: bool8 = cache_arg in |args|::ArgumentRead::Ok && cache_arg.length == 10u64 && |slice|::bytes_equal(@tlb_arg[..], "--boot-tlb");
+    let cores: u64 = match boot_tlb {
+        true -> translation +% 1u64,
+        false -> translation
     };
     mutable topology: [u8; 4096];
     let processors: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(cores, @mutable topology[..]);
@@ -290,6 +297,12 @@ public machine main()
     match profiling {
         true -> {
             flag[9] = flag[9] | 16u8;
+        },
+        false -> {}
+    };
+    match boot_tlb {
+        true -> {
+            flag[9] = flag[9] | 32u8;
         },
         false -> {}
     };
@@ -902,6 +915,7 @@ machine boot_media(
     action.on_budget = payload.length >= 14u64 && payload[10] != 0u8;
     action.spcr = payload.length >= 10u64 && (payload[9] & 1u8) != 0u8;
     action.profiling = payload.length >= 10u64 && (payload[9] & 16u8) != 0u8;
+    action.boot_tlb = payload.length >= 10u64 && (payload[9] & 32u8) != 0u8;
     action.dual = payload.length >= 9u64 && (payload[8] & 128u8) != 0u8;
     action.tablet = (payload.length >= 9u64 && (payload[8] & 64u8) != 0u8) || |snapshot|::header(image).tablet;
     action.audio = (payload.length >= 10u64 && (payload[9] & 4u8) != 0u8) || |snapshot|::header(image).audio;
@@ -1260,8 +1274,15 @@ machine start_system<'s>(
                 action.dual -> |duo|::start(@mutable pair, @mutable state, @mutable board, @mutable memory),
                 _ -> true
             };
+            // Only upgrade an uncached boot. A restored cache can hold
+            // translations that deliberately differ from current RAM.
+            match ready && !state.long_mode && action.boot_tlb && !state.cpu.cache.enabled {
+                true -> |cpu|::set_tlb(@mutable state.cpu, true),
+                false -> {}
+            };
             let saving: bool8 = action.save;
             mutable stop: Stop = Stop {
+                boot_tlb: action.boot_tlb || (!state.long_mode && state.cpu.cache.enabled),
                 dual: action.dual || saved.dual,
                 saving: saving,
                 on_stop: action.on_stop,
@@ -1584,6 +1605,7 @@ machine report_wait<'s>(
 }
 
 data Stop {
+    boot_tlb: bool8;
     profiling: bool8;
     samples: |histogram|::Profile;
     dual: bool8;
@@ -1853,6 +1875,10 @@ machine execute<'m, 's>(
     let restarted: bool8 = match stop.follow && event in |pc|::Event::Reset && !memory.disk.drive.layout.exhausted {
         true -> |duo|::restart(pair, state, board, memory, stop.base +% plan.limit -% left +% steps),
         false -> false
+    };
+    match restarted && stop.boot_tlb {
+        true -> |cpu|::set_tlb(@mutable state.cpu, true),
+        false -> {}
     };
     match (session.done && stop.saving) || retry {
         true -> {

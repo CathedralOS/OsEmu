@@ -2,6 +2,7 @@ use image.omg;
 use partner.omg;
 use {silicon_x86}/cpu.omg;
 use {silicon_x86}/checkpoint.omg as processor;
+use {silicon_x86}/tlb.omg;
 use {omega}/language/core/collections/byte_observation.omg as b;
 use {osemu_core}/memory.omg as mem;
 use {osemu_pc}/pc.omg;
@@ -934,6 +935,31 @@ machine test_bootstrap_resume()
             mutable output: |processor|::Bootstrap = |processor|::Bootstrap { active: true, .. };
             expect(|image|::restore_execution(@mutable board, @mutable s, @bytes[..n], @mutable output) in |image|::Status::Ok);
             expect(output.cs_base == 0xC0000u64 && board.processor.rip == 3u64 && board.processor.cs == 0xC000u16);
+            // A boot checkpoint at CPL 3 must preserve user translations,
+            // even if the corresponding table entry in RAM has changed.
+            cpu.cs = 27u16;
+            cpu.ss = 35u16;
+            cpu.cpl = 3u8;
+            cpu.cr0 = 0x80000011u64;
+            cpu.cr3 = 0x1000u64;
+            cpu.paged = true;
+            cpu.rip = 0x400003u64;
+            |cpu|::set_tlb(@mutable cpu, true);
+            let key: |tlb|::Key = |tlb|::key(cpu.rip, true, false, true, false, false);
+            |tlb|::insert(@mutable cpu.cache, cpu.cr3, key, 0x1003u64);
+            let user: |processor|::Bootstrap = |processor|::Bootstrap {
+                active: true,
+                cs_limit: 0xffffffffu64,
+                wide: true,
+                stack32: true,
+                ..
+            };
+            expect(|image|::save_execution(@board, @s, @cpu, |partner|::Schedule { .. }, 88u64, 0u64, false, user, @mutable bytes[..n]) in |image|::Status::Ok);
+            let summary: |processor|::Summary = |image|::processor_summary(@bytes[..n]);
+            expect(summary.bootstrap && summary.tlb_enabled && |image|::inspect(@bytes[..n]) in |image|::Status::Ok);
+            |cpu|::set_tlb(@mutable board.processor, summary.tlb_enabled);
+            expect(|image|::restore_execution(@mutable board, @mutable s, @bytes[..n], @mutable output) in |image|::Status::Ok);
+            expect(board.processor.cpl == 3u8 && output.wide && output.stack32 && |tlb|::hit(@board.processor.cache, cpu.cr3, key));
         },
         false -> expect(false)
     };

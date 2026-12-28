@@ -5,7 +5,11 @@ public data Codec [copy] {
     auxiliary: u32;
     mono: u32;
     power: u32;
+    record: u32;
+    source: u32;
 }
+
+public const RECORD_RESET: u32 = 0x8808u32;
 
 public machine reset(
 ) -> Codec
@@ -16,6 +20,7 @@ public machine reset(
         pcm: 0x8808u32,
         auxiliary: 0x8000u32,
         mono: 0x8000u32,
+        record: RECORD_RESET,
         ..
     }
 }
@@ -25,7 +30,8 @@ public machine valid(
 ) -> bool8
     reaches none
 {
-    ((c.master | c.auxiliary | c.pcm) & 0xffff60e0u32) == 0u32 && (c.mono & 0x801fu32) == c.mono && (c.power & 0x7f00u32) == c.power
+    ((c.master | c.auxiliary | c.pcm) & 0xffff60e0u32) == 0u32 && (c.mono & 0x801fu32) == c.mono && (c.power & 0x7f00u32) == c.power && (c.record & 0x8f0fu32) == c.record
+        && (c.source & 0x0707u32) == c.source
 }
 
 public machine read(
@@ -39,6 +45,8 @@ public machine read(
         4u32 -> c.auxiliary,
         6u32 -> c.mono,
         0x18u32 -> c.pcm,
+        0x1au32 -> c.source,
+        0x1cu32 -> c.record,
         0x26u32 -> c.power | ((c.power >> 8u32) ^ 15u32) & 15u32,
         0x2cu32 -> 48000u32,
         0x7cu32 -> 0x4f53u32,
@@ -69,6 +77,14 @@ public machine write(
         },
         0x18u32 -> {
             c.pcm = value & 0x9f1fu32;
+        },
+        // Linux uses record gain to detect a writable audio codec before
+        // it registers the PCM playback device. No input stream is attached.
+        0x1au32 -> {
+            c.source = value & 0x0707u32;
+        },
+        0x1cu32 -> {
+            c.record = value & 0x8f0fu32;
         },
         0x26u32 -> {
             c.power = value & 0x7f00u32;

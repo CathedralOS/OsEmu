@@ -1,11 +1,14 @@
 # Linux playback probe
 
-This small x86-64 Linux executable drives the [HD Audio model](../../devices/hda/)
-through the kernel ALSA driver. Run it **inside the guest**. File
+This small x86-64 Linux executable drives [HD Audio](../../devices/hda/)
+or [Intel AC’97](../../devices/ac97/) through the kernel ALSA driver.
+Run it **inside the guest**. File
 descriptor 3 must be the playback PCM and descriptor 4 the card control
 node. The probe unmutes the master switch, requests stereo S16_LE at
 48 kHz, writes four periods of 1,024 frames and drains. Frame 512 holds
 the only impulse, with values +1 and −2. All other samples are zero.
+On AC’97 the probe also unmutes the PCM switch and selects unity
+gain on both mixer stages. HD Audio lacks the second switch.
 
 The [Linux 6.12 ALSA UAPI](https://github.com/torvalds/linux/blob/v6.12/include/uapi/sound/asound.h)
 defines the mixer structure, PCM masks, intervals and ioctl numbers.
@@ -65,3 +68,44 @@ checkpoints at step 3,257,270,481. `osfc --info` reported
 `audio=hda`. Different firmware or guest builds can change the frame
 count at stop. The [controller tests](../../devices/hda/) additionally
 resume a stream mid-period, with an outstanding completion interrupt.
+
+## AC97 with Alpine Standard
+
+The [Alpine Standard 3.22.2 x86-64 release](https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/x86_64/)
+contains `snd_intel8x0` in its LTS module image. The original ISO
+SHA-256 was `f6a265f0696d328c8f87814a0d6bfa362d1434e500cb80a48796b1c9d204cee0`.
+Use the same probe disk and firmware pair. For the [GRUB editor](../grub-config/)
+put the following three lines in `build/lts.cfg` with a final LF.
+
+```text
+linux /boot/vmlinuz-lts console=ttyS0 earlyprintk=serial nokaslr rdinit=/bin/sh
+initrd /boot/initramfs-lts
+boot
+```
+
+```
+omega build --build-dir build/grub tools/grub-config/build.omg
+build/grub/grub_config alpine-standard-3.22.2-x86_64.iso <build/lts.cfg >build/standard.iso
+build/reset/osemu_reset --ram=512 --piix-dma --ac97 --steps=8000000000 \
+  '--save-shell=b=/bin/busybox; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b mount -t devtmpfs devtmpfs /dev; $b modprobe ata_piix; $b modprobe sr_mod; $b modprobe isofs; $b modprobe loop; $b modprobe squashfs; $b mkdir /cd /mod; $b mount -r -t iso9660 /dev/sr0 /cd; $b mount -t squashfs -o loop,ro /cd/boot/modloop-lts /mod; $b mount -o bind /mod/modules /lib/modules; $b modprobe sd_mod; $b dd if=/dev/sda of=/probe bs=512 count=128; $b chmod 755 /probe; $b modprobe snd_intel8x0; echo AC97-$?; $b sleep 1; $b cat /proc/asound/cards /proc/asound/pcm; [ -c /dev/snd/pcmC0D0p ] && /probe 3<>/dev/snd/pcmC0D0p 4<>/dev/snd/controlC0; echo AUDIO-$?; $b cat /proc/interrupts /proc/asound/card0/codec97*/ac97*+regs' \
+  --map-iso build/standard.iso "$VARS" build/hda.raw <"$CODE" >build/ac97.osfc 2>build/ac97.log
+build/reset/osemu_reset --ram=512 --load \
+  '--shell=/probe 3<>/dev/snd/pcmC0D0p 4<>/dev/snd/controlC0; echo RESUME-$?; /bin/busybox cat /proc/interrupts; /bin/busybox poweroff -fn' \
+  --map-iso build/standard.iso <build/ac97.osfc >build/ac97.serial 2>build/ac97-resume.log
+```
+
+The private disc had SHA-256
+`ec3ff7333bd25c022b44951570d9ea3e550524b5e7f8b98f7103c2e6beadb618`.
+Linux 6.12.51-0-lts detected Intel 82801AA-ICH on IRQ7. It called the
+generic codec unknown and measured 2,408 samples over 50,187 μs,
+then selected 48 kHz. Register 02h read `0000`, and 18h read `0808`.
+The kernel also listed capture nodes. This test exercises only playback.
+
+| Boundary | IRQ7 | Completed buffers | Frames | Nonzero | Digest |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `AUDIO-0` | 4 | 4 | 6,506 | 1 | `21882b0bd20329b3` |
+| `RESUME-0` | 8 | 8 | 10,603 | 2 | `b7805cb5c966f176` |
+
+The counters include ALSA clock calibration and a silent frame after
+each drain. Both runs had zero sound and disk DMA errors. The second
+run reached ACPI power off.

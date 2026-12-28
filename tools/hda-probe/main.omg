@@ -67,16 +67,45 @@ machine intervals(
     }
 }
 
+machine control(
+    name: @[u8],
+    level: u8
+) -> i64
+    requires name.length <= 43u64
+    blocks?
+    reaches |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite
+{
+    mutable mix: [u8; 1224];
+    mix[4] = 2u8;
+    _ = |slice|::copy_bytes_range(name, @mutable mix[..], 0u64, 16u64, name.length);
+    mix[72] = level;
+    mix[80] = level;
+    blocks? GuestIo::mixer(4i32, 0xc4c85513u32, @mutable mix)
+}
+
+machine unmute(
+) -> bool8
+    blocks?
+    reaches |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite
+{
+    let master: i64 = blocks? control("Master Playback Switch", 1u8);
+    let pcm: i64 = blocks? control("PCM Playback Switch", 1u8);
+    // Only AC'97 exposes the second mixer stage. ALSA's levels increase
+    // with gain, so unity is master 31 and PCM 23 (8 steps below +12dB).
+    let ok: bool8 = match {
+        master != 0i64 -> false,
+        pcm == -2i64 -> true,
+        pcm != 0i64 -> false,
+        _ -> blocks? control("Master Playback Volume", 31u8) == 0i64 && blocks? control("PCM Playback Volume", 23u8) == 0i64
+    };
+    ok
+}
+
 public machine main()
     blocks?
     reaches |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |exit|::ProcessExit
 {
     mutable p: [u8; 608];
-    mutable mix: [u8; 1224];
-    mix[4] = 2u8;
-    _ = |slice|::copy_bytes_range("Master Playback Switch", @mutable mix[..], 0u64, 16u64, 22u64);
-    mix[72] = 1u8;
-    mix[80] = 1u8;
     mutable data: [u8; 16384];
     // NORESAMPLE, RW_INTERLEAVED, S16_LE and standard subformat.
     p[0] = 1u8;
@@ -89,7 +118,7 @@ public machine main()
     // circular buffer are silent while the guest handles its final IRQ.
     |b|::store_u32_le(@mutable data[..], 2048u64, 0xfffe0001u32);
     let code: i32 = match {
-        blocks? GuestIo::mixer(4i32, 0xc4c85513u32, @mutable mix) != 0i64 -> 10i32,
+        !(blocks? unmute()) -> 10i32,
         blocks? GuestIo::query(3i32, 0xc2604111u32, @mutable p) != 0i64 -> 11i32,
         blocks? GuestIo::query(3i32, 0x4140u32, @mutable p) != 0i64 -> 12i32,
         blocks? GuestIo::frame(3i32, @data, 16384u64) != 16384i64 -> 13i32,

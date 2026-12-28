@@ -71,6 +71,31 @@ machine continuation()
     check(other.last == 0x00040008u32 && other.pcm.current == 1u32 && other.completed == 1u64);
 }
 
+machine linux_detection()
+    satisfies Ac97Tests::run
+{
+    mutable d: |ac97|::Device = |ac97|::cold(true);
+    mutable state: [u8; 224];
+    _ = |ac97|::config_write(@mutable d, "", 4u8, 2u8, 5u32);
+    _ = |ac97|::write(@mutable d, "", 0xc22cu16, 4u8, 2u32);
+    _ = |ac97|::write(@mutable d, "", 0xc100u16, 2u8, 0u32);
+    check(|ac97|::read(@mutable d, 0xc11cu16, 2u8) == 0x8808u32);
+    check(|checkpoint|::save(@d, 0u64, @mutable state[..]) && |b|::load_u64_le(@state[..], 140u64) == 0u64);
+    _ = |ac97|::write(@mutable d, "", 0xc11cu16, 2u8, 0x8a05u32);
+    check((|ac97|::read(@mutable d, 0xc11cu16, 2u8) & 0x7fffu32) == 0x0a05u32);
+    _ = |ac97|::write(@mutable d, "", 0xc11cu16, 2u8, 0x8a06u32);
+    check((|ac97|::read(@mutable d, 0xc11cu16, 2u8) & 0x7fffu32) == 0x0a06u32);
+    _ = |ac97|::write(@mutable d, "", 0xc11au16, 2u8, 0xffffu32);
+    check(|ac97|::read(@mutable d, 0xc11au16, 2u8) == 0x0707u32);
+    check(|checkpoint|::save(@d, 0u64, @mutable state[..]));
+    _ = |ac97|::write(@mutable d, "", 0xc100u16, 2u8, 0u32);
+    check(d.codec.record == 0x8808u32 && d.codec.source == 0u32 && d.frames == 0u64);
+    state[144] = 8u8;
+    check(!|checkpoint|::restore(@mutable d, 0u64, @state[..]) && d.codec.record == 0x8808u32);
+    state[144] = 7u8;
+    check(|checkpoint|::restore(@mutable d, 0u64, @state[..]) && d.codec.record == 0x8a06u32 && d.codec.source == 0x0707u32);
+}
+
 machine mixer_controls()
     satisfies Ac97Tests::run
 {

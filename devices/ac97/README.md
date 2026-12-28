@@ -45,6 +45,13 @@ little-endian stereo frame available in `last`, left channel first.
 The mixer starts muted. PCM gain and master attenuation use fixed
 point scaling and saturate independently in each channel.
 
+The codec also stores the record source and gain. Linux
+[writes two gain patterns during codec detection](https://github.com/torvalds/linux/blob/v6.12/sound/pci/ac97/ac97_codec.c#L1792-L1821)
+and [checks the gain again before exposing playback](https://github.com/torvalds/linux/blob/v6.12/sound/pci/ac97/ac97_codec.c#L2035-L2042).
+These controls have no input source. OSAC bytes 140–143 store the
+gain XOR its reset value `0x8808` and bytes 144–147 store the source.
+Older zero-filled records restore both controls at reset.
+
 The PC discards each frame after updating the same counters and
 64-bit [diagnostic digest](../hda/#embedding) used by HD Audio.
 It opens no speaker, microphone or host clock. The OSAC v1 record
@@ -64,9 +71,11 @@ produces no repeated samples while halted.
 The [Cathedral audio lab](../../docs/bundle.md#cold-boot-the-audio-lab)
 exercises the actual leased device, mixer service and five test phases.
 Its nested playback, exclusivity, failure handling, DSP and teardown
-checks all passed here and under QEMU 11.0.2. The Alpine 3.22.2
-`virt` modloop used for the [Linux HDA test](../../tools/hda-probe/)
-did not contain `snd_intel8x0`. Linux AC’97 remains unverified.
+checks all passed here and under QEMU 11.0.2. The
+[Linux playback probe](../../tools/hda-probe/#ac97-with-alpine-standard)
+ran on Alpine Standard 3.22.2 under OVMF. Its `snd_intel8x0` driver
+selected 48 kHz and completed four periods before and after OSFC
+restore. The separate Alpine `virt` image lacks this module.
 
 ```
 omega build --compare-tests devices/ac97/build.omg

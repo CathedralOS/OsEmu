@@ -1,0 +1,108 @@
+use {osemu_terminal}/grid.omg;
+use {osemu_terminal}/raster.omg;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {system}/console/console.omg;
+use {system}/filesystem/filesystem.omg as fs;
+
+machine write(
+    bytes: @[u8]
+) -> bool8
+    terminates by bytes.length
+    reaches |process|::StandardOutput
+{
+    let io: |fs|::IoResult = |console|::Console::write_stdout_bytes(bytes);
+    let n: u64 = match io in |fs|::IoResult::Ok {
+        true -> io.count,
+        false -> 0u64
+    };
+    transition {
+        n == 0u64 || n > bytes.length -> false,
+        n == bytes.length -> true,
+        _ -> write(@bytes[n..])
+    }
+}
+
+machine number(
+    n: u64
+) -> bool8
+    reaches |process|::StandardOutput
+{
+    let digits: [u8; 4] = [
+        48u8 + (((n / 1000u64) % 10u64) as u8),
+        48u8 + (((n / 100u64) % 10u64) as u8),
+        48u8 + (((n / 10u64) % 10u64) as u8),
+        48u8 + ((n % 10u64) as u8)
+    ];
+    let start: u64 = match {
+        n >= 1000u64 -> 0u64,
+        n >= 100u64 -> 1u64,
+        n >= 10u64 -> 2u64,
+        _ -> 3u64
+    };
+    transition start < 4u64 && n < 10000u64 {
+        true -> write(@digits[start..]),
+        false -> false
+    }
+}
+
+machine rgb(
+    pixels: @[u32],
+    bytes: @mutable [u8],
+    x: u64
+) -> bool8
+    requires x <= pixels.length
+    terminates by pixels.length - x
+    reaches none
+{
+    let i: u64 = x *% 3u64;
+    let ok: bool8 = match x < pixels.length && i < bytes.length && i +% 1u64 < bytes.length && i +% 2u64 < bytes.length {
+        true -> {
+            let c: u32 = pixels[x];
+            bytes[i] = ((c >> 16u32) & 255u32) as u8;
+            bytes[i +% 1u64] = ((c >> 8u32) & 255u32) as u8;
+            bytes[i +% 2u64] = (c & 255u32) as u8;
+            true
+        },
+        false -> false
+    };
+    transition {
+        x == pixels.length -> true,
+        ok && x < pixels.length -> rgb(pixels, bytes, x + 1u64),
+        _ -> false
+    }
+}
+
+public machine render<'a>(
+    s: @|grid|::Screen<'a>
+) -> bool8
+    reaches |process|::StandardOutput
+{
+    mutable pixels: [u32; 1920];
+    mutable bytes: [u8; 5760];
+    let w: u64 = s.columns *% |raster|::WIDTH;
+    let h: u64 = s.rows *% |raster|::HEIGHT;
+    let size: u64 = w *% 3u64;
+    let ready: bool8 = w > 0u64 && w <= 1920u64 && h > 0u64 && h <= 1280u64 && write("P6\n") && number(w) && write(" ") && number(h) && write("\n255\n");
+    transition ready && w <= 1920u64 && size <= 5760u64 {
+        true -> lines(s, @mutable pixels[..w], @mutable bytes[..size], 0u64, h),
+        false -> false
+    }
+
+    machine lines<'b>(
+        s: @|grid|::Screen<'b>,
+        pixels: @mutable [u32],
+        bytes: @mutable [u8],
+        y: u64,
+        remaining: u64
+    ) -> bool8
+        terminates by remaining
+        reaches |process|::StandardOutput
+    {
+        let ok: bool8 = |raster|::row(s, y, pixels) && rgb(@$pixels, bytes, 0u64) && write(@$bytes);
+        transition {
+            !ok -> false,
+            remaining <= 1u64 -> true,
+            _ -> lines(s, pixels, bytes, y +% 1u64, remaining - 1u64)
+        }
+    }
+}

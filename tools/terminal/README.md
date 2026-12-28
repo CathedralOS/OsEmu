@@ -20,6 +20,7 @@ omega build --build-dir build/terminal tools/terminal/build.omg
 build/terminal/terminal_grid 100x40 < guest.serial
 build/terminal/terminal_grid '--until=Shell> ' 80x25 < edk.serial
 build/terminal/terminal_grid $'--until=\x1b[10;19H\x1b[?25h' < subiquity.serial
+build/terminal/terminal_grid --ppm $'--until=\x1b[10;19H\x1b[?25h' < subiquity.serial > language.ppm
 omega build --compare-tests tools/terminal/core/build.omg
 omega build --compare-tests tools/terminal/build.omg
 ```
@@ -27,6 +28,16 @@ omega build --compare-tests tools/terminal/build.omg
 The last example uses Bash or Zsh quoting for Subiquity's cursor move
 and cursor show sequence at the language chooser. This compares the same
 screen even when two machines emit different amounts of boot output.
+
+Place `--ppm` first to emit a binary P6 image. The default page is
+960 by 480 pixels. The [rasterizer](core/raster.omg) uses a built-in
+12 by 20 pixel font with ASCII, Cyrillic, selected Latin accents, arrows,
+blocks and line drawing. Unsupported scalars use a placeholder. The
+cursor inverts the current cell. Bold can select bright colors, faint
+dims the foreground, and blink and italic have no visual effect. Use
+`raster::draw` with exactly one page of packed opaque ARGB pixels or
+`raster::row` with one scan line. These functions share the text reader's
+parser and need no installed fonts.
 
 ## Embedding the parser
 

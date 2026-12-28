@@ -1,6 +1,7 @@
 use {osemu_terminal}/grid.omg;
 use {osemu_terminal}/terminal.omg;
 use {osemu_terminal}/plain.omg;
+use ppm.omg;
 use {osemu_serial}/dialog.omg;
 use {omega}/language/core/collections/slice.omg;
 use {omega}/language/core/authority/process_authority.omg as process;
@@ -111,6 +112,7 @@ public machine prefix(
 }
 
 machine ingest<'a>(
+    image: bool8,
     p: @mutable |terminal|::Parser,
     s: @mutable |grid|::Screen<'a>,
     buffer: @mutable [u8],
@@ -142,9 +144,22 @@ machine ingest<'a>(
     transition {
         !(read in |fs|::IoResult::Ok) || count > buffer.length -> error("cannot read terminal transcript"),
         count == 0u64 && marker.length != 0u64 -> error("terminal marker missing from transcript"),
-        count > 0u64 && end == 0u64 -> blocks? ingest(p, s, buffer, observer, marker),
+        count > 0u64 && end == 0u64 -> blocks? ingest(image, p, s, buffer, observer, marker),
+        image && s.rows > 0u64 -> picture(@$s),
         s.rows > 0u64 -> render(@$s, buffer, 0u64),
         _ -> error("invalid terminal dimensions")
+    }
+}
+
+machine picture<'a>(
+    s: @|grid|::Screen<'a>
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError
+{
+    let ok: bool8 = |ppm|::render(s);
+    transition ok {
+        true -> 0i32,
+        false -> error("cannot write terminal image")
     }
 }
 
@@ -157,9 +172,15 @@ public machine main()
     mutable size: [u8; 16];
     mutable buffer: [u8; 4096];
     mutable cells: [|grid|::Cell; 20480];
-    let first: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable arg[..]);
-    let second: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2u64, @mutable size[..]);
-    let extra: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(3u64, @mutable buffer[..]);
+    let flag: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable buffer[..]);
+    let image: bool8 = flag in |args|::ArgumentRead::Ok && flag.length == 5u64 && |slice|::bytes_starts_with(@buffer[..5u64], "--ppm");
+    let i: u64 = match image {
+        true -> 2u64,
+        false -> 1u64
+    };
+    let first: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(i, @mutable arg[..]);
+    let second: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(i +% 1u64, @mutable size[..]);
+    let extra: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(i +% 2u64, @mutable buffer[..]);
     let marker: @[u8] = match first in |args|::ArgumentRead::Ok && first.length > 8u64 && first.length <= 136u64 && |slice|::bytes_starts_with(
             @arg[..first.length],
             "--until="
@@ -178,8 +199,8 @@ public machine main()
     mutable parser: |terminal|::Parser = |terminal|::Parser { .. };
     mutable observer: |dialog|::State = |dialog|::State { .. };
     let code: i32 = match screen.rows != 0u64 && extra in |args|::ArgumentRead::End {
-        true -> blocks? ingest(@mutable parser, @mutable screen, @mutable buffer[..], @mutable observer, marker),
-        false -> error("usage: terminal_grid [--until=MARKER] [COLSxROWS] < serial.log  (1..128 marker bytes, default 80x24, maximum 160x64)")
+        true -> blocks? ingest(image, @mutable parser, @mutable screen, @mutable buffer[..], @mutable observer, marker),
+        false -> error("usage: terminal_grid [--ppm] [--until=MARKER] [COLSxROWS] < serial.log  (1..128 marker bytes, default 80x24, maximum 160x64)")
     };
     |exit|::ProcessExit::exit_process(code);
 }

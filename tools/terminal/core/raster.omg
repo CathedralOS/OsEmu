@@ -1,0 +1,215 @@
+use grid.omg;
+use font.omg;
+
+// Opaque ARGB, 2x integer zoom. The terminal is entirely host-side.
+public const WIDTH: u64 = 12u64;
+public const HEIGHT: u64 = 20u64;
+const ANSI: [u32; 16] = [
+    0xff10151d, 0xffdc5260, 0xff55bd80, 0xffdba946, 0xff4279cd, 0xffb477cd, 0xff48b6ba, 0xffd5dee6, 0xff657489, 0xffff7985, 0xff8fe49e, 0xffffd475, 0xff81baff,
+    0xffeaa0f4, 0xff86e4e5, 0xffffffff
+];
+
+machine component(
+    n: u32
+) -> u32
+    reaches none
+{
+    transition n == 0u32 {
+        true -> 0u32,
+        false -> 55u32 +% n *% 40u32
+    }
+}
+
+machine color(
+    n: u32
+) -> u32
+    reaches none
+{
+    let i: u32 = n -% 16u32;
+    let result: u32 = match {
+        n < 16u32 -> ANSI[n as u64],
+        n < 232u32 -> 0xff000000u32 | (component(i / 36u32) <<% 16u32) | (component((i / 6u32) % 6u32) <<% 8u32) | component(i % 6u32),
+        _ -> 0xff000000u32 | ((8u32 +% (n -% 232u32) *% 10u32) *% 0x010101u32)
+    };
+    result
+}
+
+machine ink(
+    code: u32,
+    style: u32,
+    y: u64
+) -> u8
+    reaches none
+{
+    let links: u8 = |font|::strokes(code);
+    let left: u8 = match (links & 1u8) != 0u8 {
+        true -> 56u8,
+        false -> 0u8
+    };
+    let right: u8 = match (links & 2u8) != 0u8 {
+        true -> 15u8,
+        false -> 0u8
+    };
+    let odd: bool8 = (y & 1u64) != 0u64;
+    let result: u8 = match {
+        (style & |grid|::CONCEAL) != 0u32 -> 0u8,
+        (style & |grid|::UNDERLINE) != 0u32 && y == 9u64 || (style & |grid|::STRIKE) != 0u32 && y == 4u64 -> 63u8,
+        code == 0x2588u32 || code == 0x2580u32 && y < 5u64 || code == 0x2584u32 && y >= 5u64 -> 63u8,
+        code == 0x2580u32 || code == 0x2584u32 -> 0u8,
+        code == 0x2591u32 ->
+            match odd {
+                true -> 9u8,
+                false -> 0u8
+            },
+        code == 0x2592u32 ->
+            match odd {
+                true -> 21u8,
+                false -> 42u8
+            },
+        code == 0x2593u32 ->
+            match odd {
+                true -> 54u8,
+                false -> 63u8
+            },
+        links != 0u8 && y == 4u64 -> left | right | 8u8,
+        y < 4u64 && (links & 4u8) != 0u8 || y > 4u64 && (links & 8u8) != 0u8 -> 8u8,
+        links != 0u8 || y == 0u64 || y > 8u64 -> 0u8,
+        _ -> (((|font|::glyph(code) >>(((8u64 -% y) *% 8u64) & 63u64)) & 31u64) as u8) <<% 1u8
+    };
+    result
+}
+
+machine cell(
+    c: |grid|::Cell,
+    cursor: bool8,
+    y: u64,
+    out: @mutable [u32],
+    start: u64
+)
+    reaches none
+{
+    let index: u32 = c.style & 255u32;
+    let rgb: u32 = match index < 8u32 && (c.style & |grid|::BOLD) != 0u32 {
+        true -> color(index +% 8u32),
+        false -> color(index)
+    };
+    let fg: u32 = match (c.style & |grid|::FAINT) != 0u32 {
+        true -> 0xff000000u32 | ((rgb & 0x00fefefeu32) >> 1u32),
+        false -> rgb
+    };
+    let bg: u32 = color((c.style >> 8u32) & 255u32);
+    let bits: u8 = ink(c.scalar, c.style, y);
+    let mask: u8 = match cursor != ((c.style & |grid|::INVERSE) != 0u32) {
+        true -> bits ^ 63u8,
+        false -> bits
+    };
+    stripe(out, start, fg, bg, mask, 6u64)
+
+    machine stripe(
+        out: @mutable [u32],
+        i: u64,
+        fg: u32,
+        bg: u32,
+        mask: u8,
+        count: u64
+    )
+        terminates by count
+        reaches none
+    {
+        let pixel: u32 = match (mask & 32u8) != 0u8 {
+            true -> fg,
+            false -> bg
+        };
+        match i < out.length && i +% 1u64 < out.length {
+            true -> {
+                out[i] = pixel;
+                out[i +% 1u64] = pixel;
+            },
+            false -> {}
+        };
+        transition count > 1u64 {
+            true -> stripe(out, i +% 2u64, fg, bg, mask <<% 1u8, count - 1u64),
+            false -> {}
+        }
+    }
+}
+
+machine valid<'a>(
+    s: @|grid|::Screen<'a>
+) -> bool8
+    reaches none
+{
+    let size: u64 = |grid|::required(s.columns, s.rows);
+    size > 0u64 && size <= s.cells.length
+}
+
+public machine row<'a>(
+    s: @|grid|::Screen<'a>,
+    line: u64,
+    out: @mutable [u32]
+) -> bool8
+    reaches none
+{
+    let result: bool8 = match valid(s) && line < s.rows *% HEIGHT && out.length == s.columns *% WIDTH {
+        true -> {
+            columns(s, line, out, 0u64);
+            true
+        },
+        false -> false
+    };
+    result
+
+    machine columns<'b>(
+        s: @|grid|::Screen<'b>,
+        line: u64,
+        out: @mutable [u32],
+        x: u64
+    )
+        requires x <= s.columns
+        terminates by s.columns - x
+        reaches none
+    {
+        let y: u64 = line / HEIGHT;
+        let cursor: bool8 = s.visible && s.cursor.x == x && s.cursor.y == y;
+        cell(|grid|::get(s, x, y), cursor, (line % HEIGHT) / 2u64, out, x *% WIDTH);
+        transition x < s.columns && x +% 1u64 < s.columns {
+            true -> columns(s, line, out, x + 1u64),
+            false -> {}
+        }
+    }
+}
+
+public machine draw<'a>(
+    s: @|grid|::Screen<'a>,
+    pixels: @mutable [u32]
+) -> bool8
+    reaches none
+{
+    let width: u64 = s.columns *% WIDTH;
+    let height: u64 = s.rows *% HEIGHT;
+    let ok: bool8 = valid(s);
+    transition ok && pixels.length == width *% height {
+        true -> lines(s, pixels, width, height, 0u64),
+        false -> false
+    }
+
+    machine lines<'b>(
+        s: @|grid|::Screen<'b>,
+        pixels: @mutable [u32],
+        width: u64,
+        remaining: u64,
+        y: u64
+    ) -> bool8
+        terminates by remaining
+        reaches none
+    {
+        let i: u64 = y *% width;
+        let end: u64 = i +% width;
+        let ready: bool8 = remaining > 0u64 && i <= end && end <= pixels.length && row(s, y, @mutable pixels[i..end]);
+        transition {
+            remaining == 0u64 -> true,
+            ready -> lines(s, pixels, width, remaining - 1u64, y +% 1u64),
+            _ -> false
+        }
+    }
+}

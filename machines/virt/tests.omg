@@ -1,4 +1,6 @@
 use board.omg;
+use state.omg as registers;
+use snapshot.omg;
 use {osemu_gic}/gic.omg;
 use {silicon_arm64}/smoke.omg;
 use {silicon_arm64}/cpu.omg;
@@ -27,6 +29,59 @@ machine check(
     {
         crash Trap;
     }
+}
+
+machine disk_checkpoint()
+    satisfies VirtTests::run
+{
+    mutable ram: [u8; 8192];
+    mutable disk: [u8; 512];
+    mutable out: [u8; 7288];
+    mutable c: |cpu|::Cpu = |cpu|::create(0x40200000u64);
+    disk[511] = 27u8;
+    ram[8191] = 31u8;
+    mutable b: |board|::Board = |board|::disk(@mutable ram[..], @mutable disk[..], true);
+    b.uart_phase = 11u64;
+    check(|snapshot|::measure(@b) == out.length);
+    check(|snapshot|::save(@c, @b, 17u64, 0x0A7E202320u64, @mutable out[..]));
+    check(|snapshot|::inspect(@out[..]).recent == 0x0A7E202320u64);
+    check(|snapshot|::inspect(@out[..]).step == 17u64);
+    mutable next: [u8; 8192];
+    mutable drive: [u8; 512];
+    drive[511] = 1u8;
+    next[0] = 13u8;
+    c.pc = 7u64;
+    mutable restored: |board|::Board = |board|::disk(@mutable next[..], @mutable drive[..], true);
+    out[7287] = out[7287] ^ 1u8;
+    check(!|snapshot|::restore(@mutable c, @mutable restored, @out[..]));
+    check(c.pc == 7u64 && restored.uart_phase == 0u64 && restored.ram.data_bytes.length > 0u64 && restored.ram.data_bytes[0] == 13u8);
+    out[7287] = out[7287] ^ 1u8;
+    check(|snapshot|::restore(@mutable c, @mutable restored, @out[..]));
+    check(c.pc == 0x40200000u64 && restored.uart_phase == 11u64);
+    check(restored.ram.data_bytes.length == 8192u64 && restored.ram.data_bytes[0] == 0u8 && restored.ram.data_bytes[8191] == 31u8);
+    mutable again: [u8; 7288];
+    check(|snapshot|::save(@c, @restored, 17u64, 0x0A7E202320u64, @mutable again[..]));
+    check(again[3175] == 27u8);
+}
+
+machine save_devices()
+    satisfies VirtTests::run
+{
+    mutable ram: [u8; 32];
+    mutable b: |board|::Board = |board|::create(@mutable ram[..]);
+    b.uart_phase = 124u64;
+    b.uart.fifo[15] = 0xF3u8;
+    b.controller.priority[63] = 0xE0u8;
+    b.transport.ring.sequence = 65534u16;
+    b.transport.ring.isr = 1u8;
+    mutable buf: [u8; 440];
+    check(|registers|::save(@b, @mutable buf[..]));
+    mutable d: |registers|::Devices = |registers|::Devices { .. };
+    check(|registers|::load(@mutable d, @buf[..]));
+    check(d.phase == 124u64 && d.controller.priority[63] == 0xE0u8 && d.uart.fifo[15] == 0xF3u8);
+    check(d.transport.ring.sequence == 65534u16 && d.transport.ring.isr == 1u8);
+    buf[0] = 125u8;
+    check(!|registers|::load(@mutable d, @buf[..]));
 }
 
 machine boot()

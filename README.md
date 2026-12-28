@@ -16,6 +16,8 @@ VirtIO root disks.
 
 The [ARM64 virt lab](docs/arm64.md) boots Alpine Linux from a VirtIO
 MMIO root disk and runs a PL011 serial shell with GICv2 interrupts.
+[ARM64 checkpoints](docs/arm64.md#save-and-resume) let a new process
+continue at an instruction boundary or at a shell prompt.
 The [Ubuntu arm64 netboot lab](firmware/arm64/) reaches the installer
 initramfs shell. The [isolated network lab](docs/net.md) runs
 an x86 Linux guest against an in-memory ARP and ICMP peer.
@@ -23,7 +25,7 @@ an x86 Linux guest against an in-memory ARP and ICMP peer.
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `0343f02` or newer for the processors and checkpoints.
+directories. Use Silicon `bb6a004` or newer for the processors and checkpoints.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```

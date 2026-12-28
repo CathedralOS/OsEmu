@@ -3,6 +3,7 @@ use {omega}/language/core/authority/filesystem_authority.omg as access;
 use {omega}/language/core/process/process_exit.omg as exit;
 use {omega}/language/core/collections/slice.omg;
 use {system}/virtual_memory/virtual_memory.omg as vm;
+use {system}/virtual_memory/pages.omg;
 use {system}/console/console.omg;
 use {system}/console/stderr.omg;
 use {system}/filesystem/filesystem.omg as fs;
@@ -10,9 +11,64 @@ use {system}/arguments/arguments.omg as args;
 use {osemu_images}/input.omg;
 use {osemu_core}/memory.omg as mem;
 use {osemu_virt}/board.omg;
+use {osemu_virt}/snapshot.omg;
 use {osemu_arm64_boot}/loader.omg;
 use {silicon_arm64}/cpu.omg;
 use {osemu_serial}/shell.omg;
+
+const BUDGET: u64 = 10000000000u64;
+const PROMPT: u64 = 0xFFFFFFFFFFFFFFFFu64;
+
+machine target(
+    mode: @[u8]
+) -> u64
+    reaches none
+{
+    let skip: u64 = match {
+        |slice|::bytes_starts_with(mode, "--save-at=") -> 10u64,
+        |slice|::bytes_starts_with(mode, "--save-local-at=") -> 16u64,
+        |slice|::bytes_starts_with(mode, "--save-root-at=") -> 15u64,
+        |slice|::bytes_starts_with(mode, "--resave-at=") -> 12u64,
+        _ -> 0u64
+    };
+    let prompt: bool8 = |slice|::bytes_equal(mode, "--save-prompt") || |slice|::bytes_equal(mode, "--save-root-prompt") || |slice|::bytes_equal(
+        mode,
+        "--save-local-prompt"
+    ) || |slice|::bytes_equal(mode, "--resave-prompt");
+    transition {
+        prompt -> PROMPT,
+        skip != 0u64 && skip < mode.length -> parse(mode, skip, 0u64),
+        _ -> 0u64
+    }
+
+    machine parse(
+        mode: @[u8],
+        at: u64,
+        acc: u64
+    ) -> u64
+        requires at <= mode.length
+        terminates by mode.length - at
+        reaches none
+    {
+        transition {
+            acc > 1000000000000u64 -> 0u64,
+            at < mode.length && mode[at] >= 48u8 && mode[at] <= 57u8 -> parse(mode, at + 1u64, acc *% 10u64 +% (mode[at] as u64) -% 48u64),
+            at == mode.length -> acc,
+            _ -> 0u64
+        }
+    }
+}
+
+machine loading(
+    mode: @[u8]
+) -> bool8
+    reaches none
+{
+    |slice|::bytes_equal(mode, "--resume") || |slice|::bytes_equal(mode, "--resave-prompt") || (mode.length > 13u64 && |slice|::bytes_starts_with(
+        mode,
+        "--load-shell="
+    )) || (|slice|::bytes_starts_with(mode, "--resave-at=") && target (mode) != 0u64)
+}
 
 public machine main()
     blocks?
@@ -25,7 +81,17 @@ public machine main()
         true -> @flag[0..arg.length],
         false -> ""
     };
+    let step: u64 = target (mode);
     let code: i32 = match {
+        loading(mode) -> {
+            mutable extra: [u8; 1];
+            let end: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2u64, @mutable extra[..]);
+            match end in |args|::ArgumentRead::End {
+                true -> blocks? |input|::checkpoint::<Virt>(mode, |snapshot|::MAX),
+                false -> fail("the ARM64 checkpoint includes its disk, supply only stdin")
+            }
+        },
+        step == PROMPT || (step != 0u64 && step <= BUDGET) -> blocks? |input|::configured_limit::<Virt>(true, 2u64, mode, |loader|::MAX_IMAGE),
         mode.length == 0u64 -> blocks? |input|::configured_limit::<Virt>(true, 1u64, mode, |loader|::MAX_IMAGE),
         |slice|::bytes_equal(mode, "--raw") -> blocks? |input|::configured::<Virt>(false, 2u64, mode),
         |slice|::bytes_equal(mode, "--dtb") || (mode.length > 8u64 && |slice|::bytes_starts_with(mode, "--shell=")) || (mode.length > 13u64 && |slice|::bytes_starts_with(mode, "--root-shell=")) || (mode.length > 14u64 && |slice|::bytes_starts_with(mode, "--local-shell=")) ->
@@ -33,7 +99,7 @@ public machine main()
         |slice|::bytes_equal(mode, "--gzip-payload") || |slice|::bytes_equal(mode, "--zstd-payload") ->
             blocks? |input|::configured_limit::<Virt>(false, 2u64, mode, |loader|::MAX_IMAGE),
         _ ->
-            fail("usage: osemu_arm64 [--dtb|--shell=COMMAND|--root-shell=COMMAND|--local-shell=COMMAND] [initrd [disk]] < Image, --gzip-payload or --zstd-payload < vmlinuz, or --raw < binary")
+            fail("usage: osemu_arm64 [--dtb|--shell=COMMAND|--root-shell=COMMAND|--local-shell=COMMAND|--save-[root-|local-]at=STEP|--save-[root-|local-]prompt] [initrd [disk]] < Image\n       osemu_arm64 --resume|--load-shell=COMMAND|--resave-at=STEP|--resave-prompt < checkpoint.osav\n       osemu_arm64 --gzip-payload|--zstd-payload < vmlinuz, or --raw < binary")
     };
     |exit|::ProcessExit::exit_process(code);
 }
@@ -64,9 +130,11 @@ Virt satisfies |input|::Guest {
     {
         let size: u64 = |loader|::memory_size(primary.length);
         let zstd: bool8 = |slice|::bytes_equal(options, "--zstd-payload");
-        let root: bool8 = |slice|::bytes_starts_with(options, "--root-shell=");
-        let local: bool8 = |slice|::bytes_starts_with(options, "--local-shell=");
+        let root: bool8 = |slice|::bytes_starts_with(options, "--root-shell=") || |slice|::bytes_starts_with(options, "--save-root-");
+        let local: bool8 = |slice|::bytes_starts_with(options, "--local-shell=") || |slice|::bytes_starts_with(options, "--save-local-");
+        let save: u64 = target (options);
         let code: i32 = match {
+            loading(options) -> resume(primary, ram, options, save),
             |slice|::bytes_equal(options, "--gzip-payload") || zstd -> {
                 let member: @[u8] = match zstd {
                     true -> |loader|::zstd_payload(primary),
@@ -80,7 +148,7 @@ Virt satisfies |input|::Guest {
             |slice|::bytes_equal(options, "--raw") -> {
                 mutable b: |board|::Board = |board|::create(ram);
                 match secondary.length == 0u64 && |mem|::load(@mutable b.ram, |board|::ENTRY, primary) {
-                    true -> boot(@mutable b, |board|::ENTRY, 0u64, ""),
+                    true -> boot(@mutable b, |board|::ENTRY, 0u64, "", 0u64),
                     false -> fail("expected a raw payload without an initrd")
                 }
             },
@@ -103,12 +171,13 @@ Virt satisfies |input|::Guest {
                     _ -> {
                         mutable b: |board|::Board = |board|::disk(@mutable ram[0..size], media, true);
                         let command: @[u8] = match {
+                            save != 0u64 -> "",
                             local && options.length > 14u64 -> @options[14u64..],
                             root && options.length > 13u64 -> @options[13u64..],
                             options.length > 8u64 -> @options[8u64..],
                             _ -> ""
                         };
-                        boot(@mutable b, image.pc, image.dtb, command)
+                        boot(@mutable b, image.pc, image.dtb, command, save)
                     }
                 }
             }
@@ -165,20 +234,127 @@ machine field(
     }
 }
 
+machine resume(
+    src: @[u8],
+    ram: @mutable [u8],
+    options: @[u8],
+    save: u64
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+{
+    let info: |snapshot|::Info = |snapshot|::inspect(src);
+    let size: u64 = match info.disk == 0u64 {
+        true -> 4096u64,
+        false -> info.disk
+    };
+    let supported: bool8 = info.valid && (info.ram == |loader|::SIZE || info.ram == |loader|::LARGE_SIZE) && (info.disk == 0u64 || info.read_only);
+    let code: i32 = match {
+        !supported || info.ram > ram.length -> fail("invalid ARM64 checkpoint geometry"),
+        info.step > 1000000000000u64 -> fail("invalid checkpoint step"),
+        save > 0u64 && save != PROMPT && (save <= info.step || save -% info.step > BUDGET) ->
+            fail("checkpoint target must be 1 to 10000000000 steps after the saved step"),
+        _ ->
+            match |pages|::allocate_bytes(size) {
+                |pages|::ZeroedAllocation::<u8>::Failed -> fail("cannot allocate ARM64 disk"),
+                |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
+                    mutable buffer: |pages|::PageBuffer<u8> = move storage;
+                    let disk: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buffer);
+                    let result: i32 = match info.ram <= ram.length && info.disk <= disk.length {
+                        true -> {
+                            mutable b: |board|::Board = |board|::disk(@mutable ram[..info.ram], @mutable disk[..info.disk], true);
+                            mutable state: |cpu|::Cpu = |cpu|::create(0u64);
+                            let command: @[u8] = match save == 0u64 && options.length > 13u64 {
+                                true -> @options[13..],
+                                false -> ""
+                            };
+                            match |snapshot|::restore(@mutable state, @mutable b, src) {
+                                true -> run(@mutable state, @mutable b, command, save, info.step, info.recent),
+                                false -> fail("damaged ARM64 checkpoint")
+                            }
+                        },
+                        false -> fail("invalid RAM or disk size")
+                    };
+                    |pages|::release_plain::<u8>(move buffer);
+                    result
+                }
+            }
+    };
+    code
+}
+
+machine emit<'a>(
+    state: @|cpu|::Cpu,
+    b: @|board|::Board<'a>,
+    step: u64,
+    recent: u64
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+{
+    let size: u64 = |snapshot|::measure(b);
+    let code: i32 = match |pages|::allocate_bytes(size) {
+        |pages|::ZeroedAllocation::<u8>::Failed -> fail("cannot allocate ARM64 checkpoint"),
+        |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
+            mutable buffer: |pages|::PageBuffer<u8> = move storage;
+            let dst: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buffer);
+            let result: i32 = match size > 0u64 && size <= dst.length && |snapshot|::save(state, b, step, recent, @mutable dst[..size]) {
+                true -> output(@dst[..size]),
+                false -> fail("cannot encode ARM64 checkpoint")
+            };
+            |pages|::release_plain::<u8>(move buffer);
+            result
+        }
+    };
+    code
+}
+
 machine boot<'a>(
     b: @mutable |board|::Board<'a>,
     pc: u64,
     dtb: u64,
-    command: @[u8]
+    command: @[u8],
+    save: u64
 ) -> i32
-    reaches |process|::StandardOutput + |process|::StandardError
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
     mutable state: |cpu|::Cpu = |cpu|::create(pc);
     state.x[0] = dtb;
     state.deliver_exceptions = dtb != 0u64;
     |cpu|::set_tlb(@mutable state, true);
-    mutable session: |shell|::Session = |shell|::Session { command: command, .. };
-    let event: |board|::Event = execute(@mutable state, b, @mutable session, 10000000000u64);
+    run(@mutable state, b, command, save, 0u64, 0u64)
+}
+
+machine run<'a>(
+    state: @mutable |cpu|::Cpu,
+    b: @mutable |board|::Board<'a>,
+    command: @[u8],
+    save: u64,
+    start: u64,
+    recent: u64
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+{
+    let ready: bool8 = |shell|::at_prompt(recent);
+    mutable session: |shell|::Session = |shell|::Session {
+        command: command,
+        recent: recent,
+        active: ready && command.length > 0u64,
+        ..
+    };
+    match session.active {
+        true -> |shell|::feed_pl011(@mutable session, @mutable b.uart),
+        false -> {}
+    };
+    let budget: u64 = match save != PROMPT && save > start {
+        true -> save - start,
+        false -> BUDGET
+    };
+    let outcome: Outcome = match save == PROMPT && ready {
+        true -> Outcome { event: |board|::Event::Continue, remaining: budget },
+        false -> execute(state, b, @mutable session, budget, save)
+    };
+    let event: |board|::Event = outcome.event;
+    let step: u64 = start +% budget -% outcome.remaining;
+    let saving: bool8 = save != 0u64 && event in |board|::Event::Continue && (save != PROMPT || |shell|::at_prompt(session.recent));
     field("pc=0x", state.pc);
     field(" retired=0x", state.retired);
     match {
@@ -196,31 +372,43 @@ machine boot<'a>(
                 _ -> |stderr|::ErrorConsole::write(" CPU stop")
             },
         session.done -> |stderr|::ErrorConsole::write(" shell prompt returned"),
+        saving -> field(" saving step=0x", step),
         event in |board|::Event::Continue -> |stderr|::ErrorConsole::write(" budget exhausted"),
         event in |board|::Event::Reset -> |stderr|::ErrorConsole::write(" system reset"),
         _ -> |stderr|::ErrorConsole::write(" system off")
     };
     |stderr|::ErrorConsole::write_line("");
-    transition session.done || (command.length == 0u64 && event in |board|::Event::Off) {
-        true -> 0i32,
-        false -> 1i32
+    transition {
+        saving -> emit(@$state, @$b, step, session.recent),
+        session.done || (save == 0u64 && command.length == 0u64 && event in |board|::Event::Off) -> 0i32,
+        _ -> 1i32
     }
+}
+
+data Outcome [copy] {
+    event: |board|::Event;
+    remaining: u64;
 }
 
 machine execute<'a, 's>(
     state: @mutable |cpu|::Cpu,
     b: @mutable |board|::Board<'a>,
     session: @mutable |shell|::Session<'s>,
-    left: u64
-) -> |board|::Event
+    left: u64,
+    save: u64
+) -> Outcome
     terminates by left
-    reaches |process|::StandardOutput
+    reaches |process|::StandardOutput + |process|::StandardError
 {
     let event: |board|::Event = |board|::step(state, b);
     |board|::tick(state, b, 1u64);
+    let output_byte: bool8 = b.pending;
     match b.pending {
         true -> {
-            |console|::Console::write_byte(b.byte as i32);
+            match save != 0u64 {
+                true -> |stderr|::ErrorConsole::write_byte(b.byte as i32),
+                false -> |console|::Console::write_byte(b.byte as i32)
+            };
             |shell|::observe(session, b.byte);
             b.pending = false;
         },
@@ -231,8 +419,10 @@ machine execute<'a, 's>(
         false -> {}
     };
     let resume: bool8 = event in |board|::Event::Stop && event.reason in |cpu|::Exit::Waiting && |board|::wake(state, b);
-    transition !session.done && left > 1u64 && (event in |board|::Event::Continue || resume) {
-        true -> execute(state, b, session, left - 1u64),
-        false -> event
+    let matched: bool8 = output_byte && save == PROMPT && |shell|::at_prompt(session.recent);
+    transition {
+        !matched && !session.done && left > 1u64 && (event in |board|::Event::Continue || resume) -> execute(state, b, session, left - 1u64, save),
+        resume -> Outcome { event: |board|::Event::Continue, remaining: left -% 1u64 },
+        _ -> Outcome { event: event, remaining: left -% 1u64 }
     }
 }

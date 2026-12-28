@@ -1,0 +1,219 @@
+// Register state for the ARM64 board. All scalar fields are LE u64,
+// including flags and narrow registers, followed by exact byte arrays.
+use {omega}/language/core/collections/slice.omg;
+use {silicon_core}/binary_codec.omg as codec;
+use {osemu_pl011}/pl011.omg;
+use {osemu_gic}/gic.omg;
+use {osemu_virtio_blk}/mmio.omg;
+use board.omg;
+
+public const SIZE: u64 = 440u64;
+
+public data Devices [copy] {
+    phase: u64;
+    pending: bool8;
+    byte: u8;
+    uart: |pl011|::Uart;
+    controller: |gic|::Controller;
+    transport: |mmio|::State;
+}
+
+data Stream<'a> {
+    cursor: |codec|::BinaryCursor;
+    src: @'a [u8];
+    dst: @'a mutable [u8];
+    valid: bool8;
+}
+
+machine number<'a>(
+    s: @mutable Stream<'a>,
+    value: u64,
+    mask: u64
+) -> u64
+    reaches none
+{
+    let raw: u64 = match s.src.length != 0u64 {
+        true -> |codec|::read_u64_le(@mutable s.cursor, s.src).value,
+        false -> {
+            |codec|::write_u64_le(@mutable s.cursor, s.dst, value);
+            value
+        }
+    };
+    s.valid = s.valid && (raw & mask) == raw;
+    raw
+}
+
+machine flag<'a>(
+    s: @mutable Stream<'a>,
+    value: bool8
+) -> bool8
+    reaches none
+{
+    let raw: u64 = match value {
+        true -> 1u64,
+        false -> 0u64
+    };
+    number(s, raw, 1u64) == 1u64
+}
+
+machine narrow<'a>(
+    s: @mutable Stream<'a>,
+    value: u32,
+    mask: u64
+) -> u32
+    reaches none
+{
+    (number(s, value as u64, mask) & 0xFFFFFFFFu64) as u32
+}
+
+machine array<'a>(
+    s: @mutable Stream<'a>,
+    data_bytes: @mutable [u8]
+)
+    reaches none
+{
+    let at: u64 = s.cursor.offset;
+    let ok: bool8 = match s.src.length != 0u64 {
+        true -> |slice|::copy_bytes_range(s.src, data_bytes, at, 0u64, data_bytes.length),
+        false -> |slice|::copy_bytes_range(@data_bytes[..], s.dst, 0u64, at, data_bytes.length)
+    };
+    s.valid = s.valid && ok;
+    s.cursor.offset = at +% data_bytes.length;
+}
+
+machine serial<'a>(
+    s: @mutable Stream<'a>,
+    u: @mutable |pl011|::Uart
+)
+    reaches none
+{
+    u.head = (number(s, u.head as u64, 15u64) & 255u64) as u8;
+    u.count = (number(s, u.count as u64, 31u64) & 255u64) as u8;
+    u.errors = narrow(s, u.errors, 15u64);
+    u.integer = narrow(s, u.integer, 65535u64);
+    u.fraction = narrow(s, u.fraction, 63u64);
+    u.line = narrow(s, u.line, 255u64);
+    u.control = narrow(s, u.control, 0xFF87u64);
+    u.levels = narrow(s, u.levels, 63u64);
+    u.mask = narrow(s, u.mask, 0x7FFu64);
+    u.raw = narrow(s, u.raw, 0x7FFu64);
+    u.remaining = number(s, u.remaining, 0x1FFFFFFu64);
+    array(s, @mutable u.fifo[..]);
+    s.valid = s.valid && u.count <= 16u8 && ((u.line & 16u32) != 0u32 || u.count <= 1u8);
+}
+
+machine interrupts<'a>(
+    s: @mutable Stream<'a>,
+    g: @mutable |gic|::Controller
+)
+    reaches none
+{
+    let all: u64 = 0xFFFFFFFFFFFFFFFFu64;
+    g.distributor = flag(s, g.distributor);
+    g.control = number(s, g.control, 0x3E1u64);
+    g.mask = number(s, g.mask, 248u64);
+    g.binary = number(s, g.binary, 7u64);
+    g.enable = number(s, g.enable, all);
+    g.pending = number(s, g.pending, all);
+    g.active = number(s, g.active, all);
+    g.pins = number(s, g.pins, 0xFFFFFFFFFFFF0000u64);
+    g.edge = number(s, g.edge, all);
+    g.routed = number(s, g.routed, all);
+    g.depth = number(s, g.depth, 63u64);
+    array(s, @mutable g.priority[..]);
+    array(s, @mutable g.stack[..]);
+    array(s, @mutable g.running[..]);
+    s.valid = s.valid && g.depth <= 32u64 && (g.enable & 65535u64) == 65535u64 && (g.edge & 0xFFFFFFFFu64) == 65535u64 && (g.routed & 0xFFFFFFFFu64) == 0xFFFFFFFFu64
+        && stack(g, 0u64);
+
+    machine stack(
+        g: @|gic|::Controller,
+        i: u64
+    ) -> bool8
+        requires i <= 64u64
+        terminates by 64u64 - i
+        reaches none
+    {
+        transition {
+            i < 32u64 && (g.stack[i] >= 64u8 || (g.running[i] & 7u8) != 0u8) -> false,
+            i < 64u64 && (g.priority[i] & 7u8) != 0u8 -> false,
+            i < 64u64 -> stack(g, i + 1u64),
+            _ -> true
+        }
+    }
+}
+
+machine transport<'a>(
+    s: @mutable Stream<'a>,
+    t: @mutable |mmio|::State
+)
+    reaches none
+{
+    let all: u64 = 0xFFFFFFFFu64;
+    t.device_page = narrow(s, t.device_page, all);
+    t.driver_page = narrow(s, t.driver_page, all);
+    t.features = narrow(s, t.features, 0x266u64);
+    t.page_size = narrow(s, t.page_size, all);
+    t.selector = narrow(s, t.selector, all);
+    t.size = narrow(s, t.size, all);
+    t.alignment = narrow(s, t.alignment, all);
+    t.status = narrow(s, t.status, 0xCFu64);
+    t.ring.pfn = narrow(s, t.ring.pfn, all);
+    t.ring.sequence = (number(s, t.ring.sequence as u64, 65535u64) & 65535u64) as u16;
+    t.ring.isr = (number(s, t.ring.isr as u64, 3u64) & 255u64) as u8;
+    t.ring.broken = flag(s, t.ring.broken);
+}
+
+machine fields<'a>(
+    s: @mutable Stream<'a>,
+    d: @mutable Devices
+) -> bool8
+    reaches none
+{
+    d.phase = number(s, d.phase, 127u64);
+    d.pending = flag(s, d.pending);
+    d.byte = (number(s, d.byte as u64, 255u64) & 255u64) as u8;
+    serial(s, @mutable d.uart);
+    interrupts(s, @mutable d.controller);
+    transport(s, @mutable d.transport);
+    s.valid && !s.cursor.overflowed && s.cursor.offset == SIZE && d.phase < 125u64
+}
+
+public machine save<'m>(
+    b: @|board|::Board<'m>,
+    dst: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    mutable d: Devices = Devices {
+        phase: b.uart_phase,
+        pending: b.pending,
+        byte: b.byte,
+        uart: b.uart,
+        controller: b.controller,
+        transport: b.transport
+    };
+    mutable s: Stream = Stream {
+        cursor: |codec|::create_cursor(),
+        src: "",
+        dst: dst,
+        valid: true
+    };
+    fields(@mutable s, @mutable d)
+}
+
+public machine load(
+    d: @mutable Devices,
+    src: @[u8]
+) -> bool8
+    reaches none
+{
+    mutable empty: [u8; 1];
+    mutable s: Stream = Stream {
+        cursor: |codec|::create_cursor(),
+        src: src,
+        dst: @mutable empty[..0],
+        valid: src.length == SIZE
+    };
+    fields(@mutable s, d)
+}

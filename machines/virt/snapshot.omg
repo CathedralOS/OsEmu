@@ -1,0 +1,186 @@
+// OSAV v1. Board geometry, CPU, peripheral registers, optional disk,
+// sparse RAM and a trailing FNV-1a checksum. Save between instructions.
+use {silicon_arm64}/cpu.omg;
+use {silicon_arm64}/checkpoint.omg as processor;
+use {silicon_core}/binary_codec.omg as codec;
+use {osemu_core}/pages.omg;
+use {osemu_virtio_blk}/mmio.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+use board.omg;
+use state.omg as devices;
+
+const MAGIC: u64 = 0x000000015641534Fu64;
+const REGISTERS: u64 = 40u64 + |processor|::SIZE;
+const DISK: u64 = REGISTERS + |devices|::SIZE;
+const FIXED: u64 = DISK + 8u64;
+public const MAX: u64 = FIXED + 0x08000000u64 + 131072u64 * |pages|::RECORD;
+
+public data Info [copy] {
+    valid: bool8;
+    ram: u64;
+    disk: u64;
+    read_only: bool8;
+    step: u64;
+    recent: u64;
+}
+
+machine fits(
+    ram: u64,
+    disk: u64
+) -> bool8
+    reaches none
+{
+    ram <= 0x20000000u64 && |pages|::supported(ram) && disk <= 0x8000000u64 && (disk & 511u64) == 0u64
+}
+
+machine layout<'a>(
+    b: @|board|::Board<'a>
+) -> Info
+    reaches none
+{
+    let ram: u64 = b.ram.data_bytes.length;
+    let disk: u64 = match b.socket in |mmio|::Socket::Disk {
+        true -> b.socket.image.storage.length,
+        false -> 0u64
+    };
+    let ro: bool8 = b.socket in |mmio|::Socket::Disk && b.socket.image.read_only;
+    Info {
+        valid: b.ram.base == |board|::RAM && fits(ram, disk),
+        ram: ram,
+        disk: disk,
+        read_only: ro,
+        ..
+    }
+}
+
+public machine measure<'a>(
+    b: @|board|::Board<'a>
+) -> u64
+    reaches none
+{
+    let info: Info = layout(b);
+    let size: u64 = |pages|::measure(@b.ram.data_bytes[..]);
+    transition info.valid && size != |pages|::INVALID {
+        true -> FIXED +% info.disk +% size,
+        false -> 0u64
+    }
+}
+
+public machine save<'a>(
+    c: @|cpu|::Cpu,
+    b: @|board|::Board<'a>,
+    step: u64,
+    recent: u64,
+    out: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let info: Info = layout(b);
+    let offset: u64 = DISK +% info.disk;
+    let end: u64 = out.length -% 8u64;
+    let ro: u64 = match info.read_only {
+        true -> 1u64,
+        false -> 0u64
+    };
+    let ok: bool8 = match info.valid && recent <= 0xFFFFFFFFFFu64 && out.length >= FIXED && offset >= DISK && offset <= end && end <= out.length {
+        true -> {
+            |bytes|::store_u64_le(out, 0u64, MAGIC);
+            |bytes|::store_u64_le(out, 8u64, step);
+            |bytes|::store_u64_le(out, 16u64, info.ram);
+            |bytes|::store_u64_le(out, 24u64, info.disk);
+            |bytes|::store_u64_le(out, 32u64, ro | (recent <<% 8u64));
+            let copied: bool8 = match b.socket in |mmio|::Socket::Disk {
+                true -> |slice|::copy_bytes_range(@b.socket.image.storage[..], out, 0u64, DISK, info.disk),
+                false -> true
+            };
+            copied && |processor|::save(c, @mutable out[40..REGISTERS]) && |devices|::save(b, @mutable out[REGISTERS..DISK]) && |pages|::save(
+                @b.ram.data_bytes[..],
+                @mutable out[offset..end]
+            )
+        },
+        false -> false
+    };
+    match ok && end <= out.length && out.length >= 8u64 {
+        true -> {
+            let hash: u64 = |codec|::fnv1a_hash_bytes(@out[..end]);
+            |bytes|::store_u64_le(out, out.length - 8u64, hash);
+        },
+        false -> {}
+    };
+    ok
+}
+
+// Inspect only bounded geometry before provisioning destination memory.
+// Restore verifies the complete record before committing any state.
+public machine inspect(
+    src: @[u8]
+) -> Info
+    reaches none
+{
+    let info: Info = match src.length >= FIXED && src.length <= MAX {
+        true -> {
+            let ram: u64 = |bytes|::load_u64_le(src, 16u64);
+            let disk: u64 = |bytes|::load_u64_le(src, 24u64);
+            let flags: u64 = |bytes|::load_u64_le(src, 32u64);
+            let ro: u64 = flags & 0xFFFF0000000000FFu64;
+            let payload: u64 = src.length -% FIXED -% disk;
+            let valid: bool8 = |bytes|::load_u64_le(src, 0u64) == MAGIC && fits(ram, disk) && disk <= src.length - FIXED && ro <= 1u64 && (disk != 0u64
+                || ro == 0u64) && payload % |pages|::RECORD == 0u64 && payload / |pages|::RECORD <= ram / |pages|::PAGE;
+            Info {
+                valid: valid,
+                ram: ram,
+                disk: disk,
+                read_only: ro == 1u64,
+                recent: flags >> 8u64,
+                step: |bytes|::load_u64_le(src, 8u64)
+            }
+        },
+        false -> Info { .. }
+    };
+    info
+}
+
+public machine restore<'a>(
+    c: @mutable |cpu|::Cpu,
+    b: @mutable |board|::Board<'a>,
+    src: @[u8]
+) -> bool8
+    reaches none
+{
+    let config: Info = layout(@$b);
+    let info: Info = inspect(src);
+    let offset: u64 = DISK +% info.disk;
+    let end: u64 = src.length -% 8u64;
+    let fits: bool8 = info.valid && config.valid && config.ram == info.ram && config.disk == info.disk && config.read_only == info.read_only;
+    mutable next: |cpu|::Cpu = |cpu|::create(0u64);
+    mutable d: |devices|::Devices = |devices|::Devices { .. };
+    let valid: bool8 = fits && src.length >= FIXED && end <= src.length && offset <= end && |bytes|::load_u64_le(src, src.length - 8u64) == |codec|::fnv1a_hash_bytes(@src[..end])
+        && |processor|::restore(@mutable next, @src[40..REGISTERS]) && |devices|::load(@mutable d, @src[REGISTERS..DISK]) && |pages|::validate(
+        info.ram,
+        @src[offset..end]
+    );
+    let restored: bool8 = match valid && offset <= end && end <= src.length {
+        true -> {
+            let copied: bool8 = match b.socket in |mmio|::Socket::Disk {
+                true -> |slice|::copy_bytes_range(src, b.socket.image.storage, DISK, 0u64, info.disk),
+                false -> true
+            };
+            copied && |pages|::restore(b.ram.data_bytes, @src[offset..end])
+        },
+        false -> false
+    };
+    match restored {
+        true -> {
+            $c = next;
+            b.uart = d.uart;
+            b.controller = d.controller;
+            b.transport = d.transport;
+            b.uart_phase = d.phase;
+            b.pending = d.pending;
+            b.byte = d.byte;
+        },
+        false -> {}
+    };
+    restored
+}

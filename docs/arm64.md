@@ -1,6 +1,6 @@
 # ARM64 virt lab
 
-Use Silicon `0343f02` or later. The single-core board has a RAM
+Use Silicon `bb6a004` or later. The single-core board has a RAM
 bank at 0x40000000 and a PL011 UART at 0x09000000. RAM is 256 MiB,
 or 512 MiB for Linux Images above 64 MiB. Binary mode loads a
 flat guest at 0x40200000. Linux mode follows the
@@ -144,3 +144,52 @@ qemu-system-aarch64 -machine virt,accel=tcg,gic-version=2 -cpu cortex-a53 \
   -drive file=a64.squashfs,format=raw,readonly=on,if=none,id=root \
   -device virtio-blk-device,drive=root,bus=virtio-mmio-bus.0
 ```
+
+## Save and resume
+
+In `build/arm64`, use the files from the Alpine root disk lab.
+The checkpoint goes to stdout. Serial output and the stop reason go
+to stderr while saving. Check for exit status 0 before using a file.
+
+```
+bin/osemu_arm64 --save-root-at=860000000 initramfs-virt a64.squashfs < Image > root.osav
+bin/osemu_arm64 --resave-at=2250000000 < root.osav > mounted.osav
+bin/osemu_arm64 --resave-prompt < mounted.osav > ready.osav
+bin/osemu_arm64 '--load-shell=cat /etc/alpine-release; readlink /proc/1/exe; grep " / " /proc/mounts; cat /proc/interrupts; echo ROOT-$((7*6))' < ready.osav
+```
+
+`--save-at=N` uses the initramfs profile. `--save-root-at=N` uses
+Alpine's disk profile and `--save-local-at=N` uses Ubuntu's local
+boot profile. Replace `at=N` with `prompt` to stop at the first
+recognized root prompt. `--resave-at=N` takes an absolute step number
+after the saved step. One run can advance up to ten billion steps.
+A step includes one CPU issue attempt, board time and any idle skip
+needed on WFI. The retired instruction count can differ. Early guest
+stops do not produce a successful checkpoint.
+
+`--resume` runs without sending input. `--load-shell=COMMAND` waits for
+a root prompt or sends the command immediately if the checkpoint ended
+at one. The runner recognizes the BusyBox and dash prompts used in
+these labs. It checks that the prompt returns. Check the guest's
+output separately to verify the command itself.
+
+The Alpine run reached the prompt at step `0x8a45a5c1`. A fresh
+process restored the 88,640,592-byte checkpoint and repeated the
+command above. Its serial response matched the uninterrupted run
+byte for byte, including all interrupt counts. Both stopped at
+PC `0xffff8000808426b4` with `0x8b2a2435` retired instructions.
+To compare the chained and direct saves, run
+
+```
+bin/osemu_arm64 --save-root-prompt initramfs-virt a64.squashfs < Image > full.osav
+cmp full.osav ready.osav
+```
+
+The OSAV v1 [record](../machines/virt/snapshot.omg) includes the
+architectural CPU and timers, live TLB entries, exclusive monitor,
+GICv2, PL011 FIFO and timeout, last five serial bytes, VirtIO registers
+and queue progress, disk contents and nonzero RAM pages. Guest RAM
+holds the descriptors themselves. Sizes and scalar fields use
+little-endian encoding. Restore checks the geometry, checksums, device
+fields and page offsets before changing the live board. Use trusted
+local checkpoints. They contain guest memory and disk data.

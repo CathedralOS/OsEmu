@@ -8,13 +8,21 @@ use {system}/console/stderr.omg;
 use {system}/filesystem/filesystem.omg as fs;
 use {osemu_images}/input.omg;
 use iso.omg;
+use {omega}/language/core/collections/slice.omg;
+use {system}/arguments/arguments.omg as args;
 
 public machine main()
     blocks?
     terminates?
     reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |exit|::ProcessExit
 {
-    let code: i32 = blocks? |optical|::run::<GrubConfig>(1u64, false, "", 0u64);
+    mutable flag: [u8; 10];
+    let first: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable flag[..]);
+    let legacy: bool8 = first in |args|::ArgumentRead::Ok && first.length == 10u64 && |slice|::bytes_equal(@flag[..], "--syslinux");
+    let code: i32 = match legacy {
+        true -> blocks? |optical|::run::<GrubConfig>(2u64, false, "--syslinux", 0u64),
+        false -> blocks? |optical|::run::<GrubConfig>(1u64, false, "", 0u64)
+    };
     |exit|::ProcessExit::exit_process(code);
 }
 
@@ -36,13 +44,21 @@ GrubConfig satisfies |input|::Guest {
     ) -> i32
         reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
     {
-        let result: |iso|::Status = |iso|::replace(secondary, primary);
+        let legacy: bool8 = |slice|::bytes_equal(options, "--syslinux");
+        let result: |iso|::Status = match legacy {
+            true -> |iso|::syslinux(secondary, primary),
+            false -> |iso|::replace(secondary, primary)
+        };
+        let path: @[u8] = match legacy {
+            true -> "missing or invalid ISO9660 BOOT/SYSLINUX/SYSLINUX.CFG;1 extent",
+            false -> "missing or invalid ISO9660 BOOT/GRUB/GRUB.CFG;1 extent"
+        };
         transition result {
             |iso|::Status::Ready -> emit(@$secondary),
             |iso|::Status::BadVolume -> fail("expected an ISO9660 image path with a supported volume descriptor in block 16"),
-            |iso|::Status::BadPath -> fail("missing or invalid ISO9660 BOOT/GRUB/GRUB.CFG;1 extent"),
-            |iso|::Status::BadText -> fail("expected nonempty GRUB text without NUL bytes"),
-            |iso|::Status::TooLong -> fail("replacement configuration exceeds existing GRUB.CFG length")
+            |iso|::Status::BadPath -> fail(path),
+            |iso|::Status::BadText -> fail("expected nonempty configuration without NUL bytes"),
+            |iso|::Status::TooLong -> fail("replacement exceeds existing configuration length")
         }
     }
 }

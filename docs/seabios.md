@@ -49,6 +49,32 @@ then enables its [serial console](https://github.com/coreboot/seabios/blob/rel-1
 on COM1. The ISO independently requests `SERIAL 0 115200`. QEMU with
 `-display none` alone produced a different transcript.
 
+## Select the serial Linux console
+
+For the legacy route, put the following 187 bytes (including a final LF)
+in `build/syslinux.cfg`.
+
+```
+DEFAULT virt
+LABEL virt
+KERNEL /boot/vmlinuz-virt
+INITRD /boot/initramfs-virt
+APPEND modules=loop,squashfs,sd-mod,usb-storage console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 nokaslr
+```
+
+```
+omega build --build-dir build/seab-cfg tools/grub-config/build.omg
+build/seab-cfg/grub_config --syslinux "$ISO" <build/syslinux.cfg >build/serial.iso
+```
+
+Use a separate destination. The editor pads the existing
+`BOOT/SYSLINUX/SYSLINUX.CFG;1` extent with spaces and rejects longer
+input. Omitting `--syslinux` selects GRUB. Neither mode falls back to
+the other path. The private copy had SHA-256
+`2880b146ad8255240da618040c1855ccac5635f8f205b85c61ceaf94658e895a`.
+I compared its GRUB configuration with the original and verified that
+rewriting the stock ISO with its own GRUB text preserved every byte.
+
 ## Scope
 
 The PIC can interrupt the bootstrap processor in real mode and through

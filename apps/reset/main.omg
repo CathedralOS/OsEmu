@@ -21,13 +21,20 @@ use {silicon_x86}/cpu.omg;
 use {silicon_x86_reset}/reset.omg;
 use {system}/console/console.omg;
 use {system}/console/stderr.omg;
+use {system}/arguments/arguments.omg as args;
+use optical.omg;
 
 public machine main()
     blocks?
     terminates?
-    reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |exit|::ProcessExit
+    reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |exit|::ProcessExit
 {
-    let code: i32 = blocks? |input|::images::<Cold>(true);
+    mutable flag: [u8; 16];
+    let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable flag[..]);
+    let code: i32 = match arg in |args|::ArgumentRead::Ok && arg.length == 7u64 && |slice|::bytes_equal(@flag[0..7], "--cdrom") {
+        true -> blocks? |optical|::run::<Cold>(),
+        false -> blocks? |input|::images::<Cold>(true)
+    };
     |exit|::ProcessExit::exit_process(code);
 }
 
@@ -60,8 +67,8 @@ Cold satisfies |input|::Guest {
             |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
                 mutable buffer: |pages|::PageBuffer<u8> = move storage;
                 let status: i32 = match secondary.length == 0u64 {
-                    true -> boot(primary, @mutable erased[..], ram, |pages|::as_mut_slice::<u8>(@mutable buffer), media),
-                    false -> boot(primary, secondary, ram, |pages|::as_mut_slice::<u8>(@mutable buffer), media)
+                    true -> boot(primary, @mutable erased[..], ram, |pages|::as_mut_slice::<u8>(@mutable buffer), media, options),
+                    false -> boot(primary, secondary, ram, |pages|::as_mut_slice::<u8>(@mutable buffer), media, options)
                 };
                 |pages|::release_plain::<u8>(move buffer);
                 status
@@ -76,14 +83,18 @@ machine boot(
     vars: @mutable [u8],
     ram: @mutable [u8],
     vram: @mutable [u8],
-    media: @mutable [u8]
+    media: @mutable [u8],
+    disc: @[u8]
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError
 {
     let map: |flash|::Layout = |flash|::layout(code.length, vars.length);
     let attached: bool8 = media.length != 0u64;
     mutable memory: |cold|::System = |cold|::System {
-        disk: |ide|::attach(media),
+        disk: match disc.length == 0u64 {
+            true -> |ide|::attach(media),
+            false -> |ide|::attach_cd(media, disc)
+        },
         video: |vga|::reset(vram.length),
         vram: vram,
         local: |lapic|::reset(),

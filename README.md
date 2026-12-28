@@ -150,6 +150,7 @@ build/reset/osemu_reset OVMF_VARS.fd < OVMF_CODE.fd
 omega build --build-dir build/esp tools/esp/build.omg
 build/esp/osemu_esp < BOOTX64.EFI > build/boot.raw
 build/reset/osemu_reset OVMF_VARS.fd build/boot.raw < OVMF_CODE.fd
+build/reset/osemu_reset --cdrom installer.iso OVMF_VARS.fd build/boot.raw < OVMF_CODE.fd
 ```
 
 The [reset runner](apps/reset/main.omg) starts at physical `0xfffffff0`.
@@ -177,6 +178,13 @@ with CR8 and accepts level and edge events. HLT compares the local
 deadline with enabled PIT, RTC and ACPI timer interrupts.
 An optional [PIIX4 IDE disk](devices/ide/) at 00:01.1 takes a private
 copy of a raw image of 4 to 262144 sectors. Changes disappear on exit.
+The optional [ATAPI CD-ROM](devices/atapi/) uses the secondary master
+and IRQ15. Put `--cdrom IMAGE.iso` before the optional VARS and disk
+arguments. The runner reads the entire disc into private memory. Supply
+whole 2048-byte blocks up to 8 GiB. Allow enough host RAM for the image
+and guest. A PC test exercises packet reads through PCI setup, IRQ15 and
+guest INSD. The reset ROM also passed with the Alpine 3.22.2 virt ISO
+attached. Booting the installer itself remains open.
 The [ESP generator](tools/esp/) creates a 64 MiB GPT disk from an EFI
 binary and an optional Cathedral bundle. The generated disk with the
 archived kernel alone passed all 27 checks in QEMU with OVMF on the

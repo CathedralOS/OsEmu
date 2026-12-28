@@ -274,6 +274,29 @@ machine code_base<'m>(
     }
 }
 
+// Match QEMU's PC for aligned supervisor data cycles in unassigned
+// PCI memory below the fixed chipset windows. Reads return zero and
+// writes have no target. Keep unsupported widths in live BARs visible
+// as faults, including byte reads of a dword-only register.
+machine unclaimed<'m>(
+    system: @System<'m>,
+    access: |bus|::BusAccess64,
+    size: u8
+) -> bool8
+    reaches none
+{
+    let address: u64 = access.address;
+    // Preserve the mapped regions even while memory decoding is disabled
+    // or an assigned device is in a low-power state.
+    let sata: bool8 = (system.sata.present || system.optical.present) && address -% (system.sata.bar as u64) < 4096u64;
+    let audio: bool8 = system.audio.present && address -% (system.audio.bar as u64) < 16384u64;
+    let nvme: bool8 = system.express.present && address -% system.express.bar < 16384u64;
+    let network: bool8 = system.network.wired.present && address -% (system.network.wired.bar as u64) < 131072u64;
+    address >= |physical|::LOW_END && address < |ioapic|::BASE && (address & ((size as u64) -% 1u64)) == 0u64 && access.privilege == |bus|::BusPrivilege::Supervisor
+        && !system.memory.mask_a20 && system.memory.ram.base == 0u64 && !sata && !audio && !nvme && !network && address -% system.video.mmio >= |vga|::MMIO_BYTES
+        && address -% system.video.framebuffer >= system.vram.length
+}
+
 public machine read<'m>(
     system: @mutable System<'m>,
     access: |bus|::BusAccess64
@@ -368,6 +391,13 @@ public machine read<'m>(
             let value: u32 = |pair|::read(@system.sata, @system.optical, (address & 4095u64) as u32);
             |bus|::ok_read64(value as u64, 0u32)
         },
+        access.kind == |bus|::BusAccessKind::DataRead && unclaimed(system, access, size) ->
+            |bus|::BusReadResult64 {
+                value: 0u64,
+                open_bus: true,
+                fault_kind: |fault|::HardwareFaultKind::None,
+                wait_cycles: 0u32
+            },
         _ -> |physical|::read(@system.memory, access)
     };
     result
@@ -512,6 +542,7 @@ public machine write<'m>(
                 false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
             }
         },
+        access.kind == |bus|::BusAccessKind::DataWrite && unclaimed(system, access, size) -> |bus|::ok_write(0u32),
         _ -> |physical|::write(@mutable system.memory, access, value)
     };
     result

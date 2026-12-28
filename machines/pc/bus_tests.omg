@@ -1516,6 +1516,47 @@ machine test_packet_read_irq15_and_insd()
     expect(|cold|::read(@mutable system, transaction(1024u64, |bus|::BusWidth::Word32)).value == 0x31304443u64);
 }
 
+machine legacy_pic_only_reaches_bsp()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    let code: [u8; 2] = [0x90, 0x90];
+    expect(|mem|::load(@mutable system.memory.ram, 0u64, @code[..]));
+    system.cores = |cluster|::create();
+    board.devices.pic.primary.pending = 1u8;
+    board.devices.pic.primary.mask = 0xfeu8;
+    board.processor.rflags = 0x202u64;
+    expect(|cluster|::select_cpu(@mutable system.cores, @mutable system.local, 1u8));
+    let run: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 2u64);
+    expect(run.steps == 2u64 && board.processor.rip == 2u64 && board.devices.pic.primary.pending == 1u8);
+    expect(|cluster|::select_cpu(@mutable system.cores, @mutable system.local, 0u8));
+    let irq: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 2u64);
+    expect(irq.steps == 1u64 && irq.event in |pc|::Event::Stop && irq.event.reason in |cpu|::Exit::Interrupt);
+}
+
+machine dual_idle_timer_boundaries()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    system.cores = |cluster|::create();
+    expect(|lapic|::write(@mutable system.cores.peer, 0xf0u16, 0x1ffu32));
+    expect(|lapic|::write(@mutable system.cores.peer, 0x320u16, 0x45u32));
+    expect(|lapic|::write(@mutable system.cores.peer, 0x380u16, 6u32));
+    board.phase = 56u8;
+    expect(|cold|::idle_slice(@mutable board, @mutable system, 3u64) == 3u64 && board.phase == 59u8);
+    |lapic|::tick(@mutable system.cores.peer, 3u64);
+    expect(|cold|::idle_slice(@mutable board, @mutable system, 64u64) == 5u64 && board.phase == 0u8);
+    |lapic|::tick(@mutable system.cores.peer, 5u64);
+    expect(|cold|::idle_slice(@mutable board, @mutable system, 64u64) == 4u64 && board.phase == 4u8);
+    |lapic|::tick(@mutable system.cores.peer, 4u64);
+    expect(|lapic|::pending(@system.cores.peer) && !|lapic|::pending(@system.local));
+    expect(board.pci.chipset.timer == 2u32 && board.processor.retired == 0u64);
+}
+
 machine dual_interrupt_ownership()
     satisfies BusTests::run
 {

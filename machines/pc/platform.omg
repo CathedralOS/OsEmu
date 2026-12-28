@@ -900,11 +900,49 @@ public machine active_cached<'m>(
         true -> ratio - phase,
         false -> 1u64
     };
-    let pic: bool8 = |ports|::interrupt(@board.devices);
+    let pic: bool8 = system.cores.active == 0u8 && |ports|::interrupt(@board.devices);
     transition window < limit {
         true -> issue(board, system, pic, window, 0u64, extra),
         false -> issue(board, system, pic, limit, 0u64, extra)
     }
+}
+
+// Both CPUs are idle. Stop at either local timer, an HPET edge, a PIT
+// boundary or an external event. The scheduler owns both TSCs and the
+// inactive LAPIC, as for a normal instruction slice.
+public machine idle_slice<'m>(
+    board: @mutable |pc|::Pc,
+    system: @mutable System<'m>,
+    limit: u64
+) -> u64
+    requires limit > 0u64
+    reaches none
+{
+    let phase: u64 = elapsed(@$board, @$system);
+    let ratio: u64 = period(@$system);
+    let left: u64 = ratio -% phase;
+    let local: u64 = first(|lapic|::until_timer(@system.local), |lapic|::until_timer(@system.cores.peer));
+    let hp: u64 = match system.timer.enabled {
+        true ->
+            first(
+                |hpet|::cycles(@system.timer, 0u64, system.pit_shift),
+                first(|hpet|::cycles(@system.timer, 1u64, system.pit_shift), |hpet|::cycles(@system.timer, 2u64, system.pit_shift))
+            ),
+        false -> 0u64
+    };
+    let clocks: u64 = first(first(limit, left), first(local, hp));
+    |lapic|::tick(@mutable system.local, clocks);
+    |hpet|::advance(@mutable system.timer, clocks, system.pit_shift);
+    set_elapsed(board, system, (phase +% clocks) & (ratio -% 1u64));
+    match clocks == left {
+        true -> {
+            |pc|::tick(board, 1u64);
+            |vga|::tick_pit(@mutable system.video, 1u64);
+        },
+        false -> {}
+    };
+    synchronize(board, system);
+    clocks
 }
 
 machine issue<'m>(

@@ -194,8 +194,9 @@ mode at `0xfffff773`, decompressed its firmware volume and loaded
 `PlatformPei.efi`. Repeated INSB reads on fw_cfg port 511h then let
 the firmware proceed through `CpuMpPei.efi` to `Tcg2ConfigPei.efi`.
 With the absent TPM window and long-mode POP support the same firmware
-loaded DXE Core and more than 70 drivers. The run reached an x87
-integer load in `TlsDxe.efi` at RIP `0xe92f79e`. Unsupported instructions
+loaded DXE Core and more than 70 drivers. With x87 memory operations
+in Silicon `ff1cbc9`, OVMF entered BDS, initialized a 1280×800 graphics
+mode and probed the IDE drive selector. Unsupported instructions
 in the RAM range include two little-endian words from the corresponding
 physical address in the stop report. This preview assumes identity
 mapping and never accesses MMIO. OVMF initialization and disk boot

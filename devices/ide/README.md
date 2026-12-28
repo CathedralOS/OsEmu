@@ -23,6 +23,13 @@ reset to zero. Enable command bit 0 and bit 15 of each desired channel's
 timing register. [SeaBIOS](https://github.com/coreboot/seabios/blob/master/src/fw/pciinit.c)
 programs these registers during PCI setup.
 
+The reset application opts into `fixed_ports` for the
+[QEMU PIIX wiring](https://github.com/qemu/qemu/blob/master/hw/ide/piix.c).
+In that profile the legacy port ranges and interrupt lines remain connected
+independently of the PCI command and timing bits. OVMF probes the primary
+drive selector in this configuration. The direct Linux board initializes
+the PCI enables instead.
+
 | Channel | IDETIM offset | Data port | Task file | Control / alternate status |
 | --- | --- | --- | --- | --- |
 | Primary | `40h` | `1F0h` | `1F1h–1F7h` | `3F6h` |

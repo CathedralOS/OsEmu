@@ -74,7 +74,8 @@ reads the primary volume descriptor after resuming a checkpoint.
   GET CONFIGURATION feature queries and polled media events.
 - PREVENT/ALLOW MEDIUM REMOVAL and START STOP UNIT operate a virtual
   tray. Closing the tray restores the same borrowed medium and raises
-  one unit attention when media is present.
+  one unit attention when media is present. A paused machine can
+  [accept a replacement image](../../tools/change-disc/) when unlocked.
 
 Packet failures report CHECK CONDITION, the sense key in the error high
 nibble and details through REQUEST SENSE. These include no medium,
@@ -83,7 +84,7 @@ protection. Successful REQUEST SENSE completion clears the saved sense.
 No guest write can modify the image. The [SATA optical port](../ahci/#optical-port)
 uses the same packet replies with DMA. The IDE profile omits overlapping
 commands, audio, raw sector headers, subchannels, multi-track media,
-drive latency and replacing the image while attached.
+drive latency and asynchronous media changes during a transfer.
 
 ## Feature discovery
 

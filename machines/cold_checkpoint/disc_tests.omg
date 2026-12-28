@@ -1,0 +1,131 @@
+use image.omg;
+use disc.omg;
+use {osemu_pc}/pc.omg;
+use {osemu_pc}/media.omg;
+use {osemu_pc}/assembly.omg;
+use {osemu_pc}/platform.omg as cold;
+use {osemu_atapi}/atapi.omg;
+use {osemu_atapi}/mmc.omg;
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+use {silicon_core}/binary_codec.omg as codec;
+
+public trait DiscTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    match ok {
+        true -> {},
+        false -> {
+            crash Trap;
+        }
+    };
+}
+
+machine change_piix()
+    satisfies DiscTests::run
+{
+    change(false);
+}
+
+machine change_ahci()
+    satisfies DiscTests::run
+{
+    change(true);
+}
+
+machine change(
+    sata: bool8
+)
+    crashes? Trap
+{
+    mutable ram: [u8; 4096];
+    mutable video: [u8; 262144];
+    mutable vars: [u8; 4096];
+    mutable code: [u8; 4096];
+    mutable disk: [u8; 2048];
+    mutable scratch: [u8; 2048];
+    mutable empty: [u8; 1];
+    mutable before: [u8; 4096];
+    mutable after: [u8; 2048];
+    mutable bytes: [u8; 16600];
+    mutable head: [u8; 6360];
+    disk[511] = 49u8;
+    before[2048] = 10u8;
+    after[0] = 21u8;
+    mutable board: |pc|::Pc = |pc|::power_on();
+    let config: |assembly|::Profile = |assembly|::Profile { sata: sata, optical: sata, msi: sata, dma: !sata, .. };
+    mutable s: |cold|::System = |assembly|::bind(
+        config,
+        @code[..],
+        @mutable vars[..],
+        @mutable ram[..],
+        @mutable video[..],
+        @mutable disk[..],
+        @before[..],
+        @mutable empty[..0]
+    );
+    match sata {
+        true -> {
+            s.optical.ci = 1u32;
+            check(|media|::exchange(@mutable s, @after[..]) in |media|::Status::Busy);
+            s.optical.ci = 0u32;
+            s.optical.optical.medium.locked = true;
+        },
+        false -> {
+            s.disk.master.second.status = 1u8;
+            check(|media|::exchange(@mutable s, @after[..]) in |media|::Status::Busy);
+            s.disk.master.second.status = 0u8;
+            s.disk.cd.controller.phase = |atapi|::Phase::Packet;
+            check(|media|::exchange(@mutable s, @after[..]) in |media|::Status::Busy);
+            s.disk.cd.controller.phase = |atapi|::Phase::Idle;
+            s.disk.cd.controller.medium.locked = true;
+            // An idle reply left by a completed read points into the old disc.
+            s.disk.cd.controller.reply = |mmc|::Reply { disc: true, start: 2048u64, length: 2048u64, .. };
+            s.disk.cd.controller.cursor = 2048u64;
+        }
+    };
+    check(|image|::save(@board, @s, 43u64, @mutable bytes[..]) in |image|::Status::Ok);
+    head[0] = 123u8;
+    check(|disc|::prefix(@bytes[..], @before[..], @after[..], @mutable scratch[..], @mutable head[..]) in |media|::Status::Locked);
+    s.optical.optical.medium.locked = false;
+    s.disk.cd.controller.medium.locked = false;
+    check(|image|::save(@board, @s, 43u64, @mutable bytes[..]) in |image|::Status::Ok);
+    check(|disc|::prefix(@bytes[..], @before[..], @after[..7], @mutable scratch[..], @mutable head[..]) in |media|::Status::Invalid);
+    check(|disc|::prefix(@bytes[..], @code[..], @after[..], @mutable scratch[..], @mutable head[..]) in |media|::Status::Original);
+    bytes[16599] = 42u8;
+    check(|disc|::prefix(@bytes[..], @before[..], @after[..], @mutable scratch[..], @mutable head[..]) in |media|::Status::Checkpoint);
+    bytes[16599] = 0u8;
+    check(head[0] == 123u8 && s.disc.length == 4096u64);
+    check(|disc|::prefix(@bytes[..], @before[..], "", @mutable scratch[..], @mutable head[..]) in |media|::Status::Ok);
+    check(|slice|::copy_bytes_range(@head[..], @mutable bytes[..], 0u64, 0u64, head.length));
+    check(|image|::restore_fresh(@mutable board, @mutable s, @bytes[..]) in |image|::Status::Ok);
+    check(s.optical.optical.medium.tray_open || s.disk.cd.controller.medium.tray_open);
+    check(|disc|::prefix(@bytes[..], @before[..], @after[..], @mutable scratch[..], @mutable head[..]) in |media|::Status::Ok);
+    check(|slice|::copy_bytes_range(@head[..], @mutable bytes[..], 0u64, 0u64, head.length));
+    check(|image|::restore_fresh(@mutable board, @mutable s, @bytes[..]) in |image|::Status::Disc);
+    check(|media|::exchange(@mutable s, @after[..]) in |media|::Status::Ok);
+    check(|image|::restore_fresh(@mutable board, @mutable s, @bytes[..]) in |image|::Status::Ok);
+    check(s.disc.length == 2048u64 && s.disc[0] == 21u8 && s.disk.drive.media.length == 2048u64 && s.disk.drive.media[511] == 49u8);
+    check(sata || (s.disk.cd.media.length == 2048u64 && s.disk.cd.media[0] == 21u8 && s.disk.cd.controller.cursor == 0u64));
+    mutable m: |mmc|::Medium = match sata {
+        true -> s.optical.optical.medium,
+        false -> s.disk.cd.controller.medium
+    };
+    mutable cdb: [u8; 12];
+    check(!m.tray_open && m.change == 2u8 && m.attention);
+    let first: |mmc|::Reply = |mmc|::execute(@mutable m, @cdb, 1u64);
+    check(first.sense == 6u8 && first.asc == 0x28u8 && !m.attention);
+    check(|mmc|::execute(@mutable m, @cdb, 1u64).sense == 0u8);
+    // Re-sealing an invalid optical record must not make it replaceable.
+    bytes[|image|::STORAGE + 64u64 + 29u64] = 255u8;
+    let sum: u64 = |codec|::fnv1a_hash_bytes(@bytes[8..]);
+    |b|::store_u64_le(@mutable bytes[..], 0u64, sum);
+    check(|disc|::prefix(@bytes[..], @after[..], @before[..], @mutable scratch[..], @mutable head[..]) in |media|::Status::Storage);
+}

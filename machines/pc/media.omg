@@ -1,0 +1,118 @@
+// Deterministic operator action at a stopped instruction boundary. An
+// empty replacement opens the tray and keeps the current image in it.
+use platform.omg as cold;
+use {osemu_ide}/ide.omg;
+use {osemu_ahci}/ahci.omg;
+use {osemu_atapi}/atapi.omg;
+use {osemu_atapi}/mmc.omg;
+
+public data Status [copy] {
+    case Ok;
+    case Invalid;
+    case NoDrive;
+    case Locked;
+    case Busy;
+    case Checkpoint;
+    case Original;
+    case Storage;
+}
+
+public machine message(
+    status: Status
+) -> @[u8]
+    reaches none
+{
+    transition status {
+        Status::Ok -> "optical media changed",
+        Status::Invalid -> "invalid replacement disc",
+        Status::NoDrive -> "no optical drive with a disc attached",
+        Status::Locked -> "guest has locked the optical tray",
+        Status::Busy -> "optical controller has a pending transfer, reset or interrupt",
+        Status::Checkpoint -> "invalid OSFC header, checksum or memory records",
+        Status::Original -> "original disc does not match checkpoint",
+        Status::Storage -> "invalid storage record, payload or scratch capacity"
+    }
+}
+
+public machine exchange<'m>(
+    system: @mutable |cold|::System<'m>,
+    replacement: @'m [u8]
+) -> Status
+    reaches none
+{
+    let status: Status = change(@mutable system.disk, @mutable system.optical, system.disc.length, replacement);
+    match status in Status::Ok && replacement.length != 0u64 {
+        true -> {
+            system.disc = replacement;
+        },
+        false -> {}
+    };
+    status
+}
+
+public machine change<'m>(
+    disk: @mutable |ide|::Controller<'m>,
+    port: @mutable |ahci|::Controller,
+    original_bytes: u64,
+    replacement: @'m [u8]
+) -> Status
+    reaches none
+{
+    let eject: bool8 = replacement.length == 0u64;
+    let sata: bool8 = port.present && port.optical.enabled;
+    let t: |atapi|::Controller = disk.cd.controller;
+    let locked: bool8 = match sata {
+        true -> port.optical.medium.locked,
+        false -> t.medium.locked
+    };
+    let busy: bool8 = match sata {
+        true -> port.ci != 0u32 || port.active != 0u32 || port.pending != 0u32 || port.failed || (port.control & 15u32) != 0u32 || (port.tfd & 0x88u32) != 0u32,
+        false -> t.phase != |atapi|::Phase::Idle || t.irq || (t.control & 4u8) != 0u8 || (disk.master.second.status & 1u8) != 0u8
+    };
+    let result: Status = match {
+        !|atapi|::valid_media(original_bytes) || sata == disk.has_cd || (!sata && disk.cd.media.length != original_bytes) -> Status::NoDrive,
+        !eject && !|atapi|::valid_media(replacement.length) -> Status::Invalid,
+        locked -> Status::Locked,
+        busy -> Status::Busy,
+        sata -> {
+            notify(@mutable port.optical.medium, eject);
+            Status::Ok
+        },
+        _ -> {
+            notify(@mutable disk.cd.controller.medium, eject);
+            match !eject {
+                true -> {
+                    // Completed PIO replies may still point beyond the
+                    // end of a smaller replacement. Drop that history.
+                    disk.cd.controller.cursor = 0u64;
+                    disk.cd.controller.reply = |mmc|::Reply { .. };
+                    disk.cd.media = replacement;
+                },
+                false -> {}
+            };
+            Status::Ok
+        }
+    };
+    result
+}
+
+machine notify(
+    m: @mutable |mmc|::Medium,
+    eject: bool8
+)
+    reaches none
+{
+    // Match the polled event and one-shot unit attention from guest
+    // START STOP UNIT. Repeated eject on an open tray is a no-op.
+    match !eject || !m.tray_open {
+        true -> {
+            m.tray_open = eject;
+            m.attention = !eject;
+            m.change = match eject {
+                true -> 3u8,
+                false -> 2u8
+            };
+        },
+        false -> {}
+    };
+}

@@ -468,11 +468,12 @@ machine io_register(
 }
 
 machine fadt(
-    at: u64
+    at: u64,
+    pm: u64
 ) -> u8
     reaches none
 {
-    // OVMF programs the PIIX4 PMBA at 0xb000. No SMM command port,
+    // Both sets of register addresses follow the PIIX4 PMBA. No SMM command port,
     // hardware sleep states, GPE blocks or extended-width timer.
     transition {
         at == 8u64 -> 3u8,
@@ -480,9 +481,9 @@ machine fadt(
         at < 40u64 -> little(FACS, at -% 36u64),
         at < 44u64 -> little(DSDT, at -% 40u64),
         at == 46u64 -> 9u8,
-        at >= 56u64 && at < 60u64 -> little(0xB000u64, at -% 56u64),
-        at >= 64u64 && at < 68u64 -> little(0xB004u64, at -% 64u64),
-        at >= 76u64 && at < 80u64 -> little(0xB008u64, at -% 76u64),
+        at >= 56u64 && at < 60u64 -> little(pm, at -% 56u64),
+        at >= 64u64 && at < 68u64 -> little(pm +% 4u64, at -% 64u64),
+        at >= 76u64 && at < 80u64 -> little(pm +% 8u64, at -% 76u64),
         at == 88u64 || at == 91u64 -> 4u8,
         at == 89u64 -> 2u8,
         // C2/C3 latencies above the ACPI thresholds disable both.
@@ -496,9 +497,9 @@ machine fadt(
         at >= 116u64 && at < 128u64 -> io_register(0xcf9u64, 8u8, at -% 116u64),
         at == 128u64 -> 6u8,
         at >= 140u64 && at < 148u64 -> little(DSDT, at -% 140u64),
-        at >= 148u64 && at < 160u64 -> io_register(0xb000u64, 32u8, at -% 148u64),
-        at >= 172u64 && at < 184u64 -> io_register(0xb004u64, 16u8, at -% 172u64),
-        at >= 208u64 && at < 220u64 -> io_register(0xb008u64, 32u8, at -% 208u64),
+        at >= 148u64 && at < 160u64 -> io_register(pm, 32u8, at -% 148u64),
+        at >= 172u64 && at < 184u64 -> io_register(pm +% 4u64, 16u8, at -% 172u64),
+        at >= 208u64 && at < 220u64 -> io_register(pm +% 8u64, 32u8, at -% 208u64),
         _ -> 0u8
     }
 }
@@ -608,13 +609,27 @@ public machine configured(
 ) -> u8
     reaches none
 {
+    with_pm(ram, at, network, dual, tablet, serial, 0xB000u64)
+}
+
+public machine with_pm(
+    ram: u64,
+    at: u64,
+    network: bool8,
+    dual: bool8,
+    tablet: bool8,
+    serial: bool8,
+    pm: u64
+) -> u8
+    reaches none
+{
     let size: u64 = routed_length(network, dual, tablet);
     let timer: u64 = timer_offset(dual, tablet);
     let base: u64 = root(serial);
     transition {
         at < 4u64 -> literal("FACS", at),
         at < FADT -> little(64u64, at -% 4u64),
-        at < MADT -> fadt(at -% FADT),
+        at < MADT -> fadt(at -% FADT, pm),
         at < base -> madt(dual, at -% MADT),
         at < base +% 36u64 -> header("RSDT", DSDT -% base, at -% base),
         at < RSDT + 36u64 -> little(timer +% HPET_SIZE, at -% (base +% 36u64)),

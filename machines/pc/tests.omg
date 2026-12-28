@@ -525,6 +525,33 @@ machine reset_machine_fw_cfg()
     expect(board.processor.gpr[0] == 85u64);
 }
 
+machine fadt_port(
+    board: @mutable |pc|::Pc,
+    offset: u64
+) -> u64
+    crashes? Trap
+{
+    // etc/acpi/tables starts with a 64-byte FACS.
+    board.config.cursor = 64u64 +% offset;
+    expect(|pc|::dispatch(board, |cpu|::Exit::In { port: 0x511u16, width: 1u8 }) in |pc|::Event::Continue);
+    let low: u64 = board.processor.gpr[0] & 255u64;
+    expect(|pc|::dispatch(board, |cpu|::Exit::In { port: 0x511u16, width: 1u8 }) in |pc|::Event::Continue);
+    low | ((board.processor.gpr[0] & 255u64) <<% 8u64)
+}
+
+machine piix_fadt_follows_bar()
+    satisfies PcTests::run
+{
+    mutable board: |pc|::Pc = |pc|::power_on();
+    expect(|pc|::dispatch(@mutable board, |cpu|::Exit::Out { port: 0x510u16, width: 2u8, value: 0x21u32 }) in |pc|::Event::Continue);
+    expect(fadt_port(@mutable board, 76u64) == 0xB008u64);
+    expect(|pc|::dispatch(@mutable board, |cpu|::Exit::Out { port: 0xCF8u16, width: 4u8, value: 0x80000B40u32 }) in |pc|::Event::Continue);
+    expect(|pc|::dispatch(@mutable board, |cpu|::Exit::Out { port: 0xCFCu16, width: 4u8, value: 0x601u32 }) in |pc|::Event::Continue);
+    expect(fadt_port(@mutable board, 56u64) == 0x600u64 && fadt_port(@mutable board, 152u64) == 0x600u64);
+    expect(fadt_port(@mutable board, 64u64) == 0x604u64 && fadt_port(@mutable board, 176u64) == 0x604u64);
+    expect(fadt_port(@mutable board, 76u64) == 0x608u64 && fadt_port(@mutable board, 212u64) == 0x608u64);
+}
+
 machine piix_power_requests()
     satisfies PcTests::run
 {

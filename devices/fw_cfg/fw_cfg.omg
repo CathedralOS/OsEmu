@@ -184,7 +184,8 @@ machine e820(
 }
 
 machine item(
-    device: @Device
+    device: @Device,
+    pm: u64
 ) -> u8
     reaches none
 {
@@ -201,7 +202,7 @@ machine item(
         key == DIRECTORY -> directory(at, device),
         key == BOOT_ORDER -> |order|::byte(device.boot, at),
         key == E820 -> e820(low, device.high_bytes, at),
-        key == TABLES -> |acpi|::configured(low, at, device.network, device.dual, device.tablet, device.spcr),
+        key == TABLES -> |acpi|::with_pm(low, at, device.network, device.dual, device.tablet, device.spcr, pm),
         key == LOADER -> |linker|::configured(at, device.network, device.dual, device.tablet, device.spcr),
         key == RSDP -> |acpi|::pointer(at, device.spcr),
         key == SMBIOS_ANCHOR -> |smbios|::anchor(device.high_bytes, at),
@@ -217,9 +218,25 @@ public machine read(
 ) -> Read
     reaches none
 {
+    read_at(device, port, width, 0u32)
+}
+
+public machine read_at(
+    device: @mutable Device,
+    port: u16,
+    width: u8,
+    pm_base: u32
+) -> Read
+    reaches none
+{
     let result: Read = match device.valid && port == DATA && width == 1u8 {
         true -> {
-            let value: u8 = item(device);
+            // OVMF's default when the firmware hasn't assigned the BAR yet.
+            let pm: u64 = match pm_base == 0u32 {
+                true -> 0xB000u64,
+                false -> pm_base as u64
+            };
+            let value: u8 = item(device, pm);
             // Saturate at EOF so arbitrary over-reads always return zero.
             match device.cursor < size(device.selector, device) {
                 true -> {

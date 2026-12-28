@@ -350,17 +350,62 @@ machine optical_profile_by_block_count()
     c[0] = 0x46u8;
     c[8] = 64u8;
     let small: |mmc|::Reply = |mmc|::execute(@mutable medium, @c, 360000u64);
-    check(small.length == 16u64 && small.bytes[7] == 8u8);
+    check(small.length == 52u64 && small.bytes[3] == 48u8 && small.bytes[7] == 8u8);
     let dvd: |mmc|::Reply = |mmc|::execute(@mutable medium, @c, 360001u64);
-    check(dvd.length == 20u64 && dvd.bytes[3] == 16u8 && dvd.bytes[7] == 16u8);
+    check(dvd.length == 64u64 && dvd.bytes[3] == 60u8 && dvd.bytes[7] == 16u8);
     check(dvd.bytes[11] == 8u8 && dvd.bytes[13] == 16u8 && dvd.bytes[14] == 1u8 && dvd.bytes[17] == 8u8 && dvd.bytes[18] == 0u8);
     medium.tray_open = true;
     let empty: |mmc|::Reply = |mmc|::execute(@mutable medium, @c, 360001u64);
-    check(empty.length == 20u64 && empty.bytes[7] == 0u8 && empty.bytes[14] == 0u8);
+    check(empty.length == 64u64 && empty.bytes[7] == 0u8 && empty.bytes[14] == 0u8);
     c[0] = 0x5Au8;
     c[2] = 0x2Au8;
     let page: |mmc|::Reply = |mmc|::execute(@mutable medium, @c, 360001u64);
     check(page.length == 30u64 && page.bytes[10] == 11u8);
+}
+
+machine feature_queries()
+    satisfies AtapiTests::run
+{
+    mutable medium: |mmc|::Medium = |mmc|::Medium { .. };
+    mutable c: [u8; 12];
+    c[0] = 0x46u8;
+    // Discovery asks for the data length, then allocates the full list.
+    c[8] = 4u8;
+    let probe: |mmc|::Reply = |mmc|::execute(@mutable medium, @c, 400000u64);
+    check(probe.length == 4u64 && probe.bytes[3] == 60u8);
+    c[8] = 64u8;
+    let all: |mmc|::Reply = |mmc|::execute(@mutable medium, @c, 400000u64);
+    check(all.length == 64u64 && all.bytes[7] == 16u8 && all.bytes[21] == 1u8 && all.bytes[27] == 2u8);
+    check(all.bytes[29] == 3u8 && all.bytes[32] == 0x39u8 && all.bytes[37] == 16u8 && all.bytes[38] == 1u8);
+    check(all.bytes[42] == 8u8 && all.bytes[43] == 0u8 && all.bytes[45] == 1u8);
+    check(all.bytes[49] == 30u8 && (all.bytes[50] & 1u8) == 0u8 && all.bytes[57] == 31u8 && (all.bytes[58] & 1u8) == 1u8);
+    // RT=1 starts after the Core feature and omits inactive CD Read.
+    c[1] = 1u8;
+    c[3] = 2u8;
+    let current: |mmc|::Reply = |mmc|::execute(@mutable medium, @c, 400000u64);
+    check(current.length == 36u64 && current.bytes[9] == 3u8 && current.bytes[17] == 16u8 && current.bytes[29] == 31u8);
+    medium.tray_open = true;
+    let absent: |mmc|::Reply = |mmc|::execute(@mutable medium, @c, 400000u64);
+    check(absent.length == 16u64 && absent.bytes[7] == 0u8 && absent.bytes[9] == 3u8);
+    c[1] = 2u8;
+    c[3] = 31u8;
+    let single: |mmc|::Reply = |mmc|::execute(@mutable medium, @c, 400000u64);
+    check(single.length == 16u64 && single.bytes[7] == 0u8 && single.bytes[9] == 31u8 && (single.bytes[10] & 1u8) == 0u8);
+    c[3] = 0u8;
+    let list: |mmc|::Reply = |mmc|::execute(@mutable medium, @c, 400000u64);
+    check(list.length == 20u64 && list.bytes[3] == 16u8 && list.bytes[14] == 0u8 && list.bytes[18] == 0u8);
+    c[3] = 0x20u8;
+    let missing: |mmc|::Reply = |mmc|::execute(@mutable medium, @c, 400000u64);
+    check(missing.length == 8u64 && missing.bytes[3] == 4u8 && missing.bytes[7] == 0u8);
+    c[1] = 0u8;
+    c[2] = 1u8;
+    c[3] = 0u8;
+    check(|mmc|::execute(@mutable medium, @c, 400000u64).length == 8u64);
+    c[1] = 3u8;
+    check(|mmc|::execute(@mutable medium, @c, 400000u64).asc == 0x24u8);
+    c[1] = 0u8;
+    c[4] = 1u8;
+    check(|mmc|::execute(@mutable medium, @c, 400000u64).asc == 0x24u8);
 }
 
 machine dvd_toc_first_track_only()
@@ -547,7 +592,7 @@ machine capabilities_and_tray()
     done(@mutable d);
     packet(@mutable d, 16u32, 0x46u32, 0u32, 16u32);
     phase(@mutable d, 16u32);
-    check(pair(@mutable d) == 0x0C00_0000u32 && pair(@mutable d) == 0x0800_0000u32);
+    check(pair(@mutable d) == 0x3000_0000u32 && pair(@mutable d) == 0x0800_0000u32);
     drain(@mutable d, 2u64);
     done(@mutable d);
     packet(@mutable d, 0u32, 0x1Eu32, 1u32, 0u32);

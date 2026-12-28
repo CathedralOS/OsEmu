@@ -71,7 +71,7 @@ reads the primary volume descriptor after resuming a checkpoint.
   and [last recorded address lookup](https://github.com/torvalds/linux/blob/master/drivers/cdrom/cdrom.c#L2674-L2707).
 - MODE SENSE(6/10) capabilities page 2Ah used by the
   [Linux optical driver](https://github.com/torvalds/linux/blob/master/drivers/scsi/sr.c#L761-L811),
-  a minimal GET CONFIGURATION profile list, and polled media events.
+  GET CONFIGURATION feature queries and polled media events.
 - PREVENT/ALLOW MEDIUM REMOVAL and START STOP UNIT operate a virtual
   tray. Closing the tray restores the same borrowed medium and raises
   one unit attention when media is present.
@@ -84,6 +84,23 @@ No guest write can modify the image. The [SATA optical port](../ahci/#optical-po
 uses the same packet replies with DMA. The IDE profile omits overlapping
 commands, audio, raw sector headers, subchannels, multi-track media,
 drive latency and replacing the image while attached.
+
+## Feature discovery
+
+GET CONFIGURATION (46h) supports all, current and single
+[feature queries](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddcdrm/ni-ntddcdrm-ioctl_cdrom_get_configuration).
+For a list, the starting feature is inclusive. A single query can
+return a supported but inactive feature. An unknown single feature
+returns the eight-byte header alone. The data length in that header
+describes the full answer minus four even for a short allocation.
+
+The [feature headers](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddmmc/ns-ntddmmc-_feature_header)
+describe the profile list, core interface (2 for ATAPI or 7 for serial
+ATAPI), [removable tray](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddmmc/ns-ntddmmc-_feature_data_removable_medium),
+random readable 2,048-byte blocks, CD read and, on DVD-sized images,
+DVD read. Opening the tray clears the current bits on the read features.
+An in-flight PIIX checkpoint from the earlier profile-only implementation
+can resume if its saved reply matches the old packet and medium exactly.
 
 ## DVD-ROM images
 
@@ -119,5 +136,12 @@ From OsEmu run `omega build --compare-tests devices/atapi/build.omg`,
 `omega build --compare-tests devices/ide/build.omg`. The tests use
 synthetic media and real task-file transfers, including firmware-style
 packet writes, split reads, error recovery, tray events, independent IRQ
-acknowledgements and optical-only PCI decode. They do not establish
-a complete firmware or operating-system boot.
+acknowledgements and optical-only PCI decode.
+
+An additional Linux 6.12.51 probe booted Alpine 3.22.2 under OVMF
+with `--ram=512 --ahci-cd-msi`. An Omega guest issued three raw SCSI
+queries to `/dev/sr0`. It checked a four-byte length prefix (48),
+the single core feature (serial ATAPI), and the current list starting
+at 10h (random readable followed by CD read). After OSFC restore the
+same queries passed again, sector 16 contained `CD001` and the guest
+powered off with no AHCI errors. Windows remains untested.

@@ -79,6 +79,15 @@ machine data_in(
     let legacy: bool8 = blocks > |mmc|::CD_BLOCKS && (op == 0x46u8 || op == 0x1Au8 || op == 0x5Au8);
     let replay: bool8 = match {
         same_reply(@response, @t.reply) -> true,
+        op == 0x46u8 && t.packet[1] < 3u8 -> {
+            // Before feature descriptors the controller returned
+            // just the profile list. The earliest images always
+            // selected CD-ROM, even for larger media.
+            let loaded: bool8 = blocks != 0u64 && !medium.tray_open;
+            let cd: |mmc|::Reply = |mmc|::profile_only(@t.packet, loaded, false);
+            let dvd: |mmc|::Reply = |mmc|::profile_only(@t.packet, loaded, true);
+            same_reply(@cd, @t.reply) || (legacy && same_reply(@dvd, @t.reply))
+        },
         legacy -> {
             let old: |mmc|::Reply = |mmc|::execute(@mutable medium, @t.packet, |mmc|::CD_BLOCKS);
             same_reply(@old, @t.reply)

@@ -336,7 +336,9 @@ machine mode_sense(
     }
 }
 
-machine configuration(
+// Original GET CONFIGURATION replies remain replayable while restoring
+// an OSCD v1 checkpoint with an in-flight PIO or DMA transfer.
+public machine profile_only(
     c: @[u8; 12],
     loaded: bool8,
     dvd: bool8
@@ -375,6 +377,84 @@ machine configuration(
         false -> 0u8
     };
     transition c[1] < 3u8 {
+        true -> r,
+        false -> error(5u8, 0x24u8)
+    }
+}
+
+machine feature(
+    r: @mutable Reply,
+    code: u64,
+    first: u64,
+    kind: u8,
+    description: @[u8]
+)
+    reaches none
+{
+    // RT=0 lists supported features, RT=1 lists current features,
+    // RT=2 requests exactly the starting feature, even when inactive.
+    let selected: bool8 = code >= first && (kind != 2u8 || code == first) && description.length >= 4u64 && (kind != 1u8 || (description[2] & 1u8) != 0u8);
+    let at: u64 = r.length;
+    match selected && |slice|::copy_bytes_range(description, @mutable r.bytes[..], 0u64, at, description.length) {
+        true -> {
+            r.length = at +% description.length;
+        },
+        false -> {}
+    };
+}
+
+machine configuration(
+    c: @[u8; 12],
+    loaded: bool8,
+    dvd: bool8,
+    serial: bool8
+) -> Reply
+    reaches none
+{
+    let kind: u8 = c[1];
+    let first: u64 = word(c[2], c[3]);
+    let allocation: u64 = word(c[7], c[8]);
+    let path: u8 = match serial {
+        true -> 7u8,
+        false -> 2u8
+    };
+    let active: u8 = match loaded {
+        true -> 1u8,
+        false -> 0u8
+    };
+    // Keep a fixed drive profile while the tray is open. Only the
+    // current profile and the media-dependent feature bits change.
+    mutable r: Reply = profile_only(c, loaded, dvd);
+    r.length = match {
+        first != 0u64 -> {
+            |slice|::fill_bytes(@mutable r.bytes[8..], 0u8);
+            8u64
+        },
+        dvd -> 20u64,
+        _ -> 16u64
+    };
+    let core: [u8; 8] = [0, 1, 3, 4, 0, 0, 0, path];
+    let tray: [u8; 8] = [0, 3, 11, 4, 0x39, 0, 0, 0];
+    let random: [u8; 12] = [0, 16, active, 8, 0, 0, 8, 0, 0, 1, 0, 0];
+    let cd_active: u8 = match dvd {
+        true -> 0u8,
+        false -> active
+    };
+    let cd: [u8; 8] = [0, 30, 4u8 | cd_active, 4, 0, 0, 0, 0];
+    let video: [u8; 8] = [0, 31, 8u8 | active, 4, 0, 0, 0, 0];
+    // 20 + 8 + 8 + 12 + 8 + 8 = 64 bytes including the full profile
+    // list. Compute the header length before truncating to allocation.
+    feature(@mutable r, 1u64, first, kind, @core[..]);
+    feature(@mutable r, 3u64, first, kind, @tray[..]);
+    feature(@mutable r, 16u64, first, kind, @random[..]);
+    feature(@mutable r, 30u64, first, kind, @cd[..]);
+    match dvd {
+        true -> feature(@mutable r, 31u64, first, kind, @video[..]),
+        false -> {}
+    };
+    r.bytes[3] = ((r.length -% 4u64) & 255u64) as u8;
+    r.length = min(r.length, allocation);
+    transition kind < 3u8 && (c[4] | c[5] | c[6]) == 0u8 {
         true -> r,
         false -> error(5u8, 0x24u8)
     }
@@ -496,6 +576,17 @@ public machine execute(
 ) -> Reply
     reaches none
 {
+    execute_on(m, c, blocks, false)
+}
+
+public machine execute_on(
+    m: @mutable Medium,
+    c: @[u8; 12],
+    blocks: u64,
+    serial: bool8
+) -> Reply
+    reaches none
+{
     let op: u8 = c[0];
     let loaded: bool8 = blocks != 0u64 && !m.tray_open;
     let read: bool8 = op == 0x28u8 || op == 0xA8u8 || op == 0xBEu8;
@@ -504,7 +595,7 @@ public machine execute(
         op == 0x03u8 -> request_sense(m, c),
         op == 0x12u8 -> inquiry(c),
         op == 0x4Au8 -> notification(m, c, loaded),
-        op == 0x46u8 -> configuration(c, loaded, blocks > CD_BLOCKS),
+        op == 0x46u8 -> configuration(c, loaded, blocks > CD_BLOCKS, serial),
         op == 0x1Au8 || op == 0x5Au8 -> mode_sense(c, m.locked, blocks > CD_BLOCKS),
         op == 0xADu8 && c[7] == 0xFFu8 -> structure(c, blocks),
         op == 0x1Bu8 -> tray(m, c[4], blocks),

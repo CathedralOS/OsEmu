@@ -33,6 +33,7 @@ public data State [copy] {
     key: u64;
     mapped_image_end: u64;
     pool: [u64; 16];
+    loader_pages: u64;
 }
 
 public machine start(
@@ -199,6 +200,57 @@ machine release(
     result
 }
 
+// Cathedral's ESP loader requests one EfiLoaderData run. Allocate down
+// from the framebuffer so its lower boundary never depends on guest writes
+// to the loaded-image protocol. No allocator metadata lives in guest RAM.
+machine allocate_pages(
+    state: @mutable State,
+    ram: @mutable [u8],
+    kind: u64,
+    memory_type: u64,
+    pages: u64,
+    out: u64
+) -> Result
+    reaches none
+{
+    let first: u64 = |memory_map|::image_end(ram);
+    let length: u64 = pages <<% 12u64;
+    let base: u64 = |tables|::FRAMEBUFFER -% length;
+    let result: Result = match {
+        (kind & 0xFFFF_FFFFu64) != 0u64 || (memory_type & 0xFFFF_FFFFu64) != 2u64 -> finish(Outcome::Unsupported, UNSUPPORTED),
+        pages == 0u64 -> finish(Outcome::Returned, INVALID_PARAMETER),
+        first == 0u64 || !|guest|::writable(ram, @state.pool, out, 8u64) -> malformed(),
+        state.loader_pages != 0u64 || pages >((|tables|::FRAMEBUFFER -% first) >> 12u64) -> finish(Outcome::Returned, OUT_OF_RESOURCES),
+        |guest|::overlaps(out, 8u64, base, length) -> malformed(),
+        _ -> {
+            |guest|::store(ram, out, base);
+            state.loader_pages = pages;
+            changed(state);
+            finish(Outcome::Returned, SUCCESS)
+        }
+    };
+    result
+}
+
+machine free_pages(
+    state: @mutable State,
+    base: u64,
+    pages: u64
+) -> Result
+    reaches none
+{
+    let result: Result = match {
+        pages == 0u64 || (base & 4095u64) != 0u64 -> finish(Outcome::Returned, INVALID_PARAMETER),
+        pages != state.loader_pages || base != |tables|::FRAMEBUFFER -% (pages <<% 12u64) -> finish(Outcome::Returned, NOT_FOUND),
+        _ -> {
+            state.loader_pages = 0u64;
+            changed(state);
+            finish(Outcome::Returned, SUCCESS)
+        }
+    };
+    result
+}
+
 machine query_mode(
     state: @mutable State,
     ram: @mutable [u8],
@@ -249,7 +301,7 @@ machine get_map(
     reaches none
 {
     let limit: u64 = |memory_map|::image_end(ram);
-    let outcome: |memory_map|::Outcome = |memory_map|::publish(ram, @state.pool, limit, state.key, size, buffer, map_key, stride, rsp);
+    let outcome: |memory_map|::Outcome = |memory_map|::publish(ram, @state.pool, limit, state.loader_pages, state.key, size, buffer, map_key, stride, rsp);
     let result: Result = match outcome {
         |memory_map|::Outcome::Complete -> {
             state.mapped_image_end = limit;
@@ -304,6 +356,8 @@ public machine invoke(
         service == |tables|::Callback::ExitBootServices -> exit_boot(state, ram, rcx, rdx),
         service == |tables|::Callback::QueryMode -> query_mode(state, ram, rcx, rdx, r8, r9),
         service == |tables|::Callback::SetMode -> set_mode(ram, rcx, rdx),
+        service == |tables|::Callback::AllocatePages -> allocate_pages(state, ram, rcx, rdx, r8, r9),
+        service == |tables|::Callback::FreePages -> free_pages(state, rcx, rdx),
         service == |tables|::Callback::AllocatePool && (rcx & 0xFFFF_FFFFu64) == 4u64 -> allocate(state, ram, rdx, r8, 0u64),
         service == |tables|::Callback::FreePool -> release(state, rcx),
         _ -> finish(Outcome::Unsupported, UNSUPPORTED)

@@ -230,3 +230,53 @@ machine test_memory_map_in_live_pool_only()
     let stale: |services|::Result = call(@mutable f, |tables|::Callback::GetMemoryMap, 8u64, target_address, 16u64, 24u64);
     expect(stale.outcome == |services|::Outcome::Malformed);
 }
+
+machine test_loader_pages_split_and_rejoin_map()
+    satisfies ServiceTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    setup(@mutable f);
+    |guest|::store(@mutable f.ram[..], 8u64, |memory_map|::MAP_BYTES);
+    let initial: |services|::Result = call(@mutable f, |tables|::Callback::GetMemoryMap, 8u64, 1024u64, 16u64, 24u64);
+    expect(initial.status == 0u64);
+    let prior: u64 = f.state.key;
+    let allocated: |services|::Result = call(@mutable f, |tables|::Callback::AllocatePages, 0u64, 2u64, 4096u64, 32u64);
+    let base: u64 = |guest|::load(@f.ram[..], 32u64);
+    expect(allocated.status == 0u64 && base == 0xED00000u64 && f.state.key != prior);
+    let stale: |services|::Result = call(@mutable f, |tables|::Callback::ExitBootServices, |tables|::IMAGE_HANDLE, prior, 0u64, 0u64);
+    expect(stale.status == |services|::INVALID_PARAMETER);
+    let small: |services|::Result = call(@mutable f, |tables|::Callback::GetMemoryMap, 8u64, 1024u64, 16u64, 24u64);
+    expect(small.status == |services|::BUFFER_TOO_SMALL && |guest|::load(@f.ram[..], 8u64) == 576u64);
+    let split: |services|::Result = call(@mutable f, |tables|::Callback::GetMemoryMap, 8u64, 1024u64, 16u64, 24u64);
+    expect(split.status == 0u64 && |guest|::load(@f.ram[..], 1024u64 + 480u64) == 2u64);
+    expect(|guest|::load(@f.ram[..], 1024u64 + 488u64) == base && |guest|::load(@f.ram[..], 1024u64 + 504u64) == 4096u64);
+    check_descriptors(@f.ram[..], 1024u64, 0u64, 12u64);
+    let key: u64 = f.state.key;
+    let wrong: |services|::Result = call(@mutable f, |tables|::Callback::FreePages, base, 4095u64, 0u64, 0u64);
+    expect(wrong.status == |services|::NOT_FOUND && f.state.key == key);
+    let freed: |services|::Result = call(@mutable f, |tables|::Callback::FreePages, base, 4096u64, 0u64, 0u64);
+    expect(freed.status == 0u64 && f.state.key != key);
+    let joined: |services|::Result = call(@mutable f, |tables|::Callback::GetMemoryMap, 8u64, 1024u64, 16u64, 24u64);
+    expect(joined.status == 0u64 && |guest|::load(@f.ram[..], 8u64) == |memory_map|::MAP_BYTES);
+    check_descriptors(@f.ram[..], 1024u64, 0u64, 11u64);
+}
+
+machine test_loader_pages_exhaustion_and_overflow()
+    satisfies ServiceTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    setup(@mutable f);
+    let available: u64 = (|tables|::FRAMEBUFFER - 0x406000u64) >> 12u64;
+    let overflow: |services|::Result = call(@mutable f, |tables|::Callback::AllocatePages, 0u64, 2u64, 0x0010_0000_0000_0001u64, 32u64);
+    expect(overflow.status == |services|::OUT_OF_RESOURCES && f.state.loader_pages == 0u64);
+    let zero: |services|::Result = call(@mutable f, |tables|::Callback::AllocatePages, 0u64, 2u64, 0u64, 32u64);
+    expect(zero.status == |services|::INVALID_PARAMETER);
+    let all: |services|::Result = call(@mutable f, |tables|::Callback::AllocatePages, 0u64, 2u64, available, 32u64);
+    expect(all.status == 0u64 && |guest|::load(@f.ram[..], 32u64) == 0x406000u64);
+    let more: |services|::Result = call(@mutable f, |tables|::Callback::AllocatePages, 0u64, 2u64, 1u64, 32u64);
+    expect(more.status == |services|::OUT_OF_RESOURCES && f.state.loader_pages == available);
+    |guest|::store(@mutable f.ram[..], 8u64, |memory_map|::MAP_BYTES);
+    let full: |services|::Result = call(@mutable f, |tables|::Callback::GetMemoryMap, 8u64, 1024u64, 16u64, 24u64);
+    expect(full.status == 0u64 && |guest|::load(@f.ram[..], 1024u64 + 432u64) == 2u64);
+    check_descriptors(@f.ram[..], 1024u64, 0u64, 11u64);
+}

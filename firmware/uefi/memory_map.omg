@@ -6,6 +6,7 @@ use guest.omg;
 
 public const DESCRIPTOR_BYTES: u64 = 48u64;
 public const MAP_BYTES: u64 = 528u64;
+const EXPANDED_BYTES: u64 = MAP_BYTES + DESCRIPTOR_BYTES;
 public const IMAGE_BASE: u64 = 0x400000u64;
 const WRITE_BACK: u64 = 8u64;
 const RUNTIME: u64 = 0x8000_0000_0000_0008u64;
@@ -33,7 +34,7 @@ machine descriptor(
     end: u64,
     attributes: u64
 )
-    requires offset <= 480u64 && buffer.length == MAP_BYTES
+    requires offset <= MAP_BYTES && offset <= buffer.length && DESCRIPTOR_BYTES <= buffer.length - offset
     reaches none
 {
     |bytes|::store_u64_le(buffer, offset, kind);
@@ -46,9 +47,10 @@ machine descriptor(
 
 machine emit(
     buffer: @mutable [u8],
-    image_limit: u64
+    image_limit: u64,
+    loader_start: u64
 )
-    requires buffer.length == MAP_BYTES
+    requires buffer.length >= MAP_BYTES
     reaches none
 {
     descriptor(buffer, 0u64, 0u64, 0u64, |tables|::FIRST, 0u64);
@@ -63,8 +65,22 @@ machine emit(
     descriptor(buffer, 288u64, 4u64, |tables|::FIRST_STUB + 4096u64, 0x300000u64, WRITE_BACK);
     descriptor(buffer, 336u64, 2u64, 0x300000u64, IMAGE_BASE, WRITE_BACK);
     descriptor(buffer, 384u64, 1u64, IMAGE_BASE, image_limit, WRITE_BACK);
-    descriptor(buffer, 432u64, 7u64, image_limit, |tables|::FRAMEBUFFER, WRITE_BACK);
-    descriptor(buffer, 480u64, 11u64, |tables|::FRAMEBUFFER, |tables|::FRAMEBUFFER + |tables|::FRAMEBUFFER_BYTES, 1u64);
+    let kind: u64 = match loader_start == image_limit {
+        true -> 2u64,
+        false -> 7u64
+    };
+    let end: u64 = match loader_start == image_limit {
+        true -> |tables|::FRAMEBUFFER,
+        false -> loader_start
+    };
+    descriptor(buffer, 432u64, kind, image_limit, end, WRITE_BACK);
+    match buffer.length == EXPANDED_BYTES {
+        true -> {
+            descriptor(buffer, 480u64, 2u64, loader_start, |tables|::FRAMEBUFFER, WRITE_BACK);
+            descriptor(buffer, 528u64, 11u64, |tables|::FRAMEBUFFER, |tables|::FRAMEBUFFER + |tables|::FRAMEBUFFER_BYTES, 1u64);
+        },
+        false -> descriptor(buffer, 480u64, 11u64, |tables|::FRAMEBUFFER, |tables|::FRAMEBUFFER + |tables|::FRAMEBUFFER_BYTES, 1u64)
+    };
 }
 
 public data Outcome [copy] {
@@ -77,6 +93,7 @@ public machine publish(
     ram: @mutable [u8],
     pool: @[u64; 16],
     image_limit: u64,
+    loader_pages: u64,
     key: u64,
     size: u64,
     buffer: u64,
@@ -89,10 +106,14 @@ public machine publish(
     let capacity: u64 = |guest|::load(ram, size);
     let slot: u64 = rsp +% 40u64;
     let version: u64 = |guest|::load(ram, slot);
-    let limit: u64 = buffer +% MAP_BYTES;
+    let loader_start: u64 = |tables|::FRAMEBUFFER -% (loader_pages <<% 12u64);
+    let required: u64 = match loader_pages != 0u64 && loader_start != image_limit {
+        true -> EXPANDED_BYTES,
+        false -> MAP_BYTES
+    };
     let ok_size: bool8 = |guest|::writable(ram, pool, size, 8u64);
     let ok_stack: bool8 = |guest|::readable(ram, rsp, 48u64);
-    let ok_buffer: bool8 = |guest|::writable(ram, pool, buffer, MAP_BYTES);
+    let ok_buffer: bool8 = |guest|::writable(ram, pool, buffer, required);
     let ok_extra: bool8 = |guest|::writable(ram, pool, map_key, 8u64) && |guest|::writable(ram, pool, stride, 8u64) && |guest|::writable(
         ram,
         pool,
@@ -105,22 +126,23 @@ public machine publish(
         version,
         4u64
     ) || |guest|::overlaps(map_key, 8u64, stride, 8u64) || |guest|::overlaps(map_key, 8u64, version, 4u64) || |guest|::overlaps(stride, 8u64, version, 4u64)
-        || |guest|::overlaps(buffer, MAP_BYTES, size, 8u64) || |guest|::overlaps(buffer, MAP_BYTES, map_key, 8u64) || |guest|::overlaps(
+        || |guest|::overlaps(buffer, required, size, 8u64) || |guest|::overlaps(buffer, required, map_key, 8u64) || |guest|::overlaps(
         buffer,
-        MAP_BYTES,
+        required,
         stride,
         8u64
-    ) || |guest|::overlaps(buffer, MAP_BYTES, version, 4u64);
+    ) || |guest|::overlaps(buffer, required, version, 4u64);
     let outcome: Outcome = match {
         !ok_size || image_limit <= IMAGE_BASE || image_limit >= |tables|::FRAMEBUFFER -> Outcome::Malformed,
-        capacity < MAP_BYTES -> {
-            |guest|::store(ram, size, MAP_BYTES);
+        loader_pages >((|tables|::FRAMEBUFFER -% image_limit) >> 12u64) -> Outcome::Malformed,
+        capacity < required -> {
+            |guest|::store(ram, size, required);
             Outcome::TooSmall
         },
-        !ok_stack || !ok_buffer || !ok_extra || alias || buffer >= limit || limit > ram.length -> Outcome::Malformed,
-        buffer <= ram.length && MAP_BYTES <= ram.length - buffer -> {
-            emit(@mutable ram[buffer..buffer + MAP_BYTES], image_limit);
-            |guest|::store(ram, size, MAP_BYTES);
+        !ok_stack || !ok_buffer || !ok_extra || alias -> Outcome::Malformed,
+        buffer <= ram.length && required <= ram.length - buffer && required >= MAP_BYTES -> {
+            emit(@mutable ram[buffer..buffer + required], image_limit, loader_start);
+            |guest|::store(ram, size, required);
             |guest|::store(ram, map_key, key);
             |guest|::store(ram, stride, DESCRIPTOR_BYTES);
             |guest|::store32(ram, version, 1u32);

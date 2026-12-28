@@ -132,6 +132,38 @@ The language PPM had SHA-256
 This comparison covers the installer screen across architectures.
 The x86 run used the edited GRUB configuration above.
 
+### Reach the guided storage page
+
+From the rich mode checkpoint, use Subiquity's cursor sequences to
+pace the answers. Each empty send line presses Enter. The choices were
+rich mode, English, English (US) keyboard, Ubuntu Server, continue
+without network, blank proxy and the default archive mirror. The
+installer reported that it could not check the mirror offline.
+
+Use the [expanded sparse budget](../devices/ata_stream/#increase-the-write-budget-of-a-saved-disk)
+for the blank SATA disk. The host needs room for two large compressed
+states, guest memory, the ISO and disk pages. Reserve each output name
+for one invocation and check pipeline status before reusing its result.
+
+```
+gzip -dc build/chooser.osfc.gz | build/reset/osemu_reset --ram=4096 --load \
+  --steps=14000000000 \
+  $'--save-send=\n\x1b[10;19H\x1b[?25h\n\n\x1b[22;36H\x1b[?25h\n\n\x1b[22;36H\x1b[?25h\n\n\x1b[22;29H\x1b[?25h\n\n\x1b[22;36H\x1b[?25h\n\n\x1b[22;36H\x1b[?25h\n\n\x1b[?25h' \
+  --sparse=64,16384 --cdrom system.iso 2>build/update.log | gzip -1 >build/update.osfc.gz
+gzip -dc build/update.osfc.gz | build/reset/osemu_reset --ram=4096 --load \
+  --steps=10000000000 $'--save-send=\n\x1b[6;4H\x1b[?25h' \
+  --cdrom system.iso 2>build/guided.log | gzip -1 >build/guided.osfc.gz
+```
+
+The first command stopped on **Continue without updating** at step
+189,062,145,628. The second selected it and reached **Guided storage
+configuration** at step 190,734,519,925. Subiquity offered
+`OsEmu_SATA_Disk_CATHEDRAL-LAB-DATA` as a 64.000G local disk with
+LVM selected. The AHCI counters showed zero disk writes through this
+point. The checkpoint precedes partitioning. From here five Tabs
+focus **Done**. Both the page text and cursor coordinates depend on
+the specific installer version and terminal size.
+
 ## Direct Linux with the unmodified disc
 
 Use the matching netboot `amd64/linux` and `amd64/initrd`. Both files

@@ -1,4 +1,6 @@
 use ide.omg;
+use optical_state.omg as optical;
+use {omega}/language/core/collections/slice.omg;
 
 public trait IdeTests {
     machine run()
@@ -51,6 +53,204 @@ machine get<'a>(
     let reply: |ide|::Read = |ide|::read(ctl, port, 1u8);
     check(reply.handled);
     reply.value
+}
+
+machine optical_identify_checkpoint()
+    satisfies IdeTests::run
+{
+    mutable absent: [u8; 1];
+    mutable image: [u8; 2048];
+    mutable saved: [u8; 176];
+    mutable ctl: |ide|::Controller = |ide|::attach_cd(@mutable absent[0u64..0u64], @image[..]);
+    enable(@mutable ctl);
+    check(|ide|::config_write(@mutable ctl, 0x44u8, 1u8, 0xA5u32));
+    put(@mutable ctl, 0x177u16, 0xA1u32);
+    _ = |ide|::read(@mutable ctl, 0x170u16, 4u8);
+    check(|optical|::save(@ctl, @mutable saved[..]));
+    let next: u32 = |ide|::read(@mutable ctl, 0x170u16, 4u8).value;
+    put(@mutable ctl, 0x376u16, 4u32);
+    check(|ide|::config_write(@mutable ctl, 4u8, 1u8, 0u32));
+    ctl.fixed_ports = true;
+    check(|optical|::restore(@mutable ctl, @saved[..]));
+    check(!ctl.fixed_ports && ctl.command == 1u32 && ctl.slave_timing == 0xA5u32 && |ide|::cd_interrupt(@ctl));
+    check(ctl.cd.controller.cursor == 4u64 && ctl.cd.controller.remaining == 508u64);
+    check(|ide|::read(@mutable ctl, 0x170u16, 4u8).value == next);
+    put(@mutable ctl, 0x1F7u16, 0xECu32);
+    check(get(@mutable ctl, 0x1F7u16) == 0u32 && !|ide|::interrupt(@ctl));
+}
+
+machine optical_packet_checkpoint()
+    satisfies IdeTests::run
+{
+    mutable absent: [u8; 1];
+    mutable image: [u8; 4096];
+    image[2048] = 0xABu8;
+    image[2051] = 0xCDu8;
+    image[2052] = 0xEFu8;
+    mutable saved: [u8; 176];
+    mutable ctl: |ide|::Controller = |ide|::attach_cd(@mutable absent[0u64..0u64], @image[..]);
+    ctl.fixed_ports = true;
+    put(@mutable ctl, 0x174u16, 5u32); // four-byte bursts until the final phase
+    put(@mutable ctl, 0x175u16, 0u32);
+    put(@mutable ctl, 0x177u16, 0xA0u32);
+    check(|ide|::write(@mutable ctl, 0x170u16, 4u8, 0x28u32)); // READ(10)
+    check(|ide|::write(@mutable ctl, 0x170u16, 2u8, 0x100u32)); // LBA 1
+    check(|optical|::save(@ctl, @mutable saved[..]));
+    put(@mutable ctl, 0x376u16, 4u32);
+    ctl.fixed_ports = false;
+    check(|optical|::restore(@mutable ctl, @saved[..]));
+    check(ctl.fixed_ports && !|ide|::cd_interrupt(@ctl) && ctl.cd.controller.cursor == 6u64);
+    check(|ide|::write(@mutable ctl, 0x170u16, 2u8, 0u32));
+    check(|ide|::write(@mutable ctl, 0x170u16, 4u8, 1u32));
+    check(|ide|::cd_interrupt(@ctl) && get(@mutable ctl, 0x177u16) == 0x58u32);
+    check(|ide|::read(@mutable ctl, 0x170u16, 2u8).value == 0xABu32);
+    check(|optical|::save(@ctl, @mutable saved[..]));
+    check(|ide|::read(@mutable ctl, 0x170u16, 4u8).value == 0xCD00u32 && |ide|::cd_interrupt(@ctl));
+    check(|optical|::restore(@mutable ctl, @saved[..]));
+    check(!|ide|::cd_interrupt(@ctl) && ctl.cd.controller.remaining == 2u64);
+    check(|ide|::read(@mutable ctl, 0x170u16, 4u8).value == 0xCD00u32 && |ide|::cd_interrupt(@ctl));
+    put(@mutable ctl, 0x376u16, 2u32);
+    check(|optical|::save(@ctl, @mutable saved[..]));
+    check(|optical|::restore(@mutable ctl, @saved[..]) && !|ide|::cd_interrupt(@ctl));
+    put(@mutable ctl, 0x376u16, 0u32);
+    check(|ide|::cd_interrupt(@ctl) && |ide|::read(@mutable ctl, 0x170u16, 4u8).value == 0xEFu32);
+}
+
+machine optical_sense_checkpoint()
+    satisfies IdeTests::run
+{
+    mutable absent: [u8; 1];
+    mutable image: [u8; 2048];
+    mutable saved: [u8; 176];
+    mutable ctl: |ide|::Controller = |ide|::attach_cd(@mutable absent[0u64..0u64], @image[..]);
+    enable(@mutable ctl);
+    packet(@mutable ctl, 0x28u32, 0x100u32, 1u32); // outside disc
+    check(get(@mutable ctl, 0x177u16) == 0x51u32 && |optical|::save(@ctl, @mutable saved[..]));
+    put(@mutable ctl, 0x177u16, 8u32);
+    check(|optical|::restore(@mutable ctl, @saved[..]));
+    check(ctl.cd.controller.medium.sense == 5u8 && ctl.cd.controller.medium.asc == 0x21u8);
+    packet(@mutable ctl, 3u32, 13u32, 0u32); // REQUEST SENSE, odd final byte
+    check(|ide|::read(@mutable ctl, 0x170u16, 4u8).value == 0x00050070u32);
+    _ = |ide|::read(@mutable ctl, 0x170u16, 4u8);
+    _ = |ide|::read(@mutable ctl, 0x170u16, 4u8);
+    check(ctl.cd.controller.remaining == 1u64 && |optical|::save(@ctl, @mutable saved[..]));
+    check(|ide|::read(@mutable ctl, 0x170u16, 4u8).value == 0x21u32 && ctl.cd.controller.medium.sense == 0u8);
+    check(|optical|::restore(@mutable ctl, @saved[..]) && ctl.cd.controller.medium.sense == 5u8);
+    check(|ide|::read(@mutable ctl, 0x170u16, 2u8).value == 0x21u32 && ctl.cd.controller.medium.sense == 0u8);
+    check(|optical|::save(@ctl, @mutable saved[..]) && |optical|::restore(@mutable ctl, @saved[..]));
+}
+
+machine optical_change_checkpoint()
+    satisfies IdeTests::run
+{
+    mutable absent: [u8; 1];
+    mutable image: [u8; 2048];
+    mutable saved: [u8; 176];
+    mutable ctl: |ide|::Controller = |ide|::attach_cd(@mutable absent[0u64..0u64], @image[..]);
+    enable(@mutable ctl);
+    packet(@mutable ctl, 0x1Bu32, 2u32, 0u32); // eject
+    check(ctl.cd.controller.medium.tray_open && |optical|::save(@ctl, @mutable saved[..]));
+    packet(@mutable ctl, 0x1Bu32, 3u32, 0u32); // load
+    check(|optical|::restore(@mutable ctl, @saved[..]) && ctl.cd.controller.medium.tray_open);
+    packet(@mutable ctl, 0x1Bu32, 3u32, 0u32);
+    packet(@mutable ctl, 0x1Eu32, 1u32, 0u32); // prevent eject
+    check(ctl.cd.controller.medium.locked && ctl.cd.controller.medium.attention);
+    packet(@mutable ctl, 0x014Au32, 16u32, 8u32); // GET EVENT STATUS
+    _ = |ide|::read(@mutable ctl, 0x170u16, 4u8);
+    check(ctl.cd.controller.medium.change == 0u8 && |optical|::save(@ctl, @mutable saved[..]));
+    check(|optical|::restore(@mutable ctl, @saved[..]));
+    check(|ide|::read(@mutable ctl, 0x170u16, 4u8).value == 0x0202u32);
+    packet(@mutable ctl, 0u32, 0u32, 0u32);
+    check(ctl.cd.controller.medium.sense == 6u8 && ctl.cd.controller.medium.locked);
+    put(@mutable ctl, 0x376u16, 4u32);
+    check(|optical|::save(@ctl, @mutable saved[..]));
+    put(@mutable ctl, 0x376u16, 0u32);
+    check(|optical|::restore(@mutable ctl, @saved[..]));
+    check(get(@mutable ctl, 0x376u16) == 0x80u32);
+}
+
+machine optical_reject_corruption()
+    satisfies IdeTests::run
+{
+    mutable absent: [u8; 1];
+    mutable image: [u8; 4096];
+    mutable saved: [u8; 176];
+    mutable before: [u8; 176];
+    mutable after: [u8; 176];
+    mutable ctl: |ide|::Controller = |ide|::attach_cd(@mutable absent[0u64..0u64], @image[..]);
+    enable(@mutable ctl);
+    packet(@mutable ctl, 0x28u32, 0x100u32, 1u32);
+    check(|optical|::save(@ctl, @mutable saved[..]));
+    _ = |ide|::read(@mutable ctl, 0x170u16, 2u8);
+    check(|ide|::config_write(@mutable ctl, 4u8, 1u8, 0u32));
+    check(|optical|::save(@ctl, @mutable before[..]));
+    check(!|slice|::bytes_equal(@before[..], @saved[..]));
+    reject(@mutable ctl, @saved, 0u64, 0u8); // magic
+    reject(@mutable ctl, @saved, 4u64, 2u8); // version
+    reject(@mutable ctl, @saved, 16u64, 3u8); // PCI command
+    reject(@mutable ctl, @saved, 21u64, 4u8); // reserved IDETIM
+    reject(@mutable ctl, @saved, 28u64, 2u8); // noncanonical bool
+    reject(@mutable ctl, @saved, 29u64, 4u8); // unknown phase
+    reject(@mutable ctl, @saved, 37u64, 0x50u8); // missing DRQ
+    reject(@mutable ctl, @saved, 40u64, 1u8); // odd cursor
+    reject(@mutable ctl, @saved, 47u64, 255u8); // outside response
+    reject(@mutable ctl, @saved, 49u64, 0u8); // zero limit
+    reject(@mutable ctl, @saved, 57u64, 0u8); // impossible remaining
+    reject(@mutable ctl, @saved, 65u64, 16u8); // disc overrun
+    reject(@mutable ctl, @saved, 73u64, 0u8); // different LBA than CDB
+    reject(@mutable ctl, @saved, 79u64, 255u8); // invalid start
+    reject(@mutable ctl, @saved, 80u64, 0u8); // oversized inline reply
+    reject(@mutable ctl, @saved, 87u64, 6u8); // mismatched sense
+    reject(@mutable ctl, @saved, 95u64, 1u8); // reserved
+    reject(@mutable ctl, @saved, 96u64, 0x12u8); // wrong command
+    reject(@mutable ctl, @saved, 175u64, 1u8); // malformed response
+    check(|optical|::save(@ctl, @mutable after[..]) && |slice|::bytes_equal(@before[..], @after[..]));
+    check(|optical|::restore(@mutable ctl, @saved[..]));
+    check(ctl.cd.controller.cursor == 0u64 && ctl.command == 1u32);
+
+    machine reject<'a>(
+        ctl: @mutable |ide|::Controller<'a>,
+        good: @[u8; 176],
+        at: u64,
+        byte: u8
+    )
+        requires at < 176u64
+        crashes? Trap
+    {
+        mutable bad: [u8; 176] = $good;
+        bad[at] = byte;
+        check(!|optical|::restore(ctl, @bad[..]));
+    }
+}
+
+machine optical_reject_layout()
+    satisfies IdeTests::run
+{
+    mutable absent: [u8; 1];
+    mutable empty: [u8; 1];
+    mutable other: [u8; 1];
+    mutable image: [u8; 2048];
+    mutable hdd: [u8; 2048];
+    mutable saved: [u8; 176];
+    mutable wrong: [u8; 177];
+    wrong[0] = 42u8;
+    mutable ctl: |ide|::Controller = |ide|::attach_cd(@mutable absent[0u64..0u64], @image[..]);
+    mutable nodisc: |ide|::Controller = |ide|::attach_cd(@mutable empty[0u64..0u64], "");
+    mutable disk: |ide|::Controller = |ide|::attach_cd(@mutable hdd[..], @image[..]);
+    mutable none: |ide|::Controller = |ide|::attach(@mutable other[0u64..0u64]);
+    check(!|optical|::save(@ctl, @mutable wrong[..]));
+    check(!|optical|::save(@ctl, @mutable wrong[0u64..175u64]) && wrong[0] == 42u8);
+    check(!|optical|::restore(@mutable ctl, @wrong[..]));
+    check(!|optical|::restore(@mutable ctl, @wrong[0u64..175u64]));
+    check(|optical|::save(@ctl, @mutable saved[..]));
+    check(!|optical|::restore(@mutable nodisc, @saved[..]));
+    check(!|optical|::save(@disk, @mutable saved[..]) && !|optical|::restore(@mutable disk, @saved[..]));
+    check(!|optical|::save(@none, @mutable saved[..]) && !|optical|::restore(@mutable none, @saved[..]));
+    check(|optical|::restore(@mutable ctl, @saved[..]));
+    enable(@mutable nodisc);
+    packet(@mutable nodisc, 0u32, 0u32, 0u32);
+    check(|optical|::save(@nodisc, @mutable saved[..]) && |optical|::restore(@mutable nodisc, @saved[..]));
+    check(nodisc.cd.controller.medium.sense == 2u8 && nodisc.cd.controller.medium.asc == 0x3Au8);
 }
 
 machine test_configuration()

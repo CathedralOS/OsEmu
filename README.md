@@ -14,7 +14,7 @@ reached interactive shells in Alpine and Ubuntu.
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `521c3d6` or newer for the x86-64 interpreter and checkpoints.
+directories. Use Silicon `a40b4b8` or newer for the processors and checkpoints.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```
@@ -35,8 +35,9 @@ explicit unhandled result.
 The native Linux and EFI runners enable the translation and instruction
 caches. The latter revalidates guest code against physical memory on
 each fetch, using page-contained 64-bit reads on ordinary RAM. The cold
-machine restricts this optimization to extended RAM with A20 open and
-VGA memory decoding off.
+machine restricts this optimization to extended RAM with A20 open,
+below both enabled VGA BARs. It checks the limit again after each
+instruction so moving a BAR cannot leave a cached RAM aperture in use.
 
 ```
 omega build --compare-tests devices/build.omg
@@ -197,6 +198,8 @@ to build the primary ESP and supply the harness's `guest.raw` as data.
 Both images stay unchanged on the host. The optional leading
 `--frame=STEPS` puts the visible VBE frame on stdout as a PPM and moves
 serial data to stderr. The run returns 1 when it reaches its step limit.
+See the [frame capture lab](docs/reset-frame.md) for scheduled input,
+GRUB menu comparisons and a private serial-console ISO.
 The [ESP generator](tools/esp/) creates a 64 MiB GPT disk from an EFI
 binary and an optional Cathedral bundle. The generated disk with the
 archived kernel alone passed all 27 checks in QEMU with OVMF on the

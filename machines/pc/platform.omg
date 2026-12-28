@@ -69,15 +69,36 @@ machine register(
 }
 
 // The cold profile's contiguous extended RAM is disjoint from the
-// legacy apertures, flash, and both APICs. Guest-mapped VGA BARs can
-// override RAM, so disable this shortcut when memory decode is enabled.
+// legacy apertures, flash, and both APICs. Never speculate into a
+// guest-mapped VGA BAR, even for the last unaligned qword before it.
 machine ordinary<'m>(
     system: @System<'m>,
     address: u64
 ) -> bool8
     reaches none
 {
-    address >= 0x100000u64 && address <= 0xFEBFFFF8u64 && !system.memory.mask_a20 && (system.video.command & 2u32) == 0u32
+    let end: u64 = address +% 8u64;
+    address >= 0x100000u64 && address <= 0xFEBFFFF8u64 && !system.memory.mask_a20 && ((system.video.command & 2u32) == 0u32 || ((system.video.framebuffer == 0u64
+        || end <= system.video.framebuffer) && (system.video.mmio == 0u64 || end <= system.video.mmio)))
+}
+
+// Keep wide code fetches below the first live BAR. Recompute at each
+// instruction boundary because PCI configuration writes can move it.
+machine fetch_end(
+    video: @|vga|::Controller,
+    size: u64
+) -> u64
+    reaches none
+{
+    let top: u64 = match video.framebuffer != 0u64 && video.framebuffer < size {
+        true -> video.framebuffer,
+        false -> size
+    };
+    transition {
+        (video.command & 2u32) == 0u32 -> size,
+        video.mmio != 0u64 && video.mmio < top -> video.mmio,
+        _ -> top
+    }
 }
 
 public machine read<'m>(
@@ -259,11 +280,8 @@ public machine advance<'m>(
 {
     system.memory.mask_a20 = !|ports|::a20(@board.devices);
     board.processor.code_cache.ram_start = 0x100000u64;
-    board.processor.code_cache.ram_end = match system.memory.ram.base == 0u64 && system.memory.ram.data_bytes.length <= 0xFEC00000u64 && ordinary(
-            system,
-            0x100000u64
-        ) {
-        true -> system.memory.ram.data_bytes.length,
+    board.processor.code_cache.ram_end = match system.memory.ram.base == 0u64 && system.memory.ram.data_bytes.length <= 0xFEC00000u64 && !system.memory.mask_a20 {
+        true -> fetch_end(@system.video, system.memory.ram.data_bytes.length),
         false -> 0u64
     };
     system.memory.pam_low = board.pci.chipset.pam_low;

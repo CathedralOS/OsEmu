@@ -1,0 +1,161 @@
+# Capture a VGA frame from reset
+
+The reset runner starts at physical `0xfffffff0`, executes the firmware
+and lets it discover the PCI display and storage devices. Use
+`--frame=STEPS` as the **first** argument. This leaves stdout for a single
+binary P6 PPM image. Serial output, firmware debug text and the stop
+reason go to stderr. Without this option the runner sends serial bytes
+to stdout as usual.
+
+The runner reads the visible VBE viewport from private VGA memory. It
+uses the current resolution, stride, pan offsets, color depth and DAC
+state. There is no assumption about where the firmware assigned the PCI
+framebuffer BAR. This capture path supports 8, 15, 16, 24 and 32 bits per
+pixel. It does not render legacy text or planar modes.
+
+| Status | What to check |
+| --- | --- |
+| 0 | The guest halted normally or wrote the success value to the debug port. |
+| 1 | Read the stop reason. A step limit is expected for a running menu. An earlier guest fault can also leave a frame. |
+| 2 | Check the arguments, media, display mode and output stream. If no VBE viewport is active there is no PPM. Discard incomplete output. |
+
+The commands below use a matching Homebrew QEMU 11.0.2 firmware pair
+and the Alpine 3.22.2 x86-64 virt ISO. The runner copies the VARS
+template into private memory each time.
+
+```
+omega build --build-dir build/reset apps/reset/build.omg
+omega build --compare-tests apps/reset/scanout/build.omg
+FW=/opt/homebrew/share/qemu
+CODE="$FW/edk2-x86_64-code.fd"
+VARS="$FW/edk2-i386-vars.fd"
+ISO=build/linux/alpine-virt-3.22.2-x86_64.iso
+build/reset/osemu_reset --frame=1500000000 --cdrom "$ISO" "$VARS" \
+  < "$CODE" > build/alpine.ppm 2> build/alpine.log
+```
+
+The original ISO reached GNU GRUB 2.12 and displayed **Booting Linux
+virt** at this limit. The PPM was 1280 by 800 pixels and 3,072,016 bytes.
+This verifies the optical boot and the displayed loader message. It
+does not establish Linux userspace startup.
+
+For a primary disk use `--frame=STEPS VARS.fd DISK.raw`. With a CD and
+primary disk use `--frame=STEPS --cdrom IMAGE.iso VARS.fd DISK.raw`.
+Use `--secondary DATA.raw` in place of the optical option for a second
+ATA disk. Both options use the secondary master.
+
+## Hold GRUB for comparison
+
+Alpine's original GRUB menu times out after one second. The
+[configuration tool](../tools/grub-config/) can replace the text in
+a private copy without resizing the file. It checks the ISO9660 primary
+volume descriptor in block 16 and follows `BOOT/GRUB/GRUB.CFG;1`.
+It expects 2,048-byte logical blocks and one contiguous extent per
+selected entry. It checks the little- and big-endian lengths and
+locations, rejects oversized replacements and pads the remaining file
+bytes with spaces. It supports ISO files up to 128 MiB. Use a distinct
+output path and keep the original for comparison.
+
+Save this 142-byte input as `build/menu.cfg` with LF line endings and a
+final newline. The original file has space for 143 bytes.
+
+```text
+set timeout=-1
+menuentry "Linux virt" {
+linux /boot/vmlinuz-virt modules=loop,squashfs,sd-mod,usb-storage quiet
+initrd /boot/initramfs-virt
+}
+```
+
+```
+omega build --compare-tests --build-dir build/grub tools/grub-config/build.omg
+build/grub/grub_config "$ISO" < build/menu.cfg > build/menu.iso
+build/reset/osemu_reset --frame=1300000000 --cdrom build/menu.iso "$VARS" \
+  < "$CODE" > build/menu.ppm 2> build/menu.log
+```
+
+For a reference boot, copy the VARS template first. The monitor
+accepts `screendump build/reference.ppm` once the menu appears, followed
+by `quit`.
+
+```
+cp "$VARS" build/reference-vars.fd
+qemu-system-x86_64 -machine pc -cpu Haswell -accel tcg -m 256M -smp 1 \
+  -display none -serial file:build/reference.log -monitor stdio -no-reboot -net none \
+  -drive if=pflash,format=raw,readonly=on,file="$CODE" \
+  -drive if=pflash,format=raw,file=build/reference-vars.fd \
+  -drive media=cdrom,format=raw,file=build/menu.iso,if=ide,index=2
+cmp build/menu.ppm build/reference.ppm
+```
+
+On this firmware pair both runs produced byte-identical menu frames.
+The stock disc also showed the same menu at `--frame=1000000000`.
+
+| Input or output | SHA-256 |
+| --- | --- |
+| CODE | `33090cc07675baa5190d9f1e84bf5176b33bcbfa9bacac522961150cdb6dbb2a` |
+| Initial VARS | `5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e` |
+| Original ISO | `b6c45d69829b1b0416ada798353805099d57b8bef9093b85a8319fe5373595d5` |
+| Held-menu ISO | `8ec82d76ef886cf5ac73c56f52e4cb4686c690013cad9f74f0c11fad515c7de1` |
+| GRUB menu PPM | `570deac11bfc7e151a1193a0a71b6bbd3c18df664b742faffdee8401c871cc14` |
+| Stock Booting Linux virt PPM | `783df96751a875ebdc6e677e3a1a4e25676d26ff1145ecd32576fe9cb4577b6b` |
+
+## Send PS/2 input
+
+The limit counts runner steps from reset, including firmware execution
+and interrupt handling. Set a limit of 1 to 10,000,000,000 and append
+up to 64 comma-separated events. The step indices start at zero, must
+increase strictly and must be smaller than the limit. The runner
+offers each event to the emulated controller before that step. If the
+controller refuses an event the log identifies the step.
+
+- `STEP:key:SCAN:EXTENDED:PRESSED` uses decimal set 2 scan codes and
+  two flags of 0 or 1.
+- `STEP:mouse:DX:DY:BUTTONS` accepts relative movements from -255
+  through 255, positive Y up, with a three-bit button mask.
+
+To press and release Enter at the held menu, run
+
+```
+build/reset/osemu_reset \
+  '--frame=1650000000,1300000000:key:90:0:1,1304000000:key:90:0:0' \
+  --cdrom build/menu.iso "$VARS" < "$CODE" > build/enter.ppm 2> build/enter.log
+```
+
+The control run with `--frame=1650000000` and no key events still
+matched the held menu. With the events above, the menu cleared to a
+cursor and the log showed OVMF loading the Linux EFI image at
+`0xCF14000`, entry point `0xDA44F6D`. Both runs reached the step limit.
+
+## Boot the Alpine initramfs on the serial console
+
+Save the following three lines as `build/serial.cfg` with LF endings
+and one final newline. This input is 127 bytes.
+
+```text
+linux /boot/vmlinuz-virt console=ttyS0 earlyprintk=serial nokaslr noapic nosmp rdinit=/bin/sh
+initrd /boot/initramfs-virt
+boot
+```
+
+```
+build/grub/grub_config "$ISO" < build/serial.cfg > build/serial.iso
+build/reset/osemu_reset --cdrom build/serial.iso "$VARS" \
+  < "$CODE" > build/serial.out 2> build/serial.log
+```
+
+`grub_config` takes one positional argument, the original ISO path.
+It reads nonempty, NUL-free configuration bytes from stdin and writes
+the complete copy to stdout. There are no editing flags. Check for
+status 0 before using the output. This recipe changed only the original
+143-byte file at byte offset 17,762,304. The resulting image has SHA-256
+`810ceea7ae2267a6ed0d8da7d9b571b6b19d51b93c5e42e1c45941c9e1565ce9`.
+
+`console=ttyS0` and `earlyprintk=serial` send Linux output to the first
+serial port. `nokaslr` keeps kernel addresses reproducible. `noapic`
+disables the I/O APIC and `nosmp` selects a single CPU. The
+`rdinit=/bin/sh` entry runs a shell as PID 1 from the initramfs. This
+bypasses Alpine's normal init and installation workflow. Omitting
+`--frame` keeps the serial stream on stdout. In QEMU, replace the
+menu ISO above with the serial ISO and use `-serial stdio -monitor none`
+to interact with this shell.

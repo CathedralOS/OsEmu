@@ -31,7 +31,7 @@ const CPU: u64 = 128u64;
 const IO: u64 = CPU + |processor|::SIZE;
 const IRQ: u64 = IO + |devices|::SIZE;
 const VGA: u64 = IRQ + |apic|::SIZE;
-const STORAGE: u64 = VGA + |video|::SIZE;
+public const STORAGE: u64 = VGA + |video|::SIZE;
 public const FIXED: u64 = STORAGE + |drives|::SIZE;
 public const MAX_IMAGE: u64 = 0x200000000u64;
 
@@ -134,6 +134,60 @@ public machine topology(
     transition layout.valid && valid && layout.size == src.length -% h.disk_start {
         true -> layout,
         false -> |payload|::Layout { .. }
+    }
+}
+
+// The CPU record has its own integrity check. This is an allocation and
+// inspection query only. Restore also checks all CPU and board invariants.
+public machine processor_summary(
+    src: @[u8]
+) -> |processor|::Summary
+    reaches none
+{
+    transition src.length >= FIXED {
+        true -> |processor|::summary(@src[CPU..IO]),
+        false -> |processor|::Summary { .. }
+    }
+}
+
+// Verify the container and the streams needed for offline extraction,
+// without allocating guest RAM or requiring the external optical image.
+// Consumers mutating devices must additionally restore those records.
+public machine inspect(
+    src: @[u8]
+) -> Status
+    reaches none
+{
+    let h: Header = header(src);
+    transition {
+        !h.valid || src.length < FIXED -> Status::Format,
+        _ -> checked(src, h)
+    }
+
+    machine checked(
+        src: @[u8],
+        h: Header
+    ) -> Status
+        requires src.length >= FIXED
+        reaches none
+    {
+        let sealed: bool8 = |b|::load_u64_le(src, 0u64) == |codec|::fnv1a_hash_bytes(@src[8..]);
+        let d: |payload|::Layout = topology(src);
+        let ok: bool8 = sealed && processor_summary(src).valid;
+        let media: bool8 = ok && d.valid && h.disk_start <= src.length && |payload|::validate(@src[STORAGE..FIXED], @src[h.disk_start..]);
+        let disc: bool8 = d.disc_bytes == |b|::load_u64_le(src, 56u64);
+        let ram: bool8 = media && h.ram_start <= h.vram_start && h.vram_start <= h.disk_start && h.disk_start <= src.length && |pages|::validate_bank(
+            h.ram,
+            @src[h.ram_start..h.vram_start]
+        ) && |pages|::validate(h.vram, @src[h.vram_start..h.disk_start]);
+        transition {
+            !sealed -> Status::Checksum,
+            !ok -> Status::Cpu,
+            !media -> Status::Storage,
+            !disc -> Status::Disc,
+            !ram -> Status::Pages,
+            _ -> Status::Ok
+        }
     }
 }
 

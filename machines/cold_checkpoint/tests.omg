@@ -40,6 +40,7 @@ machine invalid_lengths()
 {
     mutable data_bytes: [u8; 14552];
     expect(!|image|::header(@data_bytes[..127]).valid);
+    expect(|image|::inspect(@data_bytes[..127]) in |image|::Status::Format && !|image|::processor_summary(@data_bytes[..127]).valid);
     |b|::store_u64_le(@mutable data_bytes[..], 8u64, 0x008000014346534Fu64);
     |b|::store_u64_le(@mutable data_bytes[..], 24u64, 0x100000000u64);
     |b|::store_u64_le(@mutable data_bytes[..], 32u64, 0x1000000u64);
@@ -97,6 +98,8 @@ machine test_writable_pair()
     expect(|image|::measure(@system) == bytes.length);
     expect(|image|::save(@board, @system, 100u64, @mutable bytes[..]) in |image|::Status::Ok);
     expect(|image|::header(@bytes[..]).disk_start == 14552u64);
+    expect(|image|::inspect(@bytes[..]) in |image|::Status::Ok);
+    expect(|image|::processor_summary(@bytes[..]).valid && |image|::processor_summary(@bytes[..]).rip == board.processor.rip);
     expect(bytes[16599] == 11u8 && bytes[16600] == 22u8);
     match system.disk.drive.media.length == 2048u64 && system.disk.second in |ide|::Secondary::Disk && system.disk.second.data.media.length == 4096u64 {
         true -> {
@@ -107,6 +110,7 @@ machine test_writable_pair()
     };
     expect(|image|::restore(@mutable board, @mutable system, @bytes[..]) in |image|::Status::Storage);
     bytes[16600] = 23u8;
+    expect(|image|::inspect(@bytes[..]) in |image|::Status::Checksum);
     expect(|image|::restore_fresh(@mutable board, @mutable system, @bytes[..]) in |image|::Status::Checksum);
     expect(system.disk.drive.media.length == 2048u64 && system.disk.drive.media[2047] == 0u8);
     bytes[16600] = 22u8;
@@ -160,6 +164,7 @@ machine sparse_virtio_restart()
     expect(|image|::measure(@system) == bytes.length);
     expect(|image|::save(@board, @system, 100u64, @mutable bytes[..]) in |image|::Status::Ok);
     expect(|image|::header(@bytes[..]).virtio && |image|::topology(@bytes[..]).first.sparse);
+    expect(|image|::inspect(@bytes[..]) in |image|::Status::Ok);
     expect(|image|::topology(@bytes[..]).first.allocated == 1u64 && |image|::topology(@bytes[..]).first.sectors == 256u64);
     // Resume as the loader does, with an uninitialized private arena.
     system.disk.drive.layout = |sparse|::Layout { mode: |sparse|::Mode::Raw, .. };

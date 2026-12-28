@@ -30,11 +30,33 @@ build/change-disc/change_disc --eject setup.iso <build/setup.osfc >build/open.os
 build/change-disc/change_disc setup.iso drivers.iso <build/open.osfc >build/inserted.osfc
 ```
 
+## Use read-only mappings
+
+Put `--map-iso` first to map both discs or to eject a mapped disc.
+Each file can be up to 16 GiB. Use stable local files and keep them
+unchanged for the whole command. External writes can affect a mapping
+and truncating a mapped file can terminate the process. Fingerprinting
+still reads each disc in full. Use the runner's `--map-iso` option
+when the disc to resume exceeds 8 GiB.
+
+```
+build/change-disc/change_disc --map-iso setup.iso drivers.iso <build/setup.osfc >build/drivers.osfc
+build/change-disc/change_disc --map-iso --eject drivers.iso <build/drivers.osfc >build/ejected.osfc
+```
+
+Mapped exchange and eject produced byte-identical results to the
+copying mode with two 65 MiB Alpine discs. Changing from a
+[16 GiB padded disc](../../docs/installer-menu.md#check-the-final-sector-above-8-gib)
+back to the 65 MiB APIC disc caused one optical check condition.
+Linux reported 133,120 sectors of 512 bytes after the first read,
+then read the serial kernel command from optical block 8673.
+
 ## Behavior and limits
 
 - The original disc must match both the stored length and fingerprint.
   The replacement can be shorter or longer. Each file must be regular,
-  nonempty, at most 8 GiB and contain whole 2,048-byte sectors.
+  nonempty and contain whole 2,048-byte sectors. Copy mode allows
+  up to 8 GiB per image.
 - The tool checks the OSFC envelope, page streams and disk payload.
   It restores the primary disk in private scratch space, decodes the
   storage controllers and checks their canonical records. It refuses

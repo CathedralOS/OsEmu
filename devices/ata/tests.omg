@@ -1,8 +1,119 @@
 use ata.omg;
+use trim.omg;
+use sparse.omg as pages;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg as memory;
 
 public trait AtaTests {
     machine run()
         crashes? Trap;
+}
+
+machine trim_partial_and_merge()
+    satisfies AtaTests::run
+{
+    mutable media: [u8; 4096];
+    mutable block: [u8; 512];
+    |memory|::fill_bytes(@mutable media[..], 0x77u8);
+    |memory|::fill_bytes(@mutable block[..], 0u8);
+    mutable d: |ata|::Drive = |ata|::attach(@mutable media[..]);
+    |bytes|::store_u64_le(@mutable block[..], 0u64, 0x0002_0000_0000_0004u64);
+    |bytes|::store_u64_le(@mutable block[..], 8u64, 0x0003_0000_0000_0002u64);
+    |bytes|::store_u64_le(@mutable block[..], 16u64, 0x0001_0000_0000_0001u64);
+    |bytes|::store_u64_le(@mutable block[..], 24u64, 0x0000_FFFF_FFFF_FFFFu64);
+    |bytes|::store_u64_le(@mutable block[..], 504u64, 0x0002_0000_0000_0007u64);
+    check(!|trim|::execute(@mutable d, @block[..]));
+    check(d.media.length == 4096u64 && d.media[512] == 0x77u8 && d.media[2048] == 0x77u8);
+    |bytes|::store_u64_le(@mutable block[..], 504u64, 0x0001_8000_0000_0000u64);
+    check(!|trim|::execute(@mutable d, @block[..]) && !|trim|::execute(@mutable d, @block[..511]));
+    |bytes|::store_u64_le(@mutable block[..], 504u64, 0x0001_0000_0000_0007u64);
+    check(|trim|::execute(@mutable d, @block[..]));
+    check(d.media.length == 4096u64 && d.media[511] == 0x77u8 && d.media[512] == 0u8 && d.media[3071] == 0u8);
+    check(d.media.length == 4096u64 && d.media[3072] == 0x77u8 && d.media[3583] == 0x77u8 && d.media[3584] == 0u8);
+}
+
+machine trim_sparse_compaction()
+    satisfies AtaTests::run
+{
+    mutable media: [u8; 196628];
+    mutable block: [u8; 512];
+    mutable sector: [u8; 512];
+    mutable d: |ata|::Drive = |ata|::attach(@mutable media[..]);
+    check(|ata|::blank(@mutable d, 513u64) && d.layout.capacity == 3u64);
+    |memory|::fill_bytes(@mutable sector[..], 0x5Au8);
+    check(|pages|::write(d.media, @mutable d.layout, 512u64, @sector[..]));
+    check(|pages|::write(d.media, @mutable d.layout, 1u64, @sector[..]));
+    check(|pages|::write(d.media, @mutable d.layout, 128u64, @sector[..]));
+    check(|pages|::write(d.media, @mutable d.layout, 129u64, @sector[..]));
+    |memory|::fill_bytes(@mutable block[..], 0u8);
+    |bytes|::store_u64_le(@mutable block[..], 0u64, 0x0001_0000_0000_0200u64);
+    |bytes|::store_u64_le(@mutable block[..], 8u64, 0x0040_0000_0000_0040u64);
+    |bytes|::store_u64_le(@mutable block[..], 16u64, 0x0040_0000_0000_0000u64);
+    |bytes|::store_u64_le(@mutable block[..], 24u64, 0x0001_0000_0000_0080u64);
+    check(|trim|::execute(@mutable d, @block[..]));
+    check(d.layout.allocated == 1u64 && !d.layout.exhausted && |pages|::slot(@d.media[..], d.layout, 1u64) == 1u64);
+    check(|pages|::read(@d.media[..], d.layout, 128u64, @mutable sector[..]) && sector[511] == 0u8);
+    check(|pages|::read(@d.media[..], d.layout, 129u64, @mutable sector[..]) && sector[0] == 0x5Au8 && sector[511] == 0x5Au8);
+    check(|pages|::read(@d.media[..], d.layout, 512u64, @mutable sector[..]) && sector[0] == 0u8);
+    check(|trim|::execute(@mutable d, @block[..]) && d.layout.allocated == 1u64);
+    |memory|::fill_bytes(@mutable sector[..], 0xA5u8);
+    check(|pages|::write(d.media, @mutable d.layout, 256u64, @sector[..]));
+    check(|pages|::write(d.media, @mutable d.layout, 384u64, @sector[..]));
+    check(|pages|::read(@d.media[..], d.layout, 257u64, @mutable sector[..]) && sector[0] == 0u8);
+    check(!|pages|::write(d.media, @mutable d.layout, 0u64, @sector[..]) && d.layout.exhausted && d.layout.allocated == 3u64);
+}
+
+machine trim_reject_alias()
+    satisfies AtaTests::run
+{
+    mutable media: [u8; 131080];
+    mutable block: [u8; 512];
+    mutable d: |ata|::Drive = |ata|::attach(@mutable media[..]);
+    check(|ata|::blank(@mutable d, 256u64));
+    |memory|::fill_bytes(@mutable block[..], 0xA5u8);
+    check(|pages|::write(d.media, @mutable d.layout, 0u64, @block[..]));
+    check(|pages|::write(d.media, @mutable d.layout, 128u64, @block[..]));
+    match d.media.length > 4u64 {
+        true -> {
+            d.media[4] = 1u8;
+        },
+        false -> {}
+    };
+    |memory|::fill_bytes(@mutable block[..], 0u8);
+    |bytes|::store_u64_le(@mutable block[..], 0u64, 0x0080_0000_0000_0000u64);
+    check(!|trim|::execute(@mutable d, @block[..]));
+    check(d.layout.allocated == 2u64 && |pages|::read(@d.media[..], d.layout, 0u64, @mutable block[..]) && block[0] == 0xA5u8);
+}
+
+machine trim_all_ranges()
+    satisfies AtaTests::run
+{
+    mutable media: [u8; 65540];
+    mutable block: [u8; 512];
+    mutable d: |ata|::Drive = |ata|::attach(@mutable media[..]);
+    check(|ata|::blank(@mutable d, 64u64));
+    |memory|::fill_bytes(@mutable block[..], 0x5Au8);
+    check(|pages|::write(d.media, @mutable d.layout, 1u64, @block[..]));
+    |memory|::fill_bytes(@mutable block[..], 0u8);
+    check(|trim|::execute(@mutable d, @block[..]) && d.layout.allocated == 1u64);
+    reverse(@mutable block[..], 64u64);
+    check(|trim|::execute(@mutable d, @block[..]) && d.layout.allocated == 0u64 && !d.layout.exhausted);
+
+    machine reverse(
+        buf: @mutable [u8],
+        left: u64
+    )
+        requires buf.length == 512u64 && left > 0u64 && left <= 64u64
+        terminates by left
+        reaches none
+    {
+        let at: u64 = (64u64 - left) * 8u64;
+        |bytes|::store_u64_le(buf, at, 0x0001_0000_0000_0000u64 | (left - 1u64));
+        transition left > 1u64 {
+            true -> reverse(buf, left - 1u64),
+            false -> {}
+        }
+    }
 }
 
 machine check(

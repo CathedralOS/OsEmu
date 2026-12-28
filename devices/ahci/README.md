@@ -99,8 +99,8 @@ and reported the `64bit` flag. The guest read back `SATA-COLD` from
 sector 134,217,727. The log showed two successful disk commands with
 payloads above 4 GiB, 8,192 bytes read and zero errors. The
 `high transfers` counter excludes IDENTIFY and counts each successful
-read or write once if any of its payload descriptors used a nonzero
-upper address. A second 4 GiB boot wrote 512 KiB starting at sector
+read, write or discard once if any of its payload descriptors used a
+nonzero upper address. A second 4 GiB boot wrote 512 KiB starting at sector
 8192, replaced the first nine bytes with `HIGH-DMA` and LF, dropped
 the page cache and read the marker back. It recorded five high
 transfers with zero errors.
@@ -118,7 +118,7 @@ Only aligned 32-bit register accesses are supported.
 The [command engine](command.omg) executes non-queued requests
 synchronously, in ascending slot order. It supports all 32 slots,
 soft reset, COMRESET, IDENTIFY, transfer mode selection, CHECK POWER
-MODE, FLUSH CACHE and ordinary or extended READ/WRITE SECTORS and
+MODE, FLUSH CACHE, TRIM and ordinary or extended READ/WRITE SECTORS and
 READ/WRITE DMA. Each issued command updates the transferred-byte
 count and reports completion through the port registers and received
 FIS area. A failed command latches a task file or host bus error.
@@ -139,6 +139,81 @@ controller uses borrowed guest RAM and an [ATA drive](../ata/) with
 either raw or sparse backing. Extended requests still fit within the
 existing drive geometry. Sparse writes check the whole page budget
 before committing the first sector.
+
+## Discard and flush
+
+The disk accepts non-queued DATA SET MANAGEMENT (06h) with the TRIM
+feature. IDENTIFY words 69, 105 and 169 advertise deterministic zero
+reads, a single 512-byte descriptor block and TRIM support. This
+matches the [Linux capability checks](https://github.com/torvalds/linux/blob/master/include/linux/ata.h#L866-L900)
+and [non-queued request format](https://github.com/torvalds/linux/blob/master/drivers/ata/libata-scsi.c#L3677-L3700).
+
+The [discard engine](../ata/trim.omg) validates up to 64 ranges before
+modifying the disk. Each entry has a little-endian 48-bit starting LBA
+and a 16-bit sector count. Zero counts are ignored. The engine merges
+overlapping and adjacent ranges and clears only the requested sectors.
+Sparse disks release slots for whole 64 KiB pages, including the last
+partial page if the command covers all its logical sectors. A partial
+discard keeps the slot. Reads from discarded sectors return zero.
+The controller reports the 512 descriptor bytes in PRDBC and excludes
+them from the storage byte counters.
+
+FLUSH CACHE (E7h) and FLUSH CACHE EXT (EAh) acknowledge writes already
+completed in the caller-owned image. The disk has no volatile write
+cache. The guest cannot force host persistence. Export an OSAD image
+to retain changes after the runner exits.
+
+### Switch controllers between boots
+
+The [raw converter](../../tools/osad-raw/) restored the 64 GiB OSAD
+fixture byte for byte. A 512 MiB PIIX boot with the Alpine APIC ISO
+read `SATA-COLD` at LBA 134217727, wrote `PIIX-56` there and exported
+one page. A fresh `--ahci-cd` boot read `PIIX-56`, wrote `SATA-63` to
+the same LBA, synced, dropped the guest page cache and read back the
+new marker. It exported one page and reported zero errors on both
+links. These tests moved a data disk between controllers. They do
+not establish that an installed OS has drivers for both boot devices.
+
+### Exercise TRIM in Linux
+
+Use only a disposable copy of the 64 GiB fixture, a new output file
+and [the APIC-enabled Alpine ISO](../fw_cfg/#check-the-pci-interrupt-route-under-linux).
+The following guest command discards the last 64 KiB, including the
+marker on the final sector. Keep the BusyBox command inside the
+quoted `--shell` argument.
+
+```
+build/reset/osemu_reset --ram=4096 --ahci-cd \
+  '--shell=b=/bin/busybox; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b mount -t devtmpfs devtmpfs /dev; $b modprobe sd_mod; $b cat /sys/block/sda/queue/discard_max_bytes; if [ -b /dev/sda ]; then $b dd if=/dev/sda bs=512 skip=134217727 count=1 | $b hexdump -C; $b blkdiscard -o 68719411200 -l 65536 /dev/sda && echo TRIM-$((9*9)); $b sync; echo 3 > /proc/sys/vm/drop_caches; $b dd if=/dev/sda bs=512 skip=134217727 count=1 | $b hexdump -C; $b cat /sys/block/sda/stat; fi' \
+  --sparse-out=64,256 --cdrom build/apic.iso "$VARS" build/sata.osad \
+  < "$CODE" > build/discarded.osad 2> build/discarded.log
+```
+
+Alpine reported a maximum discard of 2,147,450,880 bytes, completed
+one discard of 128 sectors and printed `TRIM-81`. After dropping the
+cache the last sector contained only zeros. The allocation count
+went from one to zero. The 2,048-byte OSAD file matched a blank disk
+with the same geometry and capacity byte for byte.
+
+On a 1 GiB disk with a 1 MiB page budget, Alpine filled 16 slots,
+discarded a whole page and wrote to a fresh page. The image still
+used 16 slots. After a reboot, discarding just 32 KiB of an occupied
+page kept the slot. A write to a new page caused a guest I/O error.
+The runner reported arena exhaustion, returned status 2 and wrote
+zero bytes to stdout. A direct Linux boot on a private raw disk also
+discarded just sector 127 and read back zeros there with both markers
+in sectors 126 and 128 intact.
+
+A separate Ubuntu 24.04.4 initramfs test placed a marker at 48 MiB
+and ran `mkfs.ext4` with discard on the first 256 MiB of a private
+disk. The marker disappeared. Linux counted two completed discards
+covering 524,296 sectors. After controller reset OsEmu completed 75
+disk commands and 24 optical commands with zero errors.
+
+Alpine mounted that ext4 filesystem through PIIX, wrote `FILE-72`
+to `/controller`, synced and unmounted it. A fresh Alpine boot with
+`--ahci-cd` mounted the exported image, read the file and unmounted
+cleanly. Both exports contained seven allocated pages.
 
 ## Optical port
 

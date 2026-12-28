@@ -1,0 +1,333 @@
+// One non-queued ATA DATA SET MANAGEMENT block. Validate every range
+// before clearing data. A zero count is padding, never 65536 sectors.
+use ata.omg;
+use sparse.omg;
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+
+data Span [copy] {
+    first: u64;
+    end: u64;
+}
+
+data Ranges {
+    entries: [Span; 64];
+    size: u64;
+}
+
+machine insert(
+    r: @mutable Ranges,
+    span: Span,
+    index: u64
+)
+    requires index < 64u64
+    terminates by index
+    reaches none
+{
+    let earlier: bool8 = index > 0u64 && span.first < r.entries[index - 1u64].first;
+    match earlier && index > 0u64 {
+        true -> {
+            r.entries[index] = r.entries[index - 1u64];
+        },
+        false -> {
+            r.entries[index] = span;
+        }
+    };
+    transition earlier && index > 0u64 {
+        true -> insert(r, span, index - 1u64),
+        false -> {}
+    }
+}
+
+machine parse(
+    r: @mutable Ranges,
+    block: @[u8],
+    sectors: u64,
+    at: u64
+) -> bool8
+    requires block.length == 512u64 && at <= 512u64
+    terminates by 512u64 - at
+    reaches none
+{
+    let word: u64 = match at <= 504u64 {
+        true -> |b|::load_u64_le(block, at),
+        false -> 0u64
+    };
+    let first: u64 = word & 0xFFFF_FFFF_FFFFu64;
+    let count: u64 = word >> 48u64;
+    let end: u64 = first +% count;
+    let ok: bool8 = count == 0u64 || (end <= sectors && r.size < 64u64);
+    let index: u64 = r.size;
+    match ok && count != 0u64 && index < 64u64 {
+        true -> {
+            insert(r, Span { first: first, end: end }, index);
+            r.size = index + 1u64;
+        },
+        false -> {}
+    };
+    transition {
+        at == 512u64 -> true,
+        !ok || at > 504u64 -> false,
+        _ -> parse(r, block, sectors, at + 8u64)
+    }
+}
+
+// A slot needs one bit. LBA28 limits the map to 2^21 logical pages.
+// Validate the dense physical numbering once before compacting holes.
+machine owners(
+    src: @[u8],
+    used: @mutable [u8],
+    d: |sparse|::Layout,
+    at: u64,
+    found: u64
+) -> bool8
+    requires at <= src.length
+    terminates by src.length - at
+    reaches none
+{
+    let slot: u64 = match at < d.table && src.length - at >= 4u64 {
+        true -> |b|::load_u32_le(src, at) as u64,
+        false -> 0u64
+    };
+    let index: u64 = (slot -% 1u64) >> 3u64;
+    let bit: u8 = 1u8 <<% ((slot -% 1u64) & 7u64);
+    let valid: bool8 = slot <= d.allocated && index < used.length && (used[index] & bit) == 0u8;
+    match valid && index < used.length {
+        true -> {
+            used[index] = used[index] | bit;
+        },
+        false -> {}
+    };
+    transition {
+        at == d.table -> found == d.allocated,
+        src.length - at < 4u64 -> false,
+        slot == 0u64 -> owners(src, used, d, at + 4u64, found),
+        !valid -> false,
+        _ -> owners(src, used, d, at + 4u64, found +% 1u64)
+    }
+}
+
+machine map_slot(
+    disk: @mutable [u8],
+    at: u64,
+    value: u32
+)
+    reaches none
+{
+    match at < disk.length && disk.length - at >= 4u64 {
+        true -> |b|::store_u32_le(disk, at, value),
+        false -> {}
+    };
+}
+
+machine clear(
+    disk: @mutable [u8],
+    d: |sparse|::Layout,
+    free: @mutable [u8],
+    first: u64,
+    left: u64,
+    released: @mutable u64
+) -> bool8
+    terminates by left
+    reaches none
+{
+    let page: u64 = first >> 7u64;
+    let base: u64 = page <<% 7u64;
+    let end: u64 = match d.sectors < base +% 128u64 {
+        true -> d.sectors,
+        false -> base +% 128u64
+    };
+    let n: u64 = match end -% first < left {
+        true -> end -% first,
+        false -> left
+    };
+    let slot: u64 = |sparse|::slot(@disk[..], d, page);
+    let bit: u8 = 1u8 <<% ((slot -% 1u64) & 7u64);
+    let index: u64 = (slot -% 1u64) >> 3u64;
+    let start: u64 = d.table +% (slot -% 1u64) *% |sparse|::PAGE +% ((first & 127u64) <<% 9u64);
+    let finish: u64 = start +% (n <<% 9u64);
+    let at: u64 = page <<% 2u64;
+    let ok: bool8 = match {
+        slot == 0u64 -> true,
+        first == base && n == end -% first && index < free.length && at < disk.length && disk.length - at >= 4u64 -> {
+            map_slot(disk, at, 0u32);
+            free[index] = free[index] | bit;
+            $released = $released +% 1u64;
+            true
+        },
+        start < finish && finish <= disk.length -> {
+            |slice|::fill_bytes(@mutable disk[start..finish], 0u8);
+            true
+        },
+        _ -> false
+    };
+    transition {
+        !ok || n == 0u64 || n > left -> false,
+        n == left -> true,
+        _ -> clear(disk, d, free, first +% n, left - n, released)
+    }
+}
+
+// Merge adjacent and overlapping entries before deciding whether a
+// logical page (including a short final page) was wholly discarded.
+machine apply(
+    disk: @mutable [u8],
+    d: |sparse|::Layout,
+    free: @mutable [u8],
+    ranges: @Ranges,
+    i: u64,
+    current: Span,
+    released: @mutable u64
+) -> bool8
+    requires i <= 64u64
+    terminates by 64u64 - i
+    reaches none
+{
+    let next: Span = match i < ranges.size && i < 64u64 {
+        true -> ranges.entries[i],
+        false -> Span { .. }
+    };
+    let join: bool8 = i < ranges.size && next.first <= current.end;
+    let start: u64 = current.first <<% 9u64;
+    let end: u64 = current.end <<% 9u64;
+    let ok: bool8 = match {
+        join -> true,
+        d.mode in |sparse|::Mode::Sparse -> clear(disk, d, free, current.first, current.end -% current.first, released),
+        start < end && end <= disk.length -> {
+            |slice|::fill_bytes(@mutable disk[start..end], 0u8);
+            true
+        },
+        _ -> false
+    };
+    transition {
+        !ok -> false,
+        i >= ranges.size || i >= 64u64 -> true,
+        !join -> apply(disk, d, free, ranges, i + 1u64, next, released),
+        next.end > current.end -> apply(disk, d, free, ranges, i + 1u64, Span { first: current.first, end: next.end }, released),
+        _ -> apply(disk, d, free, ranges, i + 1u64, current, released)
+    }
+}
+
+machine hole(
+    free: @[u8],
+    first: u64,
+    left: u64
+) -> u64
+    terminates by left
+    reaches none
+{
+    let index: u64 = (first -% 1u64) >> 3u64;
+    let bit: u8 = 1u8 <<% ((first -% 1u64) & 7u64);
+    transition {
+        left == 0u64 || index >= free.length -> 0u64,
+        (free[index] & bit) != 0u8 -> first,
+        _ -> hole(free, first +% 1u64, left - 1u64)
+    }
+}
+
+machine move_page(
+    disk: @mutable [u8],
+    from: u64,
+    to: u64
+) -> bool8
+    reaches none
+{
+    mutable scratch: [u8; 65536];
+    |slice|::copy_bytes_range(@disk[..], @mutable scratch[..], from, 0u64, |sparse|::PAGE) && |slice|::copy_bytes_range(
+        @scratch[..],
+        disk,
+        0u64,
+        to,
+        |sparse|::PAGE
+    )
+}
+
+// Fill holes in the surviving prefix from live slots in the discarded
+// tail. Each owner and free slot is visited at most once in this pass.
+machine compact(
+    disk: @mutable [u8],
+    table: u64,
+    free: @[u8],
+    keep: u64,
+    at: u64,
+    first: u64
+) -> bool8
+    requires at <= disk.length
+    terminates by disk.length - at
+    reaches none
+{
+    let slot: u64 = match at < table && disk.length - at >= 4u64 {
+        true -> |b|::load_u32_le(@disk[..], at) as u64,
+        false -> 0u64
+    };
+    let dest: u64 = match slot > keep {
+        true -> hole(free, first, keep +% 1u64 -% first),
+        false -> 0u64
+    };
+    let src: u64 = table +% (slot -% 1u64) *% |sparse|::PAGE;
+    let dst: u64 = table +% (dest -% 1u64) *% |sparse|::PAGE;
+    let moved: bool8 = dest != 0u64 && dest <= keep && move_page(disk, src, dst);
+    match moved && disk.length - at >= 4u64 {
+        true -> map_slot(disk, at, (dest & 0x3FFFFFu64) as u32),
+        false -> {}
+    };
+    transition {
+        at == table || first > keep -> true,
+        disk.length - at < 4u64 -> false,
+        slot <= keep -> compact(disk, table, free, keep, at + 4u64, first),
+        !moved -> false,
+        _ -> compact(disk, table, free, keep, at + 4u64, dest +% 1u64)
+    }
+}
+
+machine discard<'d>(
+    disk: @mutable |ata|::Drive<'d>,
+    ranges: @Ranges
+) -> bool8
+    reaches none
+{
+    let d: |sparse|::Layout = disk.layout;
+    let bytes: u64 = (d.allocated +% 7u64) >> 3u64;
+    let need: u64 = |sparse|::required(d.sectors, d.capacity);
+    let valid: bool8 = need != 0u64 && need <= disk.media.length && d.table == |sparse|::pages(d.sectors) *% 4u64 && d.allocated <= d.capacity;
+    mutable slots: [u8; 262144];
+    mutable released: u64 = 0u64;
+    let ok: bool8 = match valid && bytes <= 262144u64 {
+        true -> {
+            |slice|::fill_bytes(@mutable slots[..bytes], 0u8);
+            let unique: bool8 = owners(@disk.media[..], @mutable slots[..bytes], d, 0u64, 0u64);
+            |slice|::fill_bytes(@mutable slots[..bytes], 0u8);
+            let cleared: bool8 = unique && apply(disk.media, d, @mutable slots[..bytes], ranges, 1u64, ranges.entries[0], @mutable released);
+            let keep: u64 = d.allocated -% released;
+            let done: bool8 = cleared && (released == 0u64 || compact(disk.media, d.table, @slots[..bytes], keep, 0u64, 1u64));
+            match done {
+                true -> {
+                    disk.layout.allocated = keep;
+                },
+                false -> {}
+            };
+            done
+        },
+        false -> false
+    };
+    ok
+}
+
+public machine execute<'d>(
+    disk: @mutable |ata|::Drive<'d>,
+    block: @[u8]
+) -> bool8
+    reaches none
+{
+    let sectors: u64 = |ata|::sectors(disk);
+    mutable ranges: Ranges = Ranges { .. };
+    let valid: bool8 = sectors > 0u64 && block.length == 512u64 && parse(@mutable ranges, block, sectors, 0u64);
+    mutable unused: [u8; 1];
+    mutable released: u64 = 0u64;
+    transition {
+        !valid -> false,
+        ranges.size == 0u64 -> true,
+        disk.layout.mode in |sparse|::Mode::Sparse -> discard(disk, @ranges),
+        _ -> apply(disk.media, disk.layout, @mutable unused[..], @ranges, 1u64, ranges.entries[0], @mutable released)
+    }
+}

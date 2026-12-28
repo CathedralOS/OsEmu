@@ -39,6 +39,10 @@ reads as zeros, even with a reused arena. The first completed sector
 write in a page claims and clears one physical slot. A zero-valued
 write also counts. There is no implicit reclamation.
 
+The [AHCI controller](../ahci/#discard-and-flush) can explicitly
+release a whole page with ATA TRIM. PIIX and AHCI can reopen the
+same OSAD image. The PIO path does not advertise DMA or TRIM.
+
 The controller checks an entire command before asserting DRQ. A request
 past the logical end returns IDNF. If the command would need more slots
 than remain, the drive returns ABRT, latches `layout.exhausted` and

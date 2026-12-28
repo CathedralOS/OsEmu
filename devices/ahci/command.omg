@@ -2,6 +2,7 @@
 // guest. Only checked ranges in its contiguous RAM participate in DMA.
 use transfer.omg as dma;
 use {osemu_ata}/ata.omg;
+use {osemu_ata}/trim.omg;
 
 public const DHRS: u32 = 1u32;
 public const PSS: u32 = 2u32;
@@ -129,6 +130,7 @@ machine dispatch<'d, const Map: |dma|::Translate>(
     let set: bool8 = cmd == 0xefu8 && features == 3u32 && (pio || dma_mode);
     let power: bool8 = cmd == 0xe5u8;
     let flush: bool8 = cmd == 0xe7u8 || cmd == 0xeau8;
+    let discard: bool8 = cmd == 6u8 && features == 1u32 && (end & 65535u32) == 1u32 && (low & 0x00ffffffu32) == 0u32 && high == 0u32 && (flags & 64u32) != 0u32;
     let id: bool8 = cmd == 0xecu8;
     let read: bool8 = cmd == 0xc8u8 || cmd == 0x25u8 || cmd == 0x20u8 || cmd == 0x24u8;
     let write: bool8 = cmd == 0xcau8 || cmd == 0x35u8 || cmd == 0x30u8 || cmd == 0x34u8;
@@ -169,6 +171,22 @@ machine dispatch<'d, const Map: |dma|::Translate>(
         },
         (first & 0x8000u32) == 0u32 -> failure(cmd, 4u32, TFES),
         (set || power || flush) && !write_flag && list.count == 0u64 -> Result { tfd: 0x50u32, cause: DHRS, opcode: cmd, power: power, .. },
+        discard -> {
+            mutable block: [u8; 512];
+            match {
+                !io.valid || !|dma|::gather::<Map>(ram, list, @mutable block) -> failure(cmd, 4u32, HBFS),
+                !|trim|::execute(disk, @block[..]) -> failure(cmd, 4u32, TFES),
+                _ -> Result {
+                        tfd: 0x50u32,
+                        cause: interrupt,
+                        opcode: cmd,
+                        bytes: 512u64,
+                        write: true,
+                        high: io.high,
+                        ..
+                    }
+            }
+        },
         !(id || read || write) || write_flag != write -> failure(cmd, 4u32, TFES),
         !id && ((low & 0x4000_0000u32) == 0u32 || lba >= total || n > total - lba) -> failure(cmd, 16u32, TFES),
         !io.valid -> failure(cmd, 4u32, HBFS),

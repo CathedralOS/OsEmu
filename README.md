@@ -153,6 +153,7 @@ build/esp/osemu_esp < BOOTX64.EFI > build/boot.raw
 build/reset/osemu_reset OVMF_VARS.fd build/boot.raw < OVMF_CODE.fd > build/cold.serial 2> build/cold.log
 omega run --target windows_x86_64 tools/boot-check/build.omg -- --cold < build/cold.serial
 build/reset/osemu_reset --cdrom installer.iso OVMF_VARS.fd build/boot.raw < OVMF_CODE.fd
+build/reset/osemu_reset --frame=6000000000 --secondary guest.raw OVMF_VARS.fd build/desktop.raw < OVMF_CODE.fd > build/desktop.ppm 2> build/desktop.log
 ```
 
 The [reset runner](apps/reset/main.omg) starts at physical `0xfffffff0`.
@@ -185,8 +186,17 @@ and IRQ15. Put `--cdrom IMAGE.iso` before the optional VARS and disk
 arguments. The runner reads the entire disc into private memory. Supply
 whole 2048-byte blocks up to 8 GiB. Allow enough host RAM for the image
 and guest. A PC test exercises packet reads through PCI setup, IRQ15 and
-guest INSD. The reset ROM also passed with the Alpine 3.22.2 virt ISO
-attached. Booting the installer itself remains open.
+guest INSD. With the Alpine 3.22.2 virt ISO attached, OVMF loaded
+GRUB 2.12, which selected Linux virt and loaded the kernel EFI image.
+Booting the installer itself remains open.
+
+Use `--secondary DATA.raw` in place of `--cdrom` for a private writable
+ATA master on IRQ15. Its 4 to 262144 sectors are independent of the boot
+disk. For the [desktop](docs/bundle.md), use the stock kernel and bundle
+to build the primary ESP and supply the harness's `guest.raw` as data.
+Both images stay unchanged on the host. The optional leading
+`--frame=STEPS` puts the visible VBE frame on stdout as a PPM and moves
+serial data to stderr. The run returns 1 when it reaches its step limit.
 The [ESP generator](tools/esp/) creates a 64 MiB GPT disk from an EFI
 binary and an optional Cathedral bundle. The generated disk with the
 archived kernel alone passed all 27 checks in QEMU with OVMF on the

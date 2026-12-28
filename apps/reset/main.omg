@@ -22,7 +22,7 @@ use {silicon_x86_reset}/reset.omg;
 use {system}/console/console.omg;
 use {system}/console/stderr.omg;
 use {system}/arguments/arguments.omg as args;
-use optical.omg;
+use attachment.omg;
 use frame.omg;
 use {osemu_timeline}/schedule.omg;
 use {osemu_reset_scanout}/options.omg as choice;
@@ -51,9 +51,12 @@ machine select_media(
 {
     mutable option: [u8; 16];
     let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(first, @mutable option[..]);
-    let code: i32 = match arg in |args|::ArgumentRead::Ok && arg.length == 7u64 && |slice|::bytes_equal(@option[0..7], "--cdrom") {
-        true -> blocks? |optical|::run::<Cold>(first +% 1u64, flag),
-        false -> blocks? |input|::configured::<Cold>(true, first, flag)
+    let code: i32 = match {
+        arg in |args|::ArgumentRead::Ok && arg.length == 7u64 && |slice|::bytes_equal(@option[0..7], "--cdrom") ->
+            blocks? |attachment|::run::<Cold>(first +% 1u64, |choice|::CD, flag),
+        arg in |args|::ArgumentRead::Ok && arg.length == 11u64 && |slice|::bytes_equal(@option[0..11], "--secondary") ->
+            blocks? |attachment|::run::<Cold>(first +% 1u64, |choice|::DISK, flag),
+        _ -> blocks? |input|::configured::<Cold>(true, first, flag)
     };
     code
 }
@@ -106,7 +109,7 @@ machine boot(
     media: @mutable [u8],
     options: @[u8]
 ) -> i32
-    reaches |process|::StandardOutput + |process|::StandardError
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
     let layout: |choice|::Layout = |choice|::split(options);
     let capture: bool8 = layout.flag_size != 0u64;
@@ -115,14 +118,52 @@ machine boot(
         @options[8u64..layout.flag_size],
         @mutable plan
     ));
-    let code_status: i32 = match valid && layout.valid && layout.offset <= options.length && (layout.media == 0u8 || layout.media == |choice|::CD) {
-        true -> start_system(code, vars, ram, vram, media, @options[layout.offset..options.length], @mutable plan, capture),
-        false -> {
+    mutable empty: [u8; 1];
+    let code_status: i32 = match {
+        valid && layout.valid && layout.offset <= options.length && layout.media == |choice|::DISK ->
+            with_disk(code, vars, ram, vram, media, @options[layout.offset..options.length], @mutable plan, capture),
+        valid && layout.valid && layout.offset <= options.length && (layout.media == 0u8 || layout.media == |choice|::CD) ->
+            start_system(code, vars, ram, vram, media, @options[layout.offset..options.length], @mutable empty[0..0], @mutable plan, capture),
+        _ -> {
             |stderr|::ErrorConsole::write_line("expected --frame=STEPS with an optional ordered PS/2 event list before media options");
             2i32
         }
     };
     code_status
+}
+
+// The option payload is immutable and shared with the host loader.
+// Give the data drive a private writable copy for the duration of boot.
+machine with_disk(
+    code: @[u8],
+    vars: @mutable [u8],
+    ram: @mutable [u8],
+    vram: @mutable [u8],
+    media: @mutable [u8],
+    source: @[u8],
+    plan: @mutable |schedule|::Plan,
+    capture: bool8
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+{
+    let status: i32 = match |pages|::allocate_bytes(source.length) {
+        |pages|::ZeroedAllocation::<u8>::Failed -> {
+            |stderr|::ErrorConsole::write_line("cannot allocate writable secondary disk");
+            2i32
+        },
+        |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
+            mutable backing: |pages|::PageBuffer<u8> = move storage;
+            let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable backing);
+            let copied: bool8 = |slice|::copy_bytes_range(source, data, 0u64, 0u64, source.length);
+            let result: i32 = match copied && source.length <= data.length {
+                true -> start_system(code, vars, ram, vram, media, "", @mutable data[..source.length], plan, capture),
+                false -> 2i32
+            };
+            |pages|::release_plain::<u8>(move backing);
+            result
+        }
+    };
+    status
 }
 
 machine start_system(
@@ -132,6 +173,7 @@ machine start_system(
     vram: @mutable [u8],
     media: @mutable [u8],
     disc: @[u8],
+    secondary: @mutable [u8],
     plan: @mutable |schedule|::Plan,
     capture: bool8
 ) -> i32
@@ -140,9 +182,10 @@ machine start_system(
     let map: |flash|::Layout = |flash|::layout(code.length, vars.length);
     let attached: bool8 = media.length != 0u64;
     mutable memory: |cold|::System = |cold|::System {
-        disk: match disc.length == 0u64 {
-            true -> |ide|::attach(media),
-            false -> |ide|::attach_cd(media, disc)
+        disk: match {
+            secondary.length > 0u64 -> |ide|::attach_pair(media, secondary),
+            disc.length > 0u64 -> |ide|::attach_cd(media, disc),
+            _ -> |ide|::attach(media)
         },
         video: |vga|::reset(vram.length),
         vram: vram,

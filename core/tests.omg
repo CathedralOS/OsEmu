@@ -1,0 +1,86 @@
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use memory.omg as mem;
+
+public trait MemoryTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine expect(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine at(
+    address: u64,
+    width: |bus|::BusWidth
+) -> |bus|::BusAccess64
+    reaches none
+{
+    |bus|::BusAccess64 {
+        address: address,
+        width: width,
+        kind: |bus|::BusAccessKind::DataRead,
+        privilege: |bus|::BusPrivilege::Supervisor,
+        sequential: false,
+        master_cycle: 0u64
+    }
+}
+
+machine unaligned_little_endian_above_four_gib()
+    satisfies MemoryTests::run
+{
+    mutable backing: [u8; 9] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    let base: u64 = 0x1_0000_0000u64;
+    mutable ram: |mem|::Ram = |mem|::Ram { base: base, data_bytes: @mutable backing[..] };
+    let q: |bus|::BusAccess64 = at(base + 1u64, |bus|::BusWidth::Doubleword64);
+    let stored: |bus|::BusWriteResult = |mem|::write(@mutable ram, q, 0x8877_6655_4433_2211u64);
+    expect(stored.fault_kind == |fault|::HardwareFaultKind::None);
+    expect(|mem|::read(@ram, q).value == 0x8877_6655_4433_2211u64);
+    expect(|mem|::read(@ram, at(base + 1u64, |bus|::BusWidth::Halfword16)).value == 0x2211u64);
+    expect(|mem|::read(@ram, at(base + 5u64, |bus|::BusWidth::Word32)).value == 0x8877_6655u64);
+    expect(|mem|::read(@ram, at(1u64, |bus|::BusWidth::Byte8)).open_bus);
+    expect(!|mem|::load(@mutable ram, base + 7u64, "abc"));
+    let refused: |bus|::BusWriteResult = |mem|::write(@mutable ram, at(base + 8u64, |bus|::BusWidth::Halfword16), 0u64);
+    expect(refused.fault_kind == |fault|::HardwareFaultKind::UnmappedWrite);
+    expect(|mem|::read(@ram, q).value == 0x8877_6655_4433_2211u64);
+}
+
+machine last_address_does_not_wrap()
+    satisfies MemoryTests::run
+{
+    mutable backing: [u8; 4] = [0u8, 0u8, 0u8, 0u8];
+    let top: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
+    mutable ram: |mem|::Ram = |mem|::Ram { base: top - 1u64, data_bytes: @mutable backing[..] };
+    expect(|mem|::load(@mutable ram, top - 1u64, "OP"));
+    expect(!|mem|::load(@mutable ram, top, "AB"));
+    expect(|mem|::read(@ram, at(top, |bus|::BusWidth::Byte8)).value == 80u64);
+    expect(|mem|::read(@ram, at(top, |bus|::BusWidth::Halfword16)).open_bus);
+    mutable fetch: |bus|::BusAccess64 = at(0u64, |bus|::BusWidth::Byte8);
+    fetch.kind = |bus|::BusAccessKind::InstructionFetch;
+    expect(|mem|::read(@ram, fetch).fault_kind == |fault|::HardwareFaultKind::UnmappedInstructionFetch);
+}
+
+machine narrow_stores_keep_neighboring_bytes()
+    satisfies MemoryTests::run
+{
+    mutable backing: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xAAu8];
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable backing[..] };
+    _ = |mem|::write(@mutable ram, at(0u64, |bus|::BusWidth::Byte8), 0xFF11u64);
+    _ = |mem|::write(@mutable ram, at(1u64, |bus|::BusWidth::Halfword16), 0xAA33_22u64);
+    _ = |mem|::write(@mutable ram, at(3u64, |bus|::BusWidth::Word32), 0xCC77_6655_44u64);
+    expect(|mem|::read(@ram, at(0u64, |bus|::BusWidth::Doubleword64)).value == 0xAA77_6655_4433_2211u64);
+}

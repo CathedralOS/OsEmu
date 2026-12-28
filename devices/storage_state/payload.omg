@@ -11,6 +11,7 @@ use {omega}/language/core/collections/byte_observation.omg as b;
 use {omega}/language/core/collections/slice.omg;
 
 public const INVALID: u64 = 0xffffffffffffffffu64;
+public const BINDING: u64 = |stream|::HEADER;
 
 public data Disk [copy] {
     valid: bool8;
@@ -178,10 +179,31 @@ public machine measure<'d>(
 ) -> u64
     reaches none
 {
-    let h: Layout = live(disk);
-    transition h.valid {
-        true -> h.size,
-        false -> INVALID
+    measure_mode(disk, false)
+}
+
+public machine measure_mode<'d>(
+    disk: @|ide|::Controller<'d>,
+    detached: bool8
+) -> u64
+    reaches none
+{
+    size(live(disk), detached)
+}
+
+// A detached primary keeps the canonical OSAD header, including the
+// checksum over all sorted page records. The secondary remains inline.
+public machine size(
+    h: Layout,
+    detached: bool8
+) -> u64
+    reaches none
+{
+    transition {
+        !h.valid -> INVALID,
+        !detached -> h.size,
+        !h.first.sparse -> INVALID,
+        _ -> BINDING +% h.second.length
     }
 }
 
@@ -191,16 +213,33 @@ public machine save<'d>(
 ) -> bool8
     reaches none
 {
+    save_mode(disk, false, out)
+}
+
+public machine save_mode<'d>(
+    disk: @|ide|::Controller<'d>,
+    detached: bool8,
+    out: @mutable [u8]
+) -> bool8
+    reaches none
+{
     let h: Layout = live(disk);
     mutable first: [u8; 2048];
     mutable second: [u8; 2048];
-    let split: u64 = h.first.length;
-    let ok: bool8 = h.valid && out.length == h.size && (!h.first.sparse || |osad|::seal(@disk.drive, @mutable first));
+    let split: u64 = match detached {
+        true -> BINDING,
+        false -> h.first.length
+    };
+    let ok: bool8 = h.valid && out.length == size(h, detached) && (!h.first.sparse || |osad|::seal(@disk.drive, @mutable first));
     let checked: bool8 = match ok && h.second.sparse && disk.second in |ide|::Secondary::Disk {
         true -> |osad|::seal(@disk.second.data, @mutable second),
         false -> ok && !h.second.sparse
     };
-    let done: bool8 = checked && split <= out.length && emit(@disk.drive, h.first, @first, @mutable out[..split]);
+    let done: bool8 = match {
+        !checked || split > out.length -> false,
+        detached -> |slice|::copy_bytes_range(@first[..], out, 0u64, 0u64, BINDING),
+        _ -> emit(@disk.drive, h.first, @first, @mutable out[..split])
+    };
     transition done && split <= out.length && disk.second in |ide|::Secondary::Disk {
         true -> emit(@disk.second.data, h.second, @second, @mutable out[split..]),
         false -> done
@@ -228,14 +267,30 @@ public machine validate(
 ) -> bool8
     reaches none
 {
+    validate_mode(osst, false, src)
+}
+
+public machine validate_mode(
+    osst: @[u8],
+    detached: bool8,
+    src: @[u8]
+) -> bool8
+    reaches none
+{
     let h: Layout = header(osst);
-    let split: u64 = h.first.length;
-    h.valid && h.size == src.length && split <= src.length && (!h.first.sparse || |osad|::valid(
-        @src[..split],
-        h.first.sectors,
-        h.first.capacity,
-        h.first.allocated
-    )) && (!h.second.sparse || |osad|::valid(@src[split..], h.second.sectors, h.second.capacity, h.second.allocated))
+    let split: u64 = match detached {
+        true -> BINDING,
+        false -> h.first.length
+    };
+    let first: bool8 = match {
+        !h.valid || size(h, detached) != src.length || split > src.length -> false,
+        detached -> {
+            let info: |stream|::Info = |stream|::header(@src[..split], h.first.length, h.first.capacity);
+            info.status in |stream|::Status::Ok && info.sectors == h.first.sectors && info.capacity == h.first.capacity && info.allocated == h.first.allocated
+        },
+        _ -> !h.first.sparse || |osad|::valid(@src[..split], h.first.sectors, h.first.capacity, h.first.allocated)
+    };
+    first && split <= src.length && (!h.second.sparse || |osad|::valid(@src[split..], h.second.sectors, h.second.capacity, h.second.allocated))
 }
 
 machine fits(
@@ -256,15 +311,38 @@ public machine restore<'d>(
 ) -> bool8
     reaches none
 {
+    restore_mode(disk, osst, false, src)
+}
+
+public machine restore_mode<'d>(
+    disk: @mutable |ide|::Controller<'d>,
+    osst: @[u8],
+    detached: bool8,
+    src: @[u8]
+) -> bool8
+    reaches none
+{
     let h: Layout = header(osst);
-    let split: u64 = h.first.length;
+    let split: u64 = match detached {
+        true -> BINDING,
+        false -> h.first.length
+    };
     let pair: bool8 = match disk.second in |ide|::Secondary::Disk {
         true -> h.second.bytes != 0u64 && fits(h.second, disk.second.data.media.length),
         false -> h.second.bytes == 0u64
     };
     let disc: bool8 = disk.has_cd == h.ide_cd && (!disk.has_cd || disk.cd.media.length == h.disc_bytes);
     let ready: bool8 = h.valid && pair && disc && disk.master.present == h.dma && disk.fixed_ports == h.fixed_ports && fits(h.first, disk.drive.media.length);
-    let done: bool8 = ready && split <= src.length && validate(osst, src) && install(@mutable disk.drive, h.first, @src[..split]);
+    let done: bool8 = match {
+        !ready || split > src.length || !validate_mode(osst, detached, src) -> false,
+        detached -> {
+            // The caller streamed the external file into its private arena.
+            // Compare the actual contents before touching either channel.
+            mutable binding: [u8; 2048];
+            |osad|::seal(@disk.drive, @mutable binding) && |slice|::bytes_equal(@binding[..], @src[..split])
+        },
+        _ -> install(@mutable disk.drive, h.first, @src[..split])
+    };
     transition done && split <= src.length && disk.second in |ide|::Secondary::Disk {
         true -> install(@mutable disk.second.data, h.second, @src[split..]),
         false -> done

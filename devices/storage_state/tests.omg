@@ -614,6 +614,18 @@ machine reordered_sparse_payload()
     check(target.drive.layout.capacity == 2u64 && target.drive.layout.allocated == 2u64);
     check(|sparse|::read(@target.drive.media[..], target.drive.layout, 0u64, @mutable sector[..]) && sector[0] == 0x17u8);
     check(|sparse|::read(@target.drive.media[..], target.drive.layout, 256u64, @mutable sector[..]) && sector[0] == 0x69u8);
+    // Bind by logical contents, independent of private slot assignment.
+    mutable binding: [u8; 2048];
+    check(|payload|::measure_mode(@source, true) == binding.length);
+    check(|payload|::save_mode(@source, true, @mutable binding[..]));
+    check(|slice|::bytes_equal(@binding[..], @data[..2048]));
+    check(|payload|::validate_mode(@snapshot[..], true, @binding[..]));
+    check(!|payload|::validate_mode(@empty[..], true, @binding[..]));
+    check(|payload|::restore_mode(@mutable target, @snapshot[..], true, @binding[..]));
+    sector[0] = 0x68u8;
+    check(|sparse|::write(target.drive.media, @mutable target.drive.layout, 256u64, @sector[..]));
+    check(!|payload|::restore_mode(@mutable target, @snapshot[..], true, @binding[..]));
+    check(|sparse|::read(@target.drive.media[..], target.drive.layout, 256u64, @mutable sector[..]) && sector[0] == 0x68u8);
     // An empty snapshot invalidates both mappings in a reused arena.
     check(|payload|::restore(@mutable target, @empty[..], @encoded[..]));
     check(|record|::restore(@mutable target, @mutable sata, @mutable optical, 0u64, @empty[..]));
@@ -651,6 +663,10 @@ machine payload_limits()
     |bytes|::store_u64_le(@mutable saved[..], 296u64, |stream|::MAX_PAGED_SLOTS);
     let large: |payload|::Layout = |payload|::header(@saved[..]);
     check(large.valid && large.first.bytes == 68853694464u64 && large.size == 2048u64);
+    check(|payload|::size(raw_info, true) == |payload|::INVALID);
+    |bytes|::store_u64_le(@mutable saved[..], 304u64, |stream|::MAX_PAGED_SLOTS);
+    let full: |payload|::Layout = |payload|::header(@saved[..]);
+    check(full.valid && full.size == 68727867392u64 && |payload|::size(full, true) == 2048u64);
     |bytes|::store_u64_le(@mutable saved[..], 296u64, |stream|::MAX_PAGED_SLOTS + 1u64);
     check(!|payload|::header(@saved[..]).valid);
     |bytes|::store_u64_le(@mutable saved[..], 24u64, 0xffffffffffffffffu64);

@@ -34,6 +34,8 @@ public machine target(
         |slice|::bytes_starts_with(mode, "--save-at=") -> 10u64,
         |slice|::bytes_starts_with(mode, "--save-local-at=") -> 16u64,
         |slice|::bytes_starts_with(mode, "--save-root-at=") -> 15u64,
+        |slice|::bytes_starts_with(mode, "--save-uefi-at=") -> 15u64,
+        |slice|::bytes_starts_with(mode, "--resave-uefi-at=") -> 17u64,
         |slice|::bytes_starts_with(mode, "--save-live-at=") -> 15u64,
         |slice|::bytes_starts_with(mode, "--save-systemd-at=") -> 18u64,
         |slice|::bytes_starts_with(mode, "--save-casper-at=") -> 17u64,
@@ -77,10 +79,11 @@ public machine loading(
 ) -> bool8
     reaches none
 {
-    casper_load(mode) || |slice|::bytes_equal(mode, "--resume") || |slice|::bytes_equal(mode, "--resave-prompt") || (mode.length > 13u64 && |slice|::bytes_starts_with(
+    uefi_load(mode) || casper_load(mode) || |slice|::bytes_equal(mode, "--resume") || |slice|::bytes_equal(mode, "--resave-prompt") || (mode.length > 13u64
+        && |slice|::bytes_starts_with(mode, "--load-shell=")) || |slice|::bytes_starts_with(mode, "--load-dialog=") || (|slice|::bytes_starts_with(
         mode,
-        "--load-shell="
-    )) || |slice|::bytes_starts_with(mode, "--load-dialog=") || (|slice|::bytes_starts_with(mode, "--resave-at=") && target (mode) != 0u64)
+        "--resave-at="
+    ) && target (mode) != 0u64)
 }
 
 public machine live(
@@ -137,7 +140,17 @@ public machine uefi(
 ) -> bool8
     reaches none
 {
+    let step: u64 = target (mode);
     |slice|::bytes_equal(mode, "--uefi-shell") || |slice|::bytes_equal(mode, "--uefi-dtb") || |slice|::bytes_starts_with(mode, "--uefi-dialog=")
+        || (|slice|::bytes_starts_with(mode, "--save-uefi-at=") && step > 0u64 && step <= BUDGET)
+}
+
+public machine uefi_load(
+    mode: @[u8]
+) -> bool8
+    reaches none
+{
+    |slice|::bytes_starts_with(mode, "--load-uefi-dialog=") || (|slice|::bytes_starts_with(mode, "--resave-uefi-at=") && target (mode) != 0u64)
 }
 
 public machine invalid_dialog(
@@ -150,7 +163,9 @@ public machine invalid_dialog(
         "--uefi-dialog="
     );
     let full: bool8 = |slice|::bytes_starts_with(mode, "--systemd-dialog=");
-    (full && (mode.length <= 17u64 || !|dialog|::valid(@mode[17u64..]))) || (requested && (mode.length <= 14u64 || !|dialog|::valid(@mode[14u64..])))
+    let restore: bool8 = |slice|::bytes_starts_with(mode, "--load-uefi-dialog=");
+    (restore && (mode.length <= 19u64 || !|dialog|::valid(@mode[19u64..]))) || (full && (mode.length <= 17u64 || !|dialog|::valid(@mode[17u64..])))
+        || (requested && (mode.length <= 14u64 || !|dialog|::valid(@mode[14u64..])))
 }
 
 public machine main()
@@ -190,6 +205,7 @@ public machine main()
             fail("--rtc applies only to a fresh Linux boot or device tree"),
         invalid_dialog(mode) -> fail("expected alternating serial waits and input lines, ending with a wait"),
         uefi(mode) -> blocks? |input|::configured::<Virt>(true, base +% 1u64, input),
+        uefi_load(mode) -> blocks? |input|::configured_checkpoint::<Virt>(2u64, mode, |snapshot|::MAX),
         casper(mode) -> blocks? |optical|::run_limit::<Virt>(base +% 1u64, true, input, 0u64, |loader|::MAX_IMAGE),
         casper_load(mode) -> blocks? |optical|::run::<Virt>(2u64, false, mode, |snapshot|::MAX),
         loading(mode) -> {
@@ -208,10 +224,26 @@ public machine main()
             blocks? |input|::configured_limit::<Virt>(true, base +% 1u64, input, |loader|::MAX_IMAGE),
         |slice|::bytes_equal(mode, "--gzip-payload") || |slice|::bytes_equal(mode, "--zstd-payload") ->
             blocks? |input|::configured_limit::<Virt>(false, 2u64, mode, |loader|::MAX_IMAGE),
-        _ ->
-            fail("usage: osemu_arm64 [--rtc] [--dtb|--shell=COMMAND|--root-shell=COMMAND|--local-shell=COMMAND|--save-[root-|local-]at=STEP|--save-[root-|local-]prompt] [initrd [disk]] < Image\n       osemu_arm64 --uefi-shell|--uefi-dialog=PLAN|--uefi-dtb vars.fd [disk] < code.fd\n       osemu_arm64 [--rtc] --fb-dtb|--fb-shell=COMMAND initrd [disk] < Image\n       osemu_arm64 --fb-ppm < frame.xrgb > frame.ppm\n       osemu_arm64 [--rtc] --live-login|--live-dialog=PLAN|--live-dtb|--save-live-at=STEP initrd disk.iso < Image\n       osemu_arm64 [--rtc] --systemd-login|--systemd-dialog=PLAN|--systemd-dtb|--save-systemd-at=STEP initrd disk.squashfs < Image\n       osemu_arm64 [--rtc] --casper-dtb|--casper-shell=COMMAND|--save-casper-at=STEP|--save-casper-prompt initrd disk.iso < Image\n       osemu_arm64 --load-casper-shell=COMMAND|--resave-casper-at=STEP|--resave-casper-prompt disk.iso < checkpoint.osav\n       osemu_arm64 --resume|--load-shell=COMMAND|--load-dialog=PLAN|--resave-at=STEP|--resave-prompt < checkpoint.osav\n       osemu_arm64 --gzip-payload|--zstd-payload < vmlinuz, or --raw < binary")
+        _ -> usage()
     };
     |exit|::ProcessExit::exit_process(code);
+}
+
+machine usage(
+) -> i32
+    reaches |process|::StandardError
+{
+    |stderr|::ErrorConsole::write_line("usage: osemu_arm64 [--rtc] [--dtb|--shell=COMMAND|--root-shell=COMMAND|--local-shell=COMMAND|--save-[root-|local-]at=STEP|--save-[root-|local-]prompt] [initrd [disk]] < Image");
+    |stderr|::ErrorConsole::write_line("       osemu_arm64 --uefi-shell|--uefi-dialog=PLAN|--uefi-dtb|--save-uefi-at=STEP vars.fd [disk] < code.fd");
+    |stderr|::ErrorConsole::write_line("       osemu_arm64 --load-uefi-dialog=PLAN|--resave-uefi-at=STEP code.fd [disk] < checkpoint.osav");
+    |stderr|::ErrorConsole::write_line("       osemu_arm64 [--rtc] --fb-dtb|--fb-shell=COMMAND initrd [disk] < Image");
+    |stderr|::ErrorConsole::write_line("       osemu_arm64 --fb-ppm < frame.xrgb > frame.ppm");
+    |stderr|::ErrorConsole::write_line("       osemu_arm64 [--rtc] --live-login|--live-dialog=PLAN|--live-dtb|--save-live-at=STEP initrd disk.iso < Image");
+    |stderr|::ErrorConsole::write_line("       osemu_arm64 [--rtc] --systemd-login|--systemd-dialog=PLAN|--systemd-dtb|--save-systemd-at=STEP initrd disk.squashfs < Image");
+    |stderr|::ErrorConsole::write_line("       osemu_arm64 [--rtc] --casper-dtb|--casper-shell=COMMAND|--save-casper-at=STEP|--save-casper-prompt initrd disk.iso < Image");
+    |stderr|::ErrorConsole::write_line("       osemu_arm64 --load-casper-shell=COMMAND|--resave-casper-at=STEP|--resave-casper-prompt disk.iso < checkpoint.osav");
+    |stderr|::ErrorConsole::write_line("       osemu_arm64 --resume|--load-shell=COMMAND|--load-dialog=PLAN|--resave-at=STEP|--resave-prompt < checkpoint.osav");
+    fail("       osemu_arm64 --gzip-payload|--zstd-payload < vmlinuz, or --raw < binary")
 }
 
 Virt satisfies |input|::Guest {
@@ -258,6 +290,7 @@ Virt satisfies |input|::Guest {
             false -> |loader|::memory_size(primary.length)
         };
         let code: i32 = match {
+            uefi_load(options) -> firmware_resume(primary, @secondary[..], ram, media, options, save),
             uefi(options) -> cold(primary, secondary, ram, media, options),
             loading(options) -> resume(primary, ram, media, options, save),
             |slice|::bytes_equal(options, "--fb-ppm") ->
@@ -364,14 +397,63 @@ machine cold(
                     state.nzcv = 0x40000000u64;
                     state.deliver_exceptions = true;
                     |cpu|::set_tlb(@mutable state, true);
-                    let plan: @[u8] = match options.length > 14u64 {
-                        true -> @options[14u64..],
-                        false -> "Shell> "
+                    let save: u64 = target (options);
+                    let plan: @[u8] = match {
+                        save != 0u64 -> "",
+                        options.length > 14u64 -> @options[14u64..],
+                        _ -> "Shell> "
                     };
-                    run(@mutable state, @mutable b, plan, 0u64, 0u64, 0u64, true, BUDGET, false)
+                    run(@mutable state, @mutable b, plan, save, 0u64, 0u64, save == 0u64, BUDGET, false)
                 }
             }
         },
+        _ -> fail("insufficient RAM for firmware")
+    };
+    result
+}
+
+machine firmware_resume(
+    src: @[u8],
+    code: @[u8],
+    ram: @mutable [u8],
+    media: @mutable [u8],
+    options: @[u8],
+    save: u64
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+{
+    let info: |snapshot|::Info = |snapshot|::inspect(src);
+    let ok: bool8 = info.valid && info.firmware && info.ram == |loader|::SIZE && info.disk == media.length && code.length == |nor|::BANK;
+    let result: i32 = match {
+        !ok || info.step > 1000000000000u64 -> fail("expected an ARM64 firmware checkpoint with original code and disk"),
+        save != 0u64 && (save <= info.step || save -% info.step > BUDGET) -> fail("invalid firmware checkpoint target"),
+        info.ram <= ram.length ->
+            match |pages|::allocate_bytes(|nor|::BANK) {
+                |pages|::ZeroedAllocation::<u8>::Failed -> fail("cannot allocate variable bank"),
+                |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
+                    mutable buffer: |pages|::PageBuffer<u8> = move storage;
+                    let variables: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buffer);
+                    let status: i32 = match variables.length >= |nor|::BANK {
+                        true -> {
+                            mutable b: |board|::Board = |board|::disk(@mutable ram[..info.ram], media, true);
+                            b.flash = |nor|::attach(code, @mutable variables[..|nor|::BANK]);
+                            |board|::install_rtc(@mutable b);
+                            mutable state: |cpu|::Cpu = |cpu|::create(0u64);
+                            let plan: @[u8] = match save == 0u64 && options.length > 19u64 {
+                                true -> @options[19u64..],
+                                false -> ""
+                            };
+                            match |snapshot|::restore(@mutable state, @mutable b, src) {
+                                true -> run(@mutable state, @mutable b, plan, save, info.step, info.recent, save == 0u64, BUDGET, false),
+                                false -> fail("damaged firmware checkpoint or mismatched code or disk")
+                            }
+                        },
+                        false -> fail("short variable bank")
+                    };
+                    |pages|::release_plain::<u8>(move buffer);
+                    status
+                }
+            },
         _ -> fail("insufficient RAM for firmware")
     };
     result
@@ -445,6 +527,7 @@ machine resume(
     };
     let supported: bool8 = info.valid && (info.ram == |loader|::SIZE || info.ram == |loader|::LARGE_SIZE) && (info.disk == 0u64 || info.read_only);
     let code: i32 = match {
+        info.firmware -> fail("use --load-uefi-dialog or --resave-uefi-at with the original firmware and disk"),
         !supported || info.ram > ram.length -> fail("invalid ARM64 checkpoint geometry"),
         info.external_media != casper_load(options) || (info.external_media && media.length != info.disk) ->
             fail("Casper checkpoints require the original ISO and a Casper resume mode"),

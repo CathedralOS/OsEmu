@@ -1,5 +1,6 @@
 use board.omg;
 use nor.omg;
+use firmware_state.omg;
 use state.omg as registers;
 use snapshot.omg;
 use {osemu_gic}/gic.omg;
@@ -384,6 +385,62 @@ machine firmware_reset()
     check(|board|::write(@mutable b, access, 0xE800E8u64).fault_kind == |fault|::HardwareFaultKind::None);
     access.kind = |bus|::BusAccessKind::DataRead;
     check(|board|::read(@mutable b, access).value == 0x800080u64);
+}
+
+machine firmware_checkpoint()
+    satisfies VirtTests::run
+{
+    mutable storage: [u8; 256];
+    mutable copy: [u8; 256];
+    mutable encoded: [u8; 440];
+    mutable again: [u8; 440];
+    |slice|::fill_bytes(@mutable storage[..], 255u8);
+    mutable state: |nor|::State = |nor|::State { phase: |nor|::Phase::Array, .. };
+    check(|nor|::program(@mutable state, @mutable storage[..], 128u64, 0xE800E8u32));
+    check(|nor|::program(@mutable state, @mutable storage[..], 128u64, 0x10001u32));
+    check(|nor|::program(@mutable state, @mutable storage[..], 128u64, 0x11223344u32));
+    let source: |nor|::Socket = |nor|::Socket::Pair { code: "ROM", variables: @mutable storage[..], state: state };
+    check(|firmware_state|::save(@source, 17u64, @mutable encoded[..]));
+    mutable dest: |nor|::Socket = |nor|::Socket::Pair {
+        code: "ROM",
+        variables: @mutable copy[..],
+        state: |nor|::State { phase: |nor|::Phase::Array, .. }
+    };
+    check(!|firmware_state|::restore(@mutable dest, 18u64, @encoded[..]));
+    check(!|firmware_state|::restore(@mutable dest, 17u64, @encoded[..439]));
+    encoded[0] = encoded[0] ^ 1u8;
+    check(!|firmware_state|::restore(@mutable dest, 17u64, @encoded[..]));
+    encoded[0] = encoded[0] ^ 1u8;
+    encoded[16] = 8u8;
+    check(!|firmware_state|::restore(@mutable dest, 17u64, @encoded[..]));
+    encoded[16] = 4u8;
+    encoded[48] = 2u8;
+    check(!|firmware_state|::restore(@mutable dest, 17u64, @encoded[..]));
+    encoded[48] = 1u8;
+    encoded[32] = 124u8;
+    check(!|firmware_state|::restore(@mutable dest, 17u64, @encoded[..]));
+    encoded[32] = 128u8;
+    check(dest in |nor|::Socket::Pair && dest.state.phase in |nor|::Phase::Array && dest.variables.length == 256u64 && dest.variables[128] == 0u8);
+    check(|firmware_state|::restore(@mutable dest, 17u64, @encoded[..]));
+    check(|firmware_state|::save(@dest, 17u64, @mutable again[..]));
+    check(|slice|::bytes_equal(@encoded[..], @again[..]));
+    check(dest in |nor|::Socket::Pair && dest.state.phase in |nor|::Phase::Words && dest.state.used == 1u64 && dest.variables.length == 256u64
+        && dest.variables[128] == 255u8);
+    mutable access: |bus|::BusAccess64 = |bus|::BusAccess64 {
+        address: |nor|::BANK + 132u64,
+        width: |bus|::BusWidth::Word32,
+        kind: |bus|::BusAccessKind::DataWrite,
+        privilege: |bus|::BusPrivilege::Supervisor,
+        ..
+    };
+    check(|nor|::write(@mutable dest, access, 0x55667788u64).fault_kind == |fault|::HardwareFaultKind::None);
+    access.address = |nor|::BANK;
+    check(|nor|::write(@mutable dest, access, 0xD000D0u64).fault_kind == |fault|::HardwareFaultKind::None);
+    check(|nor|::write(@mutable dest, access, 0xFF00FFu64).fault_kind == |fault|::HardwareFaultKind::None);
+    access.address = |nor|::BANK + 128u64;
+    access.width = |bus|::BusWidth::Doubleword64;
+    access.kind = |bus|::BusAccessKind::DataRead;
+    check(|nor|::read(@dest, access).value == 0x5566778811223344u64);
 }
 
 machine buffered_flash_program()

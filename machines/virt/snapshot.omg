@@ -1,8 +1,8 @@
 // OSAV v2 extends v1 with a PL031. The 1 GHz profile emits v3,
 // keeping bit 1 for RTC presence and bits 2..5 for the instruction
 // phase. v4 uses the same timing profile but carries the read-only ISO's
-// size and full-content fingerprint instead of its bytes. Older boards
-// continue to emit identical v1/v2/v3 records.
+// size and full-content fingerprint instead of its bytes. v5 captures
+// the unscaled firmware board, private variables and flash commands.
 // Board geometry, CPU, peripheral registers, optional disk,
 // sparse RAM and a trailing FNV-1a checksum. Save between instructions.
 use {silicon_arm64}/cpu.omg;
@@ -14,12 +14,14 @@ use {omega}/language/core/collections/byte_observation.omg as bytes;
 use {omega}/language/core/collections/slice.omg;
 use board.omg;
 use nor.omg;
+use firmware_state.omg as firmware;
 use state.omg as devices;
 
 const MAGIC: u64 = 0x000000015641534Fu64;
 const CLOCK_MAGIC: u64 = 0x000000025641534Fu64;
 const SCALED_MAGIC: u64 = 0x000000035641534Fu64;
 const EXTERNAL_MAGIC: u64 = 0x000000045641534Fu64;
+const FIRMWARE_MAGIC: u64 = 0x000000055641534Fu64;
 const REGISTERS: u64 = 40u64 + |processor|::SIZE;
 const DISK: u64 = REGISTERS + |devices|::SIZE;
 const FIXED: u64 = DISK + 8u64;
@@ -33,6 +35,7 @@ public data Info [copy] {
     rtc: bool8;
     scaled: bool8;
     external_media: bool8;
+    firmware: bool8;
     cpu_phase: u64;
     step: u64;
     recent: u64;
@@ -51,13 +54,15 @@ machine extra(
 
 machine payload_size(
     disk: u64,
-    external_media: bool8
+    external_media: bool8,
+    cold: bool8
 ) -> u64
     reaches none
 {
-    transition external_media {
-        true -> 8u64,
-        false -> disk
+    transition {
+        cold -> |firmware|::SIZE,
+        external_media -> 8u64,
+        _ -> disk
     }
 }
 
@@ -65,15 +70,28 @@ machine fits(
     ram: u64,
     disk: u64,
     external_media: bool8,
-    read_only: bool8
+    read_only: bool8,
+    cold: bool8
 ) -> bool8
     reaches none
 {
-    let valid_disk: bool8 = match external_media {
-        true -> read_only && disk >= 2048u64 && disk <= 0x200000000u64 && (disk & 2047u64) == 0u64,
-        false -> disk <= 0x8000000u64 && (disk & 511u64) == 0u64 && (disk != 0u64 || !read_only)
+    let valid_disk: bool8 = match {
+        cold -> (disk == 0u64 && !read_only) || (disk >= 2048u64 && read_only && disk <= 0x200000000u64 && (disk & 511u64) == 0u64),
+        external_media -> read_only && disk >= 2048u64 && disk <= 0x200000000u64 && (disk & 2047u64) == 0u64,
+        _ -> disk <= 0x8000000u64 && (disk & 511u64) == 0u64 && (disk != 0u64 || !read_only)
     };
     valid_disk && ram <= 0x20000000u64 && |pages|::supported(ram)
+}
+
+machine disk_hash<'a>(
+    b: @|board|::Board<'a>
+) -> u64
+    reaches none
+{
+    transition b.socket in |mmio|::Socket::Disk {
+        true -> |codec|::fnv1a_hash_bytes(@b.socket.image.storage[..]),
+        false -> 0u64
+    }
 }
 
 machine layout<'a>(
@@ -87,15 +105,19 @@ machine layout<'a>(
         false -> 0u64
     };
     let ro: bool8 = b.socket in |mmio|::Socket::Disk && b.socket.image.read_only;
+    let cold: bool8 = b.flash in |nor|::Socket::Pair;
+    let valid_flash: bool8 = !cold || (b.flash in |nor|::Socket::Pair && b.flash.code.length == |nor|::BANK && b.flash.variables.length == |nor|::BANK
+        && !b.scaled && !b.external_media && b.rtc.present);
     Info {
-        valid: b.flash in |nor|::Socket::Empty && b.ram.base == |board|::RAM && fits(ram, disk, b.external_media, ro) && (!b.external_media || b.scaled)
-            && (b.cpu_phase == 0u64 || (b.scaled && b.cpu_phase < 16u64)),
+        valid: valid_flash && b.ram.base == |board|::RAM && fits(ram, disk, b.external_media, ro, cold) && (!b.external_media || b.scaled) && (b.cpu_phase == 0u64
+            || (b.scaled && b.cpu_phase < 16u64)),
         ram: ram,
         disk: disk,
         read_only: ro,
         rtc: b.rtc.present,
         scaled: b.scaled,
         external_media: b.external_media,
+        firmware: cold,
         cpu_phase: b.cpu_phase,
         ..
     }
@@ -109,7 +131,7 @@ public machine measure<'a>(
     let info: Info = layout(b);
     let size: u64 = |pages|::measure(@b.ram.data_bytes[..]);
     let clock: u64 = extra(info.rtc);
-    let storage: u64 = payload_size(info.disk, info.external_media);
+    let storage: u64 = payload_size(info.disk, info.external_media, info.firmware);
     transition info.valid && size != |pages|::INVALID {
         true -> FIXED +% clock +% storage +% size,
         false -> 0u64
@@ -127,13 +149,14 @@ public machine save<'a>(
 {
     let info: Info = layout(b);
     let base: u64 = DISK +% extra(info.rtc);
-    let offset: u64 = base +% payload_size(info.disk, info.external_media);
+    let offset: u64 = base +% payload_size(info.disk, info.external_media, info.firmware);
     let end: u64 = out.length -% 8u64;
     let ro: u64 = match info.read_only {
         true -> 1u64,
         false -> 0u64
     };
     let magic: u64 = match {
+        info.firmware -> FIRMWARE_MAGIC,
         info.external_media -> EXTERNAL_MAGIC,
         info.scaled -> SCALED_MAGIC,
         info.rtc -> CLOCK_MAGIC,
@@ -152,6 +175,8 @@ public machine save<'a>(
             |bytes|::store_u64_le(out, 24u64, info.disk);
             |bytes|::store_u64_le(out, 32u64, ro | timing | (recent <<% 8u64));
             let copied: bool8 = match {
+                info.firmware && base <= offset && offset <= out.length -> |firmware|::save(@b.flash, disk_hash(b), @mutable out[base..offset]),
+                info.firmware -> false,
                 b.socket in |mmio|::Socket::Disk && info.external_media && out.length >= 8u64 && base <= out.length - 8u64 -> {
                     let hash: u64 = |codec|::fnv1a_hash_bytes(@b.socket.image.storage[..]);
                     |bytes|::store_u64_le(out, base, hash);
@@ -191,17 +216,18 @@ public machine inspect(
             let flags: u64 = |bytes|::load_u64_le(src, 32u64);
             let magic: u64 = |bytes|::load_u64_le(src, 0u64);
             let external_media: bool8 = magic == EXTERNAL_MAGIC;
+            let cold: bool8 = magic == FIRMWARE_MAGIC;
             let scaled: bool8 = magic == SCALED_MAGIC || external_media;
             let reserved: u64 = match scaled {
                 true -> 0xFFFF0000000000C0u64,
                 false -> 0xFFFF0000000000FEu64
             };
             let ro: bool8 = (flags & 1u64) != 0u64;
-            let rtc: bool8 = magic == CLOCK_MAGIC || (scaled && (flags & 2u64) != 0u64);
+            let rtc: bool8 = cold || magic == CLOCK_MAGIC || (scaled && (flags & 2u64) != 0u64);
             let fixed: u64 = FIXED +% extra(rtc);
-            let storage: u64 = payload_size(disk, external_media);
+            let storage: u64 = payload_size(disk, external_media, cold);
             let payload: u64 = src.length -% fixed -% storage;
-            let valid: bool8 = (magic == MAGIC || rtc || scaled) && fits(ram, disk, external_media, ro) && fixed <= src.length && storage <= src.length - fixed
+            let valid: bool8 = (magic == MAGIC || rtc || scaled) && fits(ram, disk, external_media, ro, cold) && fixed <= src.length && storage <= src.length - fixed
                 && (flags & reserved) == 0u64 && payload % |pages|::RECORD == 0u64 && payload / |pages|::RECORD <= ram / |pages|::PAGE;
             Info {
                 valid: valid,
@@ -211,6 +237,7 @@ public machine inspect(
                 rtc: rtc,
                 scaled: scaled,
                 external_media: external_media,
+                firmware: cold,
                 cpu_phase: (flags >> 2u64) & 15u64,
                 recent: flags >> 8u64,
                 step: |bytes|::load_u64_le(src, 8u64)
@@ -231,17 +258,24 @@ public machine restore<'a>(
     let config: Info = layout(@$b);
     let info: Info = inspect(src);
     let base: u64 = DISK +% extra(info.rtc);
-    let offset: u64 = base +% payload_size(info.disk, info.external_media);
+    let offset: u64 = base +% payload_size(info.disk, info.external_media, info.firmware);
     let end: u64 = src.length -% 8u64;
-    let fits: bool8 = info.valid && config.valid && config.ram == info.ram && config.disk == info.disk && config.read_only == info.read_only && config.external_media == info.external_media;
+    let fits: bool8 = info.valid && config.valid && config.ram == info.ram && config.disk == info.disk && config.read_only == info.read_only && config.external_media == info.external_media
+        && config.firmware == info.firmware;
     mutable next: |cpu|::Cpu = |cpu|::create(0u64);
     mutable d: |devices|::Devices = |devices|::Devices { .. };
     let valid: bool8 = fits && src.length >= FIXED && end <= src.length && base >= REGISTERS && base <= src.length && base <= offset && offset <= end
         && |bytes|::load_u64_le(src, src.length - 8u64) == |codec|::fnv1a_hash_bytes(@src[..end]) && |processor|::restore(@mutable next, @src[40..REGISTERS])
         && |devices|::load(@mutable d, @src[REGISTERS..base]) && |pages|::validate(info.ram, @src[offset..end]);
+    let media_hash: u64 = match valid && info.firmware {
+        true -> disk_hash(@$b),
+        false -> 0u64
+    };
     let restored: bool8 = match valid && base <= offset && offset <= end && end <= src.length {
         true -> {
             let copied: bool8 = match {
+                info.firmware && base <= offset && offset <= src.length -> |firmware|::restore(@mutable b.flash, media_hash, @src[base..offset]),
+                info.firmware -> false,
                 b.socket in |mmio|::Socket::Disk && info.external_media && src.length >= 8u64 && base <= src.length - 8u64 ->
                     |bytes|::load_u64_le(src, base) == |codec|::fnv1a_hash_bytes(@b.socket.image.storage[..]),
                 b.socket in |mmio|::Socket::Disk && !info.external_media -> |slice|::copy_bytes_range(src, b.socket.image.storage, base, 0u64, info.disk),

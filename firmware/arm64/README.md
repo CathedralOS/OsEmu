@@ -41,7 +41,7 @@ read-only code and the next is a private copy of the variable image.
 The [flash model](../../machines/virt/nor.omg) handles 32-bit paired
 commands, status, block lock queries, programming, 128-byte write
 buffers and 256 KiB erase blocks. Variable changes disappear on exit.
-OSAV v1–v4 cannot capture these flash banks.
+OSAV v5 captures the private variable bank and pending flash commands.
 
 From the repository root, substitute your local QEMU data directory.
 The first invocation waits for `Shell> ` including its trailing space.
@@ -74,6 +74,36 @@ prefixes matched, including those diagnostics and terminal escapes.
 | --- | ---: | --- |
 | First prompt | `0x2cb4c556` | `badf5ab1fe86d57a17d226de4ba3b5f6390110fed3cc2ca960836be55a97c424` |
 | Prompt after `ver` | `0x2cd5b9a1` | `4d82792c04cc72fb7037b71dcfb22cd313d88acc7a3939a114dc9d327120e7ef` |
+
+### Saving and restoring firmware
+
+Use an absolute step number. Each save writes the checkpoint to stdout
+and sends serial output and the stop report to stderr. A restore needs
+the same code image and optional disk. The private variables come from
+the checkpoint. The restore validates the complete checkpoint, code
+and media before applying any guest changes. No firmware files are
+written. Use a fresh dialog plan on resume.
+
+```
+app/osemu_arm64 --save-uefi-at=350000003 /opt/homebrew/share/qemu/edk2-arm-vars.fd </opt/homebrew/share/qemu/edk2-aarch64-code.fd >phase.osav
+app/osemu_arm64 --resave-uefi-at=490000007 /opt/homebrew/share/qemu/edk2-aarch64-code.fd <phase.osav >split.osav
+app/osemu_arm64 --save-uefi-at=490000007 /opt/homebrew/share/qemu/edk2-arm-vars.fd </opt/homebrew/share/qemu/edk2-aarch64-code.fd >direct.osav
+cmp direct.osav split.osav
+app/osemu_arm64 $'--load-uefi-dialog=Shell> \nver\nShell> ' /opt/homebrew/share/qemu/edk2-aarch64-code.fd <split.osav
+```
+
+Both saves at 490,000,007 steps matched byte for byte, with SHA-256
+`3911dcd2226687865617584df3a47922c772a5466cfe2de00fa859457a42175a`.
+The resumed `ver` command reached the second prompt at the same PC
+and retired instruction count as the cold boot.
+
+The v5 payload between the RTC registers and sparse RAM holds two
+64-bit FNV-1a fingerprints for code and media (zero for absent media),
+five 64-bit fields for the flash command phase, error flags, start
+offset, word count and words received, all 32 staged 32-bit words
+and the entire 64 MiB variable image. All numbers are little-endian.
+The code image and block disk remain external. Check their release
+hashes separately and keep the checkpoint private.
 
 ### From firmware reset to the Alpine login prompt
 

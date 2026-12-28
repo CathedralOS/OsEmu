@@ -1,0 +1,151 @@
+// OSAV v5 payload. Never copy back to the immutable firmware image or
+// block device. The caller checks the record checksum and page structure
+// before asking this module to restore the variable bank.
+use nor.omg;
+use {silicon_core}/binary_codec.omg as codec;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+
+const PREFIX: u64 = 184u64;
+public const SIZE: u64 = PREFIX + |nor|::BANK;
+
+machine tag(
+    phase: |nor|::Phase
+) -> u64
+    reaches none
+{
+    transition phase {
+        |nor|::Phase::Array -> 0u64,
+        |nor|::Phase::Identifier -> 1u64,
+        |nor|::Phase::Status -> 2u64,
+        |nor|::Phase::Count -> 3u64,
+        |nor|::Phase::Words -> 4u64,
+        |nor|::Phase::Confirm -> 5u64,
+        |nor|::Phase::Erase -> 6u64,
+        |nor|::Phase::Program -> 7u64
+    }
+}
+
+machine phase(
+    id: u64
+) -> |nor|::Phase
+    reaches none
+{
+    transition id {
+        0u64 -> |nor|::Phase::Array,
+        1u64 -> |nor|::Phase::Identifier,
+        2u64 -> |nor|::Phase::Status,
+        3u64 -> |nor|::Phase::Count,
+        4u64 -> |nor|::Phase::Words,
+        5u64 -> |nor|::Phase::Confirm,
+        6u64 -> |nor|::Phase::Erase,
+        _ -> |nor|::Phase::Program
+    }
+}
+
+machine valid(
+    s: @|nor|::State,
+    capacity: u64
+) -> bool8
+    reaches none
+{
+    let active: bool8 = s.phase in |nor|::Phase::Words || s.phase in |nor|::Phase::Confirm;
+    let size: u64 = s.count *% 4u64;
+    s.start < capacity && (s.start & 3u64) == 0u64 && (s.error & 0x30u64) == s.error && s.count <= 32u64 && s.used <= s.count && (!active || (s.count != 0u64
+        && (s.start & 127u64) +% size <= 128u64 && s.start +% size <= capacity && ((s.phase in |nor|::Phase::Confirm) == (s.used == s.count))))
+}
+
+public machine save<'a>(
+    flash: @|nor|::Socket<'a>,
+    media_hash: u64,
+    dst: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match flash in |nor|::Socket::Pair && flash.code.length > 0u64 && flash.code.length <= |nor|::BANK && flash.variables.length <= |nor|::BANK
+            && dst.length >= PREFIX && dst.length - PREFIX == flash.variables.length && valid(@flash.state, flash.variables.length) {
+        true -> {
+            let firmware: u64 = |codec|::fnv1a_hash_bytes(flash.code);
+            |bytes|::store_u64_le(dst, 0u64, firmware);
+            |bytes|::store_u64_le(dst, 8u64, media_hash);
+            |bytes|::store_u64_le(dst, 16u64, tag(flash.state.phase));
+            |bytes|::store_u64_le(dst, 24u64, flash.state.error);
+            |bytes|::store_u64_le(dst, 32u64, flash.state.start);
+            |bytes|::store_u64_le(dst, 40u64, flash.state.count);
+            |bytes|::store_u64_le(dst, 48u64, flash.state.used);
+            words(@flash.state, dst, 0u64);
+            |slice|::copy_bytes_range(@flash.variables[..], dst, 0u64, PREFIX, flash.variables.length)
+        },
+        false -> false
+    };
+    ok
+
+    machine words(
+        s: @|nor|::State,
+        dst: @mutable [u8],
+        i: u64
+    )
+        requires i < 32u64 && dst.length >= PREFIX
+        terminates by 32u64 - i
+        reaches none
+    {
+        |bytes|::store_u32_le(dst, 56u64 + 4u64 * i, s.words[i]);
+        transition i < 31u64 {
+            true -> words(s, dst, i + 1u64),
+            false -> {}
+        }
+    }
+}
+
+public machine restore<'a>(
+    flash: @mutable |nor|::Socket<'a>,
+    media_hash: u64,
+    src: @[u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match flash in |nor|::Socket::Pair && flash.code.length > 0u64 && flash.code.length <= |nor|::BANK && flash.variables.length <= |nor|::BANK
+            && src.length >= PREFIX && src.length - PREFIX == flash.variables.length {
+        true -> {
+            let id: u64 = |bytes|::load_u64_le(src, 16u64);
+            mutable s: |nor|::State = |nor|::State {
+                phase: phase(id),
+                error: |bytes|::load_u64_le(src, 24u64),
+                start: |bytes|::load_u64_le(src, 32u64),
+                count: |bytes|::load_u64_le(src, 40u64),
+                used: |bytes|::load_u64_le(src, 48u64),
+                ..
+            };
+            words(@mutable s, src, 0u64);
+            let accept: bool8 = id < 8u64 && valid(@s, flash.variables.length) && |bytes|::load_u64_le(src, 8u64) == media_hash && |bytes|::load_u64_le(
+                src,
+                0u64
+            ) == |codec|::fnv1a_hash_bytes(flash.code) && |slice|::copy_bytes_range(src, flash.variables, PREFIX, 0u64, flash.variables.length);
+            match accept {
+                true -> {
+                    flash.state = s;
+                },
+                false -> {}
+            };
+            accept
+        },
+        false -> false
+    };
+    ok
+
+    machine words(
+        s: @mutable |nor|::State,
+        src: @[u8],
+        i: u64
+    )
+        requires i < 32u64 && src.length >= PREFIX
+        terminates by 32u64 - i
+        reaches none
+    {
+        s.words[i] = |bytes|::load_u32_le(src, 56u64 + 4u64 * i);
+        transition i < 31u64 {
+            true -> words(s, src, i + 1u64),
+            false -> {}
+        }
+    }
+}

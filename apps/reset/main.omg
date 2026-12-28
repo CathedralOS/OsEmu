@@ -149,9 +149,19 @@ public machine main()
     mutable reboot_arg: [u8; 8];
     let request: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(policy, @mutable reboot_arg[..]);
     let follow: bool8 = request in |args|::ArgumentRead::Ok && request.length == 8u64 && |slice|::bytes_equal(@reboot_arg[..], "--reboot");
-    let control: u64 = match follow {
+    let observation: u64 = match follow {
         true -> policy +% 1u64,
         false -> policy
+    };
+    mutable cadence: [u8; 4096];
+    let option: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(observation, @mutable cadence[..]);
+    let progress: u8 = match option in |args|::ArgumentRead::Ok && option.length <= 4096u64 {
+        true -> |choice|::progress(@cadence[..option.length]),
+        false -> 0u8
+    };
+    let control: u64 = match progress == 0u8 {
+        true -> observation,
+        false -> observation +% 1u64
     };
     mutable limit: [u8; 4096];
     let supplied: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(control, @mutable limit[..]);
@@ -171,7 +181,7 @@ public machine main()
         0u64,
         |choice|::control(|choice|::Run { limit: budget, network: network, vars_out: vars_out, reboot: follow, pit_shift: shift, v2: v2, days: days })
     );
-    flag[8] = priority;
+    flag[8] = priority | (progress <<% 2u8);
     let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(first, @mutable flag[9..]);
     let frame: bool8 = arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && |slice|::bytes_starts_with(@flag[9..9u64 + arg.length], "--frame=");
     let action: |choice|::Action = match arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 {
@@ -202,6 +212,10 @@ public machine main()
         },
         vars_out && frame -> {
             |stderr|::ErrorConsole::write_line("--vars-out and --frame both require stdout");
+            2i32
+        },
+        progress == 255u8 -> {
+            |stderr|::ErrorConsole::write_line("expected --progress or --progress=N with a power of ten from 1000000 to 10000000000");
             2i32
         },
         budget == 0u64 || (timed && frame) -> {
@@ -574,8 +588,12 @@ machine boot_media(
         false -> |choice|::Action { .. }
     };
     action.reboot = run.reboot;
+    action.progress = match payload.length >= 9u64 {
+        true -> |choice|::interval(payload[8] >> 2u8),
+        false -> 0u64
+    };
     action.boot = match payload.length >= 9u64 {
-        true -> payload[8],
+        true -> payload[8] & 3u8,
         false -> 255u8
     };
     action.network = run.network || |snapshot|::header(image).network;
@@ -608,7 +626,7 @@ machine boot_media(
     mutable empty: [u8; 1];
     let code_status: i32 = match {
         action.timed && !valid -> {
-            |stderr|::ErrorConsole::write_line("expected --save-at=1..1000000000000 with optional comma-separated PS/2 events before the stop");
+            |stderr|::ErrorConsole::write_line("expected --save-at=1..1000000000000 with optional comma-separated PS/2 or serial events before the stop");
             2i32
         },
         image.length != 0u64 && valid && layout.media == 0u8 && layout.valid ->
@@ -864,6 +882,9 @@ machine start_system<'s>(
                 saving: saving,
                 on_stop: action.on_stop,
                 follow: action.reboot,
+                base: base,
+                period: action.progress,
+                next: action.progress,
                 elapsed: limit
             };
             match ready && image.length != 0u64 {
@@ -1036,10 +1057,47 @@ machine emit_vars(
 }
 
 data Stop {
+    base: u64;
+    period: u64;
+    next: u64;
     saving: bool8;
     on_stop: bool8;
     follow: bool8;
     elapsed: u64;
+}
+
+// Guest state only. No clock reads, MMIO or guest address translations.
+machine report<'m>(
+    step: u64,
+    state: @|reset|::State,
+    board: @|pc|::Pc,
+    memory: @|cold|::System<'m>
+)
+    reaches |process|::StandardError
+{
+    |stderr|::ErrorConsole::write("\nprogress step=");
+    |diag|::number(step);
+    match state.long_mode {
+        true -> {
+            |stderr|::ErrorConsole::write(" rip=");
+            |diag|::number(board.processor.rip);
+            |stderr|::ErrorConsole::write(" cr3=");
+            |diag|::number(board.processor.cr3);
+            |stderr|::ErrorConsole::write(" ticks=");
+            |diag|::number(|cpu|::timestamp(@board.processor));
+            |stderr|::ErrorConsole::write(" retired=");
+            |diag|::number(board.processor.retired);
+        },
+        false -> {
+            |stderr|::ErrorConsole::write(" bootstrap=");
+            |diag|::number(|reset|::linear(state));
+        }
+    };
+    |stderr|::ErrorConsole::write(" sata=");
+    |diag|::number(memory.sata.issued);
+    |stderr|::ErrorConsole::write(" sata-cd=");
+    |diag|::number(memory.optical.issued);
+    |stderr|::ErrorConsole::write_line("");
 }
 
 // Keep decode storage separate from the CPU, guest RAM and snapshots.
@@ -1085,6 +1143,14 @@ machine execute<'m, 's>(
     terminates by left
     reaches |process|::StandardOutput + |process|::StandardError
 {
+    let elapsed: u64 = plan.limit -% left;
+    match stop.period != 0u64 && elapsed == stop.next {
+        true -> {
+            report(stop.base +% elapsed, @$state, @$board, @$memory);
+            stop.next = elapsed +% stop.period;
+        },
+        false -> {}
+    };
     let sample: u64 = |schedule|::frame_remaining(@$plan);
     let failed: bool8 = match sample != 0u64 && left == sample {
         true -> {
@@ -1103,11 +1169,12 @@ machine execute<'m, 's>(
         true -> next,
         false -> plan.remaining
     };
-    let limit: u64 = match {
+    let available: u64 = match {
         session.active -> 1u64,
         left > boundary -> left - boundary,
         _ -> left
     };
+    let limit: u64 = |choice|::clip(available, elapsed, stop.next);
     let progress: |pc|::Advance = match {
         left == 0u64 || missed || failed -> |pc|::Advance {
                 event: |pc|::Event::Stop { reason: |cpu|::Exit::Budget },

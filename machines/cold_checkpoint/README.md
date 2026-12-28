@@ -40,6 +40,33 @@ serial input or a frame schedule. It sends the binary image to stdout and
 all guest text to stderr. Keep the image only for exit status zero.
 A stop before the requested step or before long mode returns status 2.
 
+### Observe a long boot
+
+Place `--progress` after `--load`, the optional date and `--reboot`,
+before `--steps` or a capture action. The default interval is 100
+million attempts. Use `--progress=N` for a power of ten from one
+million through ten billion. The example below emits five reports.
+
+```
+build/reset/osemu_reset --ram=512 --load --progress=10000000 \
+  --save-at=50000008 --cdrom build/apic.iso < build/boot.osfc \
+  > build/observed.osfc 2> build/observed.log
+cmp build/next.osfc build/observed.osfc
+```
+
+Each line on stderr shows the cumulative checkpoint step in hexadecimal,
+the bootstrap address or long-mode RIP, CR3, clock and retirement count,
+and the two AHCI command counts. The sampling interval starts anew on
+resume. The first sample is after one full interval. HALT can advance
+the board clock by more than one tick per attempt. Register samples
+describe activity but do not establish that a boot was successful.
+Use a guest milestone to verify that. Keep reports private and use
+separate stdout for a clean UART log when no capture is requested.
+
+On a resumed 512 MiB Alpine shell, 25 one-million-step samples during
+the [14-byte serial schedule](../../apps/desktop/#compare-a-scheduled-run)
+left the complete checkpoint SHA-256 unchanged.
+
 ### Retry an unsupported instruction
 
 Use `--steps=N --save-stop` to capture the first unsupported long-mode

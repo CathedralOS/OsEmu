@@ -149,12 +149,72 @@ public machine save_at(
 public data Action [copy] {
     network: bool8;
     boot: u8;
+    progress: u64;
     save: bool8;
     reboot: bool8;
     on_stop: bool8;
     timed: bool8;
     dialog: bool8;
     skip: u64;
+}
+
+// Use the six spare bits above the boot order in the private CLI header.
+// 0 means disabled. Valid codes represent powers of ten in guest steps.
+public machine progress(
+    text: @[u8]
+) -> u8
+    reaches none
+{
+    let code: u8 = match {
+        |slice|::bytes_equal(text, "--progress") -> 8u8,
+        !|slice|::bytes_starts_with(text, "--progress=") -> 0u8,
+        text.length >= 18u64 && text.length <= 22u64 && text[11] == 49u8 && zeros(text, 12u64) -> (text.length - 12u64) as u8,
+        _ -> 255u8
+    };
+    code
+
+    machine zeros(
+        text: @[u8],
+        i: u64
+    ) -> bool8
+        requires i <= text.length
+        terminates by text.length - i
+        reaches none
+    {
+        transition {
+            i == text.length -> true,
+            text[i] != 48u8 -> false,
+            _ -> zeros(text, i + 1u64)
+        }
+    }
+}
+
+public machine interval(
+    code: u8
+) -> u64
+    reaches none
+{
+    transition code {
+        6u8 -> 1000000u64,
+        7u8 -> 10000000u64,
+        8u8 -> 100000000u64,
+        9u8 -> 1000000000u64,
+        10u8 -> 10000000000u64,
+        _ -> 0u64
+    }
+}
+
+public machine clip(
+    limit: u64,
+    elapsed: u64,
+    next: u64
+) -> u64
+    reaches none
+{
+    transition next > elapsed && next -% elapsed < limit {
+        true -> next - elapsed,
+        false -> limit
+    }
 }
 
 public machine boot(

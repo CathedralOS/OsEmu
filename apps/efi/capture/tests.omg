@@ -1,0 +1,50 @@
+use options.omg;
+use {osemu_timeline}/schedule.omg;
+
+public trait CaptureTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine test_modes()
+    satisfies CaptureTests::run
+{
+    mutable plan: |schedule|::Plan = |schedule|::Plan { .. };
+    check(|options|::parse("--disk-out=100,25:mouse:1:-2:0,80:key:90:0:1", 2048u64, @mutable plan) == |options|::Mode::Disk);
+    check(plan.limit == 100u64 && plan.count == 2u64 && plan.remaining == 75u64);
+    check(|options|::parse("", 2048u64, @mutable plan) == |options|::Mode::Serial);
+    check(plan.limit == 2000000000u64 && plan.count == 0u64 && plan.remaining == 0u64);
+    check(|options|::parse("--frame=1", 2048u64, @mutable plan) == |options|::Mode::Frame);
+    check(|options|::parse("--frame=10000000000", 0u64, @mutable plan) == |options|::Mode::Frame);
+    check(plan.limit == 10000000000u64);
+    check(|options|::prefix("bundle.bin") == 0u64 && |options|::prefix("--disk-output=1") == 0u64);
+}
+
+machine test_refusals()
+    satisfies CaptureTests::run
+{
+    mutable plan: |schedule|::Plan = |schedule|::Plan { .. };
+    check(|options|::parse("--disk-out=10", 0u64, @mutable plan) == |options|::Mode::MissingDisk);
+    check(|options|::parse("--disk-out=", 2048u64, @mutable plan) == |options|::Mode::Malformed);
+    check(|options|::parse("--disk-out=0", 2048u64, @mutable plan) == |options|::Mode::Malformed);
+    check(|options|::parse("--disk-out=12,12:key:90:0:0", 2048u64, @mutable plan) == |options|::Mode::Malformed);
+    check(|options|::parse("--disk-out=12,--frame=1", 2048u64, @mutable plan) == |options|::Mode::Malformed);
+    check(|options|::parse("--frame=", 2048u64, @mutable plan) == |options|::Mode::Malformed);
+}

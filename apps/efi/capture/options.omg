@@ -1,0 +1,55 @@
+// Decode the leading argument before consuming image paths. Both binary
+// outputs share the same clock and PS/2 event parser.
+use {omega}/language/core/collections/slice.omg;
+use {osemu_timeline}/schedule.omg;
+
+public data Mode [copy] {
+    case Serial;
+    case Frame;
+    case Disk;
+    case MissingDisk;
+    case Malformed;
+}
+
+public machine prefix(
+    flag: @[u8]
+) -> u64
+    reaches none
+{
+    let length: u64 = match {
+        flag.length >= 8u64 && |slice|::bytes_equal(@flag[0..8], "--frame=") -> 8u64,
+        flag.length >= 11u64 && |slice|::bytes_equal(@flag[0..11], "--disk-out=") -> 11u64,
+        _ -> 0u64
+    };
+    length
+}
+
+public machine parse(
+    flag: @[u8],
+    disk_bytes: u64,
+    plan: @mutable |schedule|::Plan
+) -> Mode
+    reaches none
+{
+    let begin: u64 = prefix(flag);
+    let mode: Mode = match {
+        flag.length == 0u64 -> {
+            plan.limit = 2000000000u64;
+            plan.count = 0u64;
+            plan.cursor = 0u64;
+            plan.remaining = 0u64;
+            Mode::Serial
+        },
+        begin != 0u64 && begin < flag.length -> {
+            let valid: bool8 = |schedule|::parse(@flag[begin..flag.length], plan);
+            match {
+                !valid -> Mode::Malformed,
+                begin == 8u64 -> Mode::Frame,
+                disk_bytes == 0u64 -> Mode::MissingDisk,
+                _ -> Mode::Disk
+            }
+        },
+        _ -> Mode::Malformed
+    };
+    mode
+}

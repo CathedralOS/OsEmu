@@ -8,7 +8,7 @@ use frame.omg;
 use {osemu_timeline}/schedule.omg;
 use {system}/arguments/arguments.omg as args;
 use {system}/console/stderr.omg;
-use {omega}/language/core/collections/slice.omg;
+use {osemu_efi_capture}/options.omg as choice;
 
 public machine main()
     blocks?
@@ -17,7 +17,7 @@ public machine main()
 {
     mutable flag: [u8; 4096];
     let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable flag[..]);
-    let code: i32 = match arg in |args|::ArgumentRead::Ok && arg.length >= 8u64 && arg.length <= 4096u64 && |slice|::bytes_equal(@flag[0..8], "--frame=") {
+    let code: i32 = match arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && |choice|::prefix(@flag[0..arg.length]) != 0u64 {
         true -> blocks? |input|::configured::<Efi>(true, 2u64, @flag[0..arg.length]),
         false -> blocks? |input|::images::<Efi>(true)
     };
@@ -41,19 +41,31 @@ Efi satisfies |input|::Guest {
     ) -> i32
         reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
     {
-        let capture: bool8 = options.length != 0u64;
-        mutable plan: |schedule|::Plan = |schedule|::Plan { limit: 2000000000u64, .. };
-        let valid: bool8 = !capture || (options.length > 8u64 && |schedule|::parse(@options[8u64..options.length], @mutable plan));
-        let code: i32 = match valid {
-            false -> {
-                |stderr|::ErrorConsole::write_line("expected --frame=STEPS with an optional ordered PS/2 event list");
+        mutable plan: |schedule|::Plan = |schedule|::Plan { .. };
+        let mode: |choice|::Mode = |choice|::parse(options, media.length, @mutable plan);
+        let code: i32 = match mode {
+            |choice|::Mode::Malformed -> {
+                |stderr|::ErrorConsole::write_line("expected --frame=STEPS or --disk-out=STEPS with an optional ordered PS/2 event list");
                 2i32
             },
-            true -> {
-                let status: i32 = |boot|::start(primary, secondary, ram, media, move plan, capture);
-                match capture && status != 2i32 && !|frame|::emit(@$ram) {
-                    true -> 2i32,
-                    false -> status
+            |choice|::Mode::MissingDisk -> {
+                |stderr|::ErrorConsole::write_line("--disk-out requires a bundle path and a raw disk path");
+                2i32
+            },
+            _ -> {
+                let status: i32 = |boot|::start(primary, secondary, ram, media, move plan, mode != |choice|::Mode::Serial);
+                let sent: bool8 = match {
+                    status == 2i32 -> true,
+                    mode == |choice|::Mode::Frame -> |frame|::emit(@$ram),
+                    mode == |choice|::Mode::Disk -> |frame|::send(@$media),
+                    _ -> true
+                };
+                match sent {
+                    true -> status,
+                    false -> {
+                        |stderr|::ErrorConsole::write_line("failed to write complete EFI capture");
+                        2i32
+                    }
                 }
             }
         };

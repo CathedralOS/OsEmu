@@ -1,0 +1,318 @@
+// Direct Linux board + one legacy virtio-blk drive. The disk and its
+// controller are captured at the same step boundary as the underlying PC.
+use {osemu_checkpoint}/checkpoint.omg as pc_record;
+use {osemu_checkpoint}/pages.omg;
+use {osemu_core}/memory.omg as mem;
+use {osemu_pc}/pc.omg;
+use {osemu_virtio_blk}/virtio_blk.omg as blk;
+use {osemu_virtio_blk}/queue.omg;
+use {osemu_virtio_blk}/ring.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+use {silicon_core}/binary_codec.omg as codec;
+
+const MAGIC: u64 = 0x0040_0001_4256_534Fu64;
+public const HEADER: u64 = 64u64;
+public const MAX_MEDIA: u64 = 0x08000000u64;
+
+public data Status [copy] {
+    case Ok;
+    case Size;
+    case Header;
+    case Media;
+    case Memory;
+    case Controller;
+    case Checksum;
+    case Machine;
+}
+
+public data Info [copy] {
+    status: Status;
+    media_bytes: u64;
+    ram_bytes: u64;
+    read_only: bool8;
+}
+
+public data Result [copy] {
+    status: Status;
+    step: u64;
+    machine_status: |pc_record|::Status;
+}
+
+machine valid_media(
+    length: u64
+) -> bool8
+    reaches none
+{
+    length <= MAX_MEDIA && |blk|::valid_media(length)
+}
+
+// Reflect writable PCI and transport bits, including the queued config
+// interrupt after a failed PFN write. Once broken, the queue cannot DMA
+// again until reset, and a read of ISR may already have cleared both bits.
+machine valid(
+    c: @|blk|::Controller,
+    ro: bool8,
+    ram_size: u64
+) -> bool8
+    reaches none
+{
+    let features: u32 = match ro {
+        true -> 0x266u32,
+        false -> 0x246u32
+    };
+    let fits: bool8 = |ring|::contains (ram_size, (c.ring.pfn as u64) <<% 12u64, |ring|::BYTES);
+    transition {
+        (c.command & 0x405u32) != c.command || (c.bar & 63u32) != 1u32 -> false,
+        (c.features & features) != c.features || (c.status & 0x30u8) != 0u8 -> false,
+        c.ring.isr > 3u8 || c.ring.broken != ((c.status & 0x40u8) != 0u8) -> false,
+        c.ring.pfn == 0u32 -> !c.ring.broken && c.ring.isr == 0u8 && c.ring.sequence == 0u16,
+        c.ring.broken -> true,
+        _ -> fits && (c.ring.isr & 2u8) == 0u8
+    }
+}
+
+public machine limit(
+    ram_size: u64
+) -> u64
+    reaches none
+{
+    let supported: bool8 = |pages|::supported(ram_size);
+    transition supported {
+        true -> HEADER +% MAX_MEDIA +% |pc_record|::FIXED +% ((ram_size / |pages|::PAGE) *% |pages|::RECORD),
+        false -> 0u64
+    }
+}
+
+public machine measure<'r, 'd>(
+    ram: @|mem|::Ram<'r>,
+    drive: @|blk|::Drive<'d>
+) -> u64
+    reaches none
+{
+    let size: u64 = drive.image.storage.length;
+    let machine_size: u64 = match ram.base == 0u64 && valid_media(size) && valid(@drive.controller, drive.image.read_only, ram.data_bytes.length) {
+        true -> |pc_record|::measure(ram),
+        false -> 0u64
+    };
+    transition machine_size != 0u64 {
+        true -> HEADER +% size +% machine_size,
+        false -> 0u64
+    }
+}
+
+machine write_header(
+    out: @mutable [u8],
+    c: @|blk|::Controller,
+    ro: bool8,
+    media_bytes: u64,
+    ram_bytes: u64,
+    inner: u64
+)
+    requires out.length >= HEADER
+    reaches none
+{
+    |bytes|::store_u64_le(out, 8u64, MAGIC);
+    |bytes|::store_u64_le(out, 16u64, inner);
+    |bytes|::store_u64_le(out, 24u64, media_bytes);
+    |bytes|::store_u32_le(out, 32u64, c.command);
+    |bytes|::store_u32_le(out, 36u64, c.bar);
+    |bytes|::store_u32_le(out, 40u64, c.features);
+    |bytes|::store_u32_le(out, 44u64, c.ring.pfn);
+    |bytes|::store_u32_le(out, 48u64, (c.selector as u32) | ((c.ring.sequence as u32) <<% 16u32));
+    out[52] = c.line;
+    out[53] = c.status;
+    out[54] = c.ring.isr;
+    out[55] = (
+        match ro {
+            true -> 1u8,
+            false -> 0u8
+        }
+    ) | (
+        match c.ring.broken {
+            true -> 2u8,
+            false -> 0u8
+        }
+    );
+    |bytes|::store_u64_le(out, 56u64, ram_bytes);
+}
+
+machine read_controller(
+    src: @[u8]
+) -> |blk|::Controller
+    requires src.length >= HEADER
+    reaches none
+{
+    let pair: u32 = |bytes|::load_u32_le(src, 48u64);
+    |blk|::Controller {
+        command: |bytes|::load_u32_le(src, 32u64),
+        bar: |bytes|::load_u32_le(src, 36u64),
+        features: |bytes|::load_u32_le(src, 40u64),
+        selector: (pair & 0xFFFFu32) as u16,
+        line: src[52],
+        status: src[53],
+        ring: |queue|::State {
+            pfn: |bytes|::load_u32_le(src, 44u64),
+            sequence: (pair >> 16u32) as u16,
+            isr: src[54],
+            broken: (src[55] & 2u8) != 0u8
+        }
+    }
+}
+
+public machine save<'r, 'd>(
+    board: @|pc|::Pc,
+    ram: @|mem|::Ram<'r>,
+    drive: @|blk|::Drive<'d>,
+    step: u64,
+    output: @mutable [u8]
+) -> Status
+    reaches none
+{
+    let size: u64 = drive.image.storage.length;
+    let at: u64 = HEADER +% size;
+    let supported: bool8 = valid_media(size);
+    let geometry: bool8 = ram.base == 0u64 && |pages|::supported(ram.data_bytes.length);
+    let acceptable: bool8 = valid(@drive.controller, drive.image.read_only, ram.data_bytes.length);
+    transition {
+        !supported -> Status::Media,
+        !geometry -> Status::Memory,
+        !acceptable -> Status::Controller,
+        at < HEADER || at > output.length || output.length - at < |pc_record|::FIXED -> Status::Size,
+        _ -> encode(board, ram, drive, step, output, at)
+    }
+
+    machine encode<'r, 'd>(
+        board: @|pc|::Pc,
+        ram: @|mem|::Ram<'r>,
+        drive: @|blk|::Drive<'d>,
+        step: u64,
+        out: @mutable [u8],
+        at: u64
+    ) -> Status
+        requires at >= HEADER && at <= out.length && out.length - at >= |pc_record|::FIXED
+        reaches none
+    {
+        let end: u64 = at +% 8u64;
+        let length: u64 = out.length - at;
+        let inner: |pc_record|::Status = |pc_record|::save(board, ram, step, @mutable out[at..]);
+        let result: Status = match {
+            inner in |pc_record|::Status::Size || end < 8u64 || end > out.length -> Status::Size,
+            !(inner in |pc_record|::Status::Ok) -> Status::Machine,
+            _ -> {
+                write_header(out, @drive.controller, drive.image.read_only, drive.image.storage.length, ram.data_bytes.length, length);
+                _ = |slice|::copy_bytes_range(@drive.image.storage[..], out, 0u64, HEADER, drive.image.storage.length);
+                // Include the embedded OSCP checksum in our hash, binding the
+                // disk to that machine state without hashing all RAM twice.
+                let hash: u64 = |codec|::fnv1a_hash_bytes(@out[8u64..end]);
+                |bytes|::store_u64_le(out, 0u64, hash);
+                Status::Ok
+            }
+        };
+        result
+    }
+}
+
+// Inspect validates the outer record and advertises the required receiver
+// geometry. Only restore validates the embedded PC record in full.
+public machine inspect(
+    input: @[u8]
+) -> Info
+    reaches none
+{
+    transition input.length >= HEADER {
+        true -> decode(input),
+        false -> Info { status: Status::Size, .. }
+    }
+
+    machine decode(
+        src: @[u8]
+    ) -> Info
+        requires src.length >= HEADER
+        reaches none
+    {
+        let disk: u64 = |bytes|::load_u64_le(src, 24u64);
+        let ram: u64 = |bytes|::load_u64_le(src, 56u64);
+        let inner: u64 = |bytes|::load_u64_le(src, 16u64);
+        let ro: bool8 = (src[55] & 1u8) != 0u8;
+        let c: |blk|::Controller = read_controller(src);
+        let at: u64 = HEADER +% disk;
+        let end: u64 = at +% 8u64;
+        let status: Status = match {
+            |bytes|::load_u64_le(src, 8u64) != MAGIC || src[55] > 3u8 -> Status::Header,
+            !valid_media(disk) -> Status::Media,
+            !|pages|::supported(ram) -> Status::Memory,
+            at < HEADER || at > src.length || src.length - at != inner || inner < |pc_record|::FIXED -> Status::Size,
+            (inner - |pc_record|::FIXED) % |pages|::RECORD != 0u64 || (inner - |pc_record|::FIXED) / |pages|::RECORD > ram / |pages|::PAGE -> Status::Size,
+            end < 8u64 || end > src.length -> Status::Size,
+            |bytes|::load_u64_le(src, 0u64) != |codec|::fnv1a_hash_bytes(@src[8u64..end]) -> Status::Checksum,
+            !valid(@c, ro, ram) -> Status::Controller,
+            _ -> Status::Ok
+        };
+        transition status in Status::Ok {
+            true -> Info {
+                    status: status,
+                    media_bytes: disk,
+                    ram_bytes: ram,
+                    read_only: ro
+                },
+            false -> Info { status: status, .. }
+        }
+    }
+}
+
+public machine restore<'r, 'd>(
+    board: @mutable |pc|::Pc,
+    ram: @mutable |mem|::Ram<'r>,
+    drive: @mutable |blk|::Drive<'d>,
+    input: @[u8]
+) -> Result
+    reaches none
+{
+    let info: Info = inspect(input);
+    let at: u64 = HEADER +% info.media_bytes;
+    let status: Status = match {
+        !(info.status in Status::Ok) -> info.status,
+        info.media_bytes != drive.image.storage.length || info.read_only != drive.image.read_only -> Status::Media,
+        ram.base != 0u64 || ram.data_bytes.length != info.ram_bytes -> Status::Memory,
+        _ -> Status::Ok
+    };
+    transition {
+        !(status in Status::Ok) -> Result { status: status, machine_status: |pc_record|::Status::Ok, .. },
+        at < HEADER || at > input.length -> Result {
+                status: Status::Size,
+                machine_status: |pc_record|::Status::Ok,
+                ..
+            },
+        _ -> apply(board, ram, drive, input, at)
+    }
+
+    machine apply<'r, 'd>(
+        board: @mutable |pc|::Pc,
+        ram: @mutable |mem|::Ram<'r>,
+        drive: @mutable |blk|::Drive<'d>,
+        src: @[u8],
+        at: u64
+    ) -> Result
+        requires at >= HEADER && at <= src.length
+        reaches none
+    {
+        let c: |blk|::Controller = read_controller(src);
+        let restored: |pc_record|::Result = |pc_record|::restore(board, ram, @src[at..src.length]);
+        let status: Status = match restored.status in |pc_record|::Status::Ok {
+            true -> {
+                // The media is the exact validated span [HEADER, at), so
+                // no operation after a successful PC restore can fail.
+                _ = |slice|::copy_bytes_range(src, drive.image.storage, HEADER, 0u64, drive.image.storage.length);
+                drive.controller = c;
+                Status::Ok
+            },
+            false -> Status::Machine
+        };
+        Result {
+            status: status,
+            step: restored.step,
+            machine_status: restored.status
+        }
+    }
+}

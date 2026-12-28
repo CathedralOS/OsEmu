@@ -1,0 +1,235 @@
+use checkpoint.omg as snap;
+use {osemu_checkpoint}/checkpoint.omg as pc_record;
+use {osemu_core}/memory.omg as mem;
+use {osemu_pc}/pc.omg;
+use {osemu_pc}/virtio.omg;
+use {osemu_virtio_blk}/virtio_blk.omg as blk;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+use {silicon_core}/binary_codec.omg as codec;
+use {silicon_x86}/cpu.omg;
+
+public trait VirtioCheckpointTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine expect(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+data Guest {
+    memory: [u8; 20480];
+    storage: [u8; 1024];
+}
+
+machine write_request(
+    memory: @mutable [u8]
+)
+    requires memory.length == 20480u64
+    reaches none
+{
+    // Header, data, and a device-writable status byte. Place request 0
+    // on the available ring, asking to write the second disk sector.
+    |bytes|::store_u64_le(memory, 0x1000u64, 0x3000u64);
+    |bytes|::store_u32_le(memory, 0x1008u64, 16u32);
+    |bytes|::store_u32_le(memory, 0x100Cu64, 0x10001u32);
+    |bytes|::store_u64_le(memory, 0x1010u64, 0x4000u64);
+    |bytes|::store_u32_le(memory, 0x1018u64, 512u32);
+    |bytes|::store_u32_le(memory, 0x101Cu64, 0x20001u32);
+    |bytes|::store_u64_le(memory, 0x1020u64, 0x3100u64);
+    |bytes|::store_u32_le(memory, 0x1028u64, 1u32);
+    |bytes|::store_u32_le(memory, 0x102Cu64, 2u32);
+    memory[0x1802] = 1u8;
+    memory[0x3000] = 1u8;
+    memory[0x3008] = 1u8;
+    memory[0x3100] = 255u8;
+    memory[0x4000] = 0xE2u8;
+    memory[0x41FF] = 0xA5u8;
+}
+
+machine write_and_resume()
+    satisfies VirtioCheckpointTests::run
+{
+    mutable guest: Guest = Guest { .. };
+    mutable board: |pc|::Pc = |pc|::direct_linux(0x1234u64, 256u64);
+    mutable drive: |blk|::Drive = |blk|::attach(@mutable guest.storage[..], false);
+    write_request(@mutable guest.memory[..]);
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable guest.memory[..] };
+    expect(|blk|::config_write(@mutable drive, 4u8, 2u8, 5u32));
+    expect(|blk|::config_write(@mutable drive, 16u8, 4u8, 0xD001u32));
+    expect(|blk|::config_write(@mutable drive, 60u8, 1u8, 9u32));
+    expect(|blk|::write(@mutable drive, ram.data_bytes, 0xD004u16, 4u8, 0x246u32));
+    expect(|blk|::write(@mutable drive, ram.data_bytes, 0xD008u16, 4u8, 1u32));
+    expect(|blk|::write(@mutable drive, ram.data_bytes, 0xD012u16, 1u8, 7u32));
+    let notify: |cpu|::Exit = |cpu|::Exit::Out { port: 0xD010u16, width: 2u8, value: 0u32 };
+    expect(|virtio|::dispatch(@mutable board, ram.data_bytes, @mutable drive, notify) in |pc|::Event::Continue);
+    expect(drive.image.storage.length == 1024u64 && drive.image.storage[512] == 0xE2u8 && drive.image.storage[1023] == 0xA5u8);
+    expect(|blk|::interrupt(@drive) && (board.devices.pic.secondary.pins & 8u8) != 0u8);
+    expect(|blk|::write(@mutable drive, ram.data_bytes, 0xD00Eu16, 2u8, 0xBEEFu32));
+    mutable first: [u8; 20304];
+    mutable second: [u8; 20304];
+    expect(|snap|::measure(@ram, @drive) == 20304u64);
+    expect(|snap|::save(@board, @ram, @drive, 100u64, @mutable first[..]) in |snap|::Status::Ok);
+    let info: |snap|::Info = |snap|::inspect(@first[..]);
+    expect(info.status in |snap|::Status::Ok && info.media_bytes == 1024u64 && info.ram_bytes == 20480u64 && !info.read_only);
+    // Destroy every live state buffer. Resume with only the checkpoint.
+    board = |pc|::start(0u64);
+    |slice|::fill_bytes(ram.data_bytes, 0x99u8);
+    |slice|::fill_bytes(drive.image.storage, 0x99u8);
+    drive.controller = |blk|::Controller { .. };
+    let loaded: |snap|::Result = |snap|::restore(@mutable board, @mutable ram, @mutable drive, @first[..]);
+    expect(loaded.status in |snap|::Status::Ok && loaded.step == 100u64 && board.processor.rip == 0x1234u64);
+    expect(drive.controller.selector == 0xBEEFu16 && drive.controller.line == 9u8 && drive.controller.features == 0x246u32);
+    expect(drive.controller.ring.sequence == 1u16 && |blk|::interrupt(@drive) && (board.devices.pic.secondary.pins & 8u8) != 0u8);
+    expect(|snap|::save(@board, @ram, @drive, 100u64, @mutable second[..]) in |snap|::Status::Ok);
+    expect(|slice|::bytes_equal(@first[..], @second[..]));
+    let ack: |cpu|::Exit = |cpu|::Exit::In { port: 0xD013u16, width: 1u8 };
+    expect(|virtio|::dispatch(@mutable board, ram.data_bytes, @mutable drive, ack) in |pc|::Event::Continue);
+    expect(!|blk|::interrupt(@drive) && (board.devices.pic.secondary.pins & 8u8) == 0u8);
+    // Reuse the completed descriptor chain for a read on the next slot.
+    prepare_read(ram.data_bytes);
+    expect(|virtio|::dispatch(@mutable board, ram.data_bytes, @mutable drive, notify) in |pc|::Event::Continue);
+    expect(drive.controller.ring.sequence == 2u16 && |blk|::interrupt(@drive));
+    expect(ram.data_bytes.length == 20480u64 && ram.data_bytes[0x4000] == 0xE2u8 && ram.data_bytes[0x41FF] == 0xA5u8 && ram.data_bytes[0x3100] == 0u8);
+
+    machine prepare_read(
+        ram: @mutable [u8]
+    )
+        reaches none
+    {
+        match ram.length == 20480u64 {
+            true -> {
+                ram[0x101C] = 3u8;
+                ram[0x1802] = 2u8;
+                ram[0x3000] = 0u8;
+                ram[0x3100] = 255u8;
+                |slice|::fill_bytes(@mutable ram[0x4000..0x4200], 0u8);
+            },
+            false -> {}
+        };
+    }
+}
+
+machine reseal(
+    record: @mutable [u8]
+)
+    requires record.length == 3888u64
+    reaches none
+{
+    let hash: u64 = |codec|::fnv1a_hash_bytes(@record[8..1096]);
+    |bytes|::store_u64_le(record, 0u64, hash);
+}
+
+machine refuse_without_mutation()
+    satisfies VirtioCheckpointTests::run
+{
+    mutable guest: Guest = Guest { .. };
+    mutable board: |pc|::Pc = |pc|::start(0xFFu64);
+    mutable drive: |blk|::Drive = |blk|::attach(@mutable guest.storage[..], false);
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable guest.memory[..] };
+    mutable record: [u8; 3888];
+    expect(|snap|::save(@board, @ram, @drive, 5u64, @mutable record[0..3887]) in |snap|::Status::Size);
+    expect(|snap|::save(@board, @ram, @drive, 5u64, @mutable record[..]) in |snap|::Status::Ok);
+    expect(|snap|::inspect(@record[0..21]).status in |snap|::Status::Size);
+    expect(|snap|::inspect(@record[0..3887]).status in |snap|::Status::Size);
+    board.processor.rip = 8u64;
+    drive.controller.line = 7u8;
+    |slice|::fill_bytes(ram.data_bytes, 0x17u8);
+    |slice|::fill_bytes(drive.image.storage, 0xC3u8);
+    drive.image.read_only = true;
+    expect(|snap|::restore(@mutable board, @mutable ram, @mutable drive, @record[..]).status in |snap|::Status::Media);
+    drive.image.read_only = false;
+    record[64] = 0x42u8;
+    expect(|snap|::restore(@mutable board, @mutable ram, @mutable drive, @record[..]).status in |snap|::Status::Checksum);
+    record[64] = 0u8;
+    record[1088] = record[1088] ^ 1u8;
+    expect(|snap|::inspect(@record[..]).status in |snap|::Status::Checksum);
+    record[1088] = record[1088] ^ 1u8;
+    record[44] = 5u8;
+    reseal(@mutable record[..]);
+    expect(|snap|::restore(@mutable board, @mutable ram, @mutable drive, @record[..]).status in |snap|::Status::Controller);
+    record[44] = 0u8;
+    record[40] = 32u8;
+    reseal(@mutable record[..]);
+    expect(|snap|::inspect(@record[..]).status in |snap|::Status::Controller);
+    record[40] = 0u8;
+    record[55] = 2u8;
+    reseal(@mutable record[..]);
+    expect(|snap|::inspect(@record[..]).status in |snap|::Status::Controller);
+    record[55] = 0u8;
+    reseal(@mutable record[..]);
+    record[3887] = record[3887] ^ 1u8;
+    let inner: |snap|::Result = |snap|::restore(@mutable board, @mutable ram, @mutable drive, @record[..]);
+    expect(inner.status in |snap|::Status::Machine && inner.machine_status in |pc_record|::Status::Checksum);
+    expect(board.processor.rip == 8u64 && drive.controller.line == 7u8);
+    expect(ram.data_bytes.length == 20480u64 && ram.data_bytes[0] == 0x17u8 && ram.data_bytes[20479] == 0x17u8);
+    expect(drive.image.storage.length == 1024u64 && drive.image.storage[0] == 0xC3u8 && drive.image.storage[1023] == 0xC3u8);
+}
+
+machine broken_queue_and_read_only()
+    satisfies VirtioCheckpointTests::run
+{
+    mutable guest: Guest = Guest { .. };
+    mutable board: |pc|::Pc = |pc|::start(0u64);
+    mutable drive: |blk|::Drive = |blk|::attach(@mutable guest.storage[..], true);
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable guest.memory[..] };
+    mutable record: [u8; 3888];
+    expect(|blk|::config_write(@mutable drive, 4u8, 2u8, 5u32));
+    expect(|blk|::write(@mutable drive, ram.data_bytes, 0xC004u16, 4u8, 0x266u32));
+    expect(|blk|::write(@mutable drive, ram.data_bytes, 0xC008u16, 4u8, 0xFFFFFFFFu32));
+    expect(drive.controller.ring.broken && drive.controller.ring.isr == 2u8);
+    expect(|snap|::save(@board, @ram, @drive, 7u64, @mutable record[..]) in |snap|::Status::Ok);
+    expect(|snap|::inspect(@record[..]).read_only);
+    expect(|blk|::write(@mutable drive, ram.data_bytes, 0xC012u16, 1u8, 0u32));
+    expect(!drive.controller.ring.broken);
+    expect(|snap|::restore(@mutable board, @mutable ram, @mutable drive, @record[..]).status in |snap|::Status::Ok);
+    expect(drive.controller.ring.broken && drive.controller.ring.isr == 2u8 && drive.image.read_only && drive.controller.features == 0x266u32);
+    expect(|blk|::read(@mutable drive, 0xC013u16, 1u8).value == 2u32);
+    expect(|snap|::save(@board, @ram, @drive, 8u64, @mutable record[..]) in |snap|::Status::Ok);
+}
+
+machine geometry_and_limits()
+    satisfies VirtioCheckpointTests::run
+{
+    mutable guest: Guest = Guest { .. };
+    mutable board: |pc|::Pc = |pc|::start(0u64);
+    let drive: |blk|::Drive = |blk|::attach(@mutable guest.storage[..], false);
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable guest.memory[..] };
+    mutable record: [u8; 3888];
+    expect(|snap|::limit(0u64) == 0u64 && |snap|::limit(4095u64) == 0u64);
+    expect(|snap|::limit(4096u64) == |snap|::MAX_MEDIA + 6968u64);
+    expect(|snap|::save(@board, @ram, @drive, 28u64, @mutable record[..]) in |snap|::Status::Ok);
+    mutable short: [u8; 512];
+    mutable other: |blk|::Drive = |blk|::attach(@mutable short[..], false);
+    expect(|snap|::restore(@mutable board, @mutable ram, @mutable other, @record[..]).status in |snap|::Status::Media);
+    ram.base = 4096u64;
+    expect(|snap|::measure(@ram, @drive) == 0u64);
+    expect(|snap|::save(@board, @ram, @drive, 28u64, @mutable record[..]) in |snap|::Status::Memory);
+    ram.base = 0u64;
+    mutable bad: [u8; 513];
+    let odd: |blk|::Drive = |blk|::attach(@mutable bad[..], false);
+    expect(|snap|::save(@board, @ram, @odd, 28u64, @mutable record[..]) in |snap|::Status::Media);
+    record[55] = 4u8;
+    expect(|snap|::inspect(@record[..]).status in |snap|::Status::Header);
+    record[55] = 0u8;
+    |bytes|::store_u64_le(@mutable record[..], 24u64, 0xFFFFFFFFFFFFFFFFu64);
+    let info: |snap|::Info = |snap|::inspect(@record[..]);
+    expect(info.status in |snap|::Status::Media && info.media_bytes == 0u64 && info.ram_bytes == 0u64);
+    |bytes|::store_u64_le(@mutable record[..], 24u64, 1024u64);
+    |bytes|::store_u64_le(@mutable record[..], 56u64, 0x100001000u64);
+    expect(|snap|::inspect(@record[..]).status in |snap|::Status::Memory);
+}

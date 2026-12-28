@@ -1,0 +1,171 @@
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+use checkpoint_fields.omg as f;
+use dma.omg;
+use pci.omg;
+use chipset.omg;
+
+machine valid_chip(
+    chip: @|dma|::Chip
+) -> bool8
+    reaches none
+{
+    let modes: u8 = chip.channels[0].mode | chip.channels[1].mode | chip.channels[2].mode | chip.channels[3].mode;
+    chip.mask < 16u8 && chip.requests < 16u8 && chip.terminal < 16u8 && (modes & 3u8) == 0u8
+}
+
+public machine valid_dma(
+    pair: @|dma|::Pair
+) -> bool8
+    reaches none
+{
+    valid_chip(@pair.low) && valid_chip(@pair.high)
+}
+
+machine save_channel(
+    ch: @|dma|::Channel,
+    out: @mutable [u8]
+)
+    requires out.length == 10u64
+    reaches none
+{
+    |b|::store_u32_le(out, 0u64, |f|::pair(ch.base, ch.address));
+    |b|::store_u32_le(out, 4u64, |f|::pair(ch.initial, ch.count));
+    out[8] = ch.mode;
+}
+
+machine load_channel(
+    src: @[u8]
+) -> |dma|::Channel
+    requires src.length == 10u64
+    reaches none
+{
+    |dma|::Channel {
+        base: |f|::word(src[0], src[1]),
+        address: |f|::word(src[2], src[3]),
+        initial: |f|::word(src[4], src[5]),
+        count: |f|::word(src[6], src[7]),
+        mode: src[8]
+    }
+}
+
+machine save_chip(
+    chip: @|dma|::Chip,
+    out: @mutable [u8]
+)
+    requires out.length == 48u64
+    reaches none
+{
+    out[0] = |f|::flag(chip.high, 1u8);
+    out[1] = chip.mask;
+    out[2] = chip.requests;
+    out[3] = chip.terminal;
+    out[4] = chip.command;
+    save_channel(@chip.channels[0], @mutable out[8u64..18u64]);
+    save_channel(@chip.channels[1], @mutable out[18u64..28u64]);
+    save_channel(@chip.channels[2], @mutable out[28u64..38u64]);
+    save_channel(@chip.channels[3], @mutable out[38u64..48u64]);
+}
+
+machine load_chip(
+    chip: @mutable |dma|::Chip,
+    src: @[u8]
+)
+    requires src.length == 48u64
+    reaches none
+{
+    chip.high = src[0] == 1u8;
+    chip.mask = src[1];
+    chip.requests = src[2];
+    chip.terminal = src[3];
+    chip.command = src[4];
+    chip.channels[0] = load_channel(@src[8u64..18u64]);
+    chip.channels[1] = load_channel(@src[18u64..28u64]);
+    chip.channels[2] = load_channel(@src[28u64..38u64]);
+    chip.channels[3] = load_channel(@src[38u64..48u64]);
+}
+
+public machine save_dma(
+    pair: @|dma|::Pair,
+    out: @mutable [u8]
+)
+    requires out.length == 112u64
+    reaches none
+{
+    save_chip(@pair.low, @mutable out[0u64..48u64]);
+    save_chip(@pair.high, @mutable out[48u64..96u64]);
+    _ = |slice|::copy_bytes_range(@pair.page[..], out, 0u64, 96u64, 16u64);
+}
+
+public machine load_dma(
+    pair: @mutable |dma|::Pair,
+    src: @[u8]
+)
+    requires src.length == 112u64
+    reaches none
+{
+    load_chip(@mutable pair.low, @src[0u64..48u64]);
+    load_chip(@mutable pair.high, @src[48u64..96u64]);
+    _ = |slice|::copy_bytes_range(src, @mutable pair.page[..], 96u64, 0u64, 16u64);
+}
+
+public machine valid_bus(
+    bus: @|pci|::Bus
+) -> bool8
+    reaches none
+{
+    let c: |chipset|::State = bus.chipset;
+    let command: bool8 = match c.present {
+        true -> c.host_command == 6u32 || c.host_command == 0x46u32,
+        false -> c.host_command == 0u32
+    };
+    (bus.address & 0x7F00_0003u32) == 0u32 && command && (c.pam_low & 0xCCCC_CFFFu32) == 0u32 && (c.pam_high & 0xCCCC_CCCCu32) == 0u32 && (c.irq_routes & 0x7070_7070u32) == 0u32
+        && c.pm_command <= 1u32 && (c.pm_base & 0xFFFF_003Fu32) == 0u32 && (c.pm_control & 0xFFFF_E3FEu32) == 0u32 && (c.pm_events & 0xFFFE_FFFEu32) == 0u32
+        && c.timer <= 0x00FF_FFFFu32 && c.remainder < 1193182u64
+}
+
+public machine save_bus(
+    bus: @|pci|::Bus,
+    out: @mutable [u8]
+)
+    requires out.length == 64u64
+    reaches none
+{
+    let c: |chipset|::State = bus.chipset;
+    |b|::store_u32_le(out, 0u64, bus.address);
+    out[4] = |f|::flag(c.present, 1u8);
+    out[5] = |f|::flag(c.pm_enabled, 1u8);
+    |b|::store_u32_le(out, 8u64, c.host_command);
+    |b|::store_u32_le(out, 12u64, c.pam_low);
+    |b|::store_u32_le(out, 16u64, c.pam_high);
+    |b|::store_u32_le(out, 20u64, c.irq_routes);
+    |b|::store_u32_le(out, 24u64, c.pm_command);
+    |b|::store_u32_le(out, 28u64, c.pm_base);
+    |b|::store_u32_le(out, 32u64, c.pm_control);
+    |b|::store_u32_le(out, 36u64, c.pm_events);
+    |b|::store_u32_le(out, 40u64, c.timer);
+    |b|::store_u64_le(out, 48u64, c.remainder);
+}
+
+public machine load_bus(
+    src: @[u8]
+) -> |pci|::Bus
+    requires src.length == 64u64
+    reaches none
+{
+    let c: |chipset|::State = |chipset|::State {
+        present: src[4] == 1u8,
+        pm_enabled: src[5] == 1u8,
+        host_command: |b|::load_u32_le(src, 8u64),
+        pam_low: |b|::load_u32_le(src, 12u64),
+        pam_high: |b|::load_u32_le(src, 16u64),
+        irq_routes: |b|::load_u32_le(src, 20u64),
+        pm_command: |b|::load_u32_le(src, 24u64),
+        pm_base: |b|::load_u32_le(src, 28u64),
+        pm_control: |b|::load_u32_le(src, 32u64),
+        pm_events: |b|::load_u32_le(src, 36u64),
+        timer: |b|::load_u32_le(src, 40u64),
+        remainder: |b|::load_u64_le(src, 48u64)
+    };
+    |pci|::Bus { address: |b|::load_u32_le(src, 0u64), chipset: c }
+}

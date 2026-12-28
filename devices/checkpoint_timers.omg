@@ -1,0 +1,186 @@
+// IRQ priority and timer state. Pending reads/writes and saved latches
+// are part of the guest-visible state even between the two byte accesses.
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+use {osemu_rtc}/rtc.omg;
+use {osemu_rtc}/calendar.omg;
+use checkpoint_fields.omg as f;
+use pic.omg;
+use pit.omg;
+
+public machine valid_pic(
+    p: @|pic|::Controller
+) -> bool8
+    reaches none
+{
+    (p.base & 7u8) == 0u8 && p.first < 8u8 && (p.init == 0u8 || (p.init >= 2u8 && p.init <= 4u8))
+}
+
+public machine save_pic(
+    p: @|pic|::Controller,
+    out: @mutable [u8]
+)
+    requires out.length == 8u64
+    reaches none
+{
+    out[0] = p.base;
+    out[1] = p.mask;
+    out[2] = p.pending;
+    out[3] = p.service;
+    out[4] = p.pins;
+    out[5] = p.first;
+    out[6] = p.init;
+    out[7] = |f|::flag(p.read_service, 1u8) | |f|::flag(p.auto_eoi, 2u8) | |f|::flag(p.auto_rotate, 4u8);
+}
+
+public machine load_pic(
+    src: @[u8]
+) -> |pic|::Controller
+    requires src.length == 8u64
+    reaches none
+{
+    |pic|::Controller {
+        base: src[0],
+        mask: src[1],
+        pending: src[2],
+        service: src[3],
+        pins: src[4],
+        first: src[5],
+        init: src[6],
+        read_service: (src[7] & 1u8) != 0u8,
+        auto_eoi: (src[7] & 2u8) != 0u8,
+        auto_rotate: (src[7] & 4u8) != 0u8
+    }
+}
+
+public machine valid_counter(
+    c: @|pit|::Counter
+) -> bool8
+    reaches none
+{
+    let raw: u8 = (c.control >> 1u8) & 7u8;
+    let mode: u8 = match raw >= 6u8 {
+        true -> raw & 3u8,
+        false -> raw
+    };
+    let access: u8 = c.control & 0x30u8;
+    let periodic: bool8 = mode == 2u8 || mode == 3u8;
+    let phase: bool8 = match {
+        c.period == 0u64 -> c.phase <= 65536u64,
+        periodic -> c.phase < c.period,
+        c.expired || c.load_next -> c.phase <= 65536u64,
+        mode == 4u8 -> c.phase <= c.period,
+        _ -> c.phase < c.period
+    };
+    (c.control & 0xC1u8) == 0u8 && access != 0u8 && c.mode == mode && (periodic || mode == 0u8 || mode == 4u8) && (access == 0x30u8 || (!c.read_high
+        && !c.write_high)) && c.period <= 65536u64 && c.reload <= 65536u64 && (!c.load_next || c.reload != 0u64) && (!periodic || (!c.expired
+        && c.reload != 1u64 && c.period != 1u64)) && phase
+}
+
+public machine save_counter(
+    c: @|pit|::Counter,
+    out: @mutable [u8]
+)
+    requires out.length == 32u64
+    reaches none
+{
+    out[0] = c.control;
+    out[1] = c.mode;
+    out[2] = c.low;
+    out[3] = |f|::flag(c.write_high, 1u8) | |f|::flag(c.read_high, 2u8) | |f|::flag(c.expired, 4u8) | |f|::flag(c.load_next, 8u8) | |f|::flag(
+        c.null_count,
+        16u8
+    ) | |f|::flag(c.count_latched, 32u8) | |f|::flag(c.status_latched, 64u8);
+    out[4] = (c.saved_count & 255u16) as u8;
+    out[5] = (c.saved_count >> 8u16) as u8;
+    out[6] = c.saved_status;
+    |b|::store_u64_le(out, 8u64, c.reload);
+    |b|::store_u64_le(out, 16u64, c.period);
+    |b|::store_u64_le(out, 24u64, c.phase);
+}
+
+public machine load_counter(
+    src: @[u8]
+) -> |pit|::Counter
+    requires src.length == 32u64
+    reaches none
+{
+    |pit|::Counter {
+        control: src[0],
+        mode: src[1],
+        low: src[2],
+        write_high: (src[3] & 1u8) != 0u8,
+        read_high: (src[3] & 2u8) != 0u8,
+        expired: (src[3] & 4u8) != 0u8,
+        load_next: (src[3] & 8u8) != 0u8,
+        null_count: (src[3] & 16u8) != 0u8,
+        count_latched: (src[3] & 32u8) != 0u8,
+        status_latched: (src[3] & 64u8) != 0u8,
+        saved_count: |f|::word(src[4], src[5]),
+        saved_status: src[6],
+        reload: |b|::load_u64_le(src, 8u64),
+        period: |b|::load_u64_le(src, 16u64),
+        phase: |b|::load_u64_le(src, 24u64)
+    }
+}
+
+public machine valid_clock(
+    clock: @|rtc|::Rtc
+) -> bool8
+    reaches none
+{
+    // In SET mode the guest can change day and month in separate writes.
+    // Each field is checked, but February 31 may temporarily be visible.
+    let t: |calendar|::DateTime = clock.time;
+    let editing: bool8 = (clock.cmos[11] & 0x80u8) != 0u8;
+    let partial: bool8 = editing && (clock.cmos[11] & 16u8) == 0u8 && t.year < 10000u64 && t.month >= 1u64 && t.month <= 12u64 && t.day >= 1u64
+        && t.day <= 31u64 && t.weekday >= 1u64 && t.weekday <= 7u64 && t.hour < 24u64 && t.minute < 60u64 && t.second < 60u64;
+    (partial || (!editing && |calendar|::valid(@t))) && clock.phase < |rtc|::CRYSTAL_HZ && clock.pit_remainder < |rtc|::PIT_HZ && clock.cmos[10] < 128u8
+        && (clock.cmos[12] & 0x8Fu8) == 0u8
+}
+
+public machine save_clock(
+    clock: @|rtc|::Rtc,
+    out: @mutable [u8]
+)
+    requires out.length == 160u64
+    reaches none
+{
+    let t: |calendar|::DateTime = clock.time;
+    out[0] = (t.year & 255u64) as u8;
+    out[1] = ((t.year >> 8u64) & 255u64) as u8;
+    out[2] = (t.month & 255u64) as u8;
+    out[3] = (t.day & 255u64) as u8;
+    out[4] = (t.weekday & 255u64) as u8;
+    out[5] = (t.hour & 255u64) as u8;
+    out[6] = (t.minute & 255u64) as u8;
+    out[7] = (t.second & 255u64) as u8;
+    out[8] = clock.selector;
+    out[9] = |f|::flag(clock.battery, 1u8);
+    |b|::store_u64_le(out, 16u64, clock.phase);
+    |b|::store_u64_le(out, 24u64, clock.pit_remainder);
+    _ = |slice|::copy_bytes_range(@clock.cmos[..], out, 0u64, 32u64, 128u64);
+}
+
+public machine load_clock(
+    clock: @mutable |rtc|::Rtc,
+    src: @[u8]
+)
+    requires src.length == 160u64
+    reaches none
+{
+    clock.time = |calendar|::DateTime {
+        year: |f|::word(src[0], src[1]) as u64,
+        month: src[2] as u64,
+        day: src[3] as u64,
+        weekday: src[4] as u64,
+        hour: src[5] as u64,
+        minute: src[6] as u64,
+        second: src[7] as u64
+    };
+    clock.selector = src[8];
+    clock.battery = src[9] == 1u8;
+    clock.phase = |b|::load_u64_le(src, 16u64);
+    clock.pit_remainder = |b|::load_u64_le(src, 24u64);
+    _ = |slice|::copy_bytes_range(src, @mutable clock.cmos[..], 32u64, 0u64, 128u64);
+}

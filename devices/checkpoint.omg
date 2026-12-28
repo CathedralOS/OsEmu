@@ -1,0 +1,122 @@
+// OSDV v1. Only the byte-port devices and PCI bus are part of this
+// record. CPU, RAM, board phase, storage and firmware state belong to
+// the surrounding machine snapshot.
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+use checkpoint_fields.omg as f;
+use checkpoint_timers.omg as timers;
+use checkpoint_input.omg as input;
+use checkpoint_bus.omg as bus;
+use ports.omg;
+use pci.omg;
+
+public const SIZE: u64 = 688u64;
+const MAGIC: u32 = 0x5644_534Fu32;
+const FORMAT: u32 = 0x02B0_0001u32;
+
+machine valid(
+    d: @|ports|::Devices,
+    p: @|pci|::Bus
+) -> bool8
+    reaches none
+{
+    |input|::valid_uart(@d.com1) && |input|::valid_ps2(@d.input) && |timers|::valid_pic(@d.pic.primary) && |timers|::valid_pic(@d.pic.secondary)
+        && |timers|::valid_counter(@d.pit.system) && |timers|::valid_counter(@d.pit.refresh) && |timers|::valid_counter(@d.pit.speaker) && d.pit.port_b < 16u8
+        && |timers|::valid_clock(@d.clock) && |bus|::valid_dma(@d.dma) && |bus|::valid_bus(p)
+}
+
+public machine save(
+    devices: @|ports|::Devices,
+    pci_bus: @|pci|::Bus,
+    output: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = valid(devices, pci_bus);
+    transition output.length == SIZE && ok {
+        true -> encode(devices, pci_bus, output),
+        false -> false
+    }
+
+    machine encode(
+        d: @|ports|::Devices,
+        p: @|pci|::Bus,
+        out: @mutable [u8]
+    ) -> bool8
+        requires out.length == SIZE
+        reaches none
+    {
+        |slice|::fill_bytes(out, 0u8);
+        |b|::store_u32_le(out, 0u64, MAGIC);
+        |b|::store_u32_le(out, 4u64, FORMAT);
+        |input|::save_uart(@d.com1, @mutable out[16u64..56u64]);
+        out[60] = d.post;
+        out[61] = |f|::flag(d.fast_gate, 1u8);
+        out[62] = |f|::flag(d.fast_reset, 1u8);
+        out[63] = |f|::flag(d.pit_edge, 1u8);
+        |timers|::save_pic(@d.pic.primary, @mutable out[64u64..72u64]);
+        |timers|::save_pic(@d.pic.secondary, @mutable out[72u64..80u64]);
+        |timers|::save_counter(@d.pit.system, @mutable out[80u64..112u64]);
+        |timers|::save_counter(@d.pit.refresh, @mutable out[112u64..144u64]);
+        |timers|::save_counter(@d.pit.speaker, @mutable out[144u64..176u64]);
+        out[87] = d.pit.port_b;
+        |bus|::save_dma(@d.dma, @mutable out[176u64..288u64]);
+        |input|::save_ps2(@d.input, @mutable out[288u64..464u64]);
+        |timers|::save_clock(@d.clock, @mutable out[464u64..624u64]);
+        |bus|::save_bus(p, @mutable out[624u64..688u64]);
+        let hash: u64 = |f|::checksum(@out[16u64..SIZE]);
+        |b|::store_u64_le(out, 8u64, hash);
+        true
+    }
+}
+
+public machine restore(
+    devices: @mutable |ports|::Devices,
+    pci_bus: @mutable |pci|::Bus,
+    source: @[u8]
+) -> bool8
+    reaches none
+{
+    transition source.length == SIZE {
+        true -> decode(devices, pci_bus, source),
+        false -> false
+    }
+
+    machine decode(
+        devices: @mutable |ports|::Devices,
+        pci_bus: @mutable |pci|::Bus,
+        src: @[u8]
+    ) -> bool8
+        requires src.length == SIZE
+        reaches none
+    {
+        mutable d: |ports|::Devices = |ports|::Devices { .. };
+        |input|::load_uart(@mutable d.com1, @src[16u64..56u64]);
+        d.post = src[60];
+        d.fast_gate = src[61] == 1u8;
+        d.fast_reset = src[62] == 1u8;
+        d.pit_edge = src[63] == 1u8;
+        d.pic.primary = |timers|::load_pic(@src[64u64..72u64]);
+        d.pic.secondary = |timers|::load_pic(@src[72u64..80u64]);
+        d.pit.system = |timers|::load_counter(@src[80u64..112u64]);
+        d.pit.refresh = |timers|::load_counter(@src[112u64..144u64]);
+        d.pit.speaker = |timers|::load_counter(@src[144u64..176u64]);
+        d.pit.port_b = src[87];
+        |bus|::load_dma(@mutable d.dma, @src[176u64..288u64]);
+        |input|::load_ps2(@mutable d.input, @src[288u64..464u64]);
+        |timers|::load_clock(@mutable d.clock, @src[464u64..624u64]);
+        let p: |pci|::Bus = |bus|::load_bus(@src[624u64..688u64]);
+        // Re-encoding checks all state bounds and the exact magic, version,
+        // length, checksum, boolean encodings and reserved bytes at once.
+        mutable canonical: [u8; 688];
+        let ok: bool8 = save(@d, @p, @mutable canonical[..]) && |slice|::bytes_equal(src, @canonical[..]);
+        match ok {
+            true -> {
+                $devices = d;
+                $pci_bus = p;
+            },
+            false -> {}
+        };
+        ok
+    }
+}

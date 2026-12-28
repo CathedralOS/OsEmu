@@ -1,0 +1,310 @@
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/collections/byte_observation.omg as b;
+use checkpoint.omg as codec;
+use checkpoint_fields.omg as f;
+use pit.omg;
+use ports.omg;
+use pci.omg;
+
+public trait CheckpointTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine expect(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine reset_round_trip()
+    satisfies CheckpointTests::run
+{
+    let d: |ports|::Devices = |ports|::reset();
+    let p: |pci|::Bus = |pci|::Bus { .. };
+    mutable buf: [u8; 688];
+    expect(|codec|::save(@d, @p, @mutable buf[..]));
+    expect(|slice|::bytes_equal(@buf[0u64..4u64], "OSDV") && buf[4] == 1u8 && buf[5] == 0u8 && buf[6] == 0xB0u8 && buf[7] == 2u8);
+    mutable other: |ports|::Devices = |ports|::with_ram(512u64);
+    mutable bus: |pci|::Bus = |pci|::i440fx();
+    expect(|codec|::restore(@mutable other, @mutable bus, @buf[..]));
+    expect(!bus.chipset.present && other.clock.cmos[0x35] == d.clock.cmos[0x35]);
+    mutable saved: [u8; 688];
+    |slice|::fill_bytes(@mutable saved[..], 0xFFu8);
+    expect(|codec|::save(@other, @bus, @mutable saved[..]));
+    expect(|slice|::bytes_equal(@buf[..], @saved[..]));
+}
+
+machine send(
+    d: @mutable |ports|::Devices,
+    port: u16,
+    value: u8
+)
+    crashes? Trap
+{
+    expect(|ports|::write(d, port, value).handled)
+}
+
+machine round_trip(
+    original: @|ports|::Devices,
+    p: @|pci|::Bus,
+    copy: @mutable |ports|::Devices,
+    bus: @mutable |pci|::Bus
+)
+    crashes? Trap
+{
+    mutable record: [u8; 688];
+    mutable saved: [u8; 688];
+    expect(|codec|::save(original, p, @mutable record[..]));
+    expect(|codec|::restore(copy, bus, @record[..]));
+    expect(|codec|::save(copy, bus, @mutable saved[..]));
+    expect(|slice|::bytes_equal(@record[..], @saved[..]));
+}
+
+machine uart_timeout_and_pic_in_service()
+    satisfies CheckpointTests::run
+{
+    mutable d: |ports|::Devices = |ports|::reset();
+    let p: |pci|::Bus = |pci|::Bus { .. };
+    send(@mutable d, 0x21u16, 0xEFu8);
+    send(@mutable d, 0x3FBu16, 0x83u8);
+    send(@mutable d, 0x3F8u16, 1u8);
+    send(@mutable d, 0x3F9u16, 0u8);
+    send(@mutable d, 0x3FBu16, 3u8);
+    send(@mutable d, 0x3F9u16, 1u8);
+    send(@mutable d, 0x3FAu16, 0xC1u8);
+    send(@mutable d, 0x3FCu16, 8u8);
+    expect(|ports|::receive(@mutable d, 65u8));
+    expect(|ports|::receive(@mutable d, 66u8));
+    expect(|ports|::read(@mutable d, 0x3F8u16).value == 65u8);
+    |ports|::tick(@mutable d, 414u64);
+    mutable copy: |ports|::Devices = |ports|::Devices { .. };
+    mutable bus: |pci|::Bus = |pci|::i440fx();
+    round_trip(@d, @p, @mutable copy, @mutable bus);
+    expect(copy.com1.head == 1u64 && copy.com1.count == 1u64 && copy.com1.idle_ticks == 414u64);
+    expect(|ports|::next_wake(@copy) == 1u64 && !|ports|::interrupt(@copy));
+    |ports|::tick(@mutable copy, 1u64);
+    expect(|ports|::interrupt(@copy) && |ports|::acknowledge(@mutable copy) == 12u8);
+    send(@mutable copy, 0x20u16, 0x0Bu8);
+    mutable resumed: |ports|::Devices = |ports|::reset();
+    round_trip(@copy, @p, @mutable resumed, @mutable bus);
+    expect(|ports|::read(@mutable resumed, 0x20u16).value == 16u8);
+    expect(|ports|::read(@mutable resumed, 0x3FAu16).value == 0xCCu8);
+    expect(|ports|::read(@mutable resumed, 0x3F8u16).value == 66u8);
+    send(@mutable resumed, 0x20u16, 0x20u8);
+    expect(|ports|::read(@mutable resumed, 0x20u16).value == 0u8);
+}
+
+machine timer_latches_and_dma_byte_pointers()
+    satisfies CheckpointTests::run
+{
+    mutable d: |ports|::Devices = |ports|::reset();
+    let p: |pci|::Bus = |pci|::Bus { .. };
+    send(@mutable d, 0x43u16, 0x34u8);
+    send(@mutable d, 0x40u16, 1u8);
+    send(@mutable d, 0x40u16, 2u8);
+    send(@mutable d, 0x43u16, 0x96u8);
+    send(@mutable d, 0x42u16, 5u8);
+    send(@mutable d, 0x61u16, 3u8);
+    |ports|::tick(@mutable d, 1u64);
+    send(@mutable d, 0x43u16, 0xC2u8);
+    |ports|::tick(@mutable d, 2u64);
+    send(@mutable d, 0x40u16, 4u8);
+    send(@mutable d, 0x04u16, 0xCDu8);
+    send(@mutable d, 0xC2u16, 0x34u8);
+    send(@mutable d, 0x81u16, 0x12u8);
+    send(@mutable d, 0x92u16, 3u8);
+    send(@mutable d, 0x80u16, 0xA5u8);
+    mutable copy: |ports|::Devices = |ports|::reset();
+    mutable bus: |pci|::Bus = |pci|::Bus { .. };
+    round_trip(@d, @p, @mutable copy, @mutable bus);
+    expect(copy.post == 0xA5u8 && |ports|::a20(@copy) && |ports|::take_reset(@mutable copy));
+    expect(!|ports|::take_reset(@mutable copy));
+    expect(|ports|::read(@mutable copy, 0x40u16).value == 0xB4u8);
+    expect(|ports|::read(@mutable copy, 0x40u16).value == 1u8);
+    expect(|ports|::read(@mutable copy, 0x40u16).value == 2u8);
+    expect(|ports|::read(@mutable copy, 0x61u16).value == 0x23u8);
+    send(@mutable copy, 0x40u16, 0u8);
+    expect(|pit|::until_irq0(@copy.pit) == 511u64);
+    |ports|::tick(@mutable copy, 511u64);
+    expect(|pit|::until_irq0(@copy.pit) == 4u64 && copy.pit_edge);
+    send(@mutable copy, 0x04u16, 0xABu8);
+    send(@mutable copy, 0xC2u16, 0x12u8);
+    expect(copy.dma.low.channels[2].address == 0xABCDu16 && copy.dma.high.channels[0].count == 0x1234u16);
+    expect(|ports|::read(@mutable copy, 0x81u16).value == 0x12u8);
+}
+
+machine ps2_tagged_queue_and_remote_poll()
+    satisfies CheckpointTests::run
+{
+    mutable d: |ports|::Devices = |ports|::reset();
+    let p: |pci|::Bus = |pci|::Bus { .. };
+    send(@mutable d, 0x64u16, 0xAEu8);
+    send(@mutable d, 0x64u16, 0xA8u8);
+    send(@mutable d, 0x64u16, 0xD4u8);
+    send(@mutable d, 0x60u16, 0xF0u8);
+    expect(|ports|::read(@mutable d, 0x60u16).value == 0xFAu8);
+    expect(|ports|::mouse(@mutable d, 3i32, -3i32, 1u8));
+    expect(|ports|::key(@mutable d, 0x75u8, true, true));
+    send(@mutable d, 0x60u16, 0xEDu8);
+    send(@mutable d, 0x64u16, 0xD4u8);
+    mutable copy: |ports|::Devices = |ports|::reset();
+    mutable bus: |pci|::Bus = |pci|::Bus { .. };
+    round_trip(@d, @p, @mutable copy, @mutable bus);
+    send(@mutable copy, 0x60u16, 0xEBu8);
+    expect(|ports|::read(@mutable copy, 0x60u16).value == 0xE0u8);
+    expect(|ports|::read(@mutable copy, 0x60u16).value == 0x75u8);
+    expect(|ports|::read(@mutable copy, 0x60u16).value == 0xFAu8);
+    round_trip(@copy, @p, @mutable d, @mutable bus);
+    expect((|ports|::read(@mutable d, 0x64u16).value & 0x20u8) != 0u8);
+    expect(|ports|::read(@mutable d, 0x60u16).value == 0xFAu8);
+    expect(|ports|::read(@mutable d, 0x60u16).value == 0x29u8);
+    expect(|ports|::read(@mutable d, 0x60u16).value == 3u8);
+    expect(|ports|::read(@mutable d, 0x60u16).value == 0xFDu8);
+    send(@mutable d, 0x60u16, 3u8);
+    expect(d.input.keyboard.leds == 3u8);
+}
+
+machine rtc_partial_date_and_pci_pm()
+    satisfies CheckpointTests::run
+{
+    mutable d: |ports|::Devices = |ports|::with_ram(1024u64);
+    mutable p: |pci|::Bus = |pci|::i440fx();
+    send(@mutable d, 0x70u16, 0x0Bu8);
+    send(@mutable d, 0x71u16, 0x86u8);
+    send(@mutable d, 0x70u16, 7u8);
+    send(@mutable d, 0x71u16, 31u8);
+    send(@mutable d, 0x70u16, 8u8);
+    send(@mutable d, 0x71u16, 2u8);
+    send(@mutable d, 0x70u16, 0x87u8);
+    |ports|::tick(@mutable d, 43u64);
+    |pci|::write(@mutable p, 0xCF8u16, 0x80000058u32);
+    |pci|::write(@mutable p, 0xCFCu16, 0x33213000u32);
+    |pci|::write(@mutable p, 0xCF8u16, 0x80000B40u32);
+    |pci|::write(@mutable p, 0xCFCu16, 0xB001u32);
+    |pci|::write(@mutable p, 0xCF8u16, 0x80000B80u32);
+    |pci|::write(@mutable p, 0xCFCu16, 1u32);
+    |pci|::write_width(@mutable p, 0xB002u16, 2u8, 1u32);
+    |pci|::write_width(@mutable p, 0xB004u16, 2u8, 1u32);
+    |pci|::tick_pit(@mutable p, 1u64);
+    mutable copy: |ports|::Devices = |ports|::reset();
+    mutable bus: |pci|::Bus = |pci|::Bus { .. };
+    round_trip(@d, @p, @mutable copy, @mutable bus);
+    expect(copy.clock.time.day == 31u64 && copy.clock.selector == 0x87u8 && copy.clock.time.month == 2u64);
+    expect(copy.clock.phase == d.clock.phase && copy.clock.pit_remainder == d.clock.pit_remainder && copy.clock.pit_remainder != 0u64);
+    send(@mutable copy, 0x71u16, 29u8);
+    send(@mutable copy, 0x70u16, 11u8);
+    send(@mutable copy, 0x71u16, 6u8);
+    |ports|::tick(@mutable copy, 1193182u64);
+    expect(copy.clock.time.second == 1u64 && copy.clock.time.day == 29u64);
+    expect(bus.address == 0x80000B80u32 && |pci|::read(@bus, 0xCFCu16, 4u8) == 1u32);
+    expect(|pci|::shadow_read(@bus, 0xC0000u64));
+    expect(|pci|::read(@bus, 0xB008u16, 4u8) == 2u32);
+    |pci|::tick_pit(@mutable bus, 1193181u64);
+    expect(|pci|::read(@bus, 0xB008u16, 4u8) == 3579545u32);
+    |pci|::tick_pit(@mutable bus, 2386364u64);
+    expect(|pci|::sci(@bus));
+    round_trip(@copy, @bus, @mutable d, @mutable p);
+    expect(|pci|::sci(@p));
+    |pci|::write_width(@mutable p, 0xB000u16, 2u8, 1u32);
+    expect(!|pci|::sci(@p));
+}
+
+// Compare the entire target image before and after every rejection,
+// including failure in the last PCI fields after all port state decoded.
+machine reject(
+    malformed: @[u8]
+)
+    crashes? Trap
+{
+    mutable target: |ports|::Devices = |ports|::with_ram(384u64);
+    mutable bus: |pci|::Bus = |pci|::i440fx();
+    send(@mutable target, 0x80u16, 0xE7u8);
+    |pci|::tick_pit(@mutable bus, 99u64);
+    mutable before: [u8; 688];
+    mutable after: [u8; 688];
+    expect(|codec|::save(@target, @bus, @mutable before[..]));
+    expect(!|codec|::restore(@mutable target, @mutable bus, malformed));
+    expect(|codec|::save(@target, @bus, @mutable after[..]));
+    expect(|slice|::bytes_equal(@before[..], @after[..]));
+}
+
+machine reject_field(
+    at: u64,
+    value: u8
+)
+    requires at >= 16u64 && at < 688u64
+    crashes? Trap
+{
+    let d: |ports|::Devices = |ports|::reset();
+    let p: |pci|::Bus = |pci|::i440fx();
+    mutable buf: [u8; 688];
+    expect(|codec|::save(@d, @p, @mutable buf[..]));
+    buf[at] = value;
+    let hash: u64 = |f|::checksum(@buf[16u64..688u64]);
+    |b|::store_u64_le(@mutable buf[..], 8u64, hash);
+    reject(@buf[..])
+}
+
+machine reject_malformed_state_even_with_valid_hash()
+    satisfies CheckpointTests::run
+{
+    reject_field(25u64, 16u8); // UART head
+    reject_field(26u64, 2u8); // FIFO disabled
+    reject_field(61u64, 2u8); // Invalid fast gate boolean
+    reject_field(69u64, 8u8); // PIC first
+    reject_field(81u64, 2u8); // PIT control disagrees with mode
+    reject_field(90u64, 2u8); // PIT divisor above 65536
+    reject_field(177u64, 16u8); // DMA mask
+    reject_field(309u64, 5u8); // PS/2 resend packet length
+    reject_field(329u64, 65u8); // PS/2 queue count
+    reject_field(337u64, 2u8); // Unknown queue tag
+    reject_field(466u64, 13u8); // Month
+    reject_field(481u64, 128u8); // RTC phase at crystal frequency
+    reject_field(652u64, 1u8); // Misaligned PIIX4 PMBA
+    reject_field(667u64, 1u8); // 25th timer bit
+    reject_field(680u64, 1u8); // Reserved trailer
+}
+
+machine reject_header_lengths_and_invalid_save_without_writes()
+    satisfies CheckpointTests::run
+{
+    mutable d: |ports|::Devices = |ports|::reset();
+    let p: |pci|::Bus = |pci|::Bus { .. };
+    mutable buf: [u8; 689];
+    |slice|::fill_bytes(@mutable buf[..], 0xA5u8);
+    expect(!|codec|::save(@d, @p, @mutable buf[..]));
+    expect(!|codec|::save(@d, @p, @mutable buf[0u64..687u64]));
+    d.input.queue.count = 65u64;
+    expect(!|codec|::save(@d, @p, @mutable buf[0u64..688u64]));
+    mutable untouched: [u8; 689];
+    |slice|::fill_bytes(@mutable untouched[..], 0xA5u8);
+    expect(|slice|::bytes_equal(@buf[..], @untouched[..]));
+    d.input.queue.count = 0u64;
+    expect(|codec|::save(@d, @p, @mutable buf[0u64..688u64]));
+    reject(@buf[..]);
+    reject(@buf[0u64..687u64]);
+    reject(@buf[0u64..0u64]);
+    buf[0] = 0u8;
+    reject(@buf[0u64..688u64]);
+    buf[0] = 0x4Fu8;
+    buf[4] = 2u8;
+    reject(@buf[0u64..688u64]);
+    buf[4] = 1u8;
+    buf[6] = 0u8;
+    reject(@buf[0u64..688u64]);
+    buf[6] = 0xB0u8;
+    buf[60] = 0xAFu8;
+    reject(@buf[0u64..688u64]);
+}

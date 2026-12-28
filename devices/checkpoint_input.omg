@@ -1,0 +1,218 @@
+// Retain the exact FIFO backing and head position. The next read and the
+// timeout deadline must be identical even when a circular queue has wrapped.
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+use {osemu_ps2}/ps2.omg;
+use checkpoint_fields.omg as f;
+use uart.omg;
+
+public machine valid_uart(
+    u: @|uart|::Uart
+) -> bool8
+    reaches none
+{
+    let fifo: bool8 = (u.fcr & 1u8) != 0u8;
+    u.ier < 16u8 && u.mcr < 32u8 && (u.fcr & 0x36u8) == 0u8 && (fifo || (u.fcr == 0u8 && u.count <= 1u64)) && u.head < 16u64 && u.count <= 16u64
+        && (u.idle_ticks == 0u64 || (fifo && u.count != 0u64))
+}
+
+public machine save_uart(
+    u: @|uart|::Uart,
+    out: @mutable [u8]
+)
+    requires out.length == 40u64
+    reaches none
+{
+    out[0] = u.dll;
+    out[1] = u.dlm;
+    out[2] = u.ier;
+    out[3] = u.fcr;
+    out[4] = u.lcr;
+    out[5] = u.mcr;
+    out[6] = u.scratch;
+    out[7] = u.msr;
+    out[8] = |f|::flag(u.thre_pending, 1u8) | |f|::flag(u.overrun, 2u8);
+    out[9] = (u.head & 255u64) as u8;
+    out[10] = (u.count & 255u64) as u8;
+    |b|::store_u64_le(out, 16u64, u.idle_ticks);
+    _ = |slice|::copy_bytes_range(@u.fifo[..], out, 0u64, 24u64, 16u64);
+}
+
+public machine load_uart(
+    u: @mutable |uart|::Uart,
+    src: @[u8]
+)
+    requires src.length == 40u64
+    reaches none
+{
+    u.dll = src[0];
+    u.dlm = src[1];
+    u.ier = src[2];
+    u.fcr = src[3];
+    u.lcr = src[4];
+    u.mcr = src[5];
+    u.scratch = src[6];
+    u.msr = src[7];
+    u.thre_pending = (src[8] & 1u8) != 0u8;
+    u.overrun = (src[8] & 2u8) != 0u8;
+    u.head = src[9] as u64;
+    u.count = src[10] as u64;
+    u.idle_ticks = |b|::load_u64_le(src, 16u64);
+    _ = |slice|::copy_bytes_range(src, @mutable u.fifo[..], 24u64, 0u64, 16u64);
+}
+
+public machine valid_ps2(
+    c: @|ps2|::Controller
+) -> bool8
+    reaches none
+{
+    let k: u8 = c.keyboard.pending;
+    let m: u8 = c.pointer.pending;
+    let rate: u8 = c.pointer.rate;
+    let known_rate: bool8 = rate == 10u8 || rate == 20u8 || rate == 40u8 || rate == 60u8 || rate == 80u8 || rate == 100u8 || rate == 200u8;
+    (c.configuration & 0x88u8) == 0u8 && (c.pending == 0u8 || c.pending == 0x60u8 || (c.pending >= 0xD1u8 && c.pending <= 0xD4u8)) && (c.keyboard.scan_set == 1u8
+        || c.keyboard.scan_set == 2u8) && c.keyboard.leds < 8u8 && c.keyboard.typematic < 128u8 && (k == 0u8 || k == 0xEDu8 || k == 0xF0u8 || k == 0xF3u8)
+        && (m == 0u8 || m == 0xE8u8 || m == 0xF3u8) && known_rate && c.pointer.resolution < 4u8 && c.pointer.buttons < 8u8 && c.pointer.last.count <= 4u64
+        && c.pointer.x >= -256i32 && c.pointer.x <= 256i32 && c.pointer.y >= -256i32 && c.pointer.y <= 256i32 && c.queue.head < 64u64 && c.queue.count <= 64u64
+        && valid_words(c, 0u64)
+
+    machine valid_words(
+        c: @|ps2|::Controller,
+        i: u64
+    ) -> bool8
+        requires i <= 64u64
+        terminates by 64u64 - i
+        reaches none
+    {
+        transition {
+            i == 64u64 -> true,
+            c.queue.words[i] >= 512u16 -> false,
+            _ -> valid_words(c, i + 1u64)
+        }
+    }
+}
+
+public machine save_ps2(
+    c: @|ps2|::Controller,
+    out: @mutable [u8]
+)
+    requires out.length == 176u64
+    reaches none
+{
+    out[0] = c.configuration;
+    out[1] = c.output;
+    out[2] = c.pending;
+    out[3] = |f|::flag(c.last_command, 1u8) | |f|::flag(c.reset_requested, 2u8);
+    out[8] = |f|::flag(c.keyboard.scanning, 1u8);
+    out[9] = c.keyboard.scan_set;
+    out[10] = c.keyboard.leds;
+    out[11] = c.keyboard.typematic;
+    out[12] = c.keyboard.pending;
+    out[13] = c.keyboard.last;
+    out[16] = |f|::flag(c.pointer.reporting, 1u8) | |f|::flag(c.pointer.remote, 2u8) | |f|::flag(c.pointer.wrap, 4u8) | |f|::flag(c.pointer.scaling, 8u8);
+    out[17] = c.pointer.resolution;
+    out[18] = c.pointer.rate;
+    out[19] = c.pointer.pending;
+    out[20] = c.pointer.buttons;
+    out[21] = (c.pointer.last.count & 255u64) as u8;
+    // Offset binary for signed accumulated movement, including saturation.
+    |b|::store_u32_le(out, 24u64, ((c.pointer.x as i64) + 2147483648i64) as u32);
+    |b|::store_u32_le(out, 28u64, ((c.pointer.y as i64) + 2147483648i64) as u32);
+    _ = |slice|::copy_bytes_range(@c.pointer.last.bytes[..], out, 0u64, 32u64, 4u64);
+    out[40] = (c.queue.head & 255u64) as u8;
+    out[41] = (c.queue.count & 255u64) as u8;
+    write_words(c, out, 0u64)
+
+    machine write_words(
+        c: @|ps2|::Controller,
+        out: @mutable [u8],
+        i: u64
+    )
+        requires i <= 64u64 && out.length == 176u64
+        terminates by 64u64 - i
+        reaches none
+    {
+        transition i < 64u64 {
+            true -> write_one(c, out, i),
+            false -> {}
+        }
+    }
+
+    machine write_one(
+        c: @|ps2|::Controller,
+        out: @mutable [u8],
+        i: u64
+    )
+        requires i < 64u64 && out.length == 176u64
+        terminates by 64u64 - i
+        reaches none
+    {
+        let word: u16 = c.queue.words[i];
+        out[48u64 + 2u64 * i] = (word & 255u16) as u8;
+        out[49u64 + 2u64 * i] = (word >> 8u16) as u8;
+        write_words(c, out, i + 1u64)
+    }
+}
+
+public machine load_ps2(
+    c: @mutable |ps2|::Controller,
+    src: @[u8]
+)
+    requires src.length == 176u64
+    reaches none
+{
+    c.configuration = src[0];
+    c.output = src[1];
+    c.pending = src[2];
+    c.last_command = (src[3] & 1u8) != 0u8;
+    c.reset_requested = (src[3] & 2u8) != 0u8;
+    c.keyboard.scanning = src[8] == 1u8;
+    c.keyboard.scan_set = src[9];
+    c.keyboard.leds = src[10];
+    c.keyboard.typematic = src[11];
+    c.keyboard.pending = src[12];
+    c.keyboard.last = src[13];
+    c.pointer.reporting = (src[16] & 1u8) != 0u8;
+    c.pointer.remote = (src[16] & 2u8) != 0u8;
+    c.pointer.wrap = (src[16] & 4u8) != 0u8;
+    c.pointer.scaling = (src[16] & 8u8) != 0u8;
+    c.pointer.resolution = src[17];
+    c.pointer.rate = src[18];
+    c.pointer.pending = src[19];
+    c.pointer.buttons = src[20];
+    c.pointer.last.count = src[21] as u64;
+    c.pointer.x = ((|b|::load_u32_le(src, 24u64) as i64) - 2147483648i64) as i32;
+    c.pointer.y = ((|b|::load_u32_le(src, 28u64) as i64) - 2147483648i64) as i32;
+    _ = |slice|::copy_bytes_range(src, @mutable c.pointer.last.bytes[..], 32u64, 0u64, 4u64);
+    c.queue.head = src[40] as u64;
+    c.queue.count = src[41] as u64;
+    read_words(c, src, 0u64)
+
+    machine read_words(
+        c: @mutable |ps2|::Controller,
+        src: @[u8],
+        i: u64
+    )
+        requires i <= 64u64 && src.length == 176u64
+        terminates by 64u64 - i
+        reaches none
+    {
+        transition i < 64u64 {
+            true -> read_one(c, src, i),
+            false -> {}
+        }
+    }
+
+    machine read_one(
+        c: @mutable |ps2|::Controller,
+        src: @[u8],
+        i: u64
+    )
+        requires i < 64u64 && src.length == 176u64
+        terminates by 64u64 - i
+        reaches none
+    {
+        c.queue.words[i] = |f|::word(src[48u64 + 2u64 * i], src[49u64 + 2u64 * i]);
+        read_words(c, src, i + 1u64)
+    }
+}

@@ -378,6 +378,29 @@ machine packet_dma_resume()
     check(|record|::save(@disk, @sata, @optical, 2048u64, @mutable again[..]) && |slice|::bytes_equal(@saved[..], @again[..]));
 }
 
+machine bar_probe_resume()
+    satisfies StorageStateTests::run
+{
+    mutable media: [u8; 2048];
+    mutable disk: |ide|::Controller = |ide|::attach(@mutable media[..]);
+    mutable sata: |ahci|::Controller = |ahci|::reset(false);
+    mutable optical: |ahci|::Controller = |pair|::optical(false);
+    mutable saved: [u8; 2048];
+    disk.fixed_ports = true;
+    |ide|::offer_dma(@mutable disk);
+    check(|ide|::config_write(@mutable disk, 4u8, 2u8, 5u32));
+    check(|ide|::config_write(@mutable disk, 32u8, 4u8, 0xffffffffu32));
+    check(|record|::save(@disk, @sata, @optical, 0u64, @mutable saved[..]));
+    check(|bytes|::load_u32_le(@saved[..], 1924u64) == 0xfffffff0u32);
+    |ide|::offer_dma(@mutable disk);
+    check(|record|::restore(@mutable disk, @mutable sata, @mutable optical, 0u64, @saved[..]));
+    check(|ide|::config_read(@disk, 32u8, 4u8) == 0xfffffff1u32 && !|ide|::claims(@disk, 0xfff0u16, 1u8));
+    check(|ide|::config_write(@mutable disk, 32u8, 4u8, 0xc001u32) && |ide|::claims(@disk, 0xc000u16, 1u8));
+    saved[1924] = 0xf1u8;
+    check(!|record|::restore(@mutable disk, @mutable sata, @mutable optical, 0u64, @saved[..]));
+    check(disk.master.base == 0xc000u32);
+}
+
 machine bus_master_resume()
     satisfies StorageStateTests::run
 {
@@ -413,12 +436,12 @@ machine bus_master_resume()
     saved[1936] = 9u8;
     saved[1937] = 1u8;
     check(!|record|::restore(@mutable disk, @mutable sata, @mutable optical, 0u64, @saved[..]));
-    check(disk.drive.controller.status == 0x80u8 && disk.master.base == 0xc080u16);
+    check(disk.drive.controller.status == 0x80u8 && disk.master.base == 0xc080u32);
     saved[1936] = 0u8;
     saved[1937] = 0u8;
     check(|record|::restore(@mutable disk, @mutable sata, @mutable optical, 0u64, @saved[..]));
     check(ram[2048] == 0u8 && disk.drive.controller.dma && disk.master.second.status == 1u8);
-    check(disk.master.enabled && disk.master.timing == 0x20001u32 && disk.master.base == 0x8020u16);
+    check(disk.master.enabled && disk.master.timing == 0x20001u32 && disk.master.base == 0x8020u32);
     check(|ide|::write_with_ram(@mutable disk, @mutable ram[..], 0x8020u16, 1u8, 9u32));
     check(ram[2048] == 0x42u8 && disk.master.first.reads == 512u64);
     check(|ide|::write_with_ram(@mutable disk, @mutable ram[..], 0x176u16, 1u8, 0xe0u32));

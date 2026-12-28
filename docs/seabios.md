@@ -105,6 +105,42 @@ also reached `localhost login:` on ttyS0 with that kernel and Alpine
 release. The serial streams matched through byte 245. QEMU switched
 to the kernel console partway through the last ISOLINUX status line.
 
+## Bus-master IDE
+
+For SeaBIOS with a disk or optical drive, use [`--piix-dma`](../devices/ide/#bus-master-ide)
+after the RAM and CPU options. Without it, the existing PIO profile
+leaves BAR4 absent and Linux can report a fallback to PIO. The
+controller selection persists in OSFC. Omit it when resuming.
+
+SeaBIOS 1.17 sized BAR4 at 16 bytes and mapped it at `0xc000` with
+the Ubuntu disc below. Adding [AC’97](../devices/ac97/) to the Alpine
+run put the mixer at `0xc000`, the sound bus master at `0xc100` and
+the IDE bus master at `0xc140`. The primary and secondary IDE ports
+were `0xc140` and `0xc148`. Linux reported UDMA/33 on both.
+
+For the disk and CD check, use the serial Alpine disc above, the
+combined VGA and system ROM below, and the 256 GiB sparse disk from
+the [extended addressing check](../devices/ata_stream/#cross-the-28-bit-boundary).
+The [VARS template](reset-frame.md) fills the separate variable-store
+argument before the disk. SeaBIOS does not consume EFI variables.
+
+```
+build/reset/osemu_reset --ram=512 --piix-dma --rtc=2026-12-28 --ac97 \
+  --progress=1000000000 --steps=14000000000 \
+  $'--save-dialog=localhost login:\nroot\n# \ncat /proc/partitions; dd if=/dev/sr0 bs=2048 skip=16 count=1 | hexdump -C | head -3; echo MASTER-$((6*7)) | dd of=/dev/sda bs=512 seek=536870911; sync; echo DMA-$((3*14))\nDMA-42' \
+  --sparse=256,4 --map-iso build/serial.iso "$VARS" build/piix.osad \
+  <build/display.rom >build/dma.osfc 2>build/dma.log
+build/reset/osemu_reset --ram=512 --load --steps=400000000 \
+  $'--send=echo 3 > /proc/sys/vm/drop_caches; dd if=/dev/sr0 bs=2048 skip=16 count=1 | hexdump -C | head -1; dd if=/dev/sda bs=512 skip=536870911 count=1 | hexdump -C | head -1; echo RESUME-$((8*9))\nRESUME-72' \
+  --map-iso build/serial.iso <build/dma.osfc >build/resume.serial 2>build/resume.log
+```
+
+The guest read optical block 16 and wrote `MASTER-42` to the final
+sector of its private disk. After checkpoint restore and cache eviction
+it read both `CD001` and `MASTER-42` and printed `RESUME-72`.
+The DMA read counter went from `0x1d9a95e` to `0x1d9c97e`.
+Both runs reported 4,096 bytes written and zero DMA errors.
+
 ## Add a VGA BIOS
 
 Use a local copy of the standard VGA ROM. The Omega tool checks its
@@ -206,6 +242,10 @@ Casper started the live root, systemd found `dev-ttyS0.device`, and
 `serial-getty@ttyS0.service` printed the requested installer banner
 between 84 and 85 billion guest steps. This checks live media startup.
 There is no installation target in this run.
+
+Adding `--piix-dma` just after `--ram=4096` let the same Ubuntu kernel
+detect bus-master ports `0xc000` and `0xc008` and identify the CD as
+UDMA/33. The PIO fallback message disappeared.
 
 With the default ratio, the device job timed out even though systemd
 later reported `Login Prompts.`. Wait for the actual banner to check

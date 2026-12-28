@@ -66,6 +66,11 @@ memory bank in that slice.
 
 PCI command bit 0 enables BAR4 I/O decode. Bit 2 permits DMA.
 The default 16-byte aperture starts at `0xc080` and can be relocated.
+An all-ones sizing write to BAR4 reads back `0xfffffff1`.
+[SeaBIOS 1.17](https://github.com/coreboot/seabios/blob/rel-1.17.0/src/fw/pciinit.c#L627-L661)
+computes the size in 32 bits. Truncating the mask to 16 bits made
+SeaBIOS stop during PCI allocation. High address bits survive partial
+writes and checkpoints. An address above 65535 decodes no x86 ports.
 The primary channel occupies the first eight ports and the secondary
 occupies the last eight. The channel registers are as follows.
 
@@ -144,6 +149,11 @@ sync and cache eviction it read back `MASTER-42` and entered ACPI S5.
 In this run the counters including firmware were 94,318 bytes read,
 4,096 written and zero errors. The timing dword was `0x02020005`.
 The write stayed in the guest's private disk.
+
+With [AC’97](../ac97/) enabled, OVMF and SeaBIOS both assigned
+`0xc140` and `0xc148` to the two IDE channels. See the
+[SeaBIOS DMA run](../../docs/seabios.md#bus-master-ide) for the
+firmware setup and checkpoint check.
 
 ## Scope and checks
 

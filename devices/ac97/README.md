@@ -12,6 +12,10 @@ and one stereo 48 kHz PCM output. It implements the two I/O BARs
 described in chapter 12 of Intel’s [82801AA datasheet](https://www.alsa-project.org/files/pub/datasheets/intel/29065503_801_AC97.pdf).
 The mixer occupies 256 ports starting at C100h and the bus master
 occupies 64 ports starting at C200h. Firmware can move them.
+The PCI registers retain 32 bits for sizing, matching the
+[SeaBIOS resource allocator](https://github.com/coreboot/seabios/blob/rel-1.17.0/src/fw/pciinit.c#L627-L661).
+An all-ones probe reads `0xffffff01` and `0xffffffc1` respectively.
+Only addresses in the 16-bit x86 port space decode.
 Addresses below 1000h stay reserved for motherboard devices. The
 PCI command register gates I/O decode, bus mastering and interrupts.
 

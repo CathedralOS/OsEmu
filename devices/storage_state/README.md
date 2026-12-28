@@ -155,7 +155,10 @@ preserve the sense data from a failed optical eject.
 OSST byte 23 identifies the optional [bus-master adapter](../ide/#bus-master-ide).
 Call `ide.offer_dma` before restoring the payload if
 `payload.header(osst).dma` is set. This topology excludes SATA. Its
-PCI enable, BAR and timing occupy bytes 1920–1935. Bytes 1936–1967
+PCI enable, BAR and timing occupy bytes 1920–1935. Bytes 1924–1927
+retain the 32-bit, 16-byte-aligned BAR4 address, including the high
+bits during a sizing probe. A zero high word preserves earlier
+in-range port assignments. Bytes 1936–1967
 and 1968–1999 contain the two channel registers, descriptor pointers
 and counters. ATA slot byte 57 distinguishes a pending DMA request
 from a PIO transfer. The standalone OSCD record excludes bus mastering.

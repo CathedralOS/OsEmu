@@ -348,7 +348,7 @@ This build used a prebuilt December 14 Omega compiler with the
 [pinned guest library](cathedral.md#build-the-guest) for the lab
 and reused the archived desktop driver and service. The ESP SHA-256
 was `d29fa54335f3c1a06ae3bb58f8352bb714bc4fa560d6ce441975904d6da8f116`.
-Two OsEmu boots saved identical checkpoints at step 1,354,969,424
+Two OsEmu `662f042` boots saved identical checkpoints at step 1,354,969,424
 after eight buffers and 8,206 frames. Both uninterrupted and resumed
 runs ended after 50 completed buffers, 51,328 stereo frames and
 zero DMA faults with output digest `f6cd20213429da67`.

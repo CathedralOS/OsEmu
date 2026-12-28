@@ -157,6 +157,50 @@ machine test_unsupported_members_and_paths()
     check(dst[0] == 42u8);
 }
 
+machine test_hardlink_inode()
+    satisfies RootTests::run
+{
+    mutable src: [u8; 4096];
+    mutable dst: [u8; 4096];
+    archive(@mutable src[..]);
+    member(@mutable src[1536..2048], "./a", 49u8, 48u8);
+    src[1693] = 122u8;
+    let sum: u64 = |tar|::checksum(@src[1536..2048]);
+    octal(@mutable src[1536..2048], sum, 6u64);
+    check(|squashfs|::format(@src[..], @mutable dst[..]) == 4096u64);
+    check(|bytes|::load_u32_le(@dst[..], 4u64) == 4u32);
+    check(dst[133] == 9u8 && dst[173] == 2u8 && dst[193] == 1u8);
+    check(|bytes|::load_u64_le(@dst[..], 157u64) == 3u64);
+    check(|bytes|::load_u32_le(@dst[..], 189u64) == 0x01000003u32);
+    // a and z share inode number 2, at byte 32 of the inode table.
+    check(dst[267] == 2u8 && dst[271] == 32u8 && dst[275] == 2u8 && dst[279] == 97u8);
+    check(dst[311] == 2u8 && dst[315] == 32u8 && dst[319] == 2u8 && dst[323] == 122u8);
+    src[1693] = 120u8;
+    let missing: u64 = |tar|::checksum(@src[1536..2048]);
+    octal(@mutable src[1536..2048], missing, 6u64);
+    check(|squashfs|::format(@src[..], @mutable dst[..]) == 0u64);
+}
+
+machine test_timestamp_pax_and_implicit_root()
+    satisfies RootTests::run
+{
+    mutable src: [u8; 2560];
+    mutable dst: [u8; 4096];
+    member(@mutable src[0..512], "./PaxHeaders/bin", 120u8, 49u8);
+    src[125] = 53u8;
+    let sum: u64 = |tar|::checksum(@src[0..512]);
+    octal(@mutable src[0..512], sum, 6u64);
+    _ = |slice|::copy_bytes_range("13 mtime=2.5\n", @mutable src[..], 0u64, 512u64, 13u64);
+    member(@mutable src[1024..1536], "bin", 53u8, 48u8);
+    check(|squashfs|::format(@src[..], @mutable dst[..]) == 4096u64);
+    check(dst[4] == 2u8 && dst[98] == 1u8 && dst[100] == 237u8 && dst[101] == 1u8);
+    check(dst[130] == 1u8 && dst[138] == 2u8);
+    src[513] = 52u8;
+    check(|squashfs|::format(@src[..], @mutable dst[..]) == 0u64);
+    _ = |slice|::copy_bytes_range("13 path=/bad\n", @mutable src[..], 0u64, 512u64, 13u64);
+    check(|squashfs|::format(@src[..], @mutable dst[..]) == 0u64);
+}
+
 // 82 long links and names force *both* kinds of metadata to split in
 // the middle of a byte string. Descending names also test head insertion.
 machine long_links(

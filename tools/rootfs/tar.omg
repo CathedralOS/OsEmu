@@ -1,11 +1,15 @@
 // Read a conventional root archive without extracting any names on the
-// host. All offsets point into immutable input. GNU long names, pax,
-// hard links and special files are rejected instead of silently skipped.
+// host. All offsets point into immutable input. Only hard links to a
+// preceding regular file are admitted. Never resolve host paths.
 public const DIRECTORY: u64 = 1u64;
 public const FILE: u64 = 2u64;
 public const LINK: u64 = 3u64;
 public const BLOCK: u64 = 131072u64;
-public const LIMIT: u64 = 1024u64;
+public const HARD: u64 = 4u64;
+const PAX: u64 = 5u64;
+public const LIMIT: u64 = 4096u64;
+public const MASK: u64 = 4095u64;
+public const CAPACITY: u64 = 134217728u64;
 const BAD: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
 
 public data Node [copy] {
@@ -25,12 +29,14 @@ public data Node [copy] {
     links: u64;
     entries: u64;
     inode: u64;
+    number: u64;
     data_at: u64;
 }
 
 public data Tree {
-    nodes: [Node; 1024];
+    nodes: [Node; 4096];
     count: u64;
+    unique: u64;
     data_end: u64;
     inodes: u64;
     directories: u64;
@@ -161,8 +167,10 @@ machine header_node(
     let kind: u64 = match header[156] {
         0u8 -> FILE,
         48u8 -> FILE,
+        49u8 -> HARD,
         50u8 -> LINK,
         53u8 -> DIRECTORY,
+        120u8 -> PAX,
         _ -> 0u64
     };
     let magic: bool8 = header[257] == 117u8 && header[258] == 115u8 && header[259] == 116u8 && header[260] == 97u8 && header[261] == 114u8 && (header[262] == 0u8
@@ -191,17 +199,22 @@ machine header_node(
     let uid: u64 = number(header, 108u64, 8u64);
     let gid: u64 = number(header, 116u64, 8u64);
     let stamp: u64 = number(header, 136u64, 12u64);
-    let source: u64 = match kind == LINK {
+    let source: u64 = match kind == LINK || kind == HARD {
         true -> at +% 157u64,
         false -> at +% 512u64
     };
-    let bytes: u64 = match kind == LINK {
+    let bytes: u64 = match kind == LINK || kind == HARD {
         true -> link,
         false -> size
     };
+    let initial: u64 = match kind == DIRECTORY {
+        true -> 2u64,
+        false -> 1u64
+    };
     transition {
         !magic || crc != expected || kind == 0u64 || name == BAD -> Node { .. },
-        (trailing && kind != DIRECTORY) || (kind != FILE && size != 0u64) || (kind == LINK && link == 0u64) -> Node { .. },
+        (trailing && kind != DIRECTORY && kind != PAX) || (kind != FILE && kind != PAX && size != 0u64) || ((kind == LINK || kind == HARD) && link == 0u64) ->
+            Node { .. },
         mode > 4095u64 || uid >= 2048u64 || gid >= 2048u64 || stamp > 0xFFFF_FFFFu64 -> Node { .. },
         source > src.length || bytes > src.length -% source -> Node { .. },
         _ ->
@@ -216,7 +229,7 @@ machine header_node(
                 modified: stamp,
                 source: source,
                 size: bytes,
-                links: 2u64,
+                links: initial,
                 ..
             }
     }
@@ -299,12 +312,39 @@ machine previous(
     terminates by left
     reaches none
 {
-    let c: Node = tree.nodes[cur & 1023u64];
+    let c: Node = tree.nodes[cur & MASK];
     let order: i32 = compare(src, n.path +% n.leaf, n.length -% n.leaf, c.path +% c.leaf, c.length -% c.leaf, 100u64);
     transition {
         cur == 0u64 || order < 0i32 -> prev,
         order == 0i32 || left == 0u64 -> BAD,
         _ -> previous(tree, src, n, cur, c.next, left - 1u64)
+    }
+}
+
+machine target(
+    tree: @Tree,
+    src: @[u8],
+    path: u64,
+    size: u64,
+    count: u64
+) -> u64
+    requires count <= LIMIT
+    terminates by count
+    reaches none
+{
+    let index: u64 = (count -% 1u64) & MASK;
+    let same: bool8 = count > 0u64 && tree.nodes[index].kind == FILE && tree.nodes[index].length == size && compare(
+        src,
+        path,
+        size,
+        tree.nodes[index].path,
+        size,
+        100u64
+    ) == 0i32;
+    transition {
+        same -> index,
+        count == 0u64 -> BAD,
+        _ -> target (tree, src, path, size, count - 1u64)
     }
 }
 
@@ -318,7 +358,15 @@ machine append(
     reaches none
 {
     let dir: u64 = parent(@$tree, src, entry, index);
-    let p: u64 = dir & 1023u64;
+    let p: u64 = dir & MASK;
+    let prefix: u64 = match entry.kind == HARD && entry.size >= 2u64 && byte(src, entry.source) == 46u64 && byte(src, entry.source +% 1u64) == 47u64 {
+        true -> 2u64,
+        false -> 0u64
+    };
+    let original: u64 = match entry.kind == HARD {
+        true -> target (@$tree, src, entry.source +% prefix, entry.size -% prefix, index),
+        false -> index
+    };
     let head: u64 = match index == 0u64 {
         true -> 0u64,
         false -> tree.nodes[p].first
@@ -330,9 +378,9 @@ machine append(
     let bytes: u64 = 20u64 +% entry.length -% entry.leaf;
     let too_large: bool8 = index != 0u64 && tree.nodes[p].entries +% bytes > 65532u64;
     transition {
-        entry.kind == 0u64 || dir == BAD || prev == BAD || too_large -> false,
+        entry.kind == 0u64 || dir == BAD || prev == BAD || original >= LIMIT || too_large -> false,
         (index == 0u64) != (entry.length == 0u64) -> false,
-        _ -> add(tree, entry, index, p, prev & 1023u64, bytes)
+        _ -> add(tree, entry, index, p, prev & MASK, bytes, original)
     }
 
     machine add(
@@ -341,16 +389,29 @@ machine append(
         index: u64,
         p: u64,
         prev: u64,
-        bytes: u64
+        bytes: u64,
+        original: u64
     ) -> bool8
-        requires index < LIMIT && p < LIMIT && prev < LIMIT
+        requires index < LIMIT && p < LIMIT && prev < LIMIT && original < LIMIT
         reaches none
     {
         mutable n: Node = entry;
+        match n.kind == HARD {
+            true -> {
+                tree.nodes[original].links = tree.nodes[original].links +% 1u64;
+                n.number = tree.nodes[original].number;
+                n.source = original;
+            },
+            false -> {
+                tree.unique = tree.unique +% 1u64;
+                n.number = tree.unique;
+            }
+        };
         n.parent = p;
         n.inode = tree.inodes;
         n.data_at = tree.data_end;
         let length: u64 = match {
+            n.kind == HARD -> 0u64,
             n.kind == LINK -> 24u64 +% n.size,
             n.kind == FILE -> 32u64 +% (((n.size +% 131071u64) >> 17u64) *% 4u64),
             _ -> 32u64
@@ -412,6 +473,70 @@ machine zeros(
     }
 }
 
+// Accept single-sector per-member PAX headers containing timestamps only.
+// SquashFS represents mtime as unsigned whole seconds.
+machine timestamps(
+    data: @[u8],
+    at: u64,
+    stamp: u64
+) -> u64
+    requires at <= data.length && data.length <= 512u64
+    terminates by data.length - at
+    reaches none
+{
+    let x: u64 = byte(data, at);
+    let y: u64 = byte(data, at +% 1u64);
+    let length: u64 = (x -% 48u64) *% 10u64 +% y -% 48u64;
+    let key: u64 = byte(data, at +% 3u64);
+    let name: bool8 = (key == 97u64 || key == 99u64 || key == 109u64) && byte(data, at +% 2u64) == 32u64 && byte(data, at +% 4u64) == 116u64 && byte(
+        data,
+        at +% 5u64
+    ) == 105u64 && byte(data, at +% 6u64) == 109u64 && byte(data, at +% 7u64) == 101u64 && byte(data, at +% 8u64) == 61u64;
+    let valid: bool8 = name && x >= 49u64 && x <= 57u64 && y >= 48u64 && y <= 57u64 && length >= 11u64 && length <= data.length - at && byte(
+        data,
+        at +% length -% 1u64
+    ) == 10u64;
+    let seconds: u64 = match valid && length >= 11u64 && length <= 99u64 {
+        true -> decimal(data, at +% 9u64, length - 10u64, 0u64, false, false),
+        false -> BAD
+    };
+    let next: u64 = match key == 109u64 {
+        true -> seconds,
+        false -> stamp
+    };
+    transition {
+        at == data.length -> stamp,
+        seconds == BAD || length == 0u64 || length > data.length - at -> BAD,
+        _ -> timestamps(data, at + length, next)
+    }
+
+    machine decimal(
+        data: @[u8],
+        pos: u64,
+        left: u64,
+        value: u64,
+        digits: bool8,
+        fraction: bool8
+    ) -> u64
+        terminates by left
+        reaches none
+    {
+        let ch: u64 = byte(data, pos);
+        let more: u64 = match fraction {
+            true -> value,
+            false -> value *% 10u64 +% ch -% 48u64
+        };
+        transition {
+            value > 0xFFFF_FFFFu64 -> BAD,
+            left == 0u64 && digits -> value,
+            left == 0u64 -> BAD,
+            ch == 46u64 && !fraction && digits -> decimal(data, pos +% 1u64, left - 1u64, value, false, true),
+            ch < 48u64 || ch > 57u64 -> BAD,
+            _ -> decimal(data, pos +% 1u64, left - 1u64, more, true, fraction)
+        }
+    }
+}
+
 machine walk(
     src: @[u8],
     tree: @mutable Tree,
@@ -422,29 +547,68 @@ machine walk(
     reaches none
 {
     transition {
-        left == 0u64 || at > 67108864u64 || at + 512u64 > src.length -> false,
+        left == 0u64 || at > CAPACITY || at + 512u64 > src.length -> false,
         src[at] == 0u8 && (tree.count == 0u64 || src.length - at < 1024u64) -> false,
         src[at] == 0u8 -> zeros(src, at),
-        _ -> visit(src, tree, at, left)
+        src[at + 156u64] == 120u8 -> extended(src, tree, at, left),
+        _ -> visit(src, tree, at, left, BAD)
+    }
+
+    machine extended(
+        src: @[u8],
+        tree: @mutable Tree,
+        at: u64,
+        left: u64
+    ) -> bool8
+        requires left > 0u64 && at <= CAPACITY && at + 512u64 <= src.length
+        terminates by left
+        reaches none
+    {
+        let n: Node = header_node(src, at, @src[at..at + 512u64]);
+        let pos: u64 = at + 512u64;
+        let end: u64 = pos +% n.size;
+        let stamp: u64 = match n.kind == PAX && end > pos && end <= src.length && end - pos <= 512u64 {
+            true -> timestamps(@src[pos..end], 0u64, 0x1_0000_0000u64),
+            false -> BAD
+        };
+        transition stamp != BAD && at + 1024u64 <= CAPACITY && at + 1536u64 <= src.length {
+            true -> visit(src, tree, at + 1024u64, left, stamp),
+            false -> false
+        }
     }
 
     machine visit(
         src: @[u8],
         tree: @mutable Tree,
         at: u64,
-        left: u64
+        left: u64,
+        stamp: u64
     ) -> bool8
-        requires left > 0u64 && at <= 67108864u64 && at + 512u64 <= src.length
+        requires left > 0u64 && at <= CAPACITY && at + 512u64 <= src.length
         terminates by left
         reaches none
     {
-        let n: Node = header_node(src, at, @src[at..at + 512u64]);
+        mutable n: Node = header_node(src, at, @src[at..at + 512u64]);
+        match stamp <= 0xFFFF_FFFFu64 {
+            true -> {
+                n.modified = stamp;
+            },
+            false -> {}
+        };
+        // Ubuntu Base starts with top-level members instead of "./".
+        match tree.count == 0u64 && n.length != 0u64 {
+            true -> {
+                let root: Node = Node { kind: DIRECTORY, links: 2u64, mode: 493u64, .. };
+                _ = append(tree, src, root, 0u64);
+            },
+            false -> {}
+        };
         let extra: u64 = match n.kind == FILE {
             true -> (n.size +% 511u64) & 0xFFFF_FE00u64,
             false -> 0u64
         };
         let count: u64 = tree.count;
-        let ok: bool8 = match count < LIMIT {
+        let ok: bool8 = match count < LIMIT && n.kind != PAX {
             true -> append(tree, src, n, count),
             false -> false
         };
@@ -455,6 +619,35 @@ machine walk(
     }
 }
 
+// Only a multiply linked file needs the extended inode. Its extra
+// 24 bytes shift the remaining records once all names are known.
+machine assign(
+    tree: @mutable Tree,
+    i: u64,
+    shift: u64
+) -> bool8
+    requires i < LIMIT
+    terminates by LIMIT - i
+    reaches none
+{
+    let large: bool8 = tree.nodes[i].kind == FILE && tree.nodes[i].links > 1u64;
+    let after: u64 = match large {
+        true -> shift +% 24u64,
+        false -> shift
+    };
+    tree.nodes[i].inode = tree.nodes[i].inode +% shift;
+    match large {
+        true -> {
+            tree.inodes = tree.inodes +% 24u64;
+        },
+        false -> {}
+    };
+    transition i + 1u64 < tree.count && i + 1u64 < LIMIT {
+        true -> assign(tree, i + 1u64, after),
+        false -> true
+    }
+}
+
 public machine parse(
     src: @[u8],
     tree: @mutable Tree
@@ -462,12 +655,14 @@ public machine parse(
     reaches none
 {
     tree.count = 0u64;
+    tree.unique = 0u64;
     tree.data_end = 96u64;
     tree.inodes = 0u64;
     tree.directories = 0u64;
     tree.ids = 0u64;
-    transition src.length <= 67108864u64 && (src.length & 511u64) == 0u64 {
-        true -> walk(src, tree, 0u64, LIMIT + 1u64),
+    let valid: bool8 = src.length <= CAPACITY && (src.length & 511u64) == 0u64 && walk(src, tree, 0u64, LIMIT + 1u64);
+    transition valid {
+        true -> assign(tree, 0u64, 0u64),
         false -> false
     }
 }

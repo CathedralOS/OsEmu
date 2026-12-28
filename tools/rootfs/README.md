@@ -80,17 +80,63 @@ release inside the guest. Exit QEMU with Ctrl-A then X.
 16320
 ```
 
+## Ubuntu Base 24.04.4
+
+Use Canonical's [amd64 base archive](https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.4-base-amd64.tar.gz)
+and [SHA256SUMS](https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/SHA256SUMS).
+Keep both in `build/ubuntu-base/`. From the checkout, use the same
+Omega program as for Alpine.
+
+```
+cd build/ubuntu-base
+shasum -a 256 ubuntu-base-24.04.4-base-amd64.tar.gz
+gzip -dc ubuntu-base-24.04.4-base-amd64.tar.gz > ubuntu.tar
+../rootfs/tool/osemu_rootfs < ubuntu.tar > ubuntu.squashfs
+shasum -a 256 ubuntu.tar ubuntu.squashfs
+```
+
+| File | Bytes | SHA-256 |
+| --- | ---: | --- |
+| ubuntu-base-24.04.4-base-amd64.tar.gz | 29,989,394 | `c1e67ef7b17a6300e136118bd1dc04725009cb376c1aad10abcf8cd453628d58` |
+| ubuntu.tar | 84,111,360 | `39053e83790141c767c1df1de71f74b958ed2f3d192e41862d1f8ee1cb9fbfc6` |
+| ubuntu.squashfs | 78,336,000 | `d4dec3ef43e541f929803a59edf888b2aa9e61bfbf091c6d5a0619eb1f2407c5` |
+
+Two builds gave identical output. This archive contains 3,416 names
+with no top-level `./` record and two hard links. The Alpine disk remained
+byte-identical after adding support for this format.
+
+Reference boot from `build/ubuntu-base/` with the Ubuntu 24.04.4 amd64
+netboot kernel and initrd under `../ubuntu/amd64/`
+
+```
+qemu-system-x86_64 -accel tcg -cpu Haswell -m 1G -smp 1 -nographic -no-reboot -net none \
+  -drive file=ubuntu.squashfs,if=none,format=raw,readonly=on,id=root \
+  -device virtio-blk-pci,drive=root,disable-modern=on \
+  -kernel ../ubuntu/amd64/linux -initrd ../ubuntu/amd64/initrd \
+  -append 'nokaslr noapic nosmp boot=local root=/dev/vda rootfstype=squashfs console=ttyS0 ro quiet init=/bin/sh'
+```
+
+The installer initramfs reports missing Casper overlays and read-only
+paths before switching to the local root. QEMU reached Ubuntu's shell on
+`/dev/vda` and `ls -li` reported two links on inode 361 for both perl
+names and on inode 287 for gunzip and uncompress. The image is intended
+for a read-only shell. It lacks a writable system volume and service setup.
+
 ## Scope and checks
 
-The parser accepts up to 64 MiB of 512-byte tar records, with a `./`
-directory first, directories before their children, and at least two
+The parser accepts up to 128 MiB of 512-byte tar records, with
+directories before their children and at least two
 zero terminator records. It supports regular files, directories and
 symbolic links in basic ustar headers, including the GNU space-padded magic.
+An omitted root gets mode 0755, uid and gid zero and timestamp zero.
+Single-sector PAX records can specify atime, ctime and mtime. Only the
+whole seconds of mtime are stored. Hard links can name earlier regular
+files and share an extended inode, data blocks and link count.
 It preserves modes, numeric user and group IDs (0–2047), 32-bit modification
 times, and link targets. Names and targets must fit their 100-byte fields.
-The 1,024-member limit includes the root. Duplicate names, absolute member
+The 4,096-member limit includes the root. Duplicate names, absolute member
 paths, dot components below root, missing parents, invalid checksums,
-extended names, special files and hard links are refused. Symbolic link
+extended names, special files and unresolved hard links are refused. Symbolic link
 targets are stored verbatim and never traversed during construction.
 
 The [Linux SquashFS layout](https://github.com/torvalds/linux/blob/v6.12/fs/squashfs/squashfs_fs.h)

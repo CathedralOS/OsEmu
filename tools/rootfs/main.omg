@@ -7,13 +7,20 @@ use {system}/console/stderr.omg;
 use {system}/filesystem/filesystem.omg as fs;
 use {osemu_images}/input.omg;
 use squashfs.omg;
+use tar.omg;
+use {system}/arguments/arguments.omg as args;
 
 public machine main()
     blocks?
     terminates?
     reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |exit|::ProcessExit
 {
-    let code: i32 = blocks? |input|::run::<Rootfs>();
+    mutable arg: [u8; 16];
+    let extra: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable arg[..]);
+    let code: i32 = match extra in |args|::ArgumentRead::End {
+        true -> blocks? |input|::bounded::<Rootfs>("", |tar|::CAPACITY),
+        false -> fail("usage: osemu_rootfs < root.tar > root.squashfs")
+    };
     |exit|::ProcessExit::exit_process(code);
 }
 
@@ -22,7 +29,7 @@ Rootfs satisfies |input|::Guest {
     ) -> u64
         reaches none
     {
-        0x4800000u64
+        |tar|::CAPACITY
     }
 
     machine start(
@@ -37,7 +44,7 @@ Rootfs satisfies |input|::Guest {
         let length: u64 = |squashfs|::format(primary, ram);
         transition length > 0u64 && length <= ram.length {
             true -> emit(@ram[0u64..length]),
-            false -> fail("expected a supported, uncompressed root tar archive starting with ./ on stdin")
+            false -> fail("expected a supported, uncompressed root tar archive on stdin")
         }
     }
 }

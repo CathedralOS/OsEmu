@@ -128,14 +128,18 @@ machine directory(
     terminates by left
     reaches none
 {
-    let child: |tar|::Node = tree.nodes[index & 1023u64];
+    let child: |tar|::Node = tree.nodes[index & |tar|::MASK];
+    let item: |tar|::Node = match child.kind == |tar|::HARD {
+        true -> tree.nodes[child.source & |tar|::MASK],
+        false -> child
+    };
     let size: u64 = child.length -% child.leaf;
     match index != 0u64 {
         true -> {
-            put(dst, base, offset +% 4u64, block(child.inode), 4u64);
-            put(dst, base, offset +% 8u64, index +% 1u64, 4u64);
-            put(dst, base, offset +% 12u64, child.inode & 8191u64, 2u64);
-            put(dst, base, offset +% 16u64, child.kind, 2u64);
+            put(dst, base, offset +% 4u64, block(item.inode), 4u64);
+            put(dst, base, offset +% 8u64, item.number, 4u64);
+            put(dst, base, offset +% 12u64, item.inode & 8191u64, 2u64);
+            put(dst, base, offset +% 16u64, item.kind, 2u64);
             put(dst, base, offset +% 18u64, size -% 1u64, 2u64);
             text(src, dst, base, offset +% 20u64, child.path +% child.leaf, size);
         },
@@ -184,28 +188,60 @@ machine inodes(
     terminates by left
     reaches none
 {
-    let n: |tar|::Node = tree.nodes[index & 1023u64];
+    let n: |tar|::Node = tree.nodes[index & |tar|::MASK];
+    match n.kind != |tar|::HARD {
+        true -> record(tree, src, dst, dirs, n, dir_at),
+        false -> {}
+    };
+    transition left > 1u64 {
+        true -> inodes(tree, src, dst, dirs, index +% 1u64, dir_at +% n.entries, left - 1u64),
+        false -> {}
+    }
+}
+
+machine record(
+    tree: @|tar|::Tree,
+    src: @[u8],
+    dst: @mutable [u8],
+    dirs: u64,
+    n: |tar|::Node,
+    dir_at: u64
+)
+    reaches none
+{
     let base: u64 = tree.data_end;
     let off: u64 = n.inode;
-    put(dst, base, off, n.kind, 2u64);
+    let kind: u64 = match n.kind == |tar|::FILE && n.links > 1u64 {
+        true -> 9u64,
+        false -> n.kind
+    };
+    put(dst, base, off, kind, 2u64);
     put(dst, base, off +% 2u64, n.mode, 2u64);
     put(dst, base, off +% 4u64, n.uid, 2u64);
     put(dst, base, off +% 6u64, n.gid, 2u64);
     put(dst, base, off +% 8u64, n.modified, 4u64);
-    put(dst, base, off +% 12u64, index +% 1u64, 4u64);
     match {
         n.kind == |tar|::DIRECTORY -> {
             put(dst, base, off +% 16u64, block(dir_at), 4u64);
             put(dst, base, off +% 20u64, n.links, 4u64);
             put(dst, base, off +% 24u64, n.entries +% 3u64, 2u64);
             put(dst, base, off +% 26u64, dir_at & 8191u64, 2u64);
-            put(dst, base, off +% 28u64, n.parent +% 1u64, 4u64);
+            put(dst, base, off +% 28u64, tree.nodes[n.parent & |tar|::MASK].number, 4u64);
             directory(tree, src, dst, dirs, dir_at, n.first, tree.count);
         },
         n.kind == |tar|::LINK -> {
             put(dst, base, off +% 16u64, 1u64, 4u64);
             put(dst, base, off +% 20u64, n.size, 4u64);
             text(src, dst, base, off +% 24u64, n.source, n.size);
+        },
+        kind == 9u64 -> {
+            put(dst, base, off +% 16u64, n.data_at, 8u64);
+            put(dst, base, off +% 24u64, n.size, 8u64);
+            put(dst, base, off +% 40u64, n.links, 4u64);
+            put(dst, base, off +% 44u64, 0xFFFFFFFFu64, 4u64);
+            put(dst, base, off +% 52u64, 0xFFFFFFFFu64, 4u64);
+            blocks (dst, base, off +% 56u64, n.size);
+            _ = |slice|::copy_bytes_range(src, dst, n.source, n.data_at, n.size);
         },
         _ -> {
             put(dst, base, off +% 16u64, n.data_at, 4u64);
@@ -215,10 +251,7 @@ machine inodes(
             _ = |slice|::copy_bytes_range(src, dst, n.source, n.data_at, n.size);
         }
     };
-    transition left > 1u64 {
-        true -> inodes(tree, src, dst, dirs, index +% 1u64, dir_at +% n.entries, left - 1u64),
-        false -> {}
-    }
+    put(dst, base, off +% 12u64, n.number, 4u64);
 }
 
 machine emit(
@@ -235,7 +268,7 @@ machine emit(
 {
     |slice|::fill_bytes(@mutable dst[0u64..total], 0u8);
     put(dst, 0u64, 0u64, 0x73717368u64, 4u64);
-    put(dst, 0u64, 4u64, tree.count, 4u64);
+    put(dst, 0u64, 4u64, tree.unique, 4u64);
     put(dst, 0u64, 8u64, tree.nodes[0].modified, 4u64);
     put(dst, 0u64, 12u64, |tar|::BLOCK, 4u64);
     put(dst, 0u64, 20u64, 1u64, 2u64);

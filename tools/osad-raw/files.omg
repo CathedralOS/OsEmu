@@ -1,0 +1,67 @@
+use {omega}/language/core/authority/filesystem_authority.omg as access;
+use {system}/filesystem/filesystem.omg as fs;
+
+public machine size(
+    file: |fs|::File
+) -> u64
+    blocks?
+    reaches |access|::FilesystemMetadataQuery
+{
+    let result: u64 = match blocks? |fs|::Filesystem::metadata(file) {
+        |fs|::MetadataResult::Ok { meta } ->
+            match |fs|::metadata_is_file(@meta) && meta.length > 0 {
+                true -> meta.length as u64,
+                false -> 0u64
+            },
+        _ -> 0u64
+    };
+    result
+}
+
+public machine read(
+    file: |fs|::File,
+    dst: @mutable [u8],
+    offset: u64
+) -> bool8
+    blocks?
+    terminates by dst.length
+    reaches |access|::FilesystemContentRead
+{
+    let count: u64 = match dst.length > 0u64 && offset < 0x21_0000_0000u64 {
+        true ->
+            match blocks? |fs|::Filesystem::read_at(file, dst, dst.length, offset as i64) {
+                |fs|::IoResult::Ok { count } -> count,
+                _ -> 0u64
+            },
+        false -> 0u64
+    };
+    transition {
+        count == dst.length -> true,
+        count == 0u64 || count > dst.length -> false,
+        _ -> blocks? read(file, @mutable dst[count..], offset +% count)
+    }
+}
+
+public machine write(
+    file: |fs|::File,
+    src: @[u8],
+    offset: u64
+) -> bool8
+    blocks?
+    terminates by src.length
+    reaches |access|::FilesystemContentWrite
+{
+    let count: u64 = match src.length > 0u64 && offset < 0x21_0000_0000u64 {
+        true ->
+            match blocks? |fs|::Filesystem::write_at(file, src, offset as i64) {
+                |fs|::IoResult::Ok { count } -> count,
+                _ -> 0u64
+            },
+        false -> 0u64
+    };
+    transition {
+        count == src.length -> true,
+        count == 0u64 || count > src.length -> false,
+        _ -> blocks? write(file, @src[count..], offset +% count)
+    }
+}

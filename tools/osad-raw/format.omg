@@ -1,0 +1,152 @@
+// Lossless at the sector level. Raw files do not encode allocated zeros.
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+use {osemu_ata}/sparse.omg;
+use {osemu_ata_stream}/stream.omg;
+use {osemu_ata_stream}/paged.omg;
+use {silicon_core}/binary_codec.omg as codec;
+
+public data Options [copy] {
+    valid: bool8;
+    to_raw: bool8;
+    slots: u64;
+}
+
+public machine parse(
+    flag: @[u8]
+) -> Options
+    reaches none
+{
+    let mib: u64 = match flag.length > 11u64 && flag.length <= 16u64 && |slice|::bytes_starts_with(flag, "--from-raw=") {
+        true -> number(flag, 11u64, 0u64),
+        false -> 0u64
+    };
+    let result: Options = match {
+        |slice|::bytes_equal(flag, "--to-raw") -> Options { valid: true, to_raw: true, .. },
+        |slice|::bytes_equal(flag, "--from-raw") -> Options { valid: true, slots: |stream|::MAX_SLOTS, .. },
+        mib > 0u64 && mib <= 65536u64 -> Options { valid: true, slots: mib *% 16u64, .. },
+        _ -> Options { .. }
+    };
+    result
+
+    machine number(
+        flag: @[u8],
+        at: u64,
+        value: u64
+    ) -> u64
+        requires at <= flag.length
+        terminates by flag.length - at
+        reaches none
+    {
+        transition {
+            at == flag.length -> value,
+            flag[at] < 48u8 || flag[at] > 57u8 || (at == 11u64 && flag[at] == 48u8) -> 0u64,
+            _ -> number(flag, at + 1u64, value *% 10u64 +% ((flag[at] - 48u8) as u64))
+        }
+    }
+}
+
+public machine layout(
+    size: u64,
+    slots: u64
+) -> |sparse|::Layout
+    reaches none
+{
+    let sectors: u64 = size >> 9u64;
+    let pages: u64 = |sparse|::pages(sectors);
+    let capacity: u64 = match slots < pages {
+        true -> slots,
+        false -> pages
+    };
+    transition {
+        (size & 511u64) != 0u64 || capacity == 0u64 || slots > |stream|::MAX_PAGED_SLOTS -> |sparse|::Layout { mode: |sparse|::Mode::Invalid, .. },
+        _ -> |sparse|::Layout {
+                mode: |sparse|::Mode::Sparse,
+                sectors: sectors,
+                capacity: capacity,
+                table: pages *% 4u64,
+                ..
+            }
+    }
+}
+
+public machine amount(
+    size: u64,
+    page: u64
+) -> u64
+    reaches none
+{
+    let at: u64 = page <<% 16u64;
+    transition {
+        page >= 0x200000u64 || at >= size -> 0u64,
+        size - at < |sparse|::PAGE -> size - at,
+        _ -> |sparse|::PAGE
+    }
+}
+
+// Compare wide words so large holes need no byte-at-a-time loop.
+machine empty(
+    bytes: @[u8],
+    at: u64
+) -> bool8
+    requires at <= bytes.length
+    terminates by bytes.length - at
+    reaches none
+{
+    let zero: bool8 = bytes.length - at >= 8u64 && |b|::load_u64_le(bytes, at) == 0u64;
+    transition {
+        at == bytes.length -> true,
+        !zero || bytes.length - at < 8u64 -> false,
+        _ -> empty(bytes, at + 8u64)
+    }
+}
+
+public data Digest [copy] {
+    count: u64;
+    fingerprint: u64;
+    checksum: u64;
+}
+
+// The first pass counts pages so the second pass can hash a complete
+// OSAD header first. A separate digest catches changed records.
+public machine take(
+    record: @mutable [u8],
+    page: u64,
+    n: u64,
+    state: @mutable Digest,
+    emit: bool8
+) -> bool8
+    requires record.length == 65544u64 && n <= 65536u64
+    reaches none
+{
+    let used: bool8 = !empty(@record[8u64..8u64 + n], 0u64);
+    match used {
+        true -> {
+            |b|::store_u64_le(record, 0u64, page);
+            |slice|::fill_bytes(@mutable record[8u64 + n..], 0u8);
+            state.count = state.count +% 1u64;
+            state.fingerprint = |paged|::digest(state.fingerprint, @record[..]);
+            match emit {
+                true -> {
+                    state.checksum = |paged|::digest(state.checksum, @record[..]);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    used
+}
+
+public machine start(
+    header: @[u8]
+) -> Digest
+    requires header.length == 2048u64
+    reaches none
+{
+    Digest {
+        fingerprint: |codec|::FNV1A_OFFSET_BASIS_64,
+        checksum: |codec|::fnv1a_hash_bytes(@header[8..]),
+        ..
+    }
+}

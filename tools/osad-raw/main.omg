@@ -1,0 +1,112 @@
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/authority/filesystem_authority.omg as access;
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+use {system}/arguments/arguments.omg as args;
+use {system}/console/stderr.omg;
+use {osemu_ata_stream}/stream.omg;
+use convert.omg;
+use format.omg as raw;
+use files.omg;
+
+machine fail(
+    message: @[u8]
+) -> i32
+    reaches |process|::StandardError
+{
+    |stderr|::ErrorConsole::write_line(message);
+    2i32
+}
+
+machine convert_file(
+    source: |fs|::File,
+    target: @[u8],
+    options: |raw|::Options
+) -> i32
+    blocks?
+    reaches |process|::StandardError + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    let size: u64 = blocks? |files|::size(source);
+    mutable work: |convert|::Work = |convert|::Work { source: source, size: size, .. };
+    let status: |stream|::Status = blocks? |convert|::inspect(@mutable work, options);
+    let code: i32 = match {
+        status in |stream|::Status::Capacity && !options.to_raw -> fail("more nonzero pages than the selected OSAD budget"),
+        status in |stream|::Status::Geometry && !options.to_raw -> fail("expected a raw disk of 4 to 268435455 whole 512-byte sectors"),
+        !(status in |stream|::Status::Ok) -> fail(|stream|::message(status)),
+        |b|::no_nul(target) && blocks? |files|::size(source) == size ->
+            match blocks? |fs|::Filesystem::create_new(target as + |paths|::Path) {
+                |fs|::OpenResult::Ok { file } -> {
+                    work.dest = file;
+                    let complete: bool8 = blocks? |convert|::emit(@mutable work, options);
+                    let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
+                    match complete && closed in |fs|::UnitResult::Ok {
+                        true -> 0i32,
+                        false -> fail("source changed or output failed, discard the incomplete destination")
+                    }
+                },
+                _ -> fail("cannot create destination, choose a new file")
+            },
+        _ -> fail("source size changed or invalid destination")
+    };
+    code
+}
+
+machine run(
+    source: @[u8],
+    target: @[u8],
+    options: |raw|::Options
+) -> i32
+    blocks?
+    reaches |process|::StandardError + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    let regular: bool8 = match |b|::no_nul(source) {
+        true ->
+            match blocks? |fs|::Filesystem::metadata_path(source as + |paths|::Path) {
+                |fs|::MetadataResult::Ok { meta } -> |fs|::metadata_is_file(@meta),
+                _ -> false
+            },
+        false -> false
+    };
+    let code: i32 = match regular && |b|::no_nul(source) {
+        true ->
+            match blocks? |fs|::Filesystem::open(source as + |paths|::Path) {
+                |fs|::OpenResult::Ok { file } -> {
+                    let result: i32 = blocks? convert_file(file, target, options);
+                    let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
+                    match closed in |fs|::UnitResult::Ok {
+                        true -> result,
+                        false -> fail("cannot close source")
+                    }
+                },
+                _ -> fail("cannot open source file")
+            },
+        false -> fail("expected a regular source file")
+    };
+    code
+}
+
+public machine main()
+    blocks?
+    reaches |process|::ProcessArguments + |process|::StandardError + |exit|::ProcessExit + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    mutable flag: [u8; 32];
+    mutable source: [u8; 4096];
+    mutable target: [u8; 4096];
+    mutable more: [u8; 1];
+    let a: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable flag[..]);
+    let b: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2u64, @mutable source[..]);
+    let c: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(3u64, @mutable target [..]);
+    let d: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(4u64, @mutable more[..]);
+    let options: |raw|::Options = match a in |args|::ArgumentRead::Ok && a.length <= 32u64 {
+        true -> |raw|::parse(@flag[..a.length]),
+        false -> |raw|::Options { .. }
+    };
+    let code: i32 = match options.valid && b in |args|::ArgumentRead::Ok && b.length > 0u64 && b.length <= 4096u64 && c in |args|::ArgumentRead::Ok
+            && c.length > 0u64 && c.length <= 4096u64 && d in |args|::ArgumentRead::End {
+        true -> blocks? run(@source[..b.length], @target [..c.length], options),
+        false -> fail("usage: osad_raw --to-raw SOURCE.osad NEW.raw | --from-raw[=MIB] SOURCE.raw NEW.osad")
+    };
+    |exit|::ProcessExit::exit_process(code);
+}

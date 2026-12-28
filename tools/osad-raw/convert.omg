@@ -1,0 +1,178 @@
+use {omega}/language/core/authority/filesystem_authority.omg as access;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {system}/filesystem/filesystem.omg as fs;
+use {osemu_ata}/sparse.omg;
+use {osemu_ata_stream}/stream.omg;
+use {osemu_ata_stream}/paged.omg;
+use format.omg as raw;
+use files.omg;
+
+public data Work {
+    source: |fs|::File;
+    dest: |fs|::File;
+    emit: bool8;
+    size: u64;
+    layout: |sparse|::Layout;
+    header: [u8; 2048];
+    record: [u8; 65544];
+    tail: [u8; 512];
+    cursor: |paged|::Cursor;
+    digest: |raw|::Digest;
+}
+
+// Each pass checks the OSAD stream against the same sealed header.
+machine expand(
+    w: @mutable Work,
+    left: u64
+) -> |stream|::Status
+    blocks?
+    terminates by left
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite
+{
+    let at: u64 = |stream|::HEADER +% w.cursor.loaded *% |stream|::RECORD;
+    let status: |stream|::Status = match left == 0u64 {
+        true -> {
+            let n: u64 = |paged|::padding(w.cursor.records);
+            let ok: bool8 = n < 512u64 && blocks? |files|::read(w.source, @mutable w.tail[..n], at);
+            match ok && n < 512u64 {
+                true -> |paged|::finish(@mutable w.cursor, @w.tail[..n]),
+                false -> |stream|::Status::Size
+            }
+        },
+        false -> {
+            let ok: bool8 = blocks? |files|::read(w.source, @mutable w.record[..], at);
+            match {
+                !ok -> |stream|::Status::Size,
+                !|paged|::verify_record(@mutable w.cursor, @w.record[..]) -> w.cursor.status,
+                !w.emit -> |stream|::Status::Ok,
+                _ -> {
+                    let page: u64 = w.cursor.minimum -% 1u64;
+                    let n: u64 = |raw|::amount(w.cursor.layout.sectors <<% 9u64, page);
+                    let sent: bool8 = n > 0u64 && n <= 65536u64 && blocks? |files|::write(w.dest, @w.record[8u64..8u64 + n], page <<% 16u64);
+                    match sent {
+                        true -> |stream|::Status::Ok,
+                        false -> |stream|::Status::Size
+                    }
+                }
+            }
+        }
+    };
+    transition {
+        left == 0u64 || !(status in |stream|::Status::Ok) -> status,
+        _ -> blocks? expand(w, left - 1u64)
+    }
+}
+
+machine pack(
+    w: @mutable Work,
+    page: u64,
+    left: u64
+) -> |stream|::Status
+    blocks?
+    terminates by left
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite
+{
+    let n: u64 = |raw|::amount(w.size, page);
+    let ok: bool8 = left > 0u64 && n > 0u64 && n <= 65536u64 && blocks? |files|::read(w.source, @mutable w.record[8u64..8u64 + n], page <<% 16u64);
+    let at: u64 = |stream|::HEADER +% w.digest.count *% |stream|::RECORD;
+    let used: bool8 = ok && n <= 65536u64 && |raw|::take(@mutable w.record[..], page, n, @mutable w.digest, w.emit);
+    let full: bool8 = w.digest.count > w.layout.capacity || (w.emit && w.digest.count > w.layout.allocated);
+    let sent: bool8 = !w.emit || !used || full || blocks? |files|::write(w.dest, @w.record[..], at);
+    transition {
+        left == 0u64 -> |stream|::Status::Ok,
+        !ok || !sent -> |stream|::Status::Size,
+        full -> |stream|::Status::Capacity,
+        _ -> blocks? pack(w, page +% 1u64, left - 1u64)
+    }
+}
+
+public machine inspect(
+    w: @mutable Work,
+    options: |raw|::Options
+) -> |stream|::Status
+    blocks?
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite
+{
+    w.emit = false;
+    let result: |stream|::Status = match options.to_raw {
+        true -> {
+            let ok: bool8 = w.size >= 2048u64 && blocks? |files|::read(w.source, @mutable w.header[..], 0u64);
+            let info: |stream|::Info = |stream|::header(@w.header[..], w.size, |stream|::MAX_PAGED_SLOTS);
+            w.cursor = |paged|::begin(@w.header[..], w.size, info.sectors, info.capacity, false);
+            match {
+                !ok -> |stream|::Status::Size,
+                !(w.cursor.status in |stream|::Status::Ok) -> w.cursor.status,
+                _ -> blocks? expand(w, info.allocated)
+            }
+        },
+        false -> {
+            w.layout = |raw|::layout(w.size, options.slots);
+            w.digest = |raw|::start(@w.header[..]);
+            let pages: u64 = |sparse|::pages(w.layout.sectors);
+            match w.layout.mode in |sparse|::Mode::Sparse {
+                true -> blocks? pack(w, 0u64, pages),
+                false -> |stream|::Status::Geometry
+            }
+        }
+    };
+    result
+}
+
+machine raw_file(
+    w: @mutable Work
+) -> bool8
+    blocks?
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation
+{
+    let d: |sparse|::Layout = w.cursor.layout;
+    let same: bool8 = blocks? |files|::read(w.source, @mutable w.record[..2048], 0u64) && |slice|::bytes_equal(@w.record[..2048], @w.header[..]);
+    w.cursor = |paged|::begin(@w.header[..], w.size, d.sectors, d.capacity, false);
+    let ok: bool8 = same && w.cursor.status in |stream|::Status::Ok && blocks? expand(w, d.allocated) in |stream|::Status::Ok;
+    let bytes: u64 = d.sectors <<% 9u64;
+    ok && bytes <= 0x20_0000_0000u64 && blocks? |fs|::Filesystem::set_len(w.dest, bytes as i64) in |fs|::UnitResult::Ok
+}
+
+machine archive(
+    w: @mutable Work
+) -> bool8
+    blocks?
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite
+{
+    let before: |raw|::Digest = w.digest;
+    w.layout.allocated = before.count;
+    |stream|::write_header(@mutable w.header[..], w.layout);
+    w.digest = |raw|::start(@w.header[..]);
+    let pages: u64 = |sparse|::pages(w.layout.sectors);
+    let status: |stream|::Status = blocks? pack(w, 0u64, pages);
+    let n: u64 = |paged|::padding(before.count);
+    let at: u64 = |stream|::HEADER +% before.count *% |stream|::RECORD;
+    |slice|::fill_bytes(@mutable w.tail[..], 0u8);
+    let result: bool8 = match status in |stream|::Status::Ok && n < 512u64 && w.digest.count == before.count && w.digest.fingerprint == before.fingerprint {
+        true -> {
+            |b|::store_u64_le(@mutable w.header[..], 0u64, |paged|::digest(w.digest.checksum, @w.tail[..n]));
+            blocks? |files|::write(w.dest, @w.tail[..n], at) && blocks? |files|::write(w.dest, @w.header[..], 0u64)
+        },
+        false -> false
+    };
+    result
+}
+
+public machine emit(
+    w: @mutable Work,
+    options: |raw|::Options
+) -> bool8
+    blocks?
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemMetadataQuery
+{
+    w.emit = true;
+    let expected: u64 = match options.to_raw {
+        true -> w.cursor.layout.sectors <<% 9u64,
+        false -> |stream|::padded(w.digest.count)
+    };
+    let complete: bool8 = match options.to_raw {
+        true -> blocks? raw_file(w),
+        false -> blocks? archive(w)
+    };
+    complete && blocks? |files|::size(w.source) == w.size && blocks? |files|::size(w.dest) == expected && blocks? |fs|::Filesystem::sync(w.dest) in |fs|::UnitResult::Ok
+}

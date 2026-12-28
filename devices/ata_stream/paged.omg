@@ -91,10 +91,42 @@ public machine accept(
 ) -> bool8
     reaches none
 {
+    record_step(c, backing, record, true)
+}
+
+// Process a stream without allocating a virtual disk. The caller still
+// has to verify finish(), including padding and the whole-file checksum.
+public machine verify_record(
+    c: @mutable Cursor,
+    record: @[u8]
+) -> bool8
+    reaches none
+{
+    mutable unused: [u8; 1];
+    record_step(c, @mutable unused[..], record, false)
+}
+
+public machine digest(
+    hash: u64,
+    bytes: @[u8]
+) -> u64
+    reaches none
+{
+    append(bytes, 0u64, hash)
+}
+
+machine record_step(
+    c: @mutable Cursor,
+    backing: @mutable [u8],
+    record: @[u8],
+    store: bool8
+) -> bool8
+    reaches none
+{
     let status: |stream|::Status = match {
         !(c.status in |stream|::Status::Ok) -> c.status,
         record.length != |stream|::RECORD || c.loaded >= c.records -> |stream|::Status::Size,
-        _ -> consume(c, backing, record)
+        _ -> consume(c, backing, record, store)
     };
     c.status = status;
     status in |stream|::Status::Ok
@@ -102,7 +134,8 @@ public machine accept(
     machine consume(
         c: @mutable Cursor,
         backing: @mutable [u8],
-        record: @[u8]
+        record: @[u8],
+        store: bool8
     ) -> |stream|::Status
         requires record.length == |stream|::RECORD
         reaches none
@@ -118,7 +151,7 @@ public machine accept(
         let result: |stream|::Status = match {
             page < c.minimum || page >= pages -> |stream|::Status::Page,
             remainder != 0u64 && page +% 1u64 == pages && (tail > record.length || !|stream|::zeros(record, tail)) -> |stream|::Status::Padding,
-            slot > c.layout.capacity || !|slice|::copy_bytes_range(record, backing, 8u64, at, |sparse|::PAGE) || !|slice|::copy_bytes_range(@entry[..], backing, 0u64, page *% 4u64, 4u64) ->
+            slot > c.layout.capacity || (store && (!|slice|::copy_bytes_range(record, backing, 8u64, at, |sparse|::PAGE) || !|slice|::copy_bytes_range(@entry[..], backing, 0u64, page *% 4u64, 4u64))) ->
                 |stream|::Status::Capacity,
             _ -> {
                 c.hash = append(record, 0u64, c.hash);

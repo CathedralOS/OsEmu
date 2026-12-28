@@ -1,0 +1,100 @@
+use format.omg as raw;
+use {osemu_ata}/sparse.omg;
+use {osemu_ata_stream}/stream.omg;
+use {osemu_ata_stream}/paged.omg;
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+
+public trait RawTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine modes()
+    satisfies RawTests::run
+{
+    check(|raw|::parse("--to-raw").to_raw && |raw|::parse("--from-raw").slots == 2047u64);
+    check(|raw|::parse("--from-raw=1").slots == 16u64 && |raw|::parse("--from-raw=65536").slots == 1048576u64);
+    check(!|raw|::parse("--from-raw=0").valid && !|raw|::parse("--from-raw=65537").valid);
+    check(!|raw|::parse("--from-raw=09").valid && !|raw|::parse("--from-raw=1x").valid);
+    check(!|raw|::parse("--from-raw=").valid && !|raw|::parse("--to-raw=2").valid);
+}
+
+machine geometry()
+    satisfies RawTests::run
+{
+    check(|raw|::layout(1536u64, 16u64).mode in |sparse|::Mode::Invalid);
+    check(|raw|::layout(2049u64, 16u64).mode in |sparse|::Mode::Invalid);
+    check(|raw|::layout(2048u64, 0u64).mode in |sparse|::Mode::Invalid);
+    check(|raw|::layout(0x20_0000_0000u64, 16u64).mode in |sparse|::Mode::Invalid);
+    check(|raw|::layout(2048u64, 16u64).capacity == 1u64);
+    let max: |sparse|::Layout = |raw|::layout(0x1F_FFFF_FE00u64, 1048576u64);
+    check(max.sectors == |sparse|::MAX_SECTORS && max.capacity == |stream|::MAX_PAGED_SLOTS);
+    check(|raw|::amount(0x1F_FFFF_FE00u64, 0x1F_FFFFu64) == 65024u64);
+    check(|raw|::amount(0x1F_FFFF_FE00u64, 0x20_0000u64) == 0u64);
+    check(|raw|::amount(0x10_0000_0000u64, 1048575u64) == 65536u64);
+}
+
+machine pack_partial_page()
+    satisfies RawTests::run
+{
+    mutable image: [u8; 68096];
+    mutable record: [u8; 65544];
+    |slice|::fill_bytes(@mutable image[..], 0u8);
+    |slice|::fill_bytes(@mutable record[..], 0u8);
+    mutable layout: |sparse|::Layout = |raw|::layout(66048u64, 16u64);
+    mutable first: |raw|::Digest = |raw|::start(@image[..2048]);
+    check(!|raw|::take(@mutable record[..], 0u64, 65536u64, @mutable first, false));
+    record[519] = 0xA5u8;
+    record[520] = 0xFFu8;
+    check(|raw|::take(@mutable record[..], 1u64, 512u64, @mutable first, false));
+    check(record[520] == 0u8 && first.count == 1u64 && layout.capacity == 2u64);
+    layout.allocated = first.count;
+    |stream|::write_header(@mutable image[..2048], layout);
+    mutable second: |raw|::Digest = |raw|::start(@image[..2048]);
+    check(|raw|::take(@mutable record[..], 1u64, 512u64, @mutable second, true));
+    check(first.fingerprint == second.fingerprint && second.count == first.count);
+    check(|slice|::copy_bytes_range(@record[..], @mutable image[..], 0u64, 2048u64, 65544u64));
+    let final: u64 = |paged|::digest(second.checksum, @image[67592..]);
+    |b|::store_u64_le(@mutable image[..], 0u64, final);
+    let parsed: |stream|::Info = |stream|::inspect(@image[..]);
+    check(parsed.status in |stream|::Status::Ok && parsed.sectors == 129u64 && parsed.allocated == 1u64);
+    check(image[2048] == 1u8 && image[2567] == 0xA5u8 && image[2568] == 0u8);
+    image[2567] = 0u8;
+    check(|stream|::inspect(@image[..]).status in |stream|::Status::Checksum);
+    second = |raw|::start(@image[..2048]);
+    record[519] = 1u8;
+    check(|raw|::take(@mutable record[..], 1u64, 512u64, @mutable second, true));
+    check(first.fingerprint != second.fingerprint);
+}
+
+machine full_page_and_hole()
+    satisfies RawTests::run
+{
+    mutable record: [u8; 65544];
+    |slice|::fill_bytes(@mutable record[..], 0u8);
+    mutable state: |raw|::Digest = |raw|::start(@record[..2048]);
+    record[65543] = 1u8;
+    check(|raw|::take(@mutable record[..], 1048575u64, 65536u64, @mutable state, false));
+    check(|b|::load_u64_le(@record[..], 0u64) == 1048575u64 && record[65543] == 1u8);
+    record[65543] = 0u8;
+    check(!|raw|::take(@mutable record[..], 1048576u64, 65536u64, @mutable state, false));
+    check(state.count == 1u64);
+}

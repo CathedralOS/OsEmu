@@ -1,0 +1,60 @@
+# Convert OSAD and raw disks
+
+Use this Omega utility to move a [sparse primary disk](../../devices/ata_stream/)
+between OsEmu and tools that expect a raw image. Use a new destination
+path each time. The first path names a regular source file.
+
+```
+omega build --build-dir build/osad tools/osad-raw/build.omg
+build/osad/osad_raw --to-raw build/sata.osad build/sata.raw
+build/osad/osad_raw --from-raw=256 build/sata.raw build/restored.osad
+cmp build/sata.osad build/restored.osad
+```
+
+The example uses the [64 GiB SATA fixture](../../devices/ahci/#boot-through-ovmf)
+with 256 MiB of write capacity. The two OSAD files were byte-identical,
+including the marker on the final sector. This test ran on macOS with
+the native arm64 compiler. The raw file occupied 64 KiB on disk. A blank
+64 GiB image used no data blocks. Both files had the correct logical
+length, 68,719,476,736 bytes.
+
+## Disk contents and capacity
+
+- `--to-raw` validates the entire OSAD v1 input, including record order,
+  end padding and checksum. It writes each allocated 64 KiB page at its
+  logical byte offset using `Filesystem::write_at` and sets the exact file
+  length. No writes fill the gaps. Some filesystems allocate physical
+  storage for holes. Allow room for the entire logical disk on such hosts.
+- `--from-raw[=MIB]` accepts 4–268,435,455 whole 512-byte sectors and
+  stores each nonzero page. The optional budget is 1–65,536 MiB in
+  64 KiB pages. Omitting it selects 2,047 pages. A small disk caps
+  the budget at its own page count. The reset runner accepts whole
+  GiB disk sizes from 1 to 127. Use the matching `--sparse=GIB,MIB`.
+- A raw file carries no allocation table or write budget. Converting
+  it back preserves sector contents. Explicitly allocated zero pages
+  become holes, and a different budget also changes the OSAD bytes.
+  Compare decoded raw files when either condition applies.
+
+Both conversions make two passes and use a fixed 65,544-byte record
+buffer. Raw import reads every logical page, including holes. Keep
+the source unchanged until the command exits. The second pass checks
+the length and a running checksum against the first pass.
+
+The tool creates the output exclusively after input validation. An
+existing path, invalid input or insufficient page budget returns 2.
+After creation, a host I/O failure or source change can leave partial
+output. Discard the new file on any nonzero exit. The converter does
+not open device nodes or replace existing images.
+
+## Tests
+
+```
+omega build --compare-tests devices/ata_stream/build.omg
+omega build --compare-tests tools/osad-raw/build.omg
+```
+
+The tests cover short final pages, holes, the maximum disk size,
+invalid budgets, checksum changes, page order and record padding.
+CLI checks also verified refusal of an existing destination, an
+identical source and destination path, invalid geometry, a directory,
+a malformed header and a raw file exceeding its selected budget.

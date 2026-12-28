@@ -7,6 +7,8 @@ use {osemu_ata}/ata.omg;
 use {osemu_ata}/sparse.omg;
 use {osemu_ahci}/ahci.omg;
 use task_file.omg as pio;
+use ports.omg;
+use {osemu_atapi}/atapi.omg;
 use {omega}/language/core/collections/byte_observation.omg as b;
 use {omega}/language/core/collections/slice.omg;
 
@@ -23,15 +25,6 @@ machine bit(
         true -> 1u8,
         false -> 0u8
     }
-}
-
-machine inactive(
-    c: @|ahci|::Controller
-) -> bool8
-    reaches none
-{
-    !c.present && !c.optical.enabled && !c.msi.present && !c.msi.enabled && c.pending == 0u32 && c.command == 0u32 && c.cmd == 0u32 && c.ci == 0u32
-        && c.active == 0u32 && c.issued == 0u64 && !c.failed && !c.error.valid && c.status == 0u32
 }
 
 machine empty_drive<'d>(
@@ -88,8 +81,14 @@ machine header<'d>(
     out[22] = bit(sata.msi.present);
     |b|::store_u64_le(@mutable out[..], 24u64, primary);
     |b|::store_u64_le(@mutable out[..], 32u64, second);
-    (primary != 0u64 || empty_drive(@disk.drive)) && (disk.second in |ide|::Secondary::Absent || (second != 0u64 && !disk.has_cd)) && inactive(sata)
-        && inactive(optical) && disk.cd.media.length == disc_bytes && (disk.has_cd || disc_bytes == 0u64)
+    let media: bool8 = match optical.present {
+        true ->
+            !disk.has_cd && disk.cd.media.length == 0u64 && disk.second in |ide|::Secondary::Absent && (disc_bytes == 0u64 || |atapi|::valid_media(disc_bytes))
+                && sata.present == (primary > 0u64),
+        false -> |ports|::inactive(optical) && disk.cd.media.length == disc_bytes && (disk.has_cd || disc_bytes == 0u64)
+    };
+    media && (primary != 0u64 || empty_drive(@disk.drive)) && (disk.second in |ide|::Secondary::Absent || (second != 0u64 && !disk.has_cd)) && (!sata.present
+        || primary > 0u64) && (sata.present || optical.present || |ports|::inactive(sata))
 }
 
 machine drives<'d>(
@@ -132,7 +131,7 @@ public machine save<'d>(
         false -> |pio|::State { .. }
     };
     let ok: bool8 = out.length == SIZE && header(disk, sata, optical, disc_bytes, @mutable record) && piix(@ctl, disk.has_cd, @mutable record[64..240])
-        && drives(disk, sata.present, @primary, @secondary, @mutable record);
+        && drives(disk, sata.present, @primary, @secondary, @mutable record) && |ports|::encode(sata, optical, disc_bytes, @mutable record);
     ok && |slice|::copy_bytes_range(@record[..], out, 0u64, 0u64, SIZE)
 }
 
@@ -156,6 +155,15 @@ public machine restore<'d>(
         true -> |pio|::decode(@disk.second.data, @src[832..1408]),
         false -> |pio|::State { .. }
     };
+    let first: |ahci|::Controller = match src.length == SIZE && (sata.present || optical.present) {
+        true -> |ports|::unpack(@src[1408..1664]),
+        false -> $sata
+    };
+    let second: |ahci|::Controller = match src.length == SIZE && optical.present {
+        true -> |ports|::unpack(@src[1664..1920]),
+        false -> $optical
+    };
+    let topology: bool8 = first.present == sata.present && first.wide == sata.wide && first.msi.present == sata.msi.present && second.present == optical.present;
     let ok: bool8 = src.length == SIZE && header(@$disk, @$sata, @$optical, disc_bytes, @mutable record) && |cd|::restore(@mutable ctl, @src[64..240])
         && ctl.fixed_ports == disk.fixed_ports && piix(@ctl, disk.has_cd, @mutable record[64..240]) && drives(
         @$disk,
@@ -163,13 +171,15 @@ public machine restore<'d>(
         @primary,
         @secondary,
         @mutable record
-    ) && |slice|::bytes_equal(src, @record[..]);
+    ) && topology && |ports|::encode(@first, @second, disc_bytes, @mutable record) && |slice|::bytes_equal(src, @record[..]);
     match ok {
         true -> {
             disk.command = ctl.command;
             disk.timing = ctl.timing;
             disk.slave_timing = ctl.slave_timing;
             disk.cd.controller = ctl.cd.controller;
+            $sata = first;
+            $optical = second;
             match disk.drive.media.length != 0u64 {
                 true -> |pio|::apply(@mutable disk.drive, @primary),
                 false -> {}

@@ -1,0 +1,250 @@
+// OSST SATA port records. DMA addresses remain guest addresses. On
+// resume the existing engine validates each span before using guest RAM.
+use {osemu_ahci}/ahci.omg;
+use {osemu_ahci}/packet.omg;
+use {osemu_ahci}/ncq.omg;
+use {osemu_msi}/msi.omg;
+use {osemu_atapi}/atapi.omg;
+use {osemu_atapi}/mmc.omg;
+use {osemu_ide}/optical_state.omg as cd;
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+
+machine bit(
+    flag: bool8
+) -> u8
+    reaches none
+{
+    transition flag {
+        true -> 1u8,
+        false -> 0u8
+    }
+}
+
+machine log(
+    e: @|ncq|::Error,
+    optical: bool8
+) -> bool8
+    reaches none
+{
+    transition e.valid {
+        true -> !optical && e.tag < 32u32 && (e.task == 0x0451u32 || e.task == 0x1051u32) && e.high <= 0xffffffu32 && e.count <= 65535u32,
+        false -> e.tag == 0u32 && e.task == 0u32 && e.low == 0u32 && e.high == 0u32 && e.count == 0u32
+    }
+}
+
+machine packet_state(
+    c: @|ahci|::Controller,
+    length: u64
+) -> bool8
+    reaches none
+{
+    let medium: |mmc|::Medium = c.optical.medium;
+    let task: |atapi|::Controller = |atapi|::Controller { status: 0x50u8, medium: medium, .. };
+    let ok: bool8 = match c.optical.enabled {
+        true -> c.present && c.active == 0u32 && c.written_bytes == 0u64 && (c.status & 8u32) == 0u32 && |cd|::valid_task(@task, length),
+        false ->
+            !medium.locked && !medium.tray_open && !medium.attention && medium.change == 0u8 && medium.sense == 0u8 && medium.asc == 0u8 && c.optical.last == 0u8
+    };
+    ok
+}
+
+machine valid(
+    c: @|ahci|::Controller,
+    length: u64
+) -> bool8
+    reaches none
+{
+    let caps: bool8 = match c.msi.present {
+        true -> !c.optical.enabled && (!c.msi.asserted || c.msi.enabled) && (c.msi.address & 3u32) == 0u32 && c.msi.message <= 65535u32,
+        false ->
+            !c.msi.enabled && !c.msi.asserted && c.msi.address == 0u32 && c.msi.upper == 0u32 && c.msi.message == 0u32 && c.messages == 0u64 && c.refused == 0u64
+    };
+    let pci: bool8 = (c.command & 0x406u32) == c.command && (c.bar & 4095u32) == 0u32 && (c.ghc & 0xfffffffdu32) == 0x80000000u32;
+    let ranges: bool8 = (c.clb & 1023u32) == 0u32 && (c.fb & 255u32) == 0u32 && (c.wide || (c.clbu == 0u32 && c.fbu == 0u32));
+    let mask: u32 = match c.optical.enabled {
+        true -> 0x0300c017u32,
+        false -> 0x0000c017u32
+    };
+    let start: bool8 = (c.cmd & 1u32) != 0u32;
+    let running: bool8 = (c.cmd & mask) == c.cmd && start == ((c.cmd & 0x8000u32) != 0u32) && ((c.cmd & 16u32) != 0u32) == ((c.cmd & 0x4000u32) != 0u32)
+        && (start || (c.active == 0u32 && !c.failed));
+    let status: bool8 = match c.tfd {
+        0x50u32 -> c.present,
+        0x7fu32 -> !c.present,
+        0x80u32 -> true,
+        0x451u32 -> c.present,
+        0x1051u32 -> c.present && !c.optical.enabled,
+        _ -> c.optical.enabled && (c.tfd == 0x2051u32 || c.tfd == 0x5051u32 || c.tfd == 0x6051u32 || c.tfd == 0x7051u32)
+    };
+    let interrupts: u32 = c.status | c.enable;
+    let irq: bool8 = (interrupts & 0x6000002bu32) == interrupts && ((c.status & c.enable) == 0u32 || (c.pending & 1u32) != 0u32);
+    let counts: bool8 = c.errors <= c.issued && c.high_transfers <= c.issued -% c.errors;
+    caps && pci && ranges && running && status && irq && counts && c.control <= 4095u32 && log(@c.error, c.optical.enabled) && packet_state(c, length)
+}
+
+public machine inactive(
+    c: @|ahci|::Controller
+) -> bool8
+    reaches none
+{
+    mutable expected: |ahci|::Controller = |ahci|::reset(false);
+    expected.wide = c.wide;
+    mutable empty: [u8; 256];
+    mutable actual: [u8; 256];
+    |slice|::fill_bytes(@mutable empty[..], 0u8);
+    |slice|::fill_bytes(@mutable actual[..], 0u8);
+    pack(@expected, @mutable empty[..]);
+    pack(c, @mutable actual[..]);
+    |slice|::bytes_equal(@empty[..], @actual[..])
+}
+
+public machine encode(
+    first: @|ahci|::Controller,
+    second: @|ahci|::Controller,
+    length: u64,
+    record: @mutable [u8; 2048]
+) -> bool8
+    reaches none
+{
+    let paired: bool8 = second.present;
+    let installed: bool8 = first.present || paired;
+    let other: bool8 = match paired {
+        true ->
+            second.optical.enabled && second.pending <= 1u32 && second.ghc == first.ghc && (first.pending >> 1u32) == second.pending && (!second.wide
+                || first.wide) && second.bar == |ahci|::BASE && second.line == |ahci|::IRQ && valid(second, length),
+        false -> first.pending <= 1u32
+    };
+    match installed {
+        true -> pack(first, @mutable record[1408..1664]),
+        false -> {}
+    };
+    match paired {
+        true -> pack(second, @mutable record[1664..1920]),
+        false -> {}
+    };
+    !first.optical.enabled && other && (!installed || valid(first, length))
+}
+
+machine pack(
+    c: @|ahci|::Controller,
+    out: @mutable [u8]
+)
+    requires out.length == 256u64
+    reaches none
+{
+    out[0] = bit(c.present);
+    out[1] = bit(c.initial);
+    out[2] = bit(c.failed);
+    out[3] = bit(c.wide);
+    out[4] = bit(c.optical.enabled);
+    out[5] = bit(c.msi.present);
+    out[6] = bit(c.msi.enabled);
+    out[7] = bit(c.msi.asserted);
+    out[8] = c.line;
+    out[9] = c.last;
+    out[10] = c.optical.last;
+    out[11] = bit(c.error.valid);
+    out[12] = bit(c.optical.medium.locked);
+    out[13] = bit(c.optical.medium.tray_open);
+    out[14] = bit(c.optical.medium.attention);
+    out[15] = c.optical.medium.change;
+    out[16] = c.optical.medium.sense;
+    out[17] = c.optical.medium.asc;
+    |b|::store_u32_le(out, 20u64, c.command);
+    |b|::store_u32_le(out, 24u64, c.bar);
+    |b|::store_u32_le(out, 28u64, c.ghc);
+    |b|::store_u32_le(out, 32u64, c.pending);
+    |b|::store_u32_le(out, 36u64, c.clb);
+    |b|::store_u32_le(out, 40u64, c.clbu);
+    |b|::store_u32_le(out, 44u64, c.fb);
+    |b|::store_u32_le(out, 48u64, c.fbu);
+    |b|::store_u32_le(out, 52u64, c.status);
+    |b|::store_u32_le(out, 56u64, c.enable);
+    |b|::store_u32_le(out, 60u64, c.cmd);
+    |b|::store_u32_le(out, 64u64, c.tfd);
+    |b|::store_u32_le(out, 68u64, c.control);
+    |b|::store_u32_le(out, 72u64, c.ci);
+    |b|::store_u32_le(out, 76u64, c.active);
+    |b|::store_u32_le(out, 80u64, c.msi.address);
+    |b|::store_u32_le(out, 84u64, c.msi.upper);
+    |b|::store_u32_le(out, 88u64, c.msi.message);
+    |b|::store_u32_le(out, 92u64, c.error.tag);
+    |b|::store_u32_le(out, 96u64, c.error.task);
+    |b|::store_u32_le(out, 100u64, c.error.low);
+    |b|::store_u32_le(out, 104u64, c.error.high);
+    |b|::store_u32_le(out, 108u64, c.error.count);
+    |b|::store_u64_le(out, 112u64, c.messages);
+    |b|::store_u64_le(out, 120u64, c.refused);
+    |b|::store_u64_le(out, 128u64, c.high_transfers);
+    |b|::store_u64_le(out, 136u64, c.issued);
+    |b|::store_u64_le(out, 144u64, c.errors);
+    |b|::store_u64_le(out, 152u64, c.read_bytes);
+    |b|::store_u64_le(out, 160u64, c.written_bytes);
+}
+
+public machine unpack(
+    src: @[u8]
+) -> |ahci|::Controller
+    requires src.length == 256u64
+    reaches none
+{
+    |ahci|::Controller {
+        present: src[0] == 1u8,
+        initial: src[1] == 1u8,
+        failed: src[2] == 1u8,
+        wide: src[3] == 1u8,
+        line: src[8],
+        last: src[9],
+        command: |b|::load_u32_le(src, 20u64),
+        bar: |b|::load_u32_le(src, 24u64),
+        ghc: |b|::load_u32_le(src, 28u64),
+        pending: |b|::load_u32_le(src, 32u64),
+        clb: |b|::load_u32_le(src, 36u64),
+        clbu: |b|::load_u32_le(src, 40u64),
+        fb: |b|::load_u32_le(src, 44u64),
+        fbu: |b|::load_u32_le(src, 48u64),
+        status: |b|::load_u32_le(src, 52u64),
+        enable: |b|::load_u32_le(src, 56u64),
+        cmd: |b|::load_u32_le(src, 60u64),
+        tfd: |b|::load_u32_le(src, 64u64),
+        control: |b|::load_u32_le(src, 68u64),
+        ci: |b|::load_u32_le(src, 72u64),
+        active: |b|::load_u32_le(src, 76u64),
+        messages: |b|::load_u64_le(src, 112u64),
+        refused: |b|::load_u64_le(src, 120u64),
+        high_transfers: |b|::load_u64_le(src, 128u64),
+        issued: |b|::load_u64_le(src, 136u64),
+        errors: |b|::load_u64_le(src, 144u64),
+        read_bytes: |b|::load_u64_le(src, 152u64),
+        written_bytes: |b|::load_u64_le(src, 160u64),
+        msi: |msi|::Capability {
+            present: src[5] == 1u8,
+            enabled: src[6] == 1u8,
+            asserted: src[7] == 1u8,
+            address: |b|::load_u32_le(src, 80u64),
+            upper: |b|::load_u32_le(src, 84u64),
+            message: |b|::load_u32_le(src, 88u64)
+        },
+        error: |ncq|::Error {
+            valid: src[11] == 1u8,
+            tag: |b|::load_u32_le(src, 92u64),
+            task: |b|::load_u32_le(src, 96u64),
+            low: |b|::load_u32_le(src, 100u64),
+            high: |b|::load_u32_le(src, 104u64),
+            count: |b|::load_u32_le(src, 108u64)
+        },
+        optical: |packet|::Device {
+            enabled: src[4] == 1u8,
+            last: src[10],
+            medium: |mmc|::Medium {
+                locked: src[12] == 1u8,
+                tray_open: src[13] == 1u8,
+                attention: src[14] == 1u8,
+                change: src[15],
+                sense: src[16],
+                asc: src[17]
+            }
+        }
+    }
+}

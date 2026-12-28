@@ -4,6 +4,7 @@ use {osemu_ata}/sparse.omg;
 use {osemu_ata_stream}/stream.omg;
 use {osemu_ahci}/ahci.omg;
 use {osemu_ahci}/pair.omg;
+use {osemu_ahci}/transfer.omg as dma;
 use {omega}/language/core/collections/slice.omg;
 
 public trait StorageStateTests {
@@ -200,6 +201,142 @@ machine sparse_read()
     saved[273] = 1u8;
     check(!|record|::restore(@mutable target, @mutable sata, @mutable optical, 0u64, @saved[..]));
     check(target.drive.controller.cursor == 2u64);
+}
+
+machine queued_dma()
+    satisfies StorageStateTests::run
+{
+    mutable media: [u8; 4096];
+    media[512] = 0xabu8;
+    mutable disk: |ide|::Controller = |ide|::attach(@mutable media[..]);
+    mutable sata: |ahci|::Controller = |ahci|::reset(true);
+    mutable optical: |ahci|::Controller = |pair|::optical(false);
+    mutable ram: [u8; 16384];
+    mutable saved: [u8; 2048];
+    |ahci|::offer_msi(@mutable sata);
+    check(|ahci|::config_write(@mutable sata, 4u8, 2u8, 6u32));
+    check(|ahci|::config_write(@mutable sata, 0x54u8, 4u8, 0xfee00000u32));
+    check(|ahci|::config_write(@mutable sata, 0x5cu8, 2u8, 0x45u32));
+    check(|ahci|::config_write(@mutable sata, 0x52u8, 2u8, 1u32));
+    |ahci|::write(@mutable sata, @mutable ram[..], @mutable disk.drive, 4u32, 2u32);
+    |ahci|::write(@mutable sata, @mutable ram[..], @mutable disk.drive, 0x100u32, 0x400u32);
+    |ahci|::write(@mutable sata, @mutable ram[..], @mutable disk.drive, 0x108u32, 0x800u32);
+    |ahci|::write(@mutable sata, @mutable ram[..], @mutable disk.drive, 0x114u32, 8u32);
+    |ahci|::write(@mutable sata, @mutable ram[..], @mutable disk.drive, 0x118u32, 1u32);
+    |dma|::put(@mutable ram[..], 0x400u64, 0x10005u32);
+    |dma|::put(@mutable ram[..], 0x408u64, 0x1000u32);
+    |dma|::put(@mutable ram[..], 0x1000u64, 0x01608027u32);
+    |dma|::put(@mutable ram[..], 0x1004u64, 0x40000001u32);
+    |dma|::put(@mutable ram[..], 0x1080u64, 0x2000u32);
+    |dma|::put(@mutable ram[..], 0x108cu64, 511u32);
+    // PxCI and PxSACT are both waiting for the FIS receiver to start.
+    |ahci|::write(@mutable sata, @mutable ram[..], @mutable disk.drive, 0x134u32, 1u32);
+    |ahci|::write(@mutable sata, @mutable ram[..], @mutable disk.drive, 0x138u32, 1u32);
+    check(sata.active == 1u32 && sata.ci == 1u32 && sata.issued == 0u64);
+    check(|record|::save(@disk, @sata, @optical, 0u64, @mutable saved[..]));
+    sata = |ahci|::reset(true);
+    check(!|record|::restore(@mutable disk, @mutable sata, @mutable optical, 0u64, @saved[..]));
+    |ahci|::offer_msi(@mutable sata);
+    saved[1444] = 1u8;
+    check(!|record|::restore(@mutable disk, @mutable sata, @mutable optical, 0u64, @saved[..]));
+    check(sata.clb == 0u32 && sata.ci == 0u32);
+    saved[1444] = 0u8;
+    check(|record|::restore(@mutable disk, @mutable sata, @mutable optical, 0u64, @saved[..]));
+    check(ram[0x2000] == 0u8 && sata.issued == 0u64 && sata.ci == 1u32);
+    |ahci|::write(@mutable sata, @mutable ram[..], @mutable disk.drive, 0x118u32, 0x11u32);
+    check(ram[0x2000] == 0xabu8 && sata.issued == 1u64 && sata.active == 0u32 && sata.pending == 1u32);
+    check(|ahci|::poll_msi(@mutable sata, 0u32, 0xffffffffu32) == 0x45u8);
+    sata.messages = 1u64;
+    check(|record|::save(@disk, @sata, @optical, 0u64, @mutable saved[..]));
+    |ahci|::write(@mutable sata, @mutable ram[..], @mutable disk.drive, 4u32, 1u32);
+    check(|record|::restore(@mutable disk, @mutable sata, @mutable optical, 0u64, @saved[..]));
+    check(sata.messages == 1u64 && sata.read_bytes == 512u64 && |ahci|::poll_msi(@mutable sata, 0u32, 0xffffffffu32) == 0u8);
+    // An out-of-range command reports a recoverable error on the same tag.
+    |dma|::put(@mutable ram[..], 0x1004u64, 0x40000008u32);
+    |ahci|::write(@mutable sata, @mutable ram[..], @mutable disk.drive, 0x134u32, 1u32);
+    |ahci|::write(@mutable sata, @mutable ram[..], @mutable disk.drive, 0x138u32, 1u32);
+    check(sata.failed && sata.error.valid && sata.errors == 1u64 && |record|::save(@disk, @sata, @optical, 0u64, @mutable saved[..]));
+    |ahci|::write(@mutable sata, @mutable ram[..], @mutable disk.drive, 4u32, 1u32);
+    saved[1500] = 32u8;
+    check(!|record|::restore(@mutable disk, @mutable sata, @mutable optical, 0u64, @saved[..]));
+    saved[1500] = 0u8;
+    check(|record|::restore(@mutable disk, @mutable sata, @mutable optical, 0u64, @saved[..]));
+    check(sata.failed && sata.error.valid && sata.error.low == 0x40000008u32 && sata.error.task == 0x1051u32 && sata.active == 1u32);
+}
+
+machine packet_pair()
+    satisfies StorageStateTests::run
+{
+    mutable empty: [u8; 1];
+    mutable disk: |ide|::Controller = |ide|::attach(@mutable empty[..0]);
+    mutable sata: |ahci|::Controller = |ahci|::reset64(false);
+    mutable optical: |ahci|::Controller = |pair|::optical(true);
+    mutable ram: [u8; 16384];
+    mutable image: [u8; 2048];
+    mutable saved: [u8; 2048];
+    mutable again: [u8; 2048];
+    check(|record|::save(@disk, @sata, @optical, 2048u64, @mutable saved[..]));
+    check(|ahci|::config_write(@mutable sata, 4u8, 2u8, 6u32));
+    |pair|::write::<|dma|::flat>(@mutable sata, @mutable optical, @mutable ram[..], @mutable disk.drive, @image[..], 4u32, 2u32);
+    |pair|::write::<|dma|::flat>(@mutable sata, @mutable optical, @mutable ram[..], @mutable disk.drive, @image[..], 0x180u32, 0x400u32);
+    |pair|::write::<|dma|::flat>(@mutable sata, @mutable optical, @mutable ram[..], @mutable disk.drive, @image[..], 0x188u32, 0x800u32);
+    |pair|::write::<|dma|::flat>(@mutable sata, @mutable optical, @mutable ram[..], @mutable disk.drive, @image[..], 0x194u32, 0xffffffffu32);
+    |pair|::write::<|dma|::flat>(@mutable sata, @mutable optical, @mutable ram[..], @mutable disk.drive, @image[..], 0x198u32, 0x11u32);
+    |dma|::put(@mutable ram[..], 0x408u64, 0x1000u32);
+    |dma|::put(@mutable ram[..], 0x400u64, 0x25u32);
+    |dma|::put(@mutable ram[..], 0x1000u64, 0x01a08027u32);
+    |dma|::put(@mutable ram[..], 0x1040u64, 0x1eu32);
+    |dma|::put(@mutable ram[..], 0x1044u64, 1u32);
+    |pair|::write::<|dma|::flat>(@mutable sata, @mutable optical, @mutable ram[..], @mutable disk.drive, @image[..], 0x1b8u32, 1u32);
+    check(optical.optical.medium.locked && sata.pending == 2u32);
+    |dma|::put(@mutable ram[..], 0x1040u64, 0x1bu32);
+    |dma|::put(@mutable ram[..], 0x1044u64, 2u32);
+    |pair|::write::<|dma|::flat>(@mutable sata, @mutable optical, @mutable ram[..], @mutable disk.drive, @image[..], 0x1b8u32, 1u32);
+    check(optical.failed && optical.optical.medium.asc == 0x53u8);
+    check(|record|::save(@disk, @sata, @optical, 2048u64, @mutable saved[..]));
+    sata = |ahci|::reset64(false);
+    optical = |pair|::optical(true);
+    saved[1440] = 0u8;
+    check(!|record|::restore(@mutable disk, @mutable sata, @mutable optical, 2048u64, @saved[..]));
+    saved[1440] = 2u8;
+    saved[1680] = 0xffu8;
+    check(!|record|::restore(@mutable disk, @mutable sata, @mutable optical, 2048u64, @saved[..]));
+    check(sata.command == 0u32 && optical.issued == 0u64);
+    saved[1680] = 5u8;
+    check(|record|::restore(@mutable disk, @mutable sata, @mutable optical, 2048u64, @saved[..]));
+    check(optical.wide && optical.failed && optical.issued == 2u64 && optical.optical.medium.locked && |ahci|::interrupt(@sata));
+    check(|record|::save(@disk, @sata, @optical, 2048u64, @mutable again[..]) && |slice|::bytes_equal(@saved[..], @again[..]));
+}
+
+machine sparse_sata_pair()
+    satisfies StorageStateTests::run
+{
+    mutable arena: [u8; 65544];
+    mutable disk: |ide|::Controller = |ide|::attach(@mutable arena[..]);
+    check(|ide|::blank_primary(@mutable disk, 256u64));
+    mutable sata: |ahci|::Controller = |ahci|::reset64(true);
+    mutable optical: |ahci|::Controller = |pair|::optical(true);
+    mutable ram: [u8; 4096];
+    mutable image: [u8; 2048];
+    mutable saved: [u8; 2048];
+    |ahci|::offer_msi(@mutable sata);
+    check(|ahci|::config_write(@mutable sata, 36u8, 4u8, 0xa0000000u32));
+    |pair|::write::<|dma|::flat>(@mutable sata, @mutable optical, @mutable ram[..], @mutable disk.drive, @image[..], 0x104u32, 1u32);
+    |pair|::write::<|dma|::flat>(@mutable sata, @mutable optical, @mutable ram[..], @mutable disk.drive, @image[..], 0x18cu32, 2u32);
+    check(|record|::save(@disk, @sata, @optical, 2048u64, @mutable saved[..]));
+    sata = |ahci|::reset64(true);
+    optical = |pair|::optical(true);
+    |ahci|::offer_msi(@mutable sata);
+    saved[1667] = 0u8;
+    check(!|record|::restore(@mutable disk, @mutable sata, @mutable optical, 2048u64, @saved[..]));
+    check(sata.bar == |ahci|::BASE && optical.fbu == 0u32);
+    saved[1667] = 1u8;
+    check(|record|::restore(@mutable disk, @mutable sata, @mutable optical, 2048u64, @saved[..]));
+    check(sata.bar == 0xa0000000u32 && sata.clbu == 1u32 && optical.fbu == 2u32);
+    saved[1420] = 1u8;
+    check(!|record|::restore(@mutable disk, @mutable sata, @mutable optical, 2048u64, @saved[..]));
+    disk.drive.controller.irq = true;
+    check(!|record|::save(@disk, @sata, @optical, 2048u64, @mutable saved[..]));
 }
 
 machine piix_empty()

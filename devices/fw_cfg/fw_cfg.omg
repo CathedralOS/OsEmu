@@ -4,6 +4,7 @@ use acpi.omg;
 use linker.omg;
 use smbios.omg;
 use order.omg;
+use vga_rom.omg;
 
 public const SELECTOR: u16 = 0x510u16;
 public const DATA: u16 = 0x511u16;
@@ -15,6 +16,7 @@ public const RSDP: u16 = 0x23u16;
 public const SMBIOS_ANCHOR: u16 = 0x24u16;
 public const SMBIOS_TABLES: u16 = 0x25u16;
 public const BOOT_ORDER: u16 = 0x26u16;
+public const VIDEO: u16 = 0x27u16;
 const DIRECTORY_BYTES: u64 = 4u64 + 6u64 * 64u64;
 const ROM_BASE: u64 = 0xFF80_0000u64;
 const ROM_SIZE: u64 = 0x0080_0000u64;
@@ -104,24 +106,43 @@ public machine valid_cursor(
 ) -> bool8
     reaches none
 {
-    device.valid && |order|::valid(device.boot) && (device.selector & 0x4000u16) == 0u16 && device.cursor <= size(device.selector, device)
+    valid_with_rom(device, "")
+}
+
+public machine valid_with_rom(
+    device: @Device,
+    code: @[u8]
+) -> bool8
+    reaches none
+{
+    device.valid && |order|::valid(device.boot) && (device.selector & 0x4000u16) == 0u16 && device.cursor <= size(
+        device.selector,
+        device,
+        |vga_rom|::length(code)
+    )
 }
 
 machine size(
     key: u16,
-    device: @Device
+    device: @Device,
+    video: u64
 ) -> u64
     reaches none
 {
     let timer: u64 = |acpi|::placement(|acpi|::timer_offset(device.dual, device.tablet), device.timer_aml);
     let boot: u8 = device.boot;
     let high: u64 = device.high_bytes;
+    let directory_size: u64 = match video == 0u64 {
+        true -> DIRECTORY_BYTES,
+        false -> DIRECTORY_BYTES + 64u64
+    };
     transition {
         key == 0u16 || key == 1u16 -> 4u64,
         key == 3u16 -> 8u64,
         key == 4u16 || key == 5u16 || key == 15u16 -> 2u64,
-        key == DIRECTORY && boot != 0u8 -> DIRECTORY_BYTES + 64u64,
-        key == DIRECTORY -> DIRECTORY_BYTES,
+        key == DIRECTORY && boot != 0u8 -> directory_size +% 64u64,
+        key == DIRECTORY -> directory_size,
+        key == VIDEO -> video,
         key == E820 && high != 0u64 -> E820_BYTES + 20u64,
         key == E820 -> E820_BYTES,
         key == TABLES && device.spcr -> timer +% |acpi|::HPET_SIZE +% |acpi|::SPCR_SIZE,
@@ -140,19 +161,23 @@ machine size(
 // are an ASCII name padded with zeroes, including its NUL terminator.
 machine directory(
     at: u64,
-    device: @Device
+    device: @Device,
+    video: u64
 ) -> u8
     reaches none
 {
     let index: u64 = at -% 4u64;
-    let key: u16 = E820 +% (((index >> 6u64) & 7u64) as u16);
+    let slot: u16 = E820 +% (((index >> 6u64) & 7u64) as u16);
+    let key: u16 = match slot == BOOT_ORDER && device.boot == 0u8 {
+        true -> VIDEO,
+        false -> slot
+    };
     let field: u64 = index & 63u64;
-    let length: u64 = size(key, device);
-    let total: u64 = size(DIRECTORY, device);
+    let length: u64 = size(key, device, video);
+    let total: u64 = size(DIRECTORY, device, video);
     let name: u64 = field -% 8u64;
     transition {
-        at == 3u64 && device.boot != 0u8 -> 7u8,
-        at == 3u64 -> 6u8,
+        at == 3u64 -> ((total >> 6u64) & 255u64) as u8,
         at < 4u64 || at >= total -> 0u8,
         field < 4u64 -> |acpi|::little(length, 3u64 -% field),
         field < 6u64 -> |acpi|::little(key as u64, 5u64 -% field),
@@ -162,6 +187,7 @@ machine directory(
         key == RSDP -> |acpi|::literal("etc/acpi/rsdp", name),
         key == SMBIOS_ANCHOR -> |acpi|::literal("etc/smbios/smbios-anchor", name),
         key == BOOT_ORDER -> |acpi|::literal("bootorder", name),
+        key == VIDEO -> |acpi|::literal("pci1234,1111.rom", name),
         _ -> |acpi|::literal("etc/smbios/smbios-tables", name)
     }
 }
@@ -192,7 +218,9 @@ machine e820(
 
 machine item(
     device: @Device,
-    pm: u64
+    pm: u64,
+    code: @[u8],
+    video: u64
 ) -> u8
     reaches none
 {
@@ -206,7 +234,9 @@ machine item(
         key == 3u16 -> |acpi|::little(device.ram_bytes, at),
         (key == 5u16 || key == 15u16) && device.dual -> |acpi|::little(2u64, at),
         key == 4u16 || key == 5u16 || key == 15u16 -> |acpi|::little(1u64, at),
-        key == DIRECTORY -> directory(at, device),
+        key == DIRECTORY -> directory(at, device, video),
+        key == VIDEO && at < video && at < 65536u64 && at + 8u64 < code.length -> code[at + 8u64],
+        key == VIDEO -> 0u8,
         key == BOOT_ORDER -> |order|::byte(device.boot, at),
         key == E820 -> e820(low, device.high_bytes, at),
         key == TABLES -> |acpi|::firmware(low, at, device.network, device.dual, device.tablet, device.spcr, pm, device.timer_aml),
@@ -236,6 +266,18 @@ public machine read_at(
 ) -> Read
     reaches none
 {
+    read_with_rom(device, port, width, pm_base, "")
+}
+
+public machine read_with_rom(
+    device: @mutable Device,
+    port: u16,
+    width: u8,
+    pm_base: u32,
+    code: @[u8]
+) -> Read
+    reaches none
+{
     let result: Read = match device.valid && port == DATA && width == 1u8 {
         true -> {
             // OVMF's default when the firmware hasn't assigned the BAR yet.
@@ -243,9 +285,10 @@ public machine read_at(
                 true -> 0xB000u64,
                 false -> pm_base as u64
             };
-            let value: u8 = item(device, pm);
+            let video: u64 = |vga_rom|::length(code);
+            let value: u8 = item(device, pm, code, video);
             // Saturate at EOF so arbitrary over-reads always return zero.
-            match device.cursor < size(device.selector, device) {
+            match device.cursor < size(device.selector, device, video) {
                 true -> {
                     device.cursor = device.cursor + 1u64;
                 },

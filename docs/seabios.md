@@ -105,6 +105,34 @@ also reached `localhost login:` on ttyS0 with that kernel and Alpine
 release. The serial streams matched through byte 245. QEMU switched
 to the kernel console partway through the last ISOLINUX status line.
 
+## Add a VGA BIOS
+
+Use a local copy of the standard VGA ROM. The Omega tool checks its
+length, x86 code type, PCI identity, last-image flag and byte checksum.
+The Cirrus ROM was rejected with status 2 and no output.
+
+```
+omega run tools/vga-rom/build.omg </opt/homebrew/share/qemu/vgabios-stdvga.bin \
+  >build/video.prefix
+cat build/video.prefix "$ROM" >build/display.rom
+build/reset/osemu_reset --ram=128 --steps=50000000 '--dialog=boot:' \
+  --map-iso "$ISO" <build/display.rom >build/display.serial 2>build/display.debug
+```
+
+The 64 KiB prefix holds the eight bytes `OSEVGA01`, the original ROM
+and zero padding. Append a page-aligned system BIOS of at least 128 KiB.
+Its reset vector and ISA alias stay at the same addresses. The PC
+publishes the option ROM as fw_cfg file `pci1234,1111.rom` (key 27h)
+for [SeaBIOS](https://github.com/coreboot/seabios/blob/rel-1.17.0/src/optionroms.c)
+to load. Both images remain in the checkpoint's read-only flash.
+
+The QEMU 11.0.2 VGA input had 39,424 bytes and SHA-256
+`e8fc9e55790dbe3cb31f019a3deb57206ba6c54f5e581adb2ab2677a9d391472`.
+The native and interpreted builders produced identical prefixes.
+SeaBIOS ran the ROM at `c000:0003`. SeaVGABIOS found the 16 MiB
+framebuffer at `0xfd000000`, installed INT 10h and set text mode 3.
+The first serial prompt matched the 257-byte capture above.
+
 ## Scope
 
 The PIC can interrupt the bootstrap processor in real mode and through

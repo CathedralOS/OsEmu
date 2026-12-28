@@ -1,0 +1,51 @@
+use {osemu_fw_cfg}/vga_rom.omg as rom;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg;
+use {system}/filesystem/filesystem.omg as fs;
+
+machine ingest(
+    prefix: @mutable [u8],
+    at: u64
+) -> u64
+    requires at < prefix.length
+    blocks?
+    terminates?
+    reaches |process|::StandardInput
+{
+    let n: u64 = match blocks? |console|::Console::read_stdin_bytes(@mutable prefix[at..]) {
+        |fs|::IoResult::Ok { count } -> count,
+        _ -> prefix.length
+    };
+    transition {
+        n == 0u64 -> at,
+        n >= prefix.length - at -> 0u64,
+        _ -> blocks? ingest(prefix, at + n)
+    }
+}
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |exit|::ProcessExit
+{
+    mutable prefix: [u8; 65536];
+    let end: u64 = blocks? ingest(@mutable prefix[..], 8u64);
+    let ready: bool8 = end > 8u64 && |rom|::pack(@mutable prefix[..], end - 8u64);
+    let code: i32 = match ready {
+        false -> {
+            |stderr|::ErrorConsole::write_line("expected a single x86 VGA ROM for 1234:1111 with a valid size and checksum");
+            2i32
+        },
+        true ->
+            match |console|::Console::write_stdout_bytes(@prefix[..]) {
+                |fs|::IoResult::Ok { count } if count == prefix.length -> 0i32,
+                _ -> {
+                    |stderr|::ErrorConsole::write_line("failed to write VGA ROM prefix");
+                    1i32
+                }
+            }
+    };
+    |exit|::ProcessExit::exit_process(code);
+}

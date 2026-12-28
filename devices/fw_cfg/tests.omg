@@ -1,5 +1,8 @@
 use fw_cfg.omg as cfg;
 use order.omg;
+use vga_rom.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
 
 public trait FwCfgTests {
     machine run()
@@ -20,6 +23,55 @@ public machine expect(
         crashes Trap
     {
         crash Trap;
+    }
+}
+
+machine test_video_option_rom()
+    satisfies FwCfgTests::run
+{
+    mutable code: [u8; 196608];
+    code[8] = 0x55u8;
+    code[9] = 0xAAu8;
+    code[10] = 1u8;
+    code[32] = 32u8;
+    expect(|slice|::copy_bytes_range("PCIR", @mutable code[..], 0u64, 40u64, 4u64));
+    |bytes|::store_u32_le(@mutable code[..], 44u64, 0x11111234u32);
+    code[50] = 24u8;
+    code[55] = 3u8;
+    code[56] = 1u8;
+    code[61] = 128u8;
+    expect(!|vga_rom|::pack(@mutable code[..65536], 512u64));
+    code[519] = 174u8;
+    expect(!|vga_rom|::pack(@mutable code[..65536], 511u64));
+    expect(|vga_rom|::pack(@mutable code[..65536], 512u64));
+    expect(|vga_rom|::length(@code[..]) == 512u64 && |vga_rom|::length(@code[..65536]) == 0u64);
+    mutable d: |cfg|::Device = |cfg|::reset(128u64);
+    select_item(@mutable d, 0x19u32);
+    expect(at(@mutable d, @code[..], 3u64) == 7u32);
+    expect(at(@mutable d, @code[..], 390u64) == 2u32);
+    expect(at(@mutable d, @code[..], 393u64) == 0x27u32);
+    expect(at(@mutable d, @code[..], 396u64) == 112u32);
+    d.boot = 1u8;
+    expect(at(@mutable d, @code[..], 3u64) == 8u32);
+    expect(at(@mutable d, @code[..], 393u64) == 0x26u32);
+    expect(at(@mutable d, @code[..], 457u64) == 0x27u32);
+    select_item(@mutable d, 0x27u32);
+    expect(at(@mutable d, @code[..], 0u64) == 0x55u32);
+    expect(at(@mutable d, @code[..], 511u64) == 174u32);
+    expect(at(@mutable d, @code[..], 512u64) == 0u32 && d.cursor == 512u64);
+    expect(|cfg|::valid_with_rom(@d, @code[..]) && !|cfg|::valid_cursor(@d));
+    d.cursor = 513u64;
+    expect(!|cfg|::valid_with_rom(@d, @code[..]));
+
+    machine at(
+        d: @mutable |cfg|::Device,
+        rom: @[u8],
+        pos: u64
+    ) -> u32
+        reaches none
+    {
+        d.cursor = pos;
+        |cfg|::read_with_rom(d, 0x511u16, 1u8, 0u32, rom).value
     }
 }
 

@@ -36,8 +36,8 @@ DISPI bank maps 64 KiB at A0000h into the same storage as BAR0. Enabling
 a mode clears VRAM unless the guest requests preservation. Oversized
 viewports and banks are rejected before any backing changes.
 
-No VGA option ROM, revision 2 extended registers or host display
-is supplied. Legacy raster timing, font
+For legacy boot, [supply a VGA option ROM](../../docs/seabios.md#add-a-vga-bios)
+through fw_cfg. Revision 2 extended registers, legacy raster timing, font
 rendering and CRTC-driven scanout are outside this device. The VGA tests
 exercise a reduced-resolution OVMF-style setup sequence and independent
 guest port and memory operations.

@@ -120,6 +120,32 @@ public machine offer_dma<'d>(
     };
 }
 
+// A chipset reset drops incomplete transfers. The media, sparse page
+// allocation, physical tray position and installed adapters survive it.
+public machine restart<'d>(
+    ctl: @mutable Controller<'d>
+)
+    reaches none
+{
+    let dma: bool8 = ctl.master.present;
+    ctl.command = 0u32;
+    ctl.timing = 0u32;
+    ctl.slave_timing = 0u32;
+    ctl.master = |bm|::Adapter { .. };
+    ctl.drive.controller = |ata|::reset(0u8);
+    ctl.cd.controller = |atapi|::reset(0u8, ctl.cd.controller.medium.tray_open, false);
+    match ctl.second in Secondary::Disk {
+        true -> {
+            ctl.second.data.controller = |ata|::reset(0u8);
+        },
+        false -> {}
+    };
+    match dma {
+        true -> offer_dma(ctl),
+        false -> {}
+    };
+}
+
 machine lane(
     offset: u8,
     width: u8

@@ -25,6 +25,32 @@ machine check(
     }
 }
 
+machine restart_with_media()
+    satisfies IdeTests::run
+{
+    mutable primary: [u8; 2048];
+    mutable second: [u8; 2048];
+    primary[0] = 42u8;
+    second[2047] = 64u8;
+    mutable ctl: |ide|::Controller = |ide|::attach_pair(@mutable primary[..], @mutable second[..]);
+    ctl.fixed_ports = true;
+    |ide|::offer_dma(@mutable ctl);
+    ctl.command = 5u32;
+    ctl.master.first.command = 1u8;
+    ctl.drive.controller.standby = true;
+    ctl.drive.controller.cursor = 37u64;
+    match ctl.second in |ide|::Secondary::Disk {
+        true -> {
+            ctl.second.data.controller.irq = true;
+        },
+        false -> {}
+    };
+    |ide|::restart(@mutable ctl);
+    check(ctl.command == 0u32 && ctl.master.present && ctl.master.first.command == 0u8 && ctl.fixed_ports);
+    check(!ctl.drive.controller.standby && ctl.drive.controller.cursor == 0u64 && ctl.drive.media.length == 2048u64 && ctl.drive.media[0] == 42u8);
+    check(ctl.second in |ide|::Secondary::Disk && ctl.second.data.media.length == 2048u64 && ctl.second.data.media[2047] == 64u8 && !ctl.second.data.controller.irq);
+}
+
 machine enable<'a>(
     ctl: @mutable |ide|::Controller<'a>
 )

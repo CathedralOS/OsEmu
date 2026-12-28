@@ -1,0 +1,139 @@
+// OSST v1. The outer checkpoint binds media and guest memory contents.
+// Decode into independent controller state and commit only after validating
+// the exact topology, transfer phases and canonical bytes.
+use {osemu_ide}/ide.omg;
+use {osemu_ide}/optical_state.omg as cd;
+use {osemu_ata}/ata.omg;
+use {osemu_ata}/sparse.omg;
+use {osemu_ahci}/ahci.omg;
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+
+public const SIZE: u64 = 2048u64;
+const MAGIC: u32 = 0x5453534fu32;
+const FORMAT: u32 = 0x08000001u32;
+
+machine bit(
+    flag: bool8
+) -> u8
+    reaches none
+{
+    transition flag {
+        true -> 1u8,
+        false -> 0u8
+    }
+}
+
+machine inactive(
+    c: @|ahci|::Controller
+) -> bool8
+    reaches none
+{
+    !c.present && !c.optical.enabled && !c.msi.present && !c.msi.enabled && c.pending == 0u32 && c.command == 0u32 && c.cmd == 0u32 && c.ci == 0u32
+        && c.active == 0u32 && c.issued == 0u64 && !c.failed && !c.error.valid && c.status == 0u32
+}
+
+machine empty_drive<'d>(
+    drive: @|ata|::Drive<'d>
+) -> bool8
+    reaches none
+{
+    let t: |ata|::Controller = drive.controller;
+    drive.media.length == 0u64 && drive.layout.mode in |sparse|::Mode::Raw && t.control == 0u8 && t.features == 0u8 && t.transfer == 0u8 && t.head == 0xa0u8
+        && t.count == 1u8 && t.lba == 1u64 && t.status == 0x50u8 && t.error == 1u8 && !t.irq && t.phase == |ata|::Phase::Idle && t.cursor == 0u64
+}
+
+machine piix<'d>(
+    ctl: @|ide|::Controller<'d>,
+    has_cd: bool8,
+    out: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    mutable empty: [u8; 1];
+    mutable canonical: [u8; 176];
+    mutable idle: |ide|::Controller = |ide|::attach_cd(@mutable empty[..0], "");
+    idle.command = ctl.command;
+    idle.timing = ctl.timing;
+    idle.slave_timing = ctl.slave_timing;
+    idle.fixed_ports = ctl.fixed_ports;
+    |cd|::save(ctl, out) && (has_cd || (|cd|::save(@idle, @mutable canonical[..]) && |slice|::bytes_equal(@out[..], @canonical[..])))
+}
+
+machine header<'d>(
+    disk: @|ide|::Controller<'d>,
+    sata: @|ahci|::Controller,
+    optical: @|ahci|::Controller,
+    disc_bytes: u64,
+    out: @mutable [u8; 2048]
+) -> bool8
+    reaches none
+{
+    let primary: u64 = |ata|::sectors(@disk.drive);
+    let second: u64 = match disk.second in |ide|::Secondary::Disk {
+        true -> |ata|::sectors(@disk.second.data),
+        false -> 0u64
+    };
+    |slice|::fill_bytes(@mutable out[..], 0u8);
+    |b|::store_u32_le(@mutable out[..], 0u64, MAGIC);
+    |b|::store_u32_le(@mutable out[..], 4u64, FORMAT);
+    |b|::store_u64_le(@mutable out[..], 8u64, disc_bytes);
+    out[16] = bit(disk.has_cd);
+    out[17] = bit(disk.second in |ide|::Secondary::Disk);
+    out[18] = bit(disk.fixed_ports);
+    out[19] = bit(sata.present);
+    out[20] = bit(optical.present);
+    out[21] = bit(sata.wide);
+    out[22] = bit(sata.msi.present);
+    |b|::store_u64_le(@mutable out[..], 24u64, primary);
+    |b|::store_u64_le(@mutable out[..], 32u64, second);
+    empty_drive(@disk.drive) && disk.second in |ide|::Secondary::Absent && inactive(sata) && inactive(optical) && disk.cd.media.length == disc_bytes
+        && (disk.has_cd || disc_bytes == 0u64)
+}
+
+public machine save<'d>(
+    disk: @|ide|::Controller<'d>,
+    sata: @|ahci|::Controller,
+    optical: @|ahci|::Controller,
+    disc_bytes: u64,
+    out: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    mutable record: [u8; 2048];
+    mutable empty: [u8; 1];
+    mutable ctl: |ide|::Controller = |ide|::attach_cd(@mutable empty[..0], disk.cd.media);
+    ctl.command = disk.command;
+    ctl.timing = disk.timing;
+    ctl.slave_timing = disk.slave_timing;
+    ctl.fixed_ports = disk.fixed_ports;
+    ctl.cd.controller = disk.cd.controller;
+    let ok: bool8 = out.length == SIZE && header(disk, sata, optical, disc_bytes, @mutable record) && piix(@ctl, disk.has_cd, @mutable record[64..240]);
+    ok && |slice|::copy_bytes_range(@record[..], out, 0u64, 0u64, SIZE)
+}
+
+public machine restore<'d>(
+    disk: @mutable |ide|::Controller<'d>,
+    sata: @mutable |ahci|::Controller,
+    optical: @mutable |ahci|::Controller,
+    disc_bytes: u64,
+    src: @[u8]
+) -> bool8
+    reaches none
+{
+    mutable record: [u8; 2048];
+    mutable empty: [u8; 1];
+    mutable ctl: |ide|::Controller = |ide|::attach_cd(@mutable empty[..0], disk.cd.media);
+    let ok: bool8 = src.length == SIZE && header(@$disk, @$sata, @$optical, disc_bytes, @mutable record) && |cd|::restore(@mutable ctl, @src[64..240])
+        && ctl.fixed_ports == disk.fixed_ports && piix(@ctl, disk.has_cd, @mutable record[64..240]) && |slice|::bytes_equal(src, @record[..]);
+    match ok {
+        true -> {
+            disk.command = ctl.command;
+            disk.timing = ctl.timing;
+            disk.slave_timing = ctl.slave_timing;
+            disk.cd.controller = ctl.cd.controller;
+        },
+        false -> {}
+    };
+    ok
+}

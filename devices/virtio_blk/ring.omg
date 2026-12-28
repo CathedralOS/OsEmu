@@ -5,12 +5,15 @@
 public data Window [copy] {
     origin: u64;
     offset: u64;
+    large_reads: bool8;
 }
 public const SIZE: u64 = 128u64;
 public const AVAIL: u64 = 2048u64;
 public const USED: u64 = 4096u64;
 public const BYTES: u64 = USED + 6u64 + SIZE * 8u64;
 public const SEGMENT_MAX_BYTES: u64 = 65536u64;
+const FIRMWARE_MAX_BYTES: u64 = 1048576u64;
+const REQUEST_MAX_BYTES: u64 = (SIZE - 2u64) * SEGMENT_MAX_BYTES;
 
 public machine contains(
     size: u64,
@@ -155,11 +158,16 @@ machine outside(
 machine usable(
     d: Descriptor,
     base: u64,
-    length: u64
+    length: u64,
+    large_read: bool8
 ) -> bool8
     reaches none
 {
-    d.flags <= 3u64 && d.length != 0u64 && d.length <= SEGMENT_MAX_BYTES && contains (length, d.address, d.length) && outside(d, base, BYTES)
+    let limit: u64 = match large_read && d.flags == 3u64 {
+        true -> FIRMWARE_MAX_BYTES,
+        false -> SEGMENT_MAX_BYTES
+    };
+    d.flags <= 3u64 && d.length != 0u64 && d.length <= limit && contains (length, d.address, d.length) && outside(d, base, BYTES)
 }
 
 public data Request [copy] {
@@ -198,7 +206,7 @@ public machine inspect(
         reaches none
     {
         let h: Descriptor = mapped(ram, base, head);
-        let ok: bool8 = usable(h, base.offset, ram.length) && h.flags == 1u64 && h.length == 16u64;
+        let ok: bool8 = usable(h, base.offset, ram.length, false) && h.flags == 1u64 && h.length == 16u64;
         mutable r: Request = Request { .. };
         match ok {
             true -> {
@@ -250,12 +258,12 @@ public machine inspect(
     {
         seen[index] = 1u8;
         let d: Descriptor = mapped(ram, base, index);
-        let ok: bool8 = usable(d, base.offset, ram.length) && outside(d, header, 16u64);
+        let ok: bool8 = usable(d, base.offset, ram.length, base.large_reads && r.operation == 0u64) && outside(d, header, 16u64);
         let tail: bool8 = (d.flags & 1u64) == 0u64;
         match {
             !ok -> {},
             tail -> {
-                r.valid = d.flags == 2u64 && d.length == 1u64;
+                r.valid = d.flags == 2u64 && d.length == 1u64 && r.length <= REQUEST_MAX_BYTES;
                 r.status = d.address;
             },
             _ -> {

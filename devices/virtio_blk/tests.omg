@@ -420,6 +420,40 @@ machine arm_dma()
     check(|mmio|::write(@mutable c, @mutable d, 0x64u64, 4u64, 1u32, @mutable ram[..], BANK) && !|mmio|::interrupt(@c));
 }
 
+machine firmware_read()
+    satisfies VirtioBlkTests::run
+{
+    // One sector more than the normal 64 KiB per-descriptor maximum.
+    mutable ram: [u8; 82944];
+    mutable disk: [u8; 66048];
+    disk[0] = 37u8;
+    disk[66047] = 73u8;
+    mutable c: |mmio|::State = |mmio|::State { .. };
+    mutable d: |mmio|::Socket = |mmio|::attach(@mutable disk[..], true);
+    request(@mutable ram[..32768], 0u32, 0u64, 66048u32, 2u32);
+    desc(@mutable ram[..32768], 0u64, BANK + 0x3000u64, 16u32, 1u32, 1u32);
+    desc(@mutable ram[..32768], 1u64, BANK + 0x4000u64, 66048u32, 3u32, 2u32);
+    desc(@mutable ram[..32768], 2u64, BANK + 0x3100u64, 1u32, 2u32, 0u32);
+    configure_mmio(@mutable c, @mutable d, @mutable ram[..], 0x40001u32);
+    check(|mmio|::write(@mutable c, @mutable d, 0x70u64, 4u64, 7u32, @mutable ram[..], BANK));
+    check(|mmio|::write(@mutable c, @mutable d, 0x50u64, 4u64, 0u32, @mutable ram[..], BANK));
+    check(c.ring.broken && ram[0x3100] == 255u8 && ram[0x4000] == 0u8);
+
+    // A device advertising SIZE_MAX keeps it if the driver accepts it.
+    configure_mmio(@mutable c, @mutable d, @mutable ram[..], 0x40001u32);
+    check(|mmio|::write(@mutable c, @mutable d, 0x20u64, 4u64, 0x262u32, @mutable ram[..], BANK));
+    check(|mmio|::write(@mutable c, @mutable d, 0x70u64, 4u64, 7u32, @mutable ram[..], BANK));
+    check(|mmio|::write_profile(@mutable c, @mutable d, 0x50u64, 4u64, 0u32, @mutable ram[..], BANK, true));
+    check(c.ring.broken && ram[0x3100] == 255u8 && ram[0x4000] == 0u8);
+
+    configure_mmio(@mutable c, @mutable d, @mutable ram[..], 0x40001u32);
+    check(|mmio|::write(@mutable c, @mutable d, 0x20u64, 4u64, 0x260u32, @mutable ram[..], BANK));
+    check(|mmio|::write(@mutable c, @mutable d, 0x70u64, 4u64, 7u32, @mutable ram[..], BANK));
+    check(|mmio|::write_profile(@mutable c, @mutable d, 0x50u64, 4u64, 0u32, @mutable ram[..], BANK, true));
+    check(!c.ring.broken && c.ring.sequence == 1u16 && ram[0x3100] == 0u8 && ram[0x4000] == 37u8);
+    check(ram[82431] == 73u8 && ram[82432] == 0u8 && |b|::load_u32_le(@ram[..], 0x2008u64) == 66049u32);
+}
+
 machine arm_bad_dma()
     satisfies VirtioBlkTests::run
 {

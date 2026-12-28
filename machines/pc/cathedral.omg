@@ -5,10 +5,36 @@
 use {omega}/language/core/collections/byte_observation.omg as bytes;
 use {omega}/language/core/collections/slice.omg;
 use pc.omg;
+use {silicon_x86}/cpu.omg;
 
 public const USER_RIP: u64 = 0x0000_0080_0000_0000u64;
 public const USER_RSP: u64 = 0x0000_0080_0030_0FF8u64;
 public const FAULT_ADDRESS: u64 = 0x0000_0080_0040_0000u64;
+
+// The kernel's QEMU harness uses OUTL to port F4. The tiny smoke ROM
+// has a separate byte-wide protocol. Never truncate a different exit.
+public data KernelExit [copy] {
+    case Success;
+    case Failure;
+    case Other;
+}
+
+public machine debug_exit(
+    reason: |cpu|::Exit
+) -> KernelExit
+    reaches none
+{
+    let result: KernelExit = match reason {
+        |cpu|::Exit::Out { port, width, value } ->
+            match {
+                port == 0xF4u16 && width == 4u8 && value == 0x10u32 -> KernelExit::Success,
+                port == 0xF4u16 && width == 4u8 && value == 0x11u32 -> KernelExit::Failure,
+                _ -> KernelExit::Other
+            },
+        _ -> KernelExit::Other
+    };
+    result
+}
 
 public machine user_task(
     ram: @mutable [u8]

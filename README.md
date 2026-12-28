@@ -2,14 +2,15 @@
 
 An embeddable full-system emulator in [Omega](https://github.com/CathedralOS/Omega).
 The first machine targets x86-64 PCs, starting with the hardware exercised by
-[Cathedral](https://github.com/CathedralOS/Cathedral). An archived Cathedral
-kernel reaches its final memory-check milestone via synthetic UEFI. General
-PC firmware, desktop and distribution boots remain in development.
+[Cathedral](https://github.com/CathedralOS/Cathedral). The [Cathedral kernel
+smoke run](docs/cathedral.md) passes 27 milestones through Ring-3 fault
+containment using synthetic UEFI. General PC firmware, desktop and distribution
+boots remain in development.
 
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `4e3e748` or newer for the x86-64 interpreter and 64-bit bus.
+directories. Use Silicon `1aab087` or newer for the x86-64 interpreter and 64-bit bus.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```
@@ -136,7 +137,8 @@ open host files. Without the argument the filesystem protocol is absent.
 See [Cathedral boot checks](docs/cathedral.md) to reproduce the kernel build.
 
 Guest text and COM1 go to stdout. Callback statuses and CPU stops go to
-stderr. Exit 0 means EFI success or a halt with no available wakeup. Always
+stderr. Exit 0 means EFI success, a Cathedral kernel success signal or a
+halt with no available wakeup. A kernel failure signal returns 1. Always
 verify the serial milestones separately, since a guest can halt on failure.
 Exit 1 includes unsupported operations, guest errors and exhaustion of the
 250 million step budget. Exit 2 indicates a host input or image error.
@@ -176,5 +178,6 @@ translations and an optional initrd. The kernel and initrd each have a
 interrupts disabled. No EFI callbacks are available here.
 
 Alpine 3.22.2's `6.12.51-0-virt` image entered at `0x1000200` both with
-and without an initramfs. This verifies loader and initial CPU execution.
-Reaching the kernel console and starting userspace remain open.
+and without an initramfs. With the initramfs and a two billion step limit
+it reached the decompressed kernel at `0x1000470`. Reaching the kernel
+console and starting userspace remain open.

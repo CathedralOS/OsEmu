@@ -8,6 +8,7 @@ use {osemu_uefi}/tables.omg;
 use {osemu_uefi}/services.omg;
 use {osemu_core}/memory.omg as mem;
 use {osemu_pc}/pc.omg;
+use {osemu_pc}/cathedral.omg;
 use {silicon_x86}/cpu.omg;
 
 public const RAM_SIZE: u64 = 0x10000000u64;
@@ -251,8 +252,42 @@ machine execute<'a>(
         transition {
             event in |pc|::Event::Reset -> |diag|::reset(),
             wake -> execute(board, ram, firmware, bundle, left - 1u64),
-            event in |pc|::Event::Stop -> |diag|::report(event.reason, board.processor.rip, board.processor.retired),
+            event in |pc|::Event::Stop -> stopped(board, event.reason, firmware.exited),
             _ -> execute(board, ram, firmware, bundle, left - 1u64)
+        }
+    }
+}
+
+machine stopped(
+    board: @|pc|::Pc,
+    reason: |cpu|::Exit,
+    exited: bool8
+) -> i32
+    reaches |process|::StandardError
+{
+    let outcome: |cathedral|::KernelExit = |cathedral|::debug_exit(reason);
+    transition {
+        !exited || board.processor.cpl != 0u8 || outcome == |cathedral|::KernelExit::Other ->
+            |diag|::report(reason, board.processor.rip, board.processor.retired),
+        _ -> finish(outcome == |cathedral|::KernelExit::Success, board.processor.retired)
+    }
+
+    machine finish(
+        ok: bool8,
+        retired: u64
+    ) -> i32
+        reaches |process|::StandardError
+    {
+        let status: @[u8] = match ok {
+            true -> "kernel exit 0x10 retired=",
+            false -> "kernel exit 0x11 retired="
+        };
+        |stderr|::ErrorConsole::write(status);
+        |diag|::number(retired);
+        |stderr|::ErrorConsole::write_line("");
+        transition ok {
+            true -> 0i32,
+            false -> 1i32
         }
     }
 }

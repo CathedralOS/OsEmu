@@ -121,6 +121,30 @@ The two captures stopped at `0x197b8066` and `0x2cc3ff07` retired
 instructions. The final stop and all 2,040 serial bytes matched the
 uninterrupted run.
 
+If the saved prompt is already on screen, use `--load-uefi-send=PLAN`
+or `--resave-uefi-send=PLAN`. The first line goes to the PL011 as
+soon as the receiver has room. An empty first line presses Enter.
+Continue with a literal wait and optional input and wait pairs.
+Only output received after submitting the initial line can satisfy
+the first wait. The resave form writes a checkpoint on the final
+match and sends the serial transcript to stderr.
+
+```
+ROM=/opt/homebrew/share/qemu/edk2-aarch64-code.fd
+VARS=/opt/homebrew/share/qemu/edk2-arm-vars.fd
+app/osemu_arm64 '--save-uefi-dialog=Shell> ' "$VARS" <"$ROM" >send.osav 2>send.log
+app/osemu_arm64 $'--load-uefi-send=ver\nShell> ' "$ROM" <send.osav
+app/osemu_arm64 $'--resave-uefi-send=ver\nUEFI v2.70' "$ROM" <send.osav >sent.osav 2>sent.log
+app/osemu_arm64 $'--save-uefi-dialog=Shell> \nver\nUEFI v2.70' "$VARS" <"$ROM" >direct.osav 2>direct.log
+cmp sent.osav direct.osav
+```
+
+The two final checkpoints matched at step `0x2cc3ff07` with SHA-256
+`3979bd4f4eea0c8799a32f6c3d237425384c297399d1e8aaf6c38bd9fcd05e47`.
+For self-contained Linux checkpoints the equivalent options are
+`--load-send=PLAN` and `--resave-send=PLAN`. To wait before sending
+use `--load-dialog=PLAN` or `--resave-dialog=PLAN`.
+
 The v5 payload between the RTC registers and sparse RAM holds two
 64-bit FNV-1a fingerprints for code and media (zero for absent media),
 five 64-bit fields for the flash command phase, error flags, start
@@ -258,6 +282,61 @@ shasum -a 256 ubuntu.result
 
 Expected SHA-256 is
 `77f290b7e7830ed335078a5a153a3b159f620a9655d188eae790edc941312e12`.
+
+### Ubuntu Server installer through systemd
+
+Use the same ISO, firmware and working directory as above. The 2 GiB
+server profile runs the normal installer init sequence. The GRUB command
+line keeps the serial console and lets Casper start the live root's
+systemd. Each invocation can advance up to 100 billion steps. Allow
+several GiB on the host for checkpoints. Run these examples in Bash
+or Zsh so the dialog strings contain actual newlines and escapes.
+
+```
+ROM=/opt/homebrew/share/qemu/edk2-aarch64-code.fd
+VARS=/opt/homebrew/share/qemu/edk2-arm-vars.fd
+ISO=../casper/ubuntu-24.04.5-live-server-arm64.iso
+app/osemu_arm64 --server=2048 $'--save-uefi-dialog=The highlighted entry will be executed automatically\nc\ngrub> \nlinux /casper/hwe-vmlinuz earlycon=pl011,0x09000000 console=ttyAMA0 nokaslr rootfstype=ramfs boot=casper ro\ngrub> \ninitrd /casper/hwe-initrd\ngrub> \nboot\nsystemd[1]: Detected architecture arm64.' "$VARS" "$ISO" <"$ROM" >sub.osav 2>sub.stop
+app/osemu_arm64 --server=2048 --resave-uefi-at=94380000000 "$ROM" "$ISO" <sub.osav >network.osav 2>network.stop
+app/osemu_arm64 --server=2048 '--resave-uefi-stop=Ubuntu 24.04.5 LTS ubuntu-server ttyAMA0' "$ROM" "$ISO" <network.osav >login.osav 2>login.stop
+```
+
+Linux `7.0.0-31-generic` reported EFI v2.7 by EDK II and 2,097,152 KiB
+of memory. At guest time 20.801063 seconds, PID 1 reported
+`Detected architecture arm64.` after starting systemd 255.4. This first
+checkpoint contained 542,646,352 bytes at step `0x66f8d610a`.
+On resume, systemd discovered `/dev/ttyAMA0` and started cloud-init's
+network stage.
+
+This boot exercises `USRA v1.2s,v0.2s,#8` at EL0. Starting from step
+94,360,000,000, a core without `USRA` stopped there after 94,366,855,666
+retired instructions. The `--resave-uefi-stop` capture preserved PC
+`0xb7e66b193cec`. Resuming on the updated core to step 94,380,000,000
+produced the same complete OSAV as running those 20 million steps on
+the updated core directly. Both files had SHA-256
+`e63b4e6e831e1fb6d225359dd979e58eebfdc23fe333a606142e5ac86058de71`.
+The [ARM64 shift comparison](../../tools/arm-shifts/) tests that
+instruction family independently.
+
+The staged boot resumed through two further CPU stops before reaching
+the serial banner. An EL0 process converted an unsigned integer to
+double with FPCR.FZ set. Another used IC IVAU with SCTLR_EL1.UCI set.
+After both fixes, systemd reached its login target and the guest
+printed `Ubuntu 24.04.5 LTS ubuntu-server ttyAMA0` at step
+`0x1aa5618d95`. Check each stop log before continuing. A line containing
+`unsupported=` means the checkpoint preserves the faulting instruction
+and the serial wait has yet to match.
+
+For an independent screen comparison, QEMU 11.0.2 used direct Linux
+entry with the same HWE kernel, initrd and read-only ISO. Prepare
+`hwe-Image`, `hwe-initrd` and `hwe.dtb` as in the
+[Casper lab](#ubuntu-server-live-iso-with-casper). In `build/arm64/casper/`
+run the following command. Choose rich mode with Enter when prompted
+and exit with Ctrl-A then X at the language selector.
+
+```
+qemu-system-aarch64 -icount shift=0,sleep=off -machine virt,accel=tcg,gic-version=2 -cpu cortex-a53 -smp 1 -m 2048M -nodefaults -display none -serial mon:stdio -rtc base=2026-01-01T00:00:00,clock=vm -kernel hwe-Image -initrd hwe-initrd -dtb hwe.dtb -drive if=none,file=ubuntu-24.04.5-live-server-arm64.iso,readonly=on,format=raw,id=disk -device virtio-blk-device,drive=disk,bus=virtio-mmio-bus.0 -append 'earlycon=pl011,0x09000000 console=ttyAMA0 nokaslr rootfstype=ramfs boot=casper ro' >qsub2048.serial
+```
 
 ## Alpine live boot through getty
 

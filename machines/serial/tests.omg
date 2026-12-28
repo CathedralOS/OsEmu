@@ -149,6 +149,43 @@ machine dialog_sequence()
     check(s.done && !s.active);
 }
 
+machine initial_send()
+    satisfies SerialTests::run
+{
+    mutable s: |shell|::Session = |shell|::Session { command: "x\n>\n\nok", .. };
+    mutable uart: |pl011|::Uart = |pl011|::reset();
+    check(|shell|::start_send(@mutable s) && s.active && !s.submitted);
+    |shell|::feed_pl011(@mutable s, @mutable uart);
+    check(s.cursor == 0u64 && s.active); // receiver disabled
+    _ = |pl011|::write(@mutable uart, 0x30u64, 0x301u32);
+    |shell|::feed_pl011(@mutable s, @mutable uart);
+    |shell|::observe(@mutable s, 62u8); // ignore until CR fits
+    check(|pl011|::read(@mutable uart, 0u64).value == 120u32 && s.active && s.cursor == 1u64);
+    |shell|::feed_pl011(@mutable s, @mutable uart);
+    check(|pl011|::read(@mutable uart, 0u64).value == 13u32 && !s.active && s.submitted && !s.done);
+    |shell|::observe(@mutable s, 62u8);
+    check(s.active);
+    |shell|::feed_pl011(@mutable s, @mutable uart);
+    check(|pl011|::read(@mutable uart, 0u64).value == 13u32 && !s.active && !s.done);
+    |shell|::observe(@mutable s, 111u8);
+    |shell|::observe(@mutable s, 107u8);
+    check(s.done);
+}
+
+machine initial_enter()
+    satisfies SerialTests::run
+{
+    mutable pc: |ports|::Devices = |ports|::reset();
+    mutable s: |shell|::Session = |shell|::Session { command: "\n?", recent: 63u64, .. };
+    check(|shell|::start_send(@mutable s));
+    |shell|::feed(@mutable s, @mutable pc);
+    check(!s.active && !s.done && s.submitted && |ports|::read(@mutable pc, 0x3F8u16).value == 13u8);
+    |shell|::observe(@mutable s, 63u8);
+    check(s.done && s.recent == 0x3F3Fu64);
+    s.command = "x\nwait\nlast";
+    check(!|shell|::start_send(@mutable s) && s.done && !s.active);
+}
+
 machine dialog_validation()
     satisfies SerialTests::run
 {
@@ -158,6 +195,13 @@ machine dialog_validation()
     mutable plan: [u8; 129];
     |slice|::fill_bytes(@mutable plan[..], 65u8);
     check(!|dialog|::valid(@plan[..]) && |dialog|::valid(@plan[..128]));
+    check(!|dialog|::valid_send("") && !|dialog|::valid_send("x") && !|dialog|::valid_send("\n"));
+    check(!|dialog|::valid_send("\na\nx") && !|dialog|::valid_send("x\r\na") && !|dialog|::valid_send("a\0\nx"));
+    check(|dialog|::valid_send("\nx") && |dialog|::valid_send("x\nwait\n\nnext"));
+    mutable extra: [u8; 130];
+    |slice|::fill_bytes(@mutable extra[..], 65u8);
+    extra[0] = 10u8;
+    check(!|dialog|::valid_send(@extra[..]) && |dialog|::valid_send(@extra[..129]));
     mutable s: |shell|::Session = |shell|::Session { command: "?", .. };
     check(|shell|::start_dialog(@mutable s));
     |shell|::observe(@mutable s, 63u8);

@@ -29,6 +29,36 @@ const PROMPT: u64 = 0xFFFFFFFFFFFFFFFFu64;
 const DIALOG: u64 = 0xFFFFFFFFFFFFFFFEu64;
 const STOP: u64 = 0xFFFFFFFFFFFFFFFDu64;
 
+data Start [copy] {
+    case Shell;
+    case Wait;
+    case Send;
+}
+
+machine send_first(
+    mode: @[u8]
+) -> bool8
+    reaches none
+{
+    |slice|::bytes_starts_with(mode, "--load-uefi-send=") || |slice|::bytes_starts_with(mode, "--resave-uefi-send=") || |slice|::bytes_starts_with(
+        mode,
+        "--load-send="
+    ) || |slice|::bytes_starts_with(mode, "--resave-send=")
+}
+
+machine initial(
+    dialog: bool8,
+    send: bool8
+) -> Start
+    reaches none
+{
+    transition {
+        !dialog -> Start::Shell,
+        send -> Start::Send,
+        _ -> Start::Wait
+    }
+}
+
 machine stop_mode(
     mode: @[u8],
     resume: bool8
@@ -67,7 +97,11 @@ public machine target(
         mode,
         "--resave-casper-prompt"
     );
-    let capture: bool8 = |slice|::bytes_starts_with(mode, "--save-uefi-dialog=") || |slice|::bytes_starts_with(mode, "--resave-uefi-dialog=");
+    let capture: bool8 = |slice|::bytes_starts_with(mode, "--save-uefi-dialog=") || |slice|::bytes_starts_with(mode, "--resave-uefi-dialog=")
+        || |slice|::bytes_starts_with(mode, "--resave-uefi-send=") || |slice|::bytes_starts_with(mode, "--resave-send=") || |slice|::bytes_starts_with(
+        mode,
+        "--resave-dialog="
+    );
     let stop: bool8 = stop_mode(mode, false) || stop_mode(mode, true);
     transition {
         prompt -> PROMPT,
@@ -100,11 +134,11 @@ public machine loading(
 ) -> bool8
     reaches none
 {
-    uefi_load(mode) || casper_load(mode) || |slice|::bytes_equal(mode, "--resume") || |slice|::bytes_equal(mode, "--resave-prompt") || (mode.length > 13u64
-        && |slice|::bytes_starts_with(mode, "--load-shell=")) || |slice|::bytes_starts_with(mode, "--load-dialog=") || (|slice|::bytes_starts_with(
+    uefi_load(mode) || casper_load(mode) || send_first(mode) || |slice|::bytes_starts_with(mode, "--resave-dialog=") || |slice|::bytes_equal(mode, "--resume")
+        || |slice|::bytes_equal(mode, "--resave-prompt") || (mode.length > 13u64 && |slice|::bytes_starts_with(mode, "--load-shell=")) || |slice|::bytes_starts_with(
         mode,
-        "--resave-at="
-    ) && target (mode) != 0u64)
+        "--load-dialog="
+    ) || (|slice|::bytes_starts_with(mode, "--resave-at=") && target (mode) != 0u64)
 }
 
 public machine live(
@@ -174,7 +208,10 @@ public machine uefi_load(
     reaches none
 {
     stop_mode(mode, true) || |slice|::bytes_starts_with(mode, "--load-uefi-dialog=") || |slice|::bytes_starts_with(mode, "--resave-uefi-dialog=")
-        || (|slice|::bytes_starts_with(mode, "--resave-uefi-at=") && target (mode) != 0u64)
+        || |slice|::bytes_starts_with(mode, "--load-uefi-send=") || |slice|::bytes_starts_with(mode, "--resave-uefi-send=") || (|slice|::bytes_starts_with(
+        mode,
+        "--resave-uefi-at="
+    ) && target (mode) != 0u64)
 }
 
 public machine dialog_offset(
@@ -183,6 +220,11 @@ public machine dialog_offset(
     reaches none
 {
     let offset: u64 = match {
+        |slice|::bytes_starts_with(mode, "--load-send=") -> 12u64,
+        |slice|::bytes_starts_with(mode, "--resave-send=") -> 14u64,
+        |slice|::bytes_starts_with(mode, "--resave-dialog=") -> 16u64,
+        |slice|::bytes_starts_with(mode, "--load-uefi-send=") -> 17u64,
+        |slice|::bytes_starts_with(mode, "--resave-uefi-send=") -> 19u64,
         |slice|::bytes_starts_with(mode, "--live-dialog=") || |slice|::bytes_starts_with(mode, "--load-dialog=") || |slice|::bytes_starts_with(mode, "--uefi-dialog=") ->
             14u64,
         |slice|::bytes_starts_with(mode, "--systemd-dialog=") || |slice|::bytes_starts_with(mode, "--save-uefi-stop=") -> 17u64,
@@ -200,7 +242,13 @@ public machine invalid_dialog(
     reaches none
 {
     let offset: u64 = dialog_offset(mode);
-    offset != 0u64 && (mode.length <= offset || !|dialog|::valid(@mode[offset..]))
+    let valid: bool8 = match {
+        offset == 0u64 -> true,
+        mode.length <= offset -> false,
+        send_first(mode) -> |dialog|::valid_send(@mode[offset..]),
+        _ -> |dialog|::valid(@mode[offset..])
+    };
+    !valid
 }
 
 public machine firmware_ram(
@@ -336,6 +384,7 @@ machine usage(
     |stderr|::ErrorConsole::write_line("       osemu_arm64 [--server=1024|--server=2048] --uefi-shell|--uefi-dialog=PLAN|--uefi-dtb|--save-uefi-at=STEP|--save-uefi-dialog=PLAN vars.fd [disk] < code.fd");
     |stderr|::ErrorConsole::write_line("       osemu_arm64 [--server=1024|--server=2048] --load-uefi-dialog=PLAN|--resave-uefi-dialog=PLAN|--resave-uefi-at=STEP code.fd [disk] < checkpoint.osav");
     |stderr|::ErrorConsole::write_line("       use --save-uefi-stop[=PLAN] or --resave-uefi-stop[=PLAN] to also save at an unsupported instruction");
+    |stderr|::ErrorConsole::write_line("       --load-uefi-send=PLAN and --resave-uefi-send=PLAN start with input at a saved prompt");
     |stderr|::ErrorConsole::write_line("       osemu_arm64 [--rtc] --fb-dtb|--fb-shell=COMMAND initrd [disk] < Image");
     |stderr|::ErrorConsole::write_line("       osemu_arm64 --fb-ppm < frame.xrgb > frame.ppm");
     |stderr|::ErrorConsole::write_line("       osemu_arm64 [--rtc] --live-login|--live-dialog=PLAN|--live-dtb|--save-live-at=STEP initrd disk.iso < Image");
@@ -343,6 +392,7 @@ machine usage(
     |stderr|::ErrorConsole::write_line("       osemu_arm64 [--rtc] --casper-dtb|--casper-shell=COMMAND|--save-casper-at=STEP|--save-casper-prompt initrd disk.iso < Image");
     |stderr|::ErrorConsole::write_line("       osemu_arm64 --load-casper-shell=COMMAND|--resave-casper-at=STEP|--resave-casper-prompt disk.iso < checkpoint.osav");
     |stderr|::ErrorConsole::write_line("       osemu_arm64 --resume|--load-shell=COMMAND|--load-dialog=PLAN|--resave-at=STEP|--resave-prompt < checkpoint.osav");
+    |stderr|::ErrorConsole::write_line("       osemu_arm64 --load-send=PLAN|--resave-send=PLAN|--resave-dialog=PLAN < checkpoint.osav");
     fail("       osemu_arm64 --gzip-payload|--zstd-payload < vmlinuz, or --raw < binary")
 }
 
@@ -519,7 +569,7 @@ machine cold(
                         save != 0u64 -> "",
                         _ -> "Shell> "
                     };
-                    run(@mutable state, @mutable b, plan, save, 0u64, 0u64, plan.length != 0u64, limit, false)
+                    run(@mutable state, @mutable b, plan, save, 0u64, 0u64, initial(plan.length != 0u64, false), limit, false)
                 }
             }
         },
@@ -567,7 +617,18 @@ machine firmware_resume(
                                 false -> ""
                             };
                             match |snapshot|::restore(@mutable state, @mutable b, src) {
-                                true -> run(@mutable state, @mutable b, plan, save, info.step, info.recent, plan.length != 0u64, limit, false),
+                                true ->
+                                    run(
+                                        @mutable state,
+                                        @mutable b,
+                                        plan,
+                                        save,
+                                        info.step,
+                                        info.recent,
+                                        initial(plan.length != 0u64, send_first(options)),
+                                        limit,
+                                        false
+                                    ),
                                 false -> fail("damaged firmware checkpoint or mismatched code or disk")
                             }
                         },
@@ -655,7 +716,7 @@ machine resume(
         info.external_media != casper_load(options) || (info.external_media && media.length != info.disk) ->
             fail("Casper checkpoints require the original ISO and a Casper resume mode"),
         info.step > 1000000000000u64 -> fail("invalid checkpoint step"),
-        save > 0u64 && save != PROMPT && (save <= info.step || save -% info.step > limit) ->
+        save > 0u64 && save != PROMPT && save != DIALOG && (save <= info.step || save -% info.step > limit) ->
             fail("checkpoint target must be after the saved step and within the boot profile's step budget"),
         info.external_media -> continue_boot(src, ram, media, options, save, info, limit),
         _ ->
@@ -690,16 +751,17 @@ machine continue_boot(
             b.external_media = info.external_media;
             b.scaled = info.scaled;
             mutable state: |cpu|::Cpu = |cpu|::create(0u64);
-            let dialog: bool8 = |slice|::bytes_starts_with(options, "--load-dialog=");
+            let offset: u64 = dialog_offset(options);
+            let serial: Start = initial(offset != 0u64, send_first(options));
             let command: @[u8] = match {
+                offset != 0u64 && options.length > offset -> @options[offset..],
                 save != 0u64 -> "",
                 info.external_media && options.length > 20u64 -> @options[20u64..],
-                dialog && options.length > 14u64 -> @options[14u64..],
                 options.length > 13u64 -> @options[13u64..],
                 _ -> ""
             };
             match |snapshot|::restore(@mutable state, @mutable b, src) {
-                true -> run(@mutable state, @mutable b, command, save, info.step, info.recent, dialog, limit, false),
+                true -> run(@mutable state, @mutable b, command, save, info.step, info.recent, serial, limit, false),
                 false -> fail("damaged ARM64 checkpoint or mismatched ISO")
             }
         },
@@ -749,7 +811,8 @@ machine boot<'a>(
     state.x[0] = dtb;
     state.deliver_exceptions = dtb != 0u64;
     |cpu|::set_tlb(@mutable state, true);
-    run(@mutable state, b, command, save, 0u64, 0u64, dialog, limit, scanout)
+    let serial: Start = initial(dialog, false);
+    run(@mutable state, b, command, save, 0u64, 0u64, serial, limit, scanout)
 }
 
 machine run<'a>(
@@ -759,24 +822,28 @@ machine run<'a>(
     save: u64,
     start: u64,
     recent: u64,
-    dialog: bool8,
+    serial: Start,
     limit: u64,
     scanout: bool8
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
     let ready: bool8 = |shell|::at_prompt(recent);
+    let dialog: bool8 = !(serial in Start::Shell);
     mutable session: |shell|::Session = |shell|::Session {
         command: command,
         recent: recent,
         active: !dialog && ready && command.length > 0u64,
         ..
     };
-    match dialog {
-        true -> {
+    match serial {
+        Start::Send -> {
+            _ = |shell|::start_send(@mutable session);
+        },
+        Start::Wait -> {
             _ = |shell|::start_dialog(@mutable session);
         },
-        false -> {}
+        Start::Shell -> {}
     };
     match session.active {
         true -> |shell|::feed_pl011(@mutable session, @mutable b.uart),

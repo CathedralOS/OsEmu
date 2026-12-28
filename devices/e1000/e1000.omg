@@ -1,0 +1,325 @@
+use state.omg as s;
+use serial.omg;
+
+machine lanes(
+    offset: u8,
+    width: u8
+) -> u32
+    reaches none
+{
+    transition {
+        width == 1u8 -> 255u32,
+        width == 2u8 && (offset & 1u8) == 0u8 -> 65535u32,
+        width == 4u8 && (offset & 3u8) == 0u8 -> 0xffffffffu32,
+        _ -> 0u32
+    }
+}
+
+machine config(
+    d: @|s|::Device,
+    offset: u8
+) -> u32
+    reaches none
+{
+    let high: u32 = match |s|::interrupt(d) {
+        true -> 0x80000u32,
+        false -> 0u32
+    };
+    transition offset {
+        0u8 -> 0x100e8086u32,
+        4u8 -> d.command | high,
+        8u8 -> 0x02000003u32,
+        16u8 -> d.bar,
+        20u8 -> d.io,
+        44u8 -> 0x001e8086u32,
+        60u8 -> 0x100u32 | (d.line as u32),
+        _ -> 0u32
+    }
+}
+
+public machine config_read(
+    d: @|s|::Device,
+    offset: u8,
+    width: u8
+) -> u32
+    reaches none
+{
+    let shift: u32 = ((offset as u32) & 3u32) <<% 3u32;
+    let word: u32 = match d.present {
+        true -> config(d, offset & 252u8),
+        false -> 0xffffffffu32
+    };
+    (word >>% shift) & lanes(offset, width)
+}
+
+public machine config_write(
+    d: @mutable |s|::Device,
+    offset: u8,
+    width: u8,
+    value: u32
+) -> bool8
+    reaches none
+{
+    let shift: u32 = ((offset as u32) & 3u32) <<% 3u32;
+    let field: u8 = offset & 252u8;
+    let mask: u32 = lanes(offset, width) <<% shift;
+    let next: u32 = (config(@$d, field) & (mask ^ 0xffffffffu32)) | ((value <<% shift) & mask);
+    let valid: bool8 = d.present && mask != 0u32;
+    match {
+        !valid -> {},
+        field == 4u8 -> {
+            d.command = next & 0x407u32;
+        },
+        field == 16u8 -> {
+            d.bar = next & 0xfffe0000u32;
+        },
+        field == 20u8 -> {
+            d.io = (next & 0xffffffc0u32) | 1u32;
+        },
+        field == 60u8 -> {
+            d.line = (next & 255u32) as u8;
+        },
+        _ -> {}
+    };
+    valid
+}
+
+public machine claims(
+    d: @|s|::Device,
+    address: u64
+) -> bool8
+    reaches none
+{
+    d.present && (d.command & 2u32) != 0u32 && d.bar != 0u32 && address -% (d.bar as u64) < 131072u64 && (address & 3u64) == 0u64
+}
+
+public machine ports(
+    d: @|s|::Device,
+    port: u16,
+    width: u8
+) -> bool8
+    reaches none
+{
+    let base: u32 = d.io & 0xffffffc0u32;
+    d.present && (d.command & 1u32) != 0u32 && base != 0u32 && width == 4u8 && (port & 3u16) == 0u16 && (port as u32) -% base < 8u32
+}
+
+public machine port_read(
+    d: @mutable |s|::Device,
+    port: u16
+) -> u32
+    reaches none
+{
+    transition (port & 4u16) == 0u16 {
+        true -> d.selected,
+        false -> read(d, d.selected)
+    }
+}
+
+public machine port_write(
+    d: @mutable |s|::Device,
+    port: u16,
+    value: u32
+)
+    reaches none
+{
+    match (port & 4u16) == 0u16 {
+        true -> {
+            d.selected = value;
+        },
+        false -> write(d, d.selected, value)
+    };
+}
+
+machine slot(
+    offset: u32
+) -> u32
+    reaches none
+{
+    transition offset {
+        0x18u32 -> 0u32,
+        0x28u32 -> 1u32,
+        0x2cu32 -> 2u32,
+        0x30u32 -> 3u32,
+        0x38u32 -> 4u32,
+        0xc4u32 -> 5u32,
+        0x170u32 -> 6u32,
+        0x410u32 -> 7u32,
+        0x178u32 -> 8u32,
+        0x1000u32 -> 9u32,
+        0x2160u32 -> 10u32,
+        0x2168u32 -> 11u32,
+        0x2820u32 -> 12u32,
+        0x2828u32 -> 13u32,
+        0x282cu32 -> 14u32,
+        0x3820u32 -> 15u32,
+        0x3828u32 -> 16u32,
+        0x382cu32 -> 17u32,
+        0x5000u32 -> 18u32,
+        0x5800u32 -> 19u32,
+        0x5808u32 -> 20u32,
+        0x5820u32 -> 21u32,
+        0x5b00u32 -> 22u32,
+        _ -> 24u32
+    }
+}
+
+machine ring_read(
+    r: |s|::Ring,
+    offset: u32
+) -> u32
+    reaches none
+{
+    transition offset {
+        0u32 -> (r.base & 0xffffffffu64) as u32,
+        4u32 -> (r.base >> 32u64) as u32,
+        8u32 -> r.bytes,
+        16u32 -> r.head,
+        24u32 -> r.tail,
+        _ -> 0u32
+    }
+}
+
+machine ring_write(
+    r: @mutable |s|::Ring,
+    offset: u32,
+    value: u32
+)
+    reaches none
+{
+    match offset {
+        0u32 -> {
+            r.base = (r.base & 0xffffffff00000000u64) | ((value & 0xfffffff0u32) as u64);
+        },
+        4u32 -> {
+            r.base = (r.base & 0xffffffffu64) | ((value as u64) <<% 32u64);
+        },
+        8u32 -> {
+            r.bytes = value & 0xfff80u32;
+        },
+        16u32 -> {
+            r.head = value & 65535u32;
+        },
+        24u32 -> {
+            r.tail = value & 65535u32;
+        },
+        _ -> {}
+    };
+}
+
+// Byte offset within the memory BAR or an IOADDR-selected offset.
+// Callers check PCI decoding before calling the register functions.
+public machine read(
+    d: @mutable |s|::Device,
+    offset: u32
+) -> u32
+    reaches none
+{
+    let reg: u32 = slot(offset);
+    let rar: u32 = (offset -% 0x5400u32) >> 2u32;
+    let mta: u32 = (offset -% 0x5200u32) >> 2u32;
+    let value: u32 = match {
+        !d.present || (offset & 3u32) != 0u32 -> 0u32,
+        offset == 0u32 -> d.ctrl,
+        offset == 8u32 && |s|::powered(@$d) -> 0x83u32,
+        offset == 0x10u32 -> |serial|::pins(@d.eeprom),
+        offset == 0x14u32 -> d.eeprom.read,
+        offset == 0x20u32 -> d.mdic,
+        offset == 0xc0u32 -> {
+            let cause: u32 = d.cause;
+            d.cause = 0u32;
+            cause
+        },
+        offset == 0xd0u32 -> d.mask,
+        offset == 0x100u32 -> d.rctl,
+        offset == 0x400u32 -> d.tctl,
+        offset >= 0x2800u32 && offset < 0x2820u32 -> ring_read(d.rx, offset -% 0x2800u32),
+        offset >= 0x3800u32 && offset < 0x3820u32 -> ring_read(d.tx, offset -% 0x3800u32),
+        offset == 0x4010u32 -> {
+            let n: u32 = d.missed;
+            d.missed = 0u32;
+            n
+        },
+        offset == 0x4074u32 -> {
+            let n: u32 = d.rx_packets;
+            d.rx_packets = 0u32;
+            n
+        },
+        offset == 0x4080u32 -> {
+            let n: u32 = d.tx_packets;
+            d.tx_packets = 0u32;
+            n
+        },
+        offset == 0x4088u32 -> (d.rx_bytes & 0xffffffffu64) as u32,
+        offset == 0x408cu32 -> {
+            let n: u32 = (d.rx_bytes >> 32u64) as u32;
+            d.rx_bytes = 0u64;
+            n
+        },
+        offset == 0x4090u32 -> (d.tx_bytes & 0xffffffffu64) as u32,
+        offset == 0x4094u32 -> {
+            let n: u32 = (d.tx_bytes >> 32u64) as u32;
+            d.tx_bytes = 0u64;
+            n
+        },
+        reg < 24u32 -> d.misc[reg],
+        rar < 32u32 -> d.rar[rar],
+        mta < 128u32 -> d.mta[mta],
+        _ -> 0u32
+    };
+    value
+}
+
+public machine write(
+    d: @mutable |s|::Device,
+    offset: u32,
+    value: u32
+)
+    reaches none
+{
+    let reg: u32 = slot(offset);
+    let rar: u32 = (offset -% 0x5400u32) >> 2u32;
+    let mta: u32 = (offset -% 0x5200u32) >> 2u32;
+    match {
+        !d.present || (offset & 3u32) != 0u32 -> {},
+        offset == 0u32 && (value & 0x04000000u32) != 0u32 -> |s|::reset(d),
+        offset == 0u32 -> {
+            d.ctrl = value;
+        },
+        offset == 0x10u32 -> |serial|::clock(@mutable d.eeprom, value),
+        offset == 0x14u32 -> {
+            d.eeprom.read = |serial|::eerd(value);
+        },
+        offset == 0x20u32 -> |serial|::mdic(d, value),
+        offset == 0xc0u32 -> {
+            d.cause = d.cause & (value ^ 0xffffffffu32);
+        },
+        offset == 0xc8u32 -> {
+            d.cause = d.cause | value;
+        },
+        offset == 0xd0u32 -> {
+            d.mask = d.mask | value;
+        },
+        offset == 0xd8u32 -> {
+            d.mask = d.mask & (value ^ 0xffffffffu32);
+        },
+        offset == 0x100u32 -> {
+            d.rctl = value;
+        },
+        offset == 0x400u32 -> {
+            d.tctl = value;
+        },
+        offset >= 0x2800u32 && offset < 0x2820u32 -> ring_write(@mutable d.rx, offset -% 0x2800u32, value),
+        offset >= 0x3800u32 && offset < 0x3820u32 -> ring_write(@mutable d.tx, offset -% 0x3800u32, value),
+        reg < 24u32 -> {
+            d.misc[reg] = value;
+        },
+        rar < 32u32 -> {
+            d.rar[rar] = value;
+        },
+        mta < 128u32 -> {
+            d.mta[mta] = value;
+        },
+        _ -> {}
+    };
+}

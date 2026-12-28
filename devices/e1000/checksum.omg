@@ -1,0 +1,94 @@
+// Legacy and extended TX descriptors carry the start and writeback
+// offsets of a ones-complement checksum. End is inclusive, zero selects
+// the end of the frame. The driver can pre-seed the checksum field.
+public machine insert(
+    frame: @mutable [u8],
+    context: u32
+) -> bool8
+    reaches none
+{
+    let start: u64 = (context & 255u32) as u64;
+    let at: u64 = ((context >> 8u32) & 255u32) as u64;
+    let end: u64 = match (context >> 16u32) == 0u32 {
+        true -> frame.length,
+        false -> ((context >> 16u32) as u64) + 1u64
+    };
+    let ok: bool8 = match start < end && end <= frame.length && at >= start && at + 1u64 < end && at < frame.length && at + 1u64 < frame.length {
+        true -> {
+            let sum: u32 = fold(@frame[start..end], 0u64, 0u32);
+            frame[at] = ((sum >> 8u32) & 255u32) as u8;
+            frame[at + 1u64] = (sum & 255u32) as u8;
+            true
+        },
+        false -> false
+    };
+    ok
+
+    machine fold(
+        data: @[u8],
+        offset: u64,
+        sum: u32
+    ) -> u32
+        requires offset <= data.length
+        terminates by data.length - offset
+        reaches none
+    {
+        let byte: u32 = match offset < data.length {
+            true -> data[offset] as u32,
+            false -> 0u32
+        };
+        let partial: u32 = match (offset & 1u64) == 0u64 {
+            true -> sum +% (byte <<% 8u32),
+            false -> sum +% byte
+        };
+        let next: u32 = (partial & 65535u32) +% (partial >> 16u32);
+        transition offset < data.length {
+            true -> fold(data, offset + 1u64, next),
+            false -> sum ^ 65535u32
+        }
+    }
+}
+
+public machine fcs(
+    data: @[u8]
+) -> u32
+    reaches none
+{
+    run(data, 0u64, 0xffffffffu32)
+
+    machine run(
+        data: @[u8],
+        offset: u64,
+        crc: u32
+    ) -> u32
+        requires offset <= data.length
+        terminates by data.length - offset
+        reaches none
+    {
+        let value: u32 = match offset < data.length {
+            true -> step(crc ^ (data[offset] as u32), 8u32),
+            false -> crc
+        };
+        transition offset < data.length {
+            true -> run(data, offset + 1u64, value),
+            false -> crc ^ 0xffffffffu32
+        }
+    }
+
+    machine step(
+        n: u32,
+        left: u32
+    ) -> u32
+        terminates by left
+        reaches none
+    {
+        let next: u32 = match (n & 1u32) != 0u32 {
+            true -> (n >> 1u32) ^ 0xedb88320u32,
+            false -> n >> 1u32
+        };
+        transition left > 1u32 {
+            true -> step(next, left - 1u32),
+            false -> next
+        }
+    }
+}

@@ -1,0 +1,138 @@
+use state.omg as s;
+use {omega}/language/core/collections/byte_observation.omg as b;
+
+public const INVALID: u64 = 0xffffffffffffffffu64;
+public data Translate = machine(address: u64, bytes: u64) -> u64;
+
+public machine flat(
+    address: u64,
+    bytes: u64
+) -> u64
+    reaches none
+{
+    address
+}
+
+public machine location<const Map: Translate>(
+    size: u64,
+    address: u64,
+    bytes: u64
+) -> u64
+    reaches none
+{
+    let offset: u64 = match address != 0u64 && bytes != 0u64 && address +% bytes > address {
+        true -> Map(address, bytes),
+        false -> INVALID
+    };
+    transition offset < size && bytes <= size -% offset {
+        true -> offset,
+        false -> INVALID
+    }
+}
+
+public data Window [copy] {
+    start: u64;
+    end: u64;
+    count: u32;
+}
+
+public machine window<const Map: Translate>(
+    size: u64,
+    r: |s|::Ring
+) -> Window
+    reaches none
+{
+    let n: u32 = r.bytes >> 4u32;
+    let base: u64 = location::<Map>(size, r.base, r.bytes as u64);
+    let ok: bool8 = base != INVALID && (r.base & 15u64) == 0u64 && (r.bytes & 127u32) == 0u32 && n >= 8u32 && n <= |s|::MAX_DESC;
+    transition ok {
+        true -> Window { start: base, end: base +% (r.bytes as u64), count: n },
+        false -> Window { .. }
+    }
+}
+
+public machine disjoint(
+    a: Window,
+    b: Window
+) -> bool8
+    reaches none
+{
+    a.count == 0u32 || b.count == 0u32 || a.end <= b.start || b.end <= a.start
+}
+
+public machine payload<const Map: Translate>(
+    size: u64,
+    address: u64,
+    bytes: u64,
+    a: Window,
+    b: Window
+) -> u64
+    reaches none
+{
+    let start: u64 = location::<Map>(size, address, bytes);
+    let span: Window = Window { start: start, end: start +% bytes, count: 1u32 };
+    let ok: bool8 = start != INVALID && disjoint(a, span) && disjoint(b, span);
+    transition ok {
+        true -> start,
+        false -> INVALID
+    }
+}
+
+public machine next(
+    index: u32,
+    count: u32
+) -> u32
+    reaches none
+{
+    transition index +% 1u32 < count {
+        true -> index +% 1u32,
+        false -> 0u32
+    }
+}
+
+public machine available(
+    r: |s|::Ring,
+    w: Window
+) -> u32
+    reaches none
+{
+    transition {
+        r.head >= w.count || r.tail >= w.count -> 0u32,
+        r.head <= r.tail -> r.tail - r.head,
+        _ -> w.count -% r.head +% r.tail
+    }
+}
+
+public data Descriptor [copy] {
+    address: u64;
+    cmd: u32;
+    extra: u32;
+}
+
+public machine at(
+    w: Window,
+    index: u32
+) -> u64
+    reaches none
+{
+    w.start +% ((index as u64) <<% 4u64)
+}
+
+public machine fetch(
+    ram: @[u8],
+    w: Window,
+    index: u32
+) -> Descriptor
+    reaches none
+{
+    let base: u64 = at(w, index);
+    let result: Descriptor = match base <= INVALID - 16u64 && base + 16u64 <= ram.length {
+        true -> Descriptor {
+                address: |b|::load_u64_le(ram, base),
+                cmd: |b|::load_u32_le(ram, base + 8u64),
+                extra: |b|::load_u32_le(ram, base + 12u64)
+            },
+        false -> Descriptor { .. }
+    };
+    result
+}

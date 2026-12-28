@@ -1,0 +1,262 @@
+// Version 1. All fields are little endian. Descriptor and payload bytes
+// remain in guest RAM. Restoring does not issue DMA or raise new causes.
+use state.omg as s;
+use serial.omg;
+use dma.omg;
+use {omega}/language/core/collections/byte_observation.omg as b;
+
+public const SIZE: u64 = 896u64;
+const MAGIC: u32 = 0x4e45534fu32;
+
+machine ring_valid(
+    r: |s|::Ring,
+    w: |dma|::Window,
+    enabled: bool8
+) -> bool8
+    reaches none
+{
+    (r.base & 15u64) == 0u64 && (r.bytes & 0xfff80u32) == r.bytes && r.head <= 65535u32 && r.tail <= 65535u32 && (!enabled || (r.bytes == 0u32
+        && r.head == r.tail) || (r.head < w.count && r.tail < w.count))
+}
+
+machine serial_valid(
+    e: |s|::Microwire
+) -> bool8
+    reaches none
+{
+    let read: u32 = match (e.read & 16u32) != 0u32 {
+        true -> |serial|::eerd(e.read | 1u32),
+        false -> e.read & 0xff00u32
+    };
+    let pending: bool8 = e.bits <= 9u32 && e.shift < (1u32 <<% e.bits);
+    let reading: bool8 = e.bits >= 9u32 && e.bits <= 24u32 && (e.shift >> 6u32) == 6u32;
+    (e.pins & 0x47u32) == e.pins && (e.output == 0u32 || (reading && e.output == 8u32)) && ((e.pins & 2u32) != 0u32 || e.bits == 0u32) && (pending || reading)
+        && read == e.read
+}
+
+public machine valid<const Map: |dma|::Translate>(
+    d: @|s|::Device,
+    ram: u64
+) -> bool8
+    reaches none
+{
+    let tx: |dma|::Window = |dma|::window::<Map>(ram, d.tx);
+    let rx: |dma|::Window = |dma|::window::<Map>(ram, d.rx);
+    let active: bool8 = (d.command & 4u32) != 0u32;
+    let phy: |s|::Device = |s|::attach();
+    d.present && (d.command & 0x407u32) == d.command && (d.bar & 0x1ffffu32) == 0u32 && (d.io & 63u32) == 1u32 && (d.ctrl & 0x04000000u32) == 0u32
+        && (d.mdic == 0u32 || (d.mdic & 0x90000000u32) == 0x10000000u32) && d.misc[23] == 0u32 && (d.phy[0] & 0x7dc0u16) == d.phy[0] && fixed(d, @phy, 0u32)
+        && serial_valid(d.eeprom) && ring_valid(d.tx, tx, active && (d.tctl & 2u32) != 0u32) && ring_valid(d.rx, rx, active && (d.rctl & 2u32) != 0u32)
+        && |dma|::disjoint(tx, rx)
+
+    machine fixed(
+        d: @|s|::Device,
+        initial: @|s|::Device,
+        i: u32
+    ) -> bool8
+        requires i < 32u32
+        terminates by 32u32 - i
+        reaches none
+    {
+        let expected: u16 = match {
+            i == 0u32 || i == 4u32 || i == 9u32 || i == 16u32 || i == 20u32 -> d.phy[i],
+            i == 1u32 && !|s|::powered(d) -> 0x7949u16,
+            i == 17u32 && !|s|::powered(d) -> 0u16,
+            _ -> initial.phy[i]
+        };
+        transition {
+            d.phy[i] != expected -> false,
+            i == 31u32 -> true,
+            _ -> fixed(d, initial, i + 1u32)
+        }
+    }
+}
+
+machine put_ring(
+    out: @mutable [u8],
+    r: |s|::Ring
+)
+    requires out.length == 16u64
+    reaches none
+{
+    |b|::store_u64_le(out, 0u64, r.base);
+    |b|::store_u32_le(out, 8u64, r.bytes);
+    |b|::store_u32_le(out, 12u64, r.head | (r.tail <<% 16u32));
+}
+
+machine get_ring(
+    src: @[u8]
+) -> |s|::Ring
+    requires src.length == 16u64
+    reaches none
+{
+    let ends: u32 = |b|::load_u32_le(src, 12u64);
+    |s|::Ring {
+        base: |b|::load_u64_le(src, 0u64),
+        bytes: |b|::load_u32_le(src, 8u64),
+        head: ends & 65535u32,
+        tail: ends >> 16u32
+    }
+}
+
+machine put_words(
+    out: @mutable [u8],
+    words: @[u32],
+    i: u64
+)
+    requires i <= words.length && words.length <= 128u64
+    terminates by words.length - i
+    reaches none
+{
+    let base: u64 = i * 4u64;
+    match i < words.length && base + 4u64 <= out.length {
+        true -> |b|::store_u32_le(out, base, words[i]),
+        false -> {}
+    };
+    transition i < words.length {
+        true -> put_words(out, words, i + 1u64),
+        false -> {}
+    }
+}
+
+machine get_words(
+    src: @[u8],
+    words: @mutable [u32],
+    i: u64
+)
+    requires i <= words.length && words.length <= 128u64
+    terminates by words.length - i
+    reaches none
+{
+    let base: u64 = i * 4u64;
+    match i < words.length && base + 4u64 <= src.length {
+        true -> {
+            words[i] = |b|::load_u32_le(src, base);
+        },
+        false -> {}
+    };
+    transition i < words.length {
+        true -> get_words(src, words, i + 1u64),
+        false -> {}
+    }
+}
+
+public machine save<const Map: |dma|::Translate>(
+    d: @|s|::Device,
+    ram: u64,
+    out: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let ready: bool8 = valid::<Map>(d, ram);
+    match ready && out.length == SIZE {
+        true -> {
+            |b|::store_u32_le(out, 0u64, MAGIC);
+            |b|::store_u32_le(out, 4u64, 1u32);
+            |b|::store_u32_le(out, 8u64, d.command);
+            |b|::store_u32_le(out, 12u64, d.bar);
+            |b|::store_u32_le(out, 16u64, d.io);
+            |b|::store_u32_le(out, 20u64, d.line as u32);
+            |b|::store_u32_le(out, 24u64, d.selected);
+            |b|::store_u32_le(out, 28u64, d.ctrl);
+            |b|::store_u32_le(out, 32u64, d.cause);
+            |b|::store_u32_le(out, 36u64, d.mask);
+            |b|::store_u32_le(out, 40u64, d.rctl);
+            |b|::store_u32_le(out, 44u64, d.tctl);
+            |b|::store_u32_le(out, 48u64, d.mdic);
+            |b|::store_u32_le(out, 52u64, d.eeprom.pins | d.eeprom.output);
+            |b|::store_u32_le(out, 56u64, d.eeprom.shift | (d.eeprom.bits <<% 16u32));
+            |b|::store_u32_le(out, 60u64, d.eeprom.read);
+            put_ring(@mutable out[64..80], d.tx);
+            put_ring(@mutable out[80..96], d.rx);
+            |b|::store_u32_le(out, 96u64, d.ip_context);
+            |b|::store_u32_le(out, 100u64, d.transport_context);
+            |b|::store_u32_le(out, 104u64, d.rx_packets);
+            |b|::store_u32_le(out, 108u64, d.tx_packets);
+            |b|::store_u64_le(out, 112u64, d.rx_bytes);
+            |b|::store_u64_le(out, 120u64, d.tx_bytes);
+            |b|::store_u64_le(out, 128u64, d.bad_dma);
+            |b|::store_u64_le(out, 136u64, d.unsupported);
+            |b|::store_u32_le(out, 144u64, d.missed);
+            |b|::store_u32_le(out, 148u64, (d.phy[0] as u32) | ((d.phy[4] as u32) <<% 16u32));
+            |b|::store_u32_le(out, 152u64, (d.phy[9] as u32) | ((d.phy[16] as u32) <<% 16u32));
+            |b|::store_u32_le(out, 156u64, d.phy[20] as u32);
+            put_words(@mutable out[160..288], @d.rar[..], 0u64);
+            put_words(@mutable out[288..800], @d.mta[..], 0u64);
+            put_words(@mutable out[800..], @d.misc[..], 0u64);
+        },
+        false -> {}
+    };
+    ready && out.length == SIZE
+}
+
+public machine restore<const Map: |dma|::Translate>(
+    d: @mutable |s|::Device,
+    ram: u64,
+    src: @[u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match src.length == SIZE && |b|::load_u32_le(src, 0u64) == MAGIC && |b|::load_u32_le(src, 4u64) == 1u32 && |b|::load_u32_le(src, 20u64) < 256u32
+            && |b|::load_u32_le(src, 156u64) < 65536u32 {
+        true -> {
+            mutable r: |s|::Device = |s|::attach();
+            r.command = |b|::load_u32_le(src, 8u64);
+            r.bar = |b|::load_u32_le(src, 12u64);
+            r.io = |b|::load_u32_le(src, 16u64);
+            r.line = src[20];
+            r.selected = |b|::load_u32_le(src, 24u64);
+            r.ctrl = |b|::load_u32_le(src, 28u64);
+            r.cause = |b|::load_u32_le(src, 32u64);
+            r.mask = |b|::load_u32_le(src, 36u64);
+            r.rctl = |b|::load_u32_le(src, 40u64);
+            r.tctl = |b|::load_u32_le(src, 44u64);
+            r.mdic = |b|::load_u32_le(src, 48u64);
+            let pins: u32 = |b|::load_u32_le(src, 52u64);
+            let shift: u32 = |b|::load_u32_le(src, 56u64);
+            r.eeprom.pins = pins & 0xfffffff7u32;
+            r.eeprom.output = pins & 8u32;
+            r.eeprom.shift = shift & 65535u32;
+            r.eeprom.bits = shift >> 16u32;
+            r.eeprom.read = |b|::load_u32_le(src, 60u64);
+            r.tx = get_ring(@src[64..80]);
+            r.rx = get_ring(@src[80..96]);
+            r.ip_context = |b|::load_u32_le(src, 96u64);
+            r.transport_context = |b|::load_u32_le(src, 100u64);
+            r.rx_packets = |b|::load_u32_le(src, 104u64);
+            r.tx_packets = |b|::load_u32_le(src, 108u64);
+            r.rx_bytes = |b|::load_u64_le(src, 112u64);
+            r.tx_bytes = |b|::load_u64_le(src, 120u64);
+            r.bad_dma = |b|::load_u64_le(src, 128u64);
+            r.unsupported = |b|::load_u64_le(src, 136u64);
+            r.missed = |b|::load_u32_le(src, 144u64);
+            let basic: u32 = |b|::load_u32_le(src, 148u64);
+            let options: u32 = |b|::load_u32_le(src, 152u64);
+            r.phy[0] = (basic & 65535u32) as u16;
+            r.phy[4] = (basic >> 16u32) as u16;
+            r.phy[9] = (options & 65535u32) as u16;
+            r.phy[16] = (options >> 16u32) as u16;
+            r.phy[20] = (|b|::load_u32_le(src, 156u64) & 65535u32) as u16;
+            match !|s|::powered(@r) {
+                true -> {
+                    r.phy[1] = 0x7949u16;
+                    r.phy[17] = 0u16;
+                },
+                false -> {}
+            };
+            get_words(@src[160..288], @mutable r.rar[..], 0u64);
+            get_words(@src[288..800], @mutable r.mta[..], 0u64);
+            get_words(@src[800..], @mutable r.misc[..], 0u64);
+            let accepted: bool8 = valid::<Map>(@r, ram);
+            match accepted {
+                true -> {
+                    $d = r;
+                },
+                false -> {}
+            };
+            accepted
+        },
+        false -> false
+    };
+    ok
+}

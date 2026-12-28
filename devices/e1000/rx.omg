@@ -1,0 +1,237 @@
+use state.omg as s;
+use dma.omg;
+use checksum.omg;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/collections/byte_observation.omg as b;
+
+public data Delivery [copy] {
+    case Disabled;
+    case Filtered;
+    case Full;
+    case Invalid;
+    case Delivered;
+}
+
+machine exact(
+    d: @|s|::Device,
+    low: u32,
+    high: u32,
+    index: u32
+) -> bool8
+    requires index <= 30u32
+    terminates by 30u32 - index
+    reaches none
+{
+    let hit: bool8 = d.rar[index] == low && (d.rar[index + 1u32] & 0x8000ffffu32) == (high | 0x80000000u32);
+    transition {
+        hit -> true,
+        index >= 29u32 -> false,
+        _ -> exact(d, low, high, index + 2u32)
+    }
+}
+
+machine accepts(
+    d: @|s|::Device,
+    frame: @[u8]
+) -> bool8
+    requires frame.length >= 14u64
+    reaches none
+{
+    let low: u32 = |b|::load_u32_le(frame, 0u64);
+    let high: u32 = (frame[4] as u32) | ((frame[5] as u32) <<% 8u32);
+    let shift: u32 = match (d.rctl >> 12u32) & 3u32 {
+        0u32 -> 4u32,
+        1u32 -> 3u32,
+        2u32 -> 2u32,
+        _ -> 0u32
+    };
+    let hash: u32 = (high >>% shift) & 4095u32;
+    let word: u32 = hash >> 5u32;
+    transition {
+        low == 0xffffffffu32 && high == 65535u32 -> (d.rctl & 0x8000u32) != 0u32,
+        (low & 1u32) != 0u32 -> (d.rctl & 16u32) != 0u32 || (word < 128u32 && (d.mta[word] & (1u32 <<% (hash & 31u32))) != 0u32),
+        (d.rctl & 8u32) != 0u32 -> true,
+        _ -> exact(d, low, high, 0u32)
+    }
+}
+
+machine buffer_size(
+    rctl: u32
+) -> u64
+    reaches none
+{
+    let control: u32 = (rctl >> 16u32) & 3u32;
+    let extended: bool8 = (rctl & 0x02000000u32) != 0u32;
+    transition {
+        (rctl & 0xc00u32) != 0u32 || (extended && control == 0u32) -> 0u64,
+        extended -> 32768u64 >>% control,
+        _ -> 2048u64 >>% control
+    }
+}
+
+// Read all destination addresses before writing the first byte. A
+// 1518-byte frame with FCS takes at most six 256-byte descriptors.
+data Plan {
+    start: [u64; 6];
+    count: u32;
+}
+
+machine gather<const Map: |dma|::Translate>(
+    plan: @mutable Plan,
+    ram: @[u8],
+    ring: |dma|::Window,
+    other: |dma|::Window,
+    index: u32,
+    left: u64,
+    unit: u64
+) -> bool8
+    requires left > 0u64 && unit > 0u64
+    terminates by left
+    reaches none
+{
+    let n: u64 = match left < unit {
+        true -> left,
+        false -> unit
+    };
+    let descriptor: |dma|::Descriptor = |dma|::fetch(ram, ring, index);
+    let base: u64 = |dma|::payload::<Map>(ram.length, descriptor.address, n, ring, other);
+    let at: u32 = plan.count;
+    let ok: bool8 = at < 6u32 && base != |dma|::INVALID && separate(@$plan, base, n, unit, at);
+    match ok && at < 6u32 {
+        true -> {
+            plan.start[at] = base;
+            plan.count = at + 1u32;
+        },
+        false -> {}
+    };
+    let next: u32 = |dma|::next(index, ring.count);
+    transition {
+        !ok -> false,
+        left <= unit -> true,
+        _ -> gather::<Map>(plan, ram, ring, other, next, left - unit, unit)
+    }
+
+    machine separate(
+        p: @Plan,
+        base: u64,
+        n: u64,
+        unit: u64,
+        left: u32
+    ) -> bool8
+        terminates by left
+        reaches none
+    {
+        let previous: u64 = match left > 0u32 && left <= 6u32 {
+            true -> p.start[left - 1u32],
+            false -> 0u64
+        };
+        transition {
+            left == 0u32 -> true,
+            previous < base +% n && base < previous +% unit -> false,
+            _ -> separate(p, base, n, unit, left - 1u32)
+        }
+    }
+}
+
+machine publish(
+    d: @mutable |s|::Device,
+    ram: @mutable [u8],
+    ring: |dma|::Window,
+    plan: @Plan,
+    frame: @[u8],
+    unit: u64,
+    at: u32
+)
+    requires at < 6u32
+    terminates by 6u32 - at
+    reaches none
+{
+    let offset: u64 = (at as u64) *% unit;
+    let last: bool8 = at + 1u32 == plan.count;
+    let n: u64 = match last {
+        true -> frame.length -% offset,
+        false -> unit
+    };
+    let descriptor: u64 = |dma|::at(ring, d.rx.head);
+    let status: u32 = match last {
+        true -> 7u32,
+        false -> 1u32
+    };
+    _ = |slice|::copy_bytes_range(frame, ram, offset, plan.start[at], n);
+    match descriptor <= |dma|::INVALID - 16u64 && descriptor + 16u64 <= ram.length {
+        true -> {
+            |b|::store_u32_le(ram, descriptor + 8u64, (n & 65535u64) as u32);
+            |b|::store_u32_le(ram, descriptor + 12u64, status);
+        },
+        false -> {}
+    };
+    d.rx.head = |dma|::next(d.rx.head, ring.count);
+    transition !last && at < 5u32 {
+        true -> publish(d, ram, ring, plan, frame, unit, at + 1u32),
+        false -> {}
+    }
+}
+
+public machine inject<const Map: |dma|::Translate>(
+    d: @mutable |s|::Device,
+    ram: @mutable [u8],
+    frame: @[u8]
+) -> Delivery
+    reaches none
+{
+    let ring: |dma|::Window = |dma|::window::<Map>(ram.length, d.rx);
+    let other: |dma|::Window = |dma|::window::<Map>(ram.length, d.tx);
+    let available: u32 = |dma|::available(d.rx, ring);
+    let size: u64 = buffer_size(d.rctl);
+    let padded: u64 = match frame.length < 60u64 {
+        true -> 60u64,
+        false -> frame.length
+    };
+    let bytes: u64 = match (d.rctl & 0x04000000u32) == 0u32 {
+        true -> padded +% 4u64,
+        false -> padded
+    };
+    mutable packet: [u8; 1522];
+    mutable plan: Plan = Plan { .. };
+    let result: Delivery = match {
+        !|s|::powered(@$d) || (d.command & 4u32) == 0u32 || (d.rctl & 2u32) == 0u32 -> Delivery::Disabled,
+        frame.length < 14u64 || frame.length >|s|::MAX_FRAME -> Delivery::Invalid,
+        frame.length >= 14u64 && !accepts(@$d, frame) -> Delivery::Filtered,
+        ring.count == 0u32 || d.rx.head >= ring.count || d.rx.tail >= ring.count || size == 0u64 || !|dma|::disjoint(ring, other) -> Delivery::Invalid,
+        (available as u64) *% size < bytes -> Delivery::Full,
+        bytes > 0u64 && bytes <= 1522u64 && size > 0u64 && gather::<Map>(@mutable plan, @ram[..], ring, other, d.rx.head, bytes, size) -> {
+            _ = |slice|::copy_bytes_range(frame, @mutable packet[..], 0u64, 0u64, frame.length);
+            match bytes > padded && padded <= 1518u64 {
+                true -> {
+                    let crc: u32 = |checksum|::fcs(@packet[..padded]);
+                    |b|::store_u32_le(@mutable packet[..], padded, crc);
+                },
+                false -> {}
+            };
+            publish(d, ram, ring, @plan, @packet[..bytes], size, 0u32);
+            d.rx_packets = d.rx_packets +% 1u32;
+            d.rx_bytes = d.rx_bytes +% padded +% 4u64;
+            d.cause = d.cause | 0x80u32;
+            let threshold: u32 = ring.count >>% (1u32 + ((d.rctl >> 8u32) & 3u32));
+            match |dma|::available(d.rx, ring) <= threshold {
+                true -> {
+                    d.cause = d.cause | 16u32;
+                },
+                false -> {}
+            };
+            Delivery::Delivered
+        },
+        _ -> Delivery::Invalid
+    };
+    match result {
+        Delivery::Full -> {
+            d.missed = d.missed +% 1u32;
+            d.cause = d.cause | 64u32;
+        },
+        Delivery::Invalid -> {
+            d.bad_dma = d.bad_dma +% 1u64;
+        },
+        _ -> {}
+    };
+    result
+}

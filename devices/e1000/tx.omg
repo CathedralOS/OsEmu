@@ -1,0 +1,160 @@
+use state.omg as s;
+use dma.omg;
+use checksum.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public data Result [copy] {
+    case Idle;
+    case Context;
+    case Waiting;
+    case Invalid;
+    case Unsupported;
+    case Packet(length: u64);
+}
+
+data Batch [copy] {
+    result: Result;
+    used: u32;
+    ip: u32;
+    transport: u32;
+}
+
+// Stage data before writing any guest descriptor. A driver can publish
+// a partial packet by advancing TDT and append the EOP in a later write.
+machine stage<const Map: |dma|::Translate>(
+    ram: @[u8],
+    frame: @mutable [u8],
+    ring: |dma|::Window,
+    other: |dma|::Window,
+    index: u32,
+    left: u32,
+    used: u32,
+    count: u64,
+    ip: u32,
+    transport: u32,
+    unsupported: bool8
+) -> Batch
+    requires left > 0u32
+    terminates by left
+    reaches none
+{
+    let entry: |dma|::Descriptor = |dma|::fetch(ram, ring, index);
+    let extended: bool8 = (entry.cmd & 0x20000000u32) != 0u32;
+    let context: bool8 = extended && (entry.cmd & 0x00f00000u32) == 0u32;
+    let size: u64 = match extended {
+        true -> (entry.cmd & 0xfffffu32) as u64,
+        false -> (entry.cmd & 65535u32) as u64
+    };
+    let finish: u64 = count +% size;
+    let more: bool8 = (entry.cmd & 0x01000000u32) == 0u32;
+    let skip: bool8 = unsupported || finish >|s|::MAX_FRAME || (entry.cmd & 0x40000000u32) != 0u32 || (extended && ((entry.cmd & 0x04f00000u32) != 0x00100000u32));
+    let start: u64 = |dma|::payload::<Map>(ram.length, entry.address, size, ring, other);
+    let moved: bool8 = skip || size == 0u64 || (start != |dma|::INVALID && |slice|::copy_bytes_range(ram, frame, start, count, size));
+    let next: u32 = |dma|::next(index, ring.count);
+    let action: u32 = match extended {
+        true -> (entry.extra >> 8u32) & 3u32,
+        false -> 0u32
+    };
+    let legacy: u32 = ((entry.cmd >> 8u32) & 0xff00u32) | ((entry.extra >> 8u32) & 255u32);
+    let invalid: bool8 = !context && !skip && moved && !more && finish <= frame.length && (((action & 1u32) != 0u32 && !|checksum|::insert(
+        @mutable frame[..finish],
+        ip
+    )) || ((action & 2u32) != 0u32 && !|checksum|::insert(@mutable frame[..finish], transport)) || (!extended && (entry.cmd & 0x04000000u32) != 0u32
+        && !|checksum|::insert(@mutable frame[..finish], legacy)));
+    transition {
+        context && used == 0u32 ->
+            Batch {
+                result: Result::Context,
+                used: 1u32,
+                ip: (entry.address & 0xffffffffu64) as u32,
+                transport: (entry.address >> 32u64) as u32
+            },
+        context || !moved -> Batch { result: Result::Invalid, .. },
+        more && left > 1u32 -> stage::<Map>(ram, frame, ring, other, next, left - 1u32, used +% 1u32, finish, ip, transport, skip),
+        more -> Batch { result: Result::Waiting, .. },
+        skip || invalid || finish < 14u64 -> Batch { result: Result::Unsupported, used: used +% 1u32, .. },
+        _ -> Batch {
+                result: Result::Packet { length: finish },
+                used: used +% 1u32,
+                ..
+            }
+    }
+}
+
+machine complete(
+    d: @mutable |s|::Device,
+    ram: @mutable [u8],
+    ring: |dma|::Window,
+    left: u32,
+    status: u8
+)
+    requires left > 0u32
+    terminates by left
+    reaches none
+{
+    let at: u64 = |dma|::at(ring, d.tx.head) +% 12u64;
+    let entry: |dma|::Descriptor = |dma|::fetch(@ram[..], ring, d.tx.head);
+    match at < ram.length && (entry.cmd & 0x18000000u32) != 0u32 {
+        true -> {
+            ram[at] = status;
+            d.cause = d.cause | 1u32;
+        },
+        false -> {}
+    };
+    d.tx.head = |dma|::next(d.tx.head, ring.count);
+    match d.tx.head == d.tx.tail {
+        true -> {
+            d.cause = d.cause | 2u32;
+        },
+        false -> {}
+    };
+    transition left > 1u32 {
+        true -> complete(d, ram, ring, left - 1u32, status),
+        false -> {}
+    }
+}
+
+public machine drain<const Map: |dma|::Translate>(
+    d: @mutable |s|::Device,
+    ram: @mutable [u8],
+    frame: @mutable [u8]
+) -> Result
+    reaches none
+{
+    let ring: |dma|::Window = |dma|::window::<Map>(ram.length, d.tx);
+    let other: |dma|::Window = |dma|::window::<Map>(ram.length, d.rx);
+    let pending: u32 = |dma|::available(d.tx, ring);
+    let active: bool8 = |s|::powered(@$d) && (d.command & 4u32) != 0u32 && (d.tctl & 2u32) != 0u32;
+    let batch: Batch = match {
+        !active || d.tx.head == d.tx.tail -> Batch { result: Result::Idle, .. },
+        pending == 0u32 || !|dma|::disjoint(ring, other) || frame.length < |s|::MAX_FRAME -> Batch { result: Result::Invalid, .. },
+        pending > 0u32 -> stage::<Map>(@ram[..], frame, ring, other, d.tx.head, pending, 0u32, 0u64, d.ip_context, d.transport_context, false),
+        _ -> Batch { result: Result::Invalid, .. }
+    };
+    match batch.result {
+        Result::Context -> {
+            d.ip_context = batch.ip;
+            d.transport_context = batch.transport;
+        },
+        Result::Invalid -> {
+            d.bad_dma = d.bad_dma +% 1u64;
+        },
+        Result::Unsupported -> {
+            d.unsupported = d.unsupported +% 1u64;
+        },
+        Result::Packet { length } -> {
+            d.tx_packets = d.tx_packets +% 1u32;
+            d.tx_bytes = d.tx_bytes +% length +% 4u64;
+        },
+        _ -> {}
+    };
+    let status: u8 = match batch.result in Result::Unsupported {
+        true -> 9u8,
+        false -> 1u8
+    };
+    match batch.used > 0u32 {
+        true -> complete(d, ram, ring, batch.used, status),
+        false -> {}
+    };
+    batch.result
+}

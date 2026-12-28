@@ -1,0 +1,116 @@
+// Guest-visible 82540EM state. Data buffers and descriptor ownership
+// remain in caller RAM. Only a doorbell or explicit injection moves data.
+public const CONFIG_ADDRESS: u32 = 0x80002000u32;
+public const IRQ: u8 = 10u8;
+public const MMIO: u32 = 0xfebc0000u32;
+public const PORTS: u32 = 0xc101u32;
+public const MAX_DESC: u32 = 4096u32;
+public const MAX_FRAME: u64 = 1518u64;
+
+public data Ring [copy] {
+    base: u64;
+    bytes: u32;
+    head: u32;
+    tail: u32;
+}
+
+public data Microwire [copy] {
+    pins: u32;
+    shift: u32;
+    bits: u32;
+    output: u32;
+    read: u32;
+}
+
+public data Device [copy] {
+    present: bool8;
+    command: u32;
+    bar: u32;
+    io: u32;
+    line: u8;
+    selected: u32;
+    ctrl: u32;
+    cause: u32;
+    mask: u32;
+    rctl: u32;
+    tctl: u32;
+    mdic: u32;
+    eeprom: Microwire;
+    phy: [u16; 32];
+    tx: Ring;
+    rx: Ring;
+    rar: [u32; 32];
+    mta: [u32; 128];
+    misc: [u32; 24];
+    ip_context: u32;
+    transport_context: u32;
+    rx_packets: u32;
+    tx_packets: u32;
+    rx_bytes: u64;
+    tx_bytes: u64;
+    missed: u32;
+    bad_dma: u64;
+    unsupported: u64;
+}
+
+public machine interrupt(
+    d: @Device
+) -> bool8
+    reaches none
+{
+    d.present && (d.command & 0x400u32) == 0u32 && (d.cause & d.mask) != 0u32
+}
+
+public machine powered(
+    d: @Device
+) -> bool8
+    reaches none
+{
+    d.present && (d.phy[0] & 0x0800u16) == 0u16
+}
+
+public machine attach(
+) -> Device
+    reaches none
+{
+    mutable d: Device = Device { present: true, bar: MMIO, io: PORTS, line: IRQ, .. };
+    reset(@mutable d);
+    d
+}
+
+public machine reset(
+    d: @mutable Device
+)
+    reaches none
+{
+    let pci: Device = Device {
+        present: d.present,
+        command: d.command,
+        bar: d.bar,
+        io: d.io,
+        line: d.line,
+        selected: d.selected,
+        ctrl: 0x00000241u32,
+        bad_dma: d.bad_dma,
+        unsupported: d.unsupported,
+        ..
+    };
+    $d = pci;
+    // Same hardware address as the alternative isolated VirtIO guest.
+    d.rar[0] = 2u32;
+    d.rar[1] = 0x80000100u32;
+    d.misc[9] = 0x00100030u32;
+    d.phy[0] = 0x1140u16;
+    d.phy[1] = 0x796du16;
+    d.phy[2] = 0x0141u16;
+    d.phy[3] = 0x0c21u16;
+    d.phy[4] = 0x0de1u16;
+    d.phy[5] = 0x0de1u16;
+    d.phy[6] = 1u16;
+    d.phy[9] = 0x0e00u16;
+    d.phy[10] = 0x3c00u16;
+    d.phy[15] = 0x3000u16;
+    d.phy[16] = 0x0360u16;
+    d.phy[17] = 0xac00u16;
+    d.phy[20] = 0x0d60u16;
+}

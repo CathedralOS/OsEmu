@@ -370,7 +370,19 @@ count in the command header. A failed DMA cannot consume saved sense or
 change the tray. See the [OVMF command table setup](https://github.com/tianocore/edk2/blob/master/MdeModulePkg/Bus/Ata/AtaAtapiPassThru/AhciMode.c#L498-L525)
 and [QEMU optical identification](https://github.com/qemu/qemu/blob/master/hw/ide/core.c#L237-L279).
 
-The profile omits MSI-X, power transitions,
+The disk accepts STANDBY IMMEDIATE (E0h), IDLE IMMEDIATE (E1h) and
+CHECK POWER MODE (E5h). A queued or ordinary data transfer wakes a
+standby disk immediately. IDENTIFY and host controller reset preserve
+the mode. The [storage checkpoint](../storage_state/) carries it in
+byte 18 of the AHCI port record. The [Linux ATA command definitions](https://github.com/torvalds/linux/blob/master/include/linux/ata.h)
+give the command codes.
+
+Resuming the [ext4 shell checkpoint](../../machines/cold_checkpoint/#stop-on-serial-output)
+and issuing `$b poweroff -fn` after remount, readback and unmount
+completed E0h and reached ACPI S5. The controller counted 59 disk
+commands, 12 optical commands, 71 MSI deliveries and zero errors.
+
+The profile omits MSI-X, link power transitions,
 hotplug and port multipliers. Linux can log a link power management
 warning and keep the port at full power. Windows remains unverified.
 

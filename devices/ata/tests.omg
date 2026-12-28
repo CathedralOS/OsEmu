@@ -1,4 +1,5 @@
 use ata.omg;
+use identify.omg;
 use trim.omg;
 use sparse.omg as pages;
 use {omega}/language/core/collections/byte_observation.omg as bytes;
@@ -191,6 +192,105 @@ machine issue<'disk>(
     put(drive, 0x174u16, (sector >> 8u32) & 255u32);
     put(drive, 0x175u16, (sector >> 16u32) & 255u32);
     put(drive, 0x177u16, command);
+}
+
+machine issue_ext<'disk>(
+    drive: @mutable |ata|::Drive<'disk>,
+    count: u32,
+    sector: u64,
+    command: u32
+)
+    crashes? Trap
+{
+    // The lower nibble in the device register must have no effect.
+    put(drive, 0x176u16, 0xedu32);
+    put(drive, 0x172u16, (count >> 8u32) & 255u32);
+    put(drive, 0x173u16, ((sector >> 24u64) & 255u64) as u32);
+    put(drive, 0x174u16, ((sector >> 32u64) & 255u64) as u32);
+    put(drive, 0x175u16, ((sector >> 40u64) & 255u64) as u32);
+    put(drive, 0x172u16, count & 255u32);
+    put(drive, 0x173u16, (sector & 255u64) as u32);
+    put(drive, 0x174u16, ((sector >> 8u64) & 255u64) as u32);
+    put(drive, 0x175u16, ((sector >> 16u64) & 255u64) as u32);
+    put(drive, 0x177u16, command);
+}
+
+machine extended_registers()
+    satisfies AtaTests::run
+{
+    let total: u64 = 0x1020_3040u64;
+    check(|identify|::word(60u64, total) == 0xffffu16 && |identify|::word(61u64, total) == 0xfffu16);
+    check(|identify|::word(83u64, total) == 0x7400u16 && |identify|::word(86u64, total) == 0x3400u16);
+    check(|identify|::word(100u64, total) == 0x3040u16 && |identify|::word(101u64, total) == 0x1020u16);
+    check(|identify|::word(102u64, total) == 0u16 && |identify|::word(103u64, total) == 0u16);
+    check(!|ata|::in_range(total, 0x0fff_ffffu64, 2u64, false) && |ata|::in_range(total, 0x0fff_ffffu64, 2u64, true));
+    mutable raw: [u8; 2048];
+    mutable d: |ata|::Drive = |ata|::attach(@mutable raw[..]);
+    issue_ext(@mutable d, 0x7123u32, 0x1425_3647_5869u64, 0x34u32);
+    check(get(@mutable d, 0x177u16) == 0x51u32 && get(@mutable d, 0x171u16) == 0x10u32);
+    check(get(@mutable d, 0x172u16) == 0x23u32 && get(@mutable d, 0x173u16) == 0x69u32);
+    put(@mutable d, 0x376u16, 128u32);
+    check(get(@mutable d, 0x172u16) == 0x71u32 && get(@mutable d, 0x173u16) == 0x36u32);
+    check(get(@mutable d, 0x174u16) == 0x25u32 && get(@mutable d, 0x175u16) == 0x14u32);
+    put(@mutable d, 0x171u16, 0u32);
+    check(get(@mutable d, 0x174u16) == 0x58u32 && get(@mutable d, 0x175u16) == 0x47u32);
+    issue_ext(@mutable d, 1u32, 0x8000_0000_0001u64, 0x34u32);
+    check(get(@mutable d, 0x177u16) == 0x51u32 && get(@mutable d, 0x171u16) == 0x10u32);
+    issue(@mutable d, 1u32, 1u32, 0x30u32);
+    sector_words(@mutable d, true, 0x5100u32, 256u64);
+    issue_ext(@mutable d, 1u32, 1u64, 0x24u32);
+    sector_words(@mutable d, false, 0x5100u32, 256u64);
+    put(@mutable d, 0x177u16, 0xeau32);
+    check(get(@mutable d, 0x177u16) == 0x50u32);
+}
+
+machine extended_sparse_carry()
+    satisfies AtaTests::run
+{
+    mutable backing: [u8; 655368];
+    mutable d: |ata|::Drive = |ata|::attach(@mutable backing[..]);
+    check(|ata|::blank(@mutable d, 0x0100_0100u64) && d.layout.capacity == 2u64);
+    // Cross both a physical page boundary and the low 24-bit bank.
+    issue_ext(@mutable d, 2u32, 0x00ff_ffffu64, 0x34u32);
+    check(get(@mutable d, 0x177u16) == 0x58u32 && !|ata|::interrupt(@d));
+    sector_words(@mutable d, true, 0x2400u32, 256u64);
+    check(|ata|::address(@d.controller) == 0x0100_0000u64 && get(@mutable d, 0x173u16) == 0u32);
+    put(@mutable d, 0x376u16, 128u32);
+    check(get(@mutable d, 0x173u16) == 1u32 && get(@mutable d, 0x176u16) == 0xedu32);
+    sector_words(@mutable d, true, 0x2500u32, 256u64);
+    check(d.layout.allocated == 2u64 && get(@mutable d, 0x177u16) == 0x50u32);
+    issue_ext(@mutable d, 2u32, 0x00ff_ffffu64, 0x24u32);
+    check(get(@mutable d, 0x173u16) == 0xffu32);
+    sector_words(@mutable d, false, 0x2400u32, 512u64);
+    check(get(@mutable d, 0x177u16) == 0x50u32);
+    issue_ext(@mutable d, 2u32, 0x0100_00ffu64, 0x34u32);
+    check(get(@mutable d, 0x171u16) == 0x10u32 && !d.layout.exhausted);
+}
+
+machine extended_counts()
+    satisfies AtaTests::run
+{
+    mutable backing: [u8; 67588];
+    mutable sector: [u32; 256];
+    mutable d: |ata|::Drive = |ata|::attach(@mutable backing[..]);
+    check(|ata|::blank(@mutable d, 65537u64));
+    issue_ext(@mutable d, 257u32, 0u64, 0x24u32);
+    read_identify(@mutable d, @mutable sector, 256u64);
+    check(get(@mutable d, 0x172u16) == 0u32 && get(@mutable d, 0x177u16) == 0x58u32);
+    put(@mutable d, 0x376u16, 128u32);
+    check(get(@mutable d, 0x172u16) == 1u32 && |ata|::remaining(@d.controller) == 256u64);
+    read_identify(@mutable d, @mutable sector, 256u64);
+    check(get(@mutable d, 0x172u16) == 0u32 && |ata|::remaining(@d.controller) == 255u64);
+    put(@mutable d, 0x376u16, 4u32);
+    put(@mutable d, 0x376u16, 0u32);
+    issue_ext(@mutable d, 0u32, 1u64, 0x24u32);
+    check(|ata|::remaining(@d.controller) == 65536u64);
+    read_identify(@mutable d, @mutable sector, 256u64);
+    check(|ata|::remaining(@d.controller) == 65535u64 && d.controller.count_high == 255u8);
+    put(@mutable d, 0x376u16, 4u32);
+    put(@mutable d, 0x376u16, 0u32);
+    issue_ext(@mutable d, 0u32, 1u64, 0x34u32);
+    check(d.layout.exhausted && d.layout.allocated == 0u64 && get(@mutable d, 0x171u16) == 4u32);
 }
 
 machine read_identify<'disk>(

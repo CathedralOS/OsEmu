@@ -27,6 +27,11 @@ public data Controller [copy] {
     head: u8;
     count: u8;
     lba: u64;
+    // Every write to a count or address register shifts its old byte
+    // into the high bank. Extended commands ignore the head nibble.
+    count_high: u8;
+    lba_high: u32;
+    extended: bool8;
     status: u8;
     error: u8;
     irq: bool8;
@@ -72,6 +77,9 @@ machine reset(
         head: 0xA0u8,
         count: 1u8,
         lba: 1u64,
+        count_high: 0u8,
+        lba_high: 0u32,
+        extended: false,
         status: status,
         error: 1u8,
         irq: false,
@@ -126,6 +134,42 @@ public machine interrupt<'disk>(
     drive.controller.irq && (drive.controller.control & 6u8) == 0u8
 }
 
+public machine address(
+    task: @Controller
+) -> u64
+    reaches none
+{
+    transition task.extended {
+        true -> ((task.lba_high as u64) <<% 24u64) | (task.lba & 0x00ff_ffffu64),
+        false -> task.lba
+    }
+}
+
+public machine remaining(
+    task: @Controller
+) -> u64
+    reaches none
+{
+    let count: u64 = ((task.count_high as u64) <<% 8u64) | (task.count as u64);
+    transition {
+        task.extended && count == 0u64 -> 65536u64,
+        task.extended -> count,
+        task.count == 0u8 -> 256u64,
+        _ -> task.count as u64
+    }
+}
+
+public machine in_range(
+    total: u64,
+    first: u64,
+    count: u64,
+    extended: bool8
+) -> bool8
+    reaches none
+{
+    first < total && count != 0u64 && count <= total - first && (extended || (first <= |sparse|::LBA28_SECTORS && count - 1u64 <= |sparse|::LBA28_SECTORS - first))
+}
+
 machine abort(
     task: @mutable Controller,
     error: u8
@@ -133,6 +177,7 @@ machine abort(
     reaches none
 {
     task.phase = Phase::Idle;
+    task.extended = false;
     task.status = READY | 1u8;
     task.error = error;
     task.irq = true;
@@ -146,11 +191,10 @@ machine begin(
 )
     reaches none
 {
-    // ATA encodes a request for 256 sectors with a count byte of zero.
-    let amount: u64 = match task.count == 0u8 {
-        true -> 256u64,
-        false -> task.count as u64
-    };
+    task.extended = command == 0x24u8 || command == 0x34u8;
+    let read: bool8 = command == 0x20u8 || command == 0x24u8;
+    let write: bool8 = command == 0x30u8 || command == 0x34u8;
+    let valid: bool8 = in_range(sectors, address(task), remaining(task), task.extended);
     task.error = 0u8;
     task.cursor = 0u64;
     task.irq = true;
@@ -159,7 +203,7 @@ machine begin(
             task.phase = Phase::Identify;
             task.status = DATA_READY;
         },
-        command == 0xE7u8 -> {
+        command == 0xE7u8 || command == 0xeau8 -> {
             task.phase = Phase::Idle;
             task.status = READY;
         },
@@ -170,9 +214,9 @@ machine begin(
             task.phase = Phase::Idle;
             task.status = READY;
         },
-        (command != 0x20u8 && command != 0x30u8) || (task.head & 0x40u8) == 0u8 -> abort(task, ABORT),
-        task.lba >= sectors || amount > sectors -% task.lba -> abort(task, NO_SECTOR),
-        command == 0x20u8 -> {
+        !(read || write) || (task.head & 0x40u8) == 0u8 -> abort(task, ABORT),
+        !valid -> abort(task, NO_SECTOR),
+        read -> {
             task.phase = Phase::ReadSectors;
             task.status = DATA_READY;
         },
@@ -193,17 +237,34 @@ machine advance(
     match task.cursor == 256u64 {
         true -> {
             task.cursor = 0u64;
+            let done: bool8 = task.phase == Phase::Identify || remaining(task) == 1u64;
             match task.phase != Phase::Identify {
                 true -> {
+                    let next: u64 = address(task) +% 1u64;
+                    match task.extended {
+                        true -> {
+                            task.lba = (task.lba & 0x0f00_0000u64) | (next & 0xffffffu64);
+                            task.lba_high = ((next >> 24u64) & 0xffffffu64) as u32;
+                            match task.count == 0u8 {
+                                true -> {
+                                    task.count_high = task.count_high -% 1u8;
+                                },
+                                false -> {}
+                            };
+                        },
+                        false -> {
+                            task.lba = next & |sparse|::LBA28_SECTORS;
+                        }
+                    };
                     task.count = task.count -% 1u8;
-                    task.lba = task.lba +% 1u64;
-                    task.irq = task.irq || task.count != 0u8 || task.phase == Phase::WriteSectors;
+                    task.irq = task.irq || !done || task.phase == Phase::WriteSectors;
                 },
                 false -> {}
             };
-            match task.phase == Phase::Identify || task.count == 0u8 {
+            match done {
                 true -> {
                     task.phase = Phase::Idle;
+                    task.extended = false;
                     task.status = READY;
                 },
                 false -> {}
@@ -220,7 +281,7 @@ machine receive_word<'disk>(
 {
     let total: u64 = sectors(drive);
     let cursor: u64 = drive.controller.cursor;
-    let lba: u64 = drive.controller.lba;
+    let lba: u64 = address(@drive.controller);
     let offset: u64 = (lba <<% 9u64) | (cursor <<% 1u64);
     let high: u64 = offset +% 1u64;
     let value: u16 = match {
@@ -285,16 +346,17 @@ machine send_word(
     let cursor: u64 = task.cursor;
     let low: u64 = cursor <<% 1u64;
     let high: u64 = low +% 1u64;
+    let lba: u64 = address(task);
     match {
         task.phase != Phase::WriteSectors || cursor >= 256u64 -> abort(task, ABORT),
-        task.lba >= total -> abort(task, NO_SECTOR),
+        lba >= total -> abort(task, NO_SECTOR),
         low < 512u64 && high < 512u64 -> {
             task.staging[low] = (value & 0xFFu32) as u8;
             task.staging[high] = ((value >> 8u32) & 0xFFu32) as u8;
             let committed: bool8 = match {
                 cursor != 255u64 -> true,
-                layout.mode in |sparse|::Mode::Sparse -> |sparse|::write(media, layout, task.lba, @task.staging[..]),
-                _ -> |slice|::copy_bytes_range(@task.staging[..], media, 0u64, task.lba <<% 9u64, 512u64)
+                layout.mode in |sparse|::Mode::Sparse -> |sparse|::write(media, layout, lba, @task.staging[..]),
+                _ -> |slice|::copy_bytes_range(@task.staging[..], media, 0u64, lba <<% 9u64, 512u64)
             };
             match committed {
                 true -> advance(task),
@@ -311,14 +373,19 @@ machine register_read(
 ) -> u8
     reaches none
 {
-    let value: u8 = match port {
-        0x171u16 -> task.error,
-        0x172u16 -> task.count,
-        0x173u16 -> (task.lba & 255u64) as u8,
-        0x174u16 -> ((task.lba >> 8u64) & 255u64) as u8,
-        0x175u16 -> ((task.lba >> 16u64) & 255u64) as u8,
-        0x176u16 -> task.head | (((task.lba >> 24u64) & 15u64) as u8),
-        0x177u16 -> {
+    let hob: bool8 = (task.control & 128u8) != 0u8;
+    let value: u8 = match {
+        hob && port == 0x172u16 -> task.count_high,
+        hob && port == 0x173u16 -> (task.lba_high & 255u32) as u8,
+        hob && port == 0x174u16 -> ((task.lba_high >> 8u32) & 255u32) as u8,
+        hob && port == 0x175u16 -> ((task.lba_high >> 16u32) & 255u32) as u8,
+        port == 0x171u16 -> task.error,
+        port == 0x172u16 -> task.count,
+        port == 0x173u16 -> (task.lba & 255u64) as u8,
+        port == 0x174u16 -> ((task.lba >> 8u64) & 255u64) as u8,
+        port == 0x175u16 -> ((task.lba >> 16u64) & 255u64) as u8,
+        port == 0x176u16 -> task.head | (((task.lba >> 24u64) & 15u64) as u8),
+        port == 0x177u16 -> {
             task.irq = false;
             task.status
         },
@@ -336,6 +403,12 @@ machine register_write(
     reaches none
 {
     let byte: u64 = value as u64;
+    match port != ALT_STATUS {
+        true -> {
+            task.control = task.control & 127u8;
+        },
+        false -> {}
+    };
     match {
         port == ALT_STATUS -> {
             match ((task.control ^ value) & 4u8) != 0u8 {
@@ -358,15 +431,19 @@ machine register_write(
             task.features = value;
         },
         port == 0x172u16 -> {
+            task.count_high = task.count;
             task.count = value;
         },
         port == 0x173u16 -> {
+            task.lba_high = (task.lba_high & 0xffff00u32) | ((task.lba & 255u64) as u32);
             task.lba = (task.lba & 0x0FFF_FF00u64) | byte;
         },
         port == 0x174u16 -> {
+            task.lba_high = (task.lba_high & 0xff00ffu32) | ((task.lba & 0xff00u64) as u32);
             task.lba = (task.lba & 0x0FFF_00FFu64) | (byte <<% 8u64);
         },
         port == 0x175u16 -> {
+            task.lba_high = (task.lba_high & 0x00ffffu32) | ((task.lba & 0xff0000u64) as u32);
             task.lba = (task.lba & 0x0F00_FFFFu64) | (byte <<% 16u64);
         },
         port == STATUS -> begin(task, value, sectors),
@@ -415,11 +492,9 @@ public machine write<'disk>(
             register_write(@mutable drive.controller, port, (value & 255u32) as u8, total);
             match port == STATUS && drive.controller.phase == Phase::WriteSectors && drive.layout.mode in |sparse|::Mode::Sparse {
                 true -> {
-                    let amount: u64 = match drive.controller.count == 0u8 {
-                        true -> 256u64,
-                        false -> drive.controller.count as u64
-                    };
-                    match !|sparse|::room(drive.media, drive.layout, drive.controller.lba, amount) {
+                    let amount: u64 = remaining(@drive.controller);
+                    let first: u64 = address(@drive.controller);
+                    match !|sparse|::room(drive.media, drive.layout, first, amount) {
                         true -> {
                             drive.layout.exhausted = true;
                             abort(@mutable drive.controller, ABORT);

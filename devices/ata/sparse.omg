@@ -6,7 +6,12 @@ use {omega}/language/core/collections/slice.omg;
 
 public const PAGE: u64 = 65536u64;
 public const SECTORS: u64 = 128u64;
-public const MAX_SECTORS: u64 = 0x0FFF_FFFFu64;
+// OSAD v1 stores the sector count in a 32-bit field. The physical
+// slot budget is independent of the logical capacity and also bounds
+// the ATA discard ownership bitmap.
+public const LBA28_SECTORS: u64 = 0x0FFF_FFFFu64;
+public const MAX_SECTORS: u64 = 0xFFFF_FFFFu64;
+public const MAX_SLOTS: u64 = 0x20_0000u64;
 
 public data Mode [copy] {
     case Raw;
@@ -41,7 +46,7 @@ public machine required(
     reaches none
 {
     let count: u64 = pages(sectors);
-    transition slots > 0u64 && slots <= count {
+    transition slots > 0u64 && slots <= count && slots <= MAX_SLOTS {
         true -> count *% 4u64 +% slots *% PAGE,
         false -> 0u64
     }
@@ -56,9 +61,10 @@ public machine create(
     let count: u64 = pages(sectors);
     let table: u64 = count *% 4u64;
     let slots: u64 = (backing.length -% table) >> 16u64;
-    let capacity: u64 = match slots < count {
-        true -> slots,
-        false -> count
+    let capacity: u64 = match {
+        slots >= MAX_SLOTS && count >= MAX_SLOTS -> MAX_SLOTS,
+        slots < count -> slots,
+        _ -> count
     };
     let result: Layout = match table > 0u64 && table <= backing.length && capacity > 0u64 {
         true -> {
@@ -97,8 +103,8 @@ public machine slot(
     }
 }
 
-// A single ATA request touches at most three pages. Check all of them
-// before reporting DRQ so a capacity error cannot partially write a run.
+// An unaligned 65,536-sector extended request touches up to 513 pages.
+// Check the entire range before DRQ, DMA, or a checkpointed continuation.
 public machine room(
     backing: @[u8],
     layout: Layout,
@@ -109,10 +115,11 @@ public machine room(
 {
     let final: u64 = first +% count -% 1u64;
     let needed: u64 = (final >> 7u64) -% (first >> 7u64) +% 1u64;
-    let end: u64 = layout.table +% layout.capacity *% PAGE;
+    let end: u64 = required(layout.sectors, layout.capacity);
+    let table: u64 = pages(layout.sectors) *% 4u64;
     transition {
-        !(layout.mode in Mode::Sparse) || count == 0u64 || count > 256u64 || final < first || final >= layout.sectors -> false,
-        end > backing.length || layout.allocated > layout.capacity || needed > 3u64 -> false,
+        !(layout.mode in Mode::Sparse) || count == 0u64 || count > 65536u64 || final < first || final >= layout.sectors -> false,
+        end == 0u64 || end > backing.length || layout.table != table || layout.allocated > layout.capacity || needed > 513u64 -> false,
         _ -> available(backing, layout, first >> 7u64, needed, layout.capacity -% layout.allocated)
     }
 
@@ -202,7 +209,7 @@ public machine write(
                 layout.exhausted = true;
                 false
             },
-            next <= 0x20_0000u64 && start < end && end <= backing.length -> {
+            next <= MAX_SLOTS && start < end && end <= backing.length -> {
                 |slice|::fill_bytes(@mutable backing[start..end], 0u8);
                 mutable entry: [u8; 4];
                 |b|::store_u32_le(@mutable entry[..], 0u64, next as u32);

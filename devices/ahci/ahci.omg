@@ -36,6 +36,7 @@ public data Controller [copy] {
     active: u32;
     error: |ncq|::Error;
     present: bool8;
+    standby: bool8;
     initial: bool8;
     failed: bool8;
     wide: bool8;
@@ -284,6 +285,7 @@ machine receive<const Map: |dma|::Translate>(
         _ -> 0u32
     };
     let amount: u32 = match {
+        power && c.standby -> 0u32,
         power -> 255u32,
         signature -> 1u32,
         c.optical.enabled && c.last == 0xa0u8 -> 3u32,
@@ -343,6 +345,22 @@ machine issue<'d, const Map: |dma|::Translate>(
             c.last = result.opcode;
             c.tfd = result.tfd;
             c.status = c.status | result.cause;
+            // Standby belongs to the disk. CHECK POWER MODE, IDENTIFY
+            // and unsuccessful commands do not spin it back up.
+            match !c.optical.enabled && result.tfd == 0x50u32 {
+                true -> {
+                    match {
+                        result.opcode == 0xe0u8 -> {
+                            c.standby = true;
+                        },
+                        result.opcode == 0xe1u8 || (result.bytes != 0u64 && result.opcode != 0xecu8 && result.opcode != 0x2fu8) -> {
+                            c.standby = false;
+                        },
+                        _ -> {}
+                    };
+                },
+                false -> {}
+            };
             match result.reset {
                 true -> {
                     c.error = |ncq|::Error { .. };
@@ -440,10 +458,12 @@ public machine write_port<'d, const Map: |dma|::Translate>(
                     let bar: u32 = c.bar;
                     let line: u8 = c.line;
                     let present: bool8 = c.present;
+                    let standby: bool8 = c.standby;
                     let wide: bool8 = c.wide;
                     let optical: |packet|::Device = c.optical;
                     let capability: |msi|::Capability = c.msi;
                     $c = reset(present);
+                    c.standby = standby;
                     c.msi = capability;
                     c.msi.asserted = false;
                     c.wide = wide;

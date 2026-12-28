@@ -57,7 +57,7 @@ stored here. A diskless machine uses an empty suffix.
    returned `size` is the total suffix length. Its `first` and `second`
    descriptors report `bytes` for writable backing and `length` for
    encoded data. Check allocation limits before reserving either arena.
-   An empty sparse image can encode a 68,727,865,344-byte arena in a
+   An empty sparse image can encode a 68,853,694,464-byte arena in a
    2,048-byte header. Raw lengths are exact. Larger sparse buffers retain
    the saved slot limit.
 3. Use `payload.validate(osst, src)` for standalone preflight. It
@@ -107,10 +107,19 @@ its sector from the restored medium. The [tests](tests.omg) resume
 both channels during transfers, finish a sector after 255 words,
 and round-trip a sparse read with separate OSAD and OSST records.
 
+ATA slot byte 11 marks an active extended transfer. Byte 12 holds the
+high sector count and bytes 13–15 hold LBA bits 24–47. This preserves
+the high register bank during setup and the high-order byte selector
+in device control. Earlier OSST records decode with the extended flag
+clear and zero high registers. Restore checks the complete remaining
+range and rejects an extended flag on an idle or IDENTIFY task.
+
 ## SATA recovery
 
 The SATA records retain PCI and port registers, queued tags, error
-log, counters, packet medium state and MSI programming and latch.
+log, counters, disk standby, packet medium state and MSI programming
+and latch. Port byte 18 holds standby for an attached disk. An optical
+port cannot use this bit.
 The command engine runs synchronously. A submitted command can wait
 for the FIS receiver or command engine to start. Its descriptors and
 received FIS area live in guest RAM. Restore the matching RAM before

@@ -25,11 +25,11 @@ length, 68,719,476,736 bytes.
   logical byte offset using `Filesystem::write_at` and sets the exact file
   length. No writes fill the gaps. Some filesystems allocate physical
   storage for holes. Allow room for the entire logical disk on such hosts.
-- `--from-raw[=MIB]` accepts 4–268,435,455 whole 512-byte sectors and
+- `--from-raw[=MIB]` accepts 4–4,294,967,295 whole 512-byte sectors and
   stores each nonzero page. The optional budget is 1–65,536 MiB in
   64 KiB pages. Omitting it selects 2,047 pages. A small disk caps
   the budget at its own page count. The reset runner accepts whole
-  GiB disk sizes from 1 to 127. Use the matching `--sparse=GIB,MIB`.
+  GiB disk sizes from 1 to 2,047. Use the matching `--sparse=GIB,MIB`.
 - A raw file carries no allocation table or write budget. Converting
   it back preserves sector contents. Explicitly allocated zero pages
   become holes, and a different budget also changes the OSAD bytes.

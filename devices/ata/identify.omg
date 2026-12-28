@@ -1,4 +1,7 @@
-// Cathedral's secondary data volume advertises LBA28 and FLUSH CACHE.
+// Retain Cathedral's LBA28 identity for small disks. Large sparse disks
+// use the 48-bit addressing feature set and report saturated legacy size.
+use sparse.omg;
+
 // ATA text fields carry the first character in the most significant byte.
 machine text_word(
     text: @[u8],
@@ -25,6 +28,11 @@ public machine word(
 ) -> u16
     reaches none
 {
+    let large: bool8 = sectors > |sparse|::LBA28_SECTORS;
+    let legacy: u64 = match large {
+        true -> |sparse|::LBA28_SECTORS,
+        false -> sectors
+    };
     transition {
         index == 0u64 -> 0x0040u16,
         index >= 10u64 && index < 20u64 -> text_word("CATHEDRAL-LAB-DATA", index -% 10u64),
@@ -33,13 +41,19 @@ public machine word(
         // LBA and IORDY, PIO modes 0 through 4. No DMA support.
         index == 49u64 -> 0x0A00u16,
         index == 53u64 -> 0x0002u16,
-        index == 60u64 -> (sectors & 0xFFFFu64) as u16,
-        index == 61u64 -> ((sectors >> 16u64) & 0xFFFFu64) as u16,
+        index == 60u64 -> (legacy & 0xFFFFu64) as u16,
+        index == 61u64 -> ((legacy >> 16u64) & 0xFFFFu64) as u16,
         index == 64u64 -> 3u16,
         index == 67u64 -> 240u16,
         index == 68u64 -> 120u16,
         // Report the LBA generation explicitly. A zero version sends
         // libata down the obsolete pre-ATA4 geometry setup path.
+        large && index == 80u64 -> 0x0070u16,
+        large && index == 83u64 -> 0x7400u16,
+        large && index == 86u64 -> 0x3400u16,
+        large && index == 87u64 -> 0x4000u16,
+        large && index == 100u64 -> (sectors & 0xFFFFu64) as u16,
+        large && index == 101u64 -> ((sectors >> 16u64) & 0xFFFFu64) as u16,
         index == 80u64 -> 0x0010u16,
         index == 83u64 -> 0x5000u16,
         index == 86u64 -> 0x1000u16,

@@ -209,6 +209,64 @@ machine sparse_read()
     check(target.drive.controller.cursor == 2u64);
 }
 
+machine extended_task_file()
+    satisfies StorageStateTests::run
+{
+    mutable arena: [u8; 589832];
+    mutable sector: [u8; 512];
+    mutable disk: |ide|::Controller = |ide|::attach(@mutable arena[..]);
+    mutable sata: |ahci|::Controller = |ahci|::reset(false);
+    mutable optical: |ahci|::Controller = |pair|::optical(false);
+    mutable saved: [u8; 2048];
+    mutable again: [u8; 2048];
+    disk.fixed_ports = true;
+    check(|ide|::blank_primary(@mutable disk, 0x0100_0100u64));
+    sector[2] = 0x42u8;
+    check(|sparse|::write(disk.drive.media, @mutable disk.drive.layout, 0x0100_0000u64, @sector[..]));
+    // Old records use zero for both high banks and the active EXT flag.
+    check(|record|::save(@disk, @sata, @optical, 0u64, @mutable saved[..]));
+    check(|stream|::zeros(@saved[267..272], 0u64));
+    check(|record|::restore(@mutable disk, @mutable sata, @mutable optical, 0u64, @saved[..]));
+    saved[267] = 1u8;
+    check(!|record|::restore(@mutable disk, @mutable sata, @mutable optical, 0u64, @saved[..]));
+    // Stop with the high and low banks programmed but before issuing
+    // the 256-sector extended read. Software reset clears both banks.
+    check(|ide|::write(@mutable disk, 0x1f6u16, 1u8, 0xe0u32));
+    bank(@mutable disk, 1u32);
+    bank(@mutable disk, 0u32);
+    check(|record|::save(@disk, @sata, @optical, 0u64, @mutable saved[..]));
+    check(saved[267] == 0u8 && saved[268] == 1u8 && saved[269] == 1u8);
+    check(|ide|::write(@mutable disk, 0x3f6u16, 1u8, 4u32));
+    check(|record|::restore(@mutable disk, @mutable sata, @mutable optical, 0u64, @saved[..]));
+    check(|ide|::write(@mutable disk, 0x1f7u16, 1u8, 0x24u32));
+    check(|ide|::read(@mutable disk, 0x1f0u16, 2u8).value == 0u32);
+    check(|ide|::write(@mutable disk, 0x3f6u16, 1u8, 128u32));
+    check(|record|::save(@disk, @sata, @optical, 0u64, @mutable saved[..]));
+    check(saved[267] == 1u8 && saved[268] == 1u8 && saved[269] == 1u8);
+    check(|ide|::write(@mutable disk, 0x3f6u16, 1u8, 4u32));
+    saved[270] = 1u8;
+    check(!|record|::restore(@mutable disk, @mutable sata, @mutable optical, 0u64, @saved[..]));
+    saved[270] = 0u8;
+    saved[268] = 2u8;
+    check(!|record|::restore(@mutable disk, @mutable sata, @mutable optical, 0u64, @saved[..]));
+    saved[268] = 1u8;
+    check(disk.drive.controller.status == 0x80u8 && |record|::restore(@mutable disk, @mutable sata, @mutable optical, 0u64, @saved[..]));
+    check(|record|::save(@disk, @sata, @optical, 0u64, @mutable again[..]) && |slice|::bytes_equal(@saved[..], @again[..]));
+    check(|ide|::read(@mutable disk, 0x1f3u16, 1u8).value == 1u32 && |ide|::read(@mutable disk, 0x1f0u16, 2u8).value == 0x42u32);
+
+    machine bank<'a>(
+        disk: @mutable |ide|::Controller<'a>,
+        value: u32
+    )
+        crashes? Trap
+    {
+        check(|ide|::write(disk, 0x1f2u16, 1u8, value));
+        check(|ide|::write(disk, 0x1f3u16, 1u8, value));
+        check(|ide|::write(disk, 0x1f4u16, 1u8, 0u32));
+        check(|ide|::write(disk, 0x1f5u16, 1u8, 0u32));
+    }
+}
+
 machine queued_dma()
     satisfies StorageStateTests::run
 {
@@ -329,7 +387,9 @@ machine sparse_sata_pair()
     check(|ahci|::config_write(@mutable sata, 36u8, 4u8, 0xa0000000u32));
     |pair|::write::<|dma|::flat>(@mutable sata, @mutable optical, @mutable ram[..], @mutable disk.drive, @image[..], 0x104u32, 1u32);
     |pair|::write::<|dma|::flat>(@mutable sata, @mutable optical, @mutable ram[..], @mutable disk.drive, @image[..], 0x18cu32, 2u32);
+    sata.standby = true;
     check(|record|::save(@disk, @sata, @optical, 2048u64, @mutable saved[..]));
+    check(saved[1426] == 1u8 && saved[1682] == 0u8);
     sata = |ahci|::reset64(true);
     optical = |pair|::optical(true);
     |ahci|::offer_msi(@mutable sata);
@@ -337,8 +397,11 @@ machine sparse_sata_pair()
     check(!|record|::restore(@mutable disk, @mutable sata, @mutable optical, 2048u64, @saved[..]));
     check(sata.bar == |ahci|::BASE && optical.fbu == 0u32);
     saved[1667] = 1u8;
+    saved[1682] = 1u8;
+    check(!|record|::restore(@mutable disk, @mutable sata, @mutable optical, 2048u64, @saved[..]) && !sata.standby);
+    saved[1682] = 0u8;
     check(|record|::restore(@mutable disk, @mutable sata, @mutable optical, 2048u64, @saved[..]));
-    check(sata.bar == 0xa0000000u32 && sata.clbu == 1u32 && optical.fbu == 2u32);
+    check(sata.standby && sata.bar == 0xa0000000u32 && sata.clbu == 1u32 && optical.fbu == 2u32);
     saved[1420] = 1u8;
     check(!|record|::restore(@mutable disk, @mutable sata, @mutable optical, 2048u64, @saved[..]));
     disk.drive.controller.irq = true;
@@ -467,7 +530,7 @@ machine payload_limits()
     |bytes|::store_u64_le(@mutable saved[..], 288u64, |sparse|::MAX_SECTORS);
     |bytes|::store_u64_le(@mutable saved[..], 296u64, |stream|::MAX_PAGED_SLOTS);
     let large: |payload|::Layout = |payload|::header(@saved[..]);
-    check(large.valid && large.first.bytes == 68727865344u64 && large.size == 2048u64);
+    check(large.valid && large.first.bytes == 68853694464u64 && large.size == 2048u64);
     |bytes|::store_u64_le(@mutable saved[..], 296u64, |stream|::MAX_PAGED_SLOTS + 1u64);
     check(!|payload|::header(@saved[..]).valid);
     |bytes|::store_u64_le(@mutable saved[..], 24u64, 0xffffffffffffffffu64);

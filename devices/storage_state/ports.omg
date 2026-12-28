@@ -80,7 +80,8 @@ machine valid(
     let interrupts: u32 = c.status | c.enable;
     let irq: bool8 = (interrupts & 0x6000002bu32) == interrupts && ((c.status & c.enable) == 0u32 || (c.pending & 1u32) != 0u32);
     let counts: bool8 = c.errors <= c.issued && c.high_transfers <= c.issued -% c.errors;
-    caps && pci && ranges && running && status && irq && counts && c.control <= 4095u32 && log(@c.error, c.optical.enabled) && packet_state(c, length)
+    let power: bool8 = !c.standby || (c.present && !c.optical.enabled);
+    caps && pci && power && ranges && running && status && irq && counts && c.control <= 4095u32 && log(@c.error, c.optical.enabled) && packet_state(c, length)
 }
 
 public machine inactive(
@@ -151,6 +152,7 @@ machine pack(
     out[15] = c.optical.medium.change;
     out[16] = c.optical.medium.sense;
     out[17] = c.optical.medium.asc;
+    out[18] = bit(c.standby);
     |b|::store_u32_le(out, 20u64, c.command);
     |b|::store_u32_le(out, 24u64, c.bar);
     |b|::store_u32_le(out, 28u64, c.ghc);
@@ -191,6 +193,7 @@ public machine unpack(
 {
     |ahci|::Controller {
         present: src[0] == 1u8,
+        standby: src[18] == 1u8,
         initial: src[1] == 1u8,
         failed: src[2] == 1u8,
         wide: src[3] == 1u8,

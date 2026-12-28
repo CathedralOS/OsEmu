@@ -28,6 +28,36 @@ machine check(
     }
 }
 
+machine extended_geometry()
+    satisfies AtaStreamTests::run
+{
+    // Maximal logical disk, with only the final 127-sector page allocated.
+    mutable image: [u8; 68096];
+    let d: |sparse|::Layout = |sparse|::Layout {
+        mode: |sparse|::Mode::Sparse,
+        sectors: |sparse|::MAX_SECTORS,
+        table: 134217728u64,
+        capacity: 1u64,
+        allocated: 1u64,
+        ..
+    };
+    |stream|::write_header(@mutable image[..2048], d);
+    |b|::store_u64_le(@mutable image[..], 2048u64, 0x1ff_ffffu64);
+    image[67079] = 0x59u8;
+    let valid_hash: u64 = |codec|::fnv1a_hash_bytes(@image[8..]);
+    |b|::store_u64_le(@mutable image[..], 0u64, valid_hash);
+    let h: |stream|::Info = |stream|::inspect(@image[..]);
+    check(h.status in |stream|::Status::Ok && h.required == 134283264u64 && h.sectors == 0xffff_ffffu64);
+    mutable c: |paged|::Cursor = |paged|::begin(@image[..2048], image.length, h.sectors, 1u64, false);
+    check(|paged|::verify_record(@mutable c, @image[2048..67592]) && |paged|::finish(@mutable c, @image[67592..]) in |stream|::Status::Ok);
+    image[67080] = 0x43u8;
+    let tail_hash: u64 = |codec|::fnv1a_hash_bytes(@image[8..]);
+    |b|::store_u64_le(@mutable image[..], 0u64, tail_hash);
+    check(|stream|::inspect(@image[..]).status in |stream|::Status::Padding);
+    check(|sparse|::required(0x1_0000_0000u64, 1u64) == 0u64);
+    check(|sparse|::required(d.sectors, |sparse|::MAX_SLOTS + 1u64) == 0u64);
+}
+
 machine empty_image()
     satisfies AtaStreamTests::run
 {

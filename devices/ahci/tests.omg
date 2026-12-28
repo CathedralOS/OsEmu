@@ -499,6 +499,35 @@ machine high_slot_and_control()
     check(c.tfd == 0x451u32 && c.errors == 1u64 && c.ci == 1u32);
 }
 
+machine standby_and_wake()
+    satisfies AhciTests::run
+{
+    mutable ram: [u8; 16384];
+    mutable media: [u8; 4096];
+    mutable d: |ata|::Drive = |ata|::attach(@mutable media[..]);
+    mutable c: |ahci|::Controller = ready(@mutable ram[..], @mutable d);
+    prepare(@mutable ram[..], 0u32, 0xe0u32, 0u32, 0u32);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x138u32, 1u32);
+    check(c.standby && c.tfd == 0x50u32 && c.ci == 0u32 && c.status == 1u32 && c.errors == 0u64);
+    prepare(@mutable ram[..], 0u32, 0xe5u32, 0u32, 0u32);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x138u32, 1u32);
+    check(c.standby && |transfer|::get(@ram[..], 0x84cu64) == 0u32);
+    prepare(@mutable ram[..], 0x10000u32, 0xecu32, 0x2000u32, 512u32);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x138u32, 1u32);
+    check(c.standby && c.errors == 0u64);
+    prepare(@mutable ram[..], 0x10000u32, 0x25u32, 0x2000u32, 512u32);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x138u32, 1u32);
+    check(!c.standby && c.read_bytes == 512u64);
+    prepare(@mutable ram[..], 0u32, 0xe0u32, 0u32, 0u32);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x138u32, 1u32);
+    prepare(@mutable ram[..], 0u32, 0xe1u32, 0u32, 0u32);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x138u32, 1u32);
+    check(!c.standby && c.errors == 0u64);
+    prepare(@mutable ram[..], 0x10000u32, 0xe0u32, 0x2000u32, 512u32);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x138u32, 1u32);
+    check(!c.standby && c.tfd == 0x451u32 && c.errors == 1u64 && c.written_bytes == 0u64);
+}
+
 machine invalid_descriptors()
     satisfies AhciTests::run
 {

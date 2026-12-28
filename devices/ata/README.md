@@ -13,7 +13,7 @@ and [PIO transfer contract](https://github.com/CathedralOS/Cathedral/blob/fcfec0
 | Port | Width | Behavior |
 | --- | --- | --- |
 | `0x170` | Word | 256 little-endian transfers per sector |
-| `0x171–0x176` | Byte | Error, count, LBA28 address and drive selection |
+| `0x171–0x176` | Byte | Error, count, address registers and drive selection |
 | `0x177` | Byte | Command or status. Reading status acknowledges the disk interrupt |
 | `0x376` | Byte | Software reset, interrupt masking or alternate status. Reading keeps the interrupt pending |
 
@@ -23,6 +23,24 @@ and FLUSH CACHE. The count byte encodes 1–256 sectors, with zero selecting
 256. The complete LBA range must fit before the first transfer. A write
 updates the image only after word 256. Reset or an interrupted command
 discards the unfinished sector and preserves earlier complete sectors.
+
+## Extended addressing
+
+READ SECTORS EXT (24h), WRITE SECTORS EXT (34h) and FLUSH CACHE EXT
+(EAh) are available on either backing. Smaller disks keep the Cathedral
+IDENTIFY response. Disks with more than 268,435,455 sectors advertise
+the ATA-6 48-bit addressing feature set, saturate words 60–61 at
+`0x0fffffff` and return the full size in words 100–103.
+
+Write the high count and LBA bytes to `0x172–0x175`, then write the low
+bytes to those same ports. Extended commands ignore the drive/head
+register's low nibble. The 16-bit count selects 1–65,536 sectors, with
+zero selecting the maximum. Set device control bit 7 (HOB) to read the
+high bank. A task file register write clears HOB. Software reset clears
+both banks and cancels the transfer. The [checkpoint](../storage_state/)
+retains both banks even during setup. A legacy command cannot cross the
+28-bit boundary. The full 48-bit starting address is checked before DRQ,
+including high bytes beyond the supported disk geometry.
 
 ## Sparse backing
 
@@ -39,6 +57,10 @@ reads as zeros, even with a reused arena. The first completed sector
 write in a page claims and clears one physical slot. A zero-valued
 write also counts. There is no implicit reclamation.
 
+The sparse geometry accepts up to 4,294,967,295 sectors (2 TiB minus
+512 bytes). Physical backing is capped separately at 2,097,152 slots.
+The reset runner and OSAD codec use lower slot limits.
+
 The [AHCI controller](../ahci/#discard-and-flush) can explicitly
 release a whole page with ATA TRIM. PIIX and AHCI can reopen the
 same OSAD image. The PIO path does not advertise DMA or TRIM.
@@ -54,7 +76,7 @@ and cold boot examples.
 
 Operations complete synchronously. FLUSH CACHE acknowledges completion
 to the supplied in-memory image. Persistence across host failure requires
-a separate storage provider. The current profile omits CHS, DMA, LBA48,
+a separate storage provider. The current profile omits CHS, DMA,
 ATAPI, a second device, media latency and write caching. Unsupported
 commands set the guest error register. Unsupported access widths and
 ports propagate to the caller.

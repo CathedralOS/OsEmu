@@ -1,11 +1,13 @@
 # Sparse primary ATA disks
 
-The reset runner can present a blank 1–127 GiB LBA28 primary disk
+The reset runner can present a blank 1–2,047 GiB primary disk
 with a separately bounded write budget. Use `--sparse=GIB[,MIB]` or
 `--sparse-out=GIB[,MIB]` after any RAM, frame or shell option, before
 `--cdrom` or `--secondary`. A final path after VARS supplies a
 previously exported OSAD image. Omit it for a blank disk. The size
-must match on every load.
+must match on every load. At 128 GiB and above the PIIX drive
+advertises [LBA48](../ata/#extended-addressing). AHCI already supports
+extended addressing at every disk size.
 
 - `--sparse=GIB[,MIB]` keeps the primary private for the duration of the run.
   Add `--disk-out=NEW.osad` immediately after this option to save it
@@ -31,7 +33,8 @@ With the second number omitted the runner preserves an imported
 budget up to the original limit.
 
 **Host memory pressure is real.** The runner reserves the chosen
-budget plus four bytes per logical page (4 MiB for a 64 GiB disk)
+budget plus four bytes per logical page (4 MiB for a 64 GiB disk,
+just under 128 MiB at the largest size)
 and eight bytes of private bookkeeping. On macOS, host pages become
 resident as they are touched. Other hosts may charge the whole
 reservation immediately. Importing or writing many pages can exhaust

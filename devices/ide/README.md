@@ -2,8 +2,11 @@
 
 The [IDE controller](ide.omg) presents PCI device `8086:7111` at
 `00:01.1`. It uses the [ATA controller](../ata/README.md) to attach a
-writable LBA28 disk as the primary master. Supply `ide.attach` with a
-borrowed image of 4 through 2²⁸ − 1 complete 512-byte sectors. Empty,
+writable disk as the primary master. Supply `ide.attach` with a
+borrowed raw image of 4 through 2²⁸ − 1 complete 512-byte sectors.
+For [extended addressing](../ata/#extended-addressing), call
+`ide.blank_primary` with a dedicated sparse arena and a sector count
+up to 2³² − 1. Both channels support extended PIO commands. Empty,
 short and misaligned images present an empty primary channel.
 
 Use `ide.attach_cd(disk, cd)` to install the optional

@@ -42,8 +42,8 @@ machine ready(
         true -> 0x80u8,
         false -> 0x50u8
     };
-    t.features == 0u8 && t.transfer == 0u8 && t.head == 0xa0u8 && t.count == 1u8 && t.lba == 1u64 && t.status == status && t.error == 1u8 && !t.irq
-        && t.phase == |ata|::Phase::Idle && t.cursor == 0u64
+    !t.extended && t.count_high == 0u8 && t.lba_high == 0u32 && t.features == 0u8 && t.transfer == 0u8 && t.head == 0xa0u8 && t.count == 1u8 && t.lba == 1u64
+        && t.status == status && t.error == 1u8 && !t.irq && t.phase == |ata|::Phase::Idle && t.cursor == 0u64
 }
 
 machine transfer<'d>(
@@ -53,12 +53,10 @@ machine transfer<'d>(
 ) -> bool8
     reaches none
 {
-    let count: u64 = match t.count == 0u8 {
-        true -> 256u64,
-        false -> t.count as u64
-    };
+    let count: u64 = |ata|::remaining(t);
+    let lba: u64 = |ata|::address(t);
     let active: bool8 = (t.head & 16u8) == 0u8 && t.error == 0u8 && t.status == 0x58u8 && t.cursor < 256u64;
-    let pio: bool8 = (t.head & 64u8) != 0u8 && t.lba < total && count <= total -% t.lba;
+    let pio: bool8 = (t.head & 64u8) != 0u8 && |ata|::in_range(total, lba, count, t.extended);
     let paged: bool8 = d.layout.mode in |sparse|::Mode::Sparse;
     mutable bytes: [u8; 512];
     let ok: bool8 = match {
@@ -69,8 +67,8 @@ machine transfer<'d>(
         t.phase == |ata|::Phase::Identify -> true,
         !pio -> false,
         !paged -> true,
-        t.phase == |ata|::Phase::WriteSectors -> |sparse|::room(@d.media[..], d.layout, t.lba, count),
-        _ -> |sparse|::read(@d.media[..], d.layout, t.lba, @mutable bytes[..]) && (t.cursor == 0u64 || |slice|::bytes_equal(@bytes[..], @t.staging[..]))
+        t.phase == |ata|::Phase::WriteSectors -> |sparse|::room(@d.media[..], d.layout, lba, count),
+        _ -> |sparse|::read(@d.media[..], d.layout, lba, @mutable bytes[..]) && (t.cursor == 0u64 || |slice|::bytes_equal(@bytes[..], @t.staging[..]))
     };
     ok
 }
@@ -93,8 +91,9 @@ machine valid<'d>(
         _ -> false
     };
     let mode: bool8 = t.transfer <= 1u8 || (t.transfer >= 8u8 && t.transfer <= 12u8);
-    state.valid && geometry && total > 0u64 && t.lba <= |sparse|::MAX_SECTORS && (t.head & 15u8) == 0u8 && mode && (!attached_to_sata || (ready(@t)
-        && t.control == 0u8)) && transfer(d, @t, total)
+    let banks: bool8 = t.lba <= |sparse|::LBA28_SECTORS && t.lba_high <= 0xffffffu32 && (!t.extended || t.phase == |ata|::Phase::ReadSectors || t.phase == |ata|::Phase::WriteSectors);
+    state.valid && geometry && total > 0u64 && banks && (t.head & 15u8) == 0u8 && mode && (!attached_to_sata || (ready(@t) && t.control == 0u8))
+        && transfer(d, @t, total)
 }
 
 public machine encode<'d>(
@@ -136,6 +135,16 @@ public machine encode<'d>(
         true -> 1u8,
         false -> 0u8
     };
+    // Older OSST v1 records have zeroes here. The high bank survives
+    // a checkpoint even between the two passes of task file setup.
+    out[11] = match t.extended {
+        true -> 1u8,
+        false -> 0u8
+    };
+    out[12] = t.count_high;
+    out[13] = (t.lba_high & 255u32) as u8;
+    out[14] = ((t.lba_high >> 8u32) & 255u32) as u8;
+    out[15] = ((t.lba_high >> 16u32) & 255u32) as u8;
     |b|::store_u64_le(out, 16u64, t.lba);
     |b|::store_u64_le(out, 24u64, t.cursor);
     |b|::store_u64_le(out, 32u64, |ata|::sectors(d));
@@ -167,6 +176,9 @@ public machine decode<'d>(
         status: src[7],
         error: src[8],
         irq: src[9] == 1u8,
+        extended: src[11] == 1u8,
+        count_high: src[12],
+        lba_high: (src[13] as u32) | ((src[14] as u32) <<% 8u32) | ((src[15] as u32) <<% 16u32),
         lba: |b|::load_u64_le(src, 16u64),
         cursor: |b|::load_u64_le(src, 24u64),
         ..
@@ -175,7 +187,8 @@ public machine decode<'d>(
         t.cursor >= 256u64 -> false,
         t.cursor == 0u64 -> true,
         phase == |ata|::Phase::WriteSectors -> |slice|::copy_bytes_range(src, @mutable t.staging[..], 64u64, 0u64, t.cursor <<% 1u64),
-        phase == |ata|::Phase::ReadSectors && d.layout.mode in |sparse|::Mode::Sparse -> |sparse|::read(@d.media[..], d.layout, t.lba, @mutable t.staging[..]),
+        phase == |ata|::Phase::ReadSectors && d.layout.mode in |sparse|::Mode::Sparse ->
+            |sparse|::read(@d.media[..], d.layout, |ata|::address(@t), @mutable t.staging[..]),
         _ -> true
     };
     State { valid: ok, task: t, exhausted: src[10] == 1u8 }

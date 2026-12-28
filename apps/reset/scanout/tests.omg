@@ -55,7 +55,7 @@ machine run_control()
     let word: u64 = |options|::control(|options|::Run { limit: 0x15053u64, vars_out: false,.. });
     |b|::store_u64_le(@mutable buffer[..], 0u64, word);
     let plain: |options|::Run = |options|::settings(@buffer[..]);
-    check(plain.limit == 0x15053u64 && !plain.vars_out && |options|::unpack(@buffer[..]).gib == 0u8);
+    check(plain.limit == 0x15053u64 && !plain.vars_out && |options|::unpack(@buffer[..]).gib == 0u64);
     check(!plain.v2);
     let saved: u64 = |options|::control(|options|::Run { limit: |options|::MAX_STEPS, vars_out: true, pit_shift: 4u8, v2: true });
     |b|::store_u64_le(@mutable buffer[..], 0u64, saved);
@@ -127,30 +127,39 @@ machine test_header()
 machine test_sparse_size()
     satisfies ScanoutTests::run
 {
-    check(|options|::gib("--sparse=1") == 1u8);
-    check(|options|::gib("--sparse=64") == 64u8);
-    check(|options|::gib("--sparse-out=64") == 64u8);
-    check(|options|::gib("--sparse-out=128") == 0u8);
-    check(|options|::gib("--sparse-out=") == 0u8);
-    check(|options|::gib("--sparse=127") == 127u8);
-    check(|options|::gib("--sparse=128") == 0u8);
-    check(|options|::gib("--sparse=0") == 0u8);
-    check(|options|::gib("--sparse=2G") == 0u8);
-    check(|options|::gib("--sparse=") == 0u8);
-    check(|options|::gib("--sparse=1234") == 0u8);
-    check(|options|::gib("--sparse=1,1025") == 0u8);
-    check(|options|::gib("--sparse=1,1024") == 1u8);
-    check(|options|::gib("--sparse=1,") == 0u8);
-    check(|options|::gib("--sparse=1,0") == 0u8);
-    check(|options|::gib("--sparse=1,1,1") == 0u8);
-    check(|options|::gib("--sparse-out=127,65537") == 0u8);
+    check(|options|::gib("--sparse=1") == 1u64);
+    check(|options|::gib("--sparse=64") == 64u64);
+    check(|options|::gib("--sparse-out=64") == 64u64);
+    check(|options|::gib("--sparse-out=128") == 128u64);
+    check(|options|::gib("--sparse-out=") == 0u64);
+    check(|options|::gib("--sparse=127") == 127u64);
+    check(|options|::gib("--sparse=128") == 128u64);
+    check(|options|::gib("--sparse=0") == 0u64);
+    check(|options|::gib("--sparse=2G") == 0u64);
+    check(|options|::gib("--sparse=") == 0u64);
+    check(|options|::gib("--sparse=1234") == 1234u64);
+    check(|options|::gib("--sparse=2048") == 0u64 && |options|::gib("--sparse-out=2048,1") == 0u64);
+    check(|options|::gib("--sparse=1,1025") == 0u64);
+    check(|options|::gib("--sparse=1,1024") == 1u64);
+    check(|options|::gib("--sparse=1,") == 0u64);
+    check(|options|::gib("--sparse=1,0") == 0u64);
+    check(|options|::gib("--sparse=1,1,1") == 0u64);
+    check(|options|::gib("--sparse-out=127,65537") == 0u64);
     check(|options|::budget("--sparse=1,1").mib == 1u64);
     check(|options|::budget("--sparse=64").mib == 0u64);
     mutable out: [u8; 16];
     let request: |options|::Budget = |options|::budget("--sparse-out=64,65536");
     check(|options|::profile(@mutable out[..], "--frame=1", request) == 16u64);
     let decoded: |options|::Budget = |options|::unpack(@out[..]);
-    check(decoded.output && decoded.mib == 65536u64 && decoded.gib == 64u8 && out[7] == 45u8);
+    check(decoded.output && decoded.mib == 65536u64 && decoded.gib == 64u64 && out[6] == 0u8 && out[7] == 45u8);
+    check(|options|::profile(@mutable out[..], "", |options|::budget("--sparse=256,1")) == 7u64);
+    let wide: |options|::Budget = |options|::unpack(@out[..]);
+    check(!wide.output && wide.mib == 1u64 && wide.gib == 256u64 && out[2] == 0u8 && out[6] == 2u8);
+    check(|options|::profile(@mutable out[..], "--frame=1", |options|::budget("--sparse-out=2047,65536")) == 16u64);
+    let largest: |options|::Budget = |options|::unpack(@out[..]);
+    check(largest.output && largest.mib == 65536u64 && largest.gib == 2047u64 && out[2] == 255u8 && out[6] == 15u8);
+    out[6] = 16u8;
+    check(|options|::unpack(@out[..]).gib == 0u64);
 }
 
 machine test_viewport()

@@ -155,6 +155,7 @@ machine dispatch<'d, const Map: |dma|::Translate>(
     let dma_mode: bool8 = (mode >= 32u32 && mode <= 34u32) || (mode >= 64u32 && mode <= 70u32);
     let set: bool8 = cmd == 0xefu8 && features == 3u32 && (pio || dma_mode);
     let power: bool8 = cmd == 0xe5u8;
+    let immediate: bool8 = cmd == 0xe0u8 || (cmd == 0xe1u8 && features == 0u32);
     let flush: bool8 = cmd == 0xe7u8 || cmd == 0xeau8;
     let discard: bool8 = cmd == 6u8 && features == 1u32 && (end & 65535u32) == 1u32 && (low & 0x00ffffffu32) == 0u32 && high == 0u32 && (flags & 64u32) != 0u32;
     let id: bool8 = cmd == 0xecu8;
@@ -206,7 +207,7 @@ machine dispatch<'d, const Map: |dma|::Translate>(
         },
         (first & 0x8000u32) == 0u32 -> failure(cmd, 4u32, TFES),
         (queued && !tagged) || (!queued && active != 0u32) -> failure(cmd, 4u32, TFES),
-        (set || power || flush) && !write_flag && list.count == 0u64 -> Result { tfd: 0x50u32, cause: DHRS, opcode: cmd, power: power, .. },
+        (set || power || flush || immediate) && !write_flag && list.count == 0u64 -> Result { tfd: 0x50u32, cause: DHRS, opcode: cmd, power: power, .. },
         log -> {
             mutable block: [u8; 512];
             let directory: bool8 = log_page == 0u32;
@@ -247,7 +248,7 @@ machine dispatch<'d, const Map: |dma|::Translate>(
             }
         },
         !(id || read || write) || write_flag != write -> failure(cmd, 4u32, TFES),
-        !id && ((low & 0x4000_0000u32) == 0u32 || lba >= total || n > total - lba) -> failure(cmd, 16u32, TFES),
+        !id && ((low & 0x4000_0000u32) == 0u32 || !|ata|::in_range(total, lba, n, ext)) -> failure(cmd, 16u32, TFES),
         !io.valid -> failure(cmd, 4u32, HBFS),
         write && !|dma|::writable(disk, lba, n) -> failure(cmd, 4u32, TFES),
         !|dma|::execute::<Map>(disk, ram, list, lba, n, write, id) -> failure(cmd, 4u32, HBFS),

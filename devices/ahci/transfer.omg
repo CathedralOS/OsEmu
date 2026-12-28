@@ -229,8 +229,7 @@ public machine packet_input<const Map: Translate>(
     }
 }
 
-// The backing format is shared with the PIO drive. One extended
-// command can span 65,536 sectors, so count all needed pages here.
+// Preflight the same full transfer range as the PIO drive.
 public machine writable<'d>(
     disk: @mutable |ata|::Drive<'d>,
     lba: u64,
@@ -239,13 +238,7 @@ public machine writable<'d>(
     reaches none
 {
     let d: |sparse|::Layout = disk.layout;
-    let first: u64 = lba >> 7u64;
-    let last: u64 = (lba +% count -% 1u64) >> 7u64;
-    let ok: bool8 = match {
-        !(d.mode in |sparse|::Mode::Sparse) -> true,
-        d.allocated > d.capacity || last < first || count > 65536u64 || count == 0u64 -> false,
-        _ -> room(@disk.media[..], d, first, last -% first +% 1u64, d.capacity - d.allocated)
-    };
+    let ok: bool8 = !(d.mode in |sparse|::Mode::Sparse) || |sparse|::room(@disk.media[..], d, lba, count);
     match !ok {
         true -> {
             disk.layout.exhausted = true;
@@ -253,25 +246,6 @@ public machine writable<'d>(
         false -> {}
     };
     ok
-
-    machine room(
-        src: @[u8],
-        d: |sparse|::Layout,
-        page: u64,
-        left: u64,
-        free: u64
-    ) -> bool8
-        terminates by left
-        reaches none
-    {
-        let slot: u64 = |sparse|::slot(src, d, page);
-        transition {
-            left == 0u64 -> true,
-            slot > d.allocated || (slot == 0u64 && free == 0u64) -> false,
-            slot == 0u64 -> room(src, d, page +% 1u64, left - 1u64, free -% 1u64),
-            _ -> room(src, d, page +% 1u64, left - 1u64, free)
-        }
-    }
 }
 
 machine identify_word(

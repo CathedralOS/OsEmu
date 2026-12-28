@@ -309,10 +309,11 @@ public machine sata_msi(
 }
 
 // Decode the SP prefix before scanning the following frame or shell
-// option. The high bit of the GiB field requests OSAD output.
+// option. Keep the original seven-byte prefix and OSAD output flag.
+// Byte 6 holds bits 7..10 of GiB, above the three budget bytes.
 public const PROFILE: u64 = 7u64;
 public data Budget [copy] {
-    gib: u8;
+    gib: u64;
     mib: u64;
     output: bool8;
 }
@@ -324,15 +325,18 @@ public machine profile(
 ) -> u64
     reaches none
 {
-    let end: u64 = match request.gib > 0u8 && out.length >= PROFILE && |slice|::copy_bytes_range(flag, out, 0u64, PROFILE, flag.length) {
+    let valid: bool8 = request.gib > 0u64 && request.gib <= 2047u64 && request.mib <= 65536u64 && request.mib <= request.gib *% 1024u64;
+    let end: u64 = match valid && out.length >= PROFILE && |slice|::copy_bytes_range(flag, out, 0u64, PROFILE, flag.length) {
         true -> {
             out[0] = 83u8;
             out[1] = 80u8;
+            let low: u8 = (request.gib & 127u64) as u8;
             out[2] = match request.output {
-                true -> request.gib | 128u8,
-                false -> request.gib
+                true -> low | 128u8,
+                false -> low
             };
             |b|::store_u32_le(out, 3u64, (request.mib & 0x1ffffu64) as u32);
+            out[6] = ((request.gib >> 7u64) & 15u64) as u8;
             flag.length +% PROFILE
         },
         false -> 0u64
@@ -345,20 +349,24 @@ public machine unpack(
 ) -> Budget
     reaches none
 {
-    let result: Budget = match src.length >= PROFILE && src[0] == 83u8 && src[1] == 80u8 {
-        true -> Budget {
-                gib: src[2] & 127u8,
+    let result: Budget = match src.length >= PROFILE && src[0] == 83u8 && src[1] == 80u8 && src[6] <= 15u8 {
+        true ->
+            Budget {
+                gib: ((src[2] & 127u8) as u64) | ((src[6] as u64) <<% 7u64),
                 output: (src[2] & 128u8) != 0u8,
-                mib: |b|::load_u32_le(src, 3u64) as u64
+                mib: (|b|::load_u32_le(src, 3u64) & 0xffffffu32) as u64
             },
         false -> Budget { .. }
     };
-    result
+    transition result.mib <= 65536u64 && result.mib <= result.gib *% 1024u64 {
+        true -> result,
+        false -> Budget { .. }
+    }
 }
 
 public machine gib(
     text: @[u8]
-) -> u8
+) -> u64
     reaches none
 {
     budget(text).gib
@@ -370,8 +378,8 @@ public machine budget(
     reaches none
 {
     let end: u64 = |slice|::find_byte(text, 44u8, 0u64);
-    let normal: bool8 = end >= 10u64 && end <= 12u64 && |slice|::bytes_starts_with(text, "--sparse=");
-    let save: bool8 = end >= 14u64 && end <= 16u64 && |slice|::bytes_starts_with(text, "--sparse-out=");
+    let normal: bool8 = end >= 10u64 && end <= 13u64 && |slice|::bytes_starts_with(text, "--sparse=");
+    let save: bool8 = end >= 14u64 && end <= 17u64 && |slice|::bytes_starts_with(text, "--sparse-out=");
     let logical: u64 = match {
         normal && end >= 9u64 && end <= text.length -> digits(@text[..end], 9u64, 0u64),
         save && end >= 13u64 && end <= text.length -> digits(@text[..end], 13u64, 0u64),
@@ -381,8 +389,8 @@ public machine budget(
         true -> digits(text, end + 1u64, 0u64),
         false -> 0u64
     };
-    transition logical >= 1u64 && logical <= 127u64 && (end == text.length || (mib > 0u64 && mib <= 65536u64 && mib <= logical *% 1024u64)) {
-        true -> Budget { gib: (logical & 127u64) as u8, output: save, mib: mib },
+    transition logical >= 1u64 && logical <= 2047u64 && (end == text.length || (mib > 0u64 && mib <= 65536u64 && mib <= logical *% 1024u64)) {
+        true -> Budget { gib: logical, output: save, mib: mib },
         false -> Budget { .. }
     }
 

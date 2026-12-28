@@ -6,6 +6,41 @@ use {omega}/language/core/collections/slice.omg;
 public const CD: u8 = 1u8;
 public const DISK: u8 = 2u8;
 
+// Optional three-byte SP prefix precedes the existing frame or shell
+// option. The GiB field is never NUL. The prefix is stripped in boot.
+public machine gib(
+    text: @[u8]
+) -> u8
+    reaches none
+{
+    let n: u64 = text.length;
+    let valid: bool8 = n >= 10u64 && n <= 12u64 && |slice|::bytes_starts_with(text, "--sparse=");
+    transition valid {
+        true -> digits(text, 9u64, 0u64),
+        false -> 0u8
+    }
+
+    machine digits(
+        text: @[u8],
+        pos: u64,
+        total: u64
+    ) -> u8
+        requires pos <= text.length
+        terminates by text.length - pos
+        reaches none
+    {
+        let d: u8 = match pos < text.length {
+            true -> text[pos] -% 48u8,
+            false -> 0u8
+        };
+        transition {
+            d > 9u8 || total > 127u64 -> 0u8,
+            pos == text.length -> (total & 127u64) as u8,
+            _ -> digits(text, pos + 1u64, total *% 10u64 +% (d as u64))
+        }
+    }
+}
+
 public machine fits(
     tag: u8,
     size: u64

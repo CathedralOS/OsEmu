@@ -1,0 +1,228 @@
+// Sparse PIO backing in one borrowed byte slice. A four-byte entry per
+// 64 KiB logical page maps it to a one-based slot in the data arena.
+// Only the table is initialized up front. No host allocation or handles.
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+
+public const PAGE: u64 = 65536u64;
+public const SECTORS: u64 = 128u64;
+public const MAX_SECTORS: u64 = 0x0FFF_FFFFu64;
+
+public data Mode [copy] {
+    case Raw;
+    case Sparse;
+    case Invalid;
+}
+
+public data Layout [copy] {
+    mode: Mode;
+    sectors: u64;
+    table: u64;
+    capacity: u64;
+    allocated: u64;
+    exhausted: bool8;
+}
+
+public machine pages(
+    sectors: u64
+) -> u64
+    reaches none
+{
+    transition sectors >= 4u64 && sectors <= MAX_SECTORS {
+        true -> (sectors +% 127u64) >> 7u64,
+        false -> 0u64
+    }
+}
+
+public machine required(
+    sectors: u64,
+    slots: u64
+) -> u64
+    reaches none
+{
+    let count: u64 = pages(sectors);
+    transition slots > 0u64 && slots <= count {
+        true -> count *% 4u64 +% slots *% PAGE,
+        false -> 0u64
+    }
+}
+
+public machine create(
+    backing: @mutable [u8],
+    sectors: u64
+) -> Layout
+    reaches none
+{
+    let count: u64 = pages(sectors);
+    let table: u64 = count *% 4u64;
+    let slots: u64 = (backing.length -% table) >> 16u64;
+    let capacity: u64 = match slots < count {
+        true -> slots,
+        false -> count
+    };
+    let result: Layout = match table > 0u64 && table <= backing.length && capacity > 0u64 {
+        true -> {
+            |slice|::fill_bytes(@mutable backing[0..table], 0u8);
+            Layout {
+                mode: Mode::Sparse,
+                sectors: sectors,
+                table: table,
+                capacity: capacity,
+                ..
+            }
+        },
+        false -> Layout { mode: Mode::Invalid, .. }
+    };
+    result
+}
+
+const INVALID: u64 = 0xFFFF_FFFFu64;
+
+public machine slot(
+    backing: @[u8],
+    layout: Layout,
+    page: u64
+) -> u64
+    reaches none
+{
+    let at: u64 = page *% 4u64;
+    mutable entry: [u8; 4];
+    let n: u64 = match layout.mode in Mode::Sparse && page < (layout.table >> 2u64) && |slice|::copy_bytes_range(backing, @mutable entry[..], at, 0u64, 4u64) {
+        true -> |b|::load_u32_le(@entry[..], 0u64) as u64,
+        false -> INVALID
+    };
+    transition n <= layout.allocated && n <= layout.capacity {
+        true -> n,
+        false -> INVALID
+    }
+}
+
+// A single ATA request touches at most three pages. Check all of them
+// before reporting DRQ so a capacity error cannot partially write a run.
+public machine room(
+    backing: @[u8],
+    layout: Layout,
+    first: u64,
+    count: u64
+) -> bool8
+    reaches none
+{
+    let final: u64 = first +% count -% 1u64;
+    let needed: u64 = (final >> 7u64) -% (first >> 7u64) +% 1u64;
+    let end: u64 = layout.table +% layout.capacity *% PAGE;
+    transition {
+        !(layout.mode in Mode::Sparse) || count == 0u64 || count > 256u64 || final < first || final >= layout.sectors -> false,
+        end > backing.length || layout.allocated > layout.capacity || needed > 3u64 -> false,
+        _ -> available(backing, layout, first >> 7u64, needed, layout.capacity -% layout.allocated)
+    }
+
+    machine available(
+        backing: @[u8],
+        layout: Layout,
+        page: u64,
+        left: u64,
+        free: u64
+    ) -> bool8
+        terminates by left
+        reaches none
+    {
+        let n: u64 = slot(backing, layout, page);
+        transition {
+            n == INVALID || (n == 0u64 && free == 0u64) -> false,
+            left <= 1u64 -> true,
+            n == 0u64 -> available(backing, layout, page +% 1u64, left - 1u64, free -% 1u64),
+            _ -> available(backing, layout, page +% 1u64, left - 1u64, free)
+        }
+    }
+}
+
+machine address(
+    layout: Layout,
+    slot_number: u64,
+    sector: u64
+) -> u64
+    reaches none
+{
+    layout.table +% (slot_number -% 1u64) *% PAGE +% ((sector & 127u64) <<% 9u64)
+}
+
+public machine read(
+    backing: @[u8],
+    layout: Layout,
+    sector: u64,
+    data: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let n: u64 = slot(backing, layout, sector >> 7u64);
+    let offset: u64 = address(layout, n, sector);
+    let ok: bool8 = match {
+        sector >= layout.sectors || n == INVALID || data.length != 512u64 -> false,
+        n == 0u64 -> {
+            |slice|::fill_bytes(data, 0u8);
+            true
+        },
+        _ -> |slice|::copy_bytes_range(backing, data, offset, 0u64, 512u64)
+    };
+    ok
+}
+
+public machine write(
+    backing: @mutable [u8],
+    layout: @mutable Layout,
+    sector: u64,
+    data: @[u8]
+) -> bool8
+    reaches none
+{
+    let page: u64 = sector >> 7u64;
+    let n: u64 = slot(backing, $layout, page);
+    let offset: u64 = address($layout, n, sector);
+    transition {
+        sector >= layout.sectors || n == INVALID || data.length != 512u64 -> false,
+        n == 0u64 -> allocate(backing, layout, sector, data),
+        _ -> |slice|::copy_bytes_range(data, backing, 0u64, offset, 512u64)
+    }
+
+    machine allocate(
+        backing: @mutable [u8],
+        layout: @mutable Layout,
+        sector: u64,
+        data: @[u8]
+    ) -> bool8
+        reaches none
+    {
+        let at: u64 = (sector >> 7u64) <<% 2u64;
+        let start: u64 = layout.table +% layout.allocated *% PAGE;
+        let end: u64 = start +% PAGE;
+        let offset: u64 = start +% ((sector & 127u64) <<% 9u64);
+        let next: u64 = layout.allocated +% 1u64;
+        let ok: bool8 = match {
+            layout.allocated >= layout.capacity -> {
+                layout.exhausted = true;
+                false
+            },
+            next <= 0x20_0000u64 && start < end && end <= backing.length -> {
+                |slice|::fill_bytes(@mutable backing[start..end], 0u8);
+                mutable entry: [u8; 4];
+                |b|::store_u32_le(@mutable entry[..], 0u64, next as u32);
+                let copied: bool8 = |slice|::copy_bytes_range(data, backing, 0u64, offset, 512u64) && |slice|::copy_bytes_range(
+                    @entry[..],
+                    backing,
+                    0u64,
+                    at,
+                    4u64
+                );
+                match copied {
+                    true -> {
+                        layout.allocated = next;
+                    },
+                    false -> {}
+                };
+                copied
+            },
+            _ -> false
+        };
+        ok
+    }
+}

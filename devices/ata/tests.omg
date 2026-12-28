@@ -305,3 +305,69 @@ machine set_transfer_mode()
     put(@mutable drive, 0x376u16, 0u32);
     check(drive.controller.transfer == 0u8 && drive.controller.features == 0u8);
 }
+
+machine sparse_pio()
+    satisfies AtaTests::run
+{
+    // A 256 MiB logical disk. Only two 64 KiB pages of payload fit.
+    mutable backing: [u8; 147456];
+    mutable words: [u32; 256];
+    backing[0] = 1u8;
+    backing[16384] = 0x55u8;
+    backing[16895] = 0xaau8;
+    mutable drive: |ata|::Drive = |ata|::attach(@mutable backing[..]);
+    check(|ata|::blank(@mutable drive, 524288u64));
+    check(drive.layout.capacity == 2u64 && drive.layout.allocated == 0u64);
+    put(@mutable drive, 0x177u16, 0xECu32);
+    read_identify(@mutable drive, @mutable words, 256u64);
+    check(words[60] == 0u32 && words[61] == 8u32);
+    issue(@mutable drive, 1u32, 524287u32, 0x20u32);
+    read_identify(@mutable drive, @mutable words, 256u64);
+    check(words[0] == 0u32 && words[255] == 0u32 && drive.layout.allocated == 0u64);
+    // Crossing a page boundary far above 128 MiB must commit only full sectors.
+    issue(@mutable drive, 2u32, 524159u32, 0x30u32);
+    sector_words(@mutable drive, true, 0x1111u32, 255u64);
+    check(drive.layout.allocated == 0u64);
+    sector_words(@mutable drive, true, 0x1210u32, 257u64);
+    check(drive.layout.allocated == 2u64 && |ata|::interrupt(@drive));
+    check(get(@mutable drive, 0x177u16) == 0x50u32);
+    issue(@mutable drive, 2u32, 524159u32, 0x20u32);
+    sector_words(@mutable drive, false, 0x1111u32, 512u64);
+    issue(@mutable drive, 1u32, 524032u32, 0x20u32);
+    read_identify(@mutable drive, @mutable words, 256u64);
+    check(words[0] == 0u32 && words[255] == 0u32);
+    // A request starting in range but ending past the disk yields IDNF.
+    issue(@mutable drive, 2u32, 524287u32, 0x30u32);
+    check(get(@mutable drive, 0x177u16) == 0x51u32 && get(@mutable drive, 0x171u16) == 0x10u32);
+    check(!drive.layout.exhausted);
+    issue(@mutable drive, 1u32, 0u32, 0x30u32);
+    check(drive.layout.exhausted && get(@mutable drive, 0x177u16) == 0x51u32 && get(@mutable drive, 0x171u16) == 4u32);
+    // Previously allocated pages still accept writes at capacity.
+    issue(@mutable drive, 1u32, 524287u32, 0x30u32);
+    sector_words(@mutable drive, true, 77u32, 256u64);
+    put(@mutable drive, 0x376u16, 4u32);
+    put(@mutable drive, 0x376u16, 0u32);
+    issue(@mutable drive, 1u32, 524287u32, 0x20u32);
+    sector_words(@mutable drive, false, 77u32, 256u64);
+}
+
+machine sparse_preflight()
+    satisfies AtaTests::run
+{
+    mutable backing: [u8; 73728];
+    mutable drive: |ata|::Drive = |ata|::attach(@mutable backing[..]);
+    check(!|ata|::blank(@mutable drive, 0u64));
+    check(!|ata|::blank(@mutable drive, 0x10000000u64));
+    check(!|ata|::blank(@mutable drive, 524288u64));
+    check(get(@mutable drive, 0x177u16) == 0u32);
+    check(|ata|::blank(@mutable drive, 262144u64));
+    check(drive.layout.capacity == 1u64);
+    issue(@mutable drive, 0u32, 1u32, 0x30u32);
+    check(drive.layout.allocated == 0u64 && drive.layout.exhausted && get(@mutable drive, 0x177u16) == 0x51u32);
+    issue(@mutable drive, 1u32, 127u32, 0x30u32);
+    sector_words(@mutable drive, true, 55u32, 256u64);
+    issue(@mutable drive, 2u32, 127u32, 0x30u32);
+    check(get(@mutable drive, 0x177u16) == 0x51u32 && drive.layout.allocated == 1u64);
+    issue(@mutable drive, 1u32, 127u32, 0x20u32);
+    sector_words(@mutable drive, false, 55u32, 256u64);
+}

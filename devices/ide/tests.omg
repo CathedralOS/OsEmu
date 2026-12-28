@@ -445,3 +445,24 @@ machine fixed_legacy_ports()
     ctl.fixed_ports = false;
     check(!|ide|::claims(@ctl, 0x177u16, 1u8));
 }
+
+machine sparse_primary_with_cd()
+    satisfies IdeTests::run
+{
+    mutable image: [u8; 81920];
+    mutable cd: [u8; 2048];
+    mutable ctl: |ide|::Controller = |ide|::attach_cd(@mutable image[..], @cd[..]);
+    check(|ide|::blank_primary(@mutable ctl, 524288u64));
+    enable(@mutable ctl);
+    check(ctl.has_cd && ctl.drive.layout.sectors == 524288u64);
+    put(@mutable ctl, 0x1f6u16, 0xe0u32);
+    put(@mutable ctl, 0x1f2u16, 1u32);
+    put(@mutable ctl, 0x1f3u16, 0xffu32);
+    put(@mutable ctl, 0x1f4u16, 0xffu32);
+    put(@mutable ctl, 0x1f5u16, 7u32);
+    put(@mutable ctl, 0x1f7u16, 0x20u32);
+    check(|ide|::interrupt(@ctl) && get(@mutable ctl, 0x1f7u16) == 0x58u32);
+    let d: |ide|::Read = |ide|::read(@mutable ctl, 0x1f0u16, 4u8);
+    check(d.handled && d.value == 0u32);
+    check(get(@mutable ctl, 0x174u16) == 0x14u32 && get(@mutable ctl, 0x175u16) == 0xebu32);
+}

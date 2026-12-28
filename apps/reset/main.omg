@@ -12,6 +12,7 @@ use {osemu_lapic}/lapic.omg;
 use {osemu_ioapic}/ioapic.omg;
 use {osemu_vga}/vga.omg;
 use {osemu_ide}/ide.omg;
+use {osemu_ata}/sparse.omg;
 use {osemu_devices}/ports.omg;
 use {system}/virtual_memory/pages.omg;
 use {osemu_pc}/pc.omg;
@@ -44,6 +45,39 @@ public machine main()
 }
 
 machine select_media(
+    first: u64,
+    flag: @[u8]
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    mutable arg: [u8; 4096];
+    mutable profile: [u8; 4100];
+    let a: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(first, @mutable arg[..]);
+    let sparse: bool8 = a in |args|::ArgumentRead::Ok && a.length <= 4096u64 && |slice|::bytes_starts_with(@arg[..a.length], "--sparse=");
+    let gib: u8 = match sparse && a in |args|::ArgumentRead::Ok && a.length <= 4096u64 {
+        true -> |choice|::gib(@arg[..a.length]),
+        false -> 0u8
+    };
+    let end: u64 = flag.length +% 3u64;
+    let result: i32 = match {
+        !sparse -> blocks? select_attachment(first, flag),
+        gib > 0u8 && end <= 4100u64 && |slice|::copy_bytes_range(flag, @mutable profile[..], 0u64, 3u64, flag.length) -> {
+            profile[0] = 83u8;
+            profile[1] = 80u8;
+            profile[2] = gib;
+            blocks? select_attachment(first +% 1u64, @profile[..end])
+        },
+        _ -> {
+            |stderr|::ErrorConsole::write_line("expected --sparse=GIB from 1 to 127 before media options");
+            2i32
+        }
+    };
+    result
+}
+
+machine select_attachment(
     first: u64,
     flag: @[u8]
 ) -> i32
@@ -113,6 +147,50 @@ machine boot(
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
+    let sectors: u64 = match options.length >= 3u64 && options[0] == 83u8 && options[1] == 80u8 {
+        true -> (options[2] as u64) <<% 21u64,
+        false -> 0u64
+    };
+    let bytes: u64 = |sparse|::required(sectors, 2047u64);
+    let status: i32 = match {
+        sectors == 0u64 -> boot_media(code, vars, ram, vram, media, options, 0u64),
+        media.length != 0u64 -> {
+            |stderr|::ErrorConsole::write_line("a blank sparse primary cannot be combined with a raw primary image");
+            2i32
+        },
+        bytes != 0u64 && options.length >= 3u64 ->
+            match |pages|::allocate_bytes(bytes) {
+                |pages|::ZeroedAllocation::<u8>::Failed -> {
+                    |stderr|::ErrorConsole::write_line("cannot allocate sparse ATA arena");
+                    2i32
+                },
+                |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
+                    mutable arena: |pages|::PageBuffer<u8> = move storage;
+                    let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable arena);
+                    let result: i32 = match bytes <= data.length {
+                        true -> boot_media(code, vars, ram, vram, @mutable data[..bytes], @options[3u64..options.length], sectors),
+                        false -> 2i32
+                    };
+                    |pages|::release_plain::<u8>(move arena);
+                    result
+                }
+            },
+        _ -> 2i32
+    };
+    status
+}
+
+machine boot_media(
+    code: @[u8],
+    vars: @mutable [u8],
+    ram: @mutable [u8],
+    vram: @mutable [u8],
+    media: @mutable [u8],
+    options: @[u8],
+    sectors: u64
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+{
     let layout: |choice|::Layout = |choice|::split(options);
     let serial: bool8 = layout.flag_size >= 8u64 && layout.flag_size <= options.length && |slice|::bytes_starts_with(@options[..layout.flag_size], "--shell=");
     let command: @[u8] = match serial && layout.flag_size > 8u64 && layout.flag_size <= options.length {
@@ -128,9 +206,9 @@ machine boot(
     mutable empty: [u8; 1];
     let code_status: i32 = match {
         valid && layout.valid && layout.offset <= options.length && layout.media == |choice|::DISK ->
-            with_disk(code, vars, ram, vram, media, @options[layout.offset..options.length], @mutable plan, capture, command),
+            with_disk(code, vars, ram, vram, media, @options[layout.offset..options.length], @mutable plan, capture, command, sectors),
         valid && layout.valid && layout.offset <= options.length && (layout.media == 0u8 || layout.media == |choice|::CD) ->
-            start_system(code, vars, ram, vram, media, @options[layout.offset..options.length], @mutable empty[0..0], @mutable plan, capture, command),
+            start_system(code, vars, ram, vram, media, @options[layout.offset..options.length], @mutable empty[0..0], @mutable plan, capture, command, sectors),
         _ -> {
             |stderr|::ErrorConsole::write_line("expected --shell=COMMAND or --frame=STEPS with optional PS/2 events before media options");
             2i32
@@ -150,7 +228,8 @@ machine with_disk(
     source: @[u8],
     plan: @mutable |schedule|::Plan,
     capture: bool8,
-    command: @[u8]
+    command: @[u8],
+    sectors: u64
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
@@ -164,7 +243,7 @@ machine with_disk(
             let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable backing);
             let copied: bool8 = |slice|::copy_bytes_range(source, data, 0u64, 0u64, source.length);
             let result: i32 = match copied && source.length <= data.length {
-                true -> start_system(code, vars, ram, vram, media, "", @mutable data[..source.length], plan, capture, command),
+                true -> start_system(code, vars, ram, vram, media, "", @mutable data[..source.length], plan, capture, command, sectors),
                 false -> 2i32
             };
             |pages|::release_plain::<u8>(move backing);
@@ -184,7 +263,8 @@ machine start_system(
     secondary: @mutable [u8],
     plan: @mutable |schedule|::Plan,
     capture: bool8,
-    command: @[u8]
+    command: @[u8],
+    sectors: u64
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError
 {
@@ -218,6 +298,7 @@ machine start_system(
     // QEMU's PIIX profile wires legacy IDE directly to the ISA ports.
     // OVMF probes these before writing either IDETIM enable bit.
     memory.disk.fixed_ports = true;
+    let primary_ok: bool8 = sectors == 0u64 || |ide|::blank_primary(@mutable memory.disk, sectors);
     mutable state: |reset|::State = |reset|::create();
     // This PC fits in four GiB. A 40-bit bus leaves ample expansion
     // room without asking firmware for a 64 TiB identity map.
@@ -229,7 +310,7 @@ machine start_system(
         },
         false -> {}
     };
-    let result: i32 = match map.valid {
+    let result: i32 = match map.valid && primary_ok {
         true -> {
             |stderr|::ErrorConsole::write("reset code=");
             |diag|::number(map.code_base);
@@ -239,12 +320,26 @@ machine start_system(
             let limit: u64 = plan.limit;
             mutable session: |shell|::Session = |shell|::Session { command: command, .. };
             let status: i32 = execute(@mutable state, @mutable board, @mutable memory, plan, capture, @mutable session, limit);
-            match capture && !|frame|::emit(@memory.video, @memory.vram[..]) {
+            match sectors != 0u64 {
                 true -> {
+                    |stderr|::ErrorConsole::write("sparse ATA sectors=");
+                    |diag|::number(sectors);
+                    |stderr|::ErrorConsole::write(" allocated pages=");
+                    |diag|::number(memory.disk.drive.layout.allocated);
+                    |stderr|::ErrorConsole::write_line("");
+                },
+                false -> {}
+            };
+            match {
+                memory.disk.drive.layout.exhausted -> {
+                    |stderr|::ErrorConsole::write_line("sparse ATA arena exhausted. Write aborted before data transfer");
+                    2i32
+                },
+                capture && !|frame|::emit(@memory.video, @memory.vram[..]) -> {
                     |stderr|::ErrorConsole::write_line("cannot capture VGA frame: no active VBE viewport or incomplete output");
                     2i32
                 },
-                false -> status
+                _ -> status
             }
         },
         false -> {

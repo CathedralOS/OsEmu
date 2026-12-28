@@ -21,14 +21,27 @@ public machine main()
 }
 
 Linux satisfies |input|::Guest {
+    machine ram_size(
+    ) -> u64
+        reaches none
+    {
+        |linux|::MAX_RAM_SIZE
+    }
+
     machine start(
         primary: @[u8],
         secondary: @mutable [u8],
         ram: @mutable [u8]
     ) -> i32
-        reaches |process|::StandardOutput + |process|::StandardError
+        reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
     {
-        let image: |linux|::Image = |linux|::load(primary, "console=ttyS0 earlyprintk=serial,ttyS0,115200 nokaslr noapic nosmp", secondary, ram);
+        let image: |linux|::Image = |linux|::load_with_ram(
+            primary,
+            "console=ttyS0 earlyprintk=serial,ttyS0,115200 nokaslr noapic nosmp",
+            secondary,
+            ram,
+            |linux|::MAX_RAM_SIZE
+        );
         transition image.status == |linux|::Status::Ready {
             true -> enter(image, ram),
             false -> reject(image.status)
@@ -51,7 +64,7 @@ machine enter(
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError
 {
-    mutable board: |pc|::Pc = |pc|::direct_linux(image.entry);
+    mutable board: |pc|::Pc = |pc|::direct_linux(image.entry, ram.length >> 20u64);
     board.processor.paged = true;
     board.processor.cr3 = |linux|::CR3;
     board.processor.tables.gdt_base = |linux|::GDT;
@@ -70,7 +83,7 @@ machine enter(
     |stderr|::ErrorConsole::write(" initrd=");
     |diag|::number(image.initrd_base);
     |stderr|::ErrorConsole::write_line("");
-    execute(@mutable board, @mutable memory, 2000000000u64)
+    execute(@mutable board, @mutable memory, 10000000000u64)
 }
 
 machine execute<'a>(

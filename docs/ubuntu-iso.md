@@ -36,6 +36,38 @@ The mounted disc identified itself as Ubuntu Server 24.04.4 LTS
 Noble Numbat, release amd64 (20260210). The shell printed `DISC-42`
 and returned to the prompt. This uses the initramfs as root.
 
+## Cold boot into the live root
+
+For the full Casper handoff, put these lines in `casper.cfg`, ending
+with LF. This selects the GA kernel and asks the live root to run a
+shell as PID 1. OVMF reads the disc, GRUB loads the kernel, and the
+initramfs mounts the installer filesystem before handing off.
+
+```text
+linux /casper/vmlinuz console=ttyS0 nokaslr noapic nosmp boot=casper ro init=/bin/sh
+initrd /casper/initrd
+boot
+```
+
+```
+build/grub/grub_config ubuntu-24.04.4-live-server-amd64.iso < casper.cfg > casper.iso
+build/reset/osemu_reset --ram=4096 --steps=100000000000 \
+  '--shell=uname -r; readlink /proc/1/exe; grep " / " /proc/mounts; cat /etc/lsb-release; cat /cdrom/.disk/info; echo LIVE-$((7*6))' \
+  --cdrom casper.iso "$VARS" < "$CODE" > build/casper.serial 2> build/casper.log
+```
+
+The private copy hashed to
+`5e5d30d3b320a0c5ce87394a5a10507bbd20e207ab805d5a566aef63a1c445e4`.
+On a cold boot from reset with a fresh OVMF store, Linux reported
+`6.8.0-100-generic`, `/usr/bin/dash` as PID 1 and a writable root
+overlay backed by four SquashFS layers. The top layer was
+`ubuntu-server-minimal.ubuntu-server.installer.generic.squashfs`.
+The guest read the Noble release from both the live root and the
+disc, printed `LIVE-42` and returned to the prompt. Status was 0.
+This ran for 31 minutes on a shared Apple silicon host. The clock
+and the kernel-specific top layer differ from the direct HWE run.
+Neither shell test starts the installer UI.
+
 ## Direct Linux with the unmodified disc
 
 Use the matching netboot `amd64/linux` and `amd64/initrd`. Both files

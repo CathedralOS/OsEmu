@@ -40,6 +40,28 @@ machine test_limits_and_order()
     check(plan.count == 2u64 && plan.remaining == 100u64);
 }
 
+machine test_cold_frame_order()
+    satisfies TimelineTests::run
+{
+    mutable plan: |schedule|::Plan = |schedule|::Plan { .. };
+    check(|schedule|::cold("10+12000000000+1000000000000,12000000000:key:28:0:1", @mutable plan));
+    check(plan.limit == 1000000000000u64 && plan.count == 1u64 && plan.frame_count == 2u64);
+    check(|schedule|::frame_remaining(@plan) == 999999999990u64);
+    plan.frame_cursor = 1u64;
+    check(|schedule|::frame_remaining(@plan) == 988000000000u64 && plan.remaining == 988000000000u64);
+    plan.frame_cursor = 2u64;
+    check(|schedule|::frame_remaining(@plan) == 0u64);
+    check(!|schedule|::cold("10+10", @mutable plan));
+    check(!|schedule|::cold("10+9", @mutable plan));
+    check(!|schedule|::cold("0+1", @mutable plan));
+    check(!|schedule|::cold("10+", @mutable plan));
+    check(!|schedule|::cold("10++20", @mutable plan));
+    check(!|schedule|::cold("10+1000000000001", @mutable plan));
+    check(!|schedule|::cold("10+20,20:key:28:0:1", @mutable plan));
+    check(!|schedule|::parse("1+2", @mutable plan));
+    check(|schedule|::parse("100", @mutable plan) && plan.frame_count == 0u64 && plan.frame_cursor == 0u64);
+}
+
 machine test_reject_invalid_events()
     satisfies TimelineTests::run
 {

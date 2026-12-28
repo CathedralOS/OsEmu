@@ -2,7 +2,7 @@
 
 The reset runner starts at physical `0xfffffff0`, executes the firmware
 and lets it discover the PCI display and storage devices. Use
-`--frame=STEPS` after optional `--ram=MIB` and `--ahci`. This leaves stdout for a single
+`--frame=STEPS` after optional `--ram=MIB` and `--ahci` or `--ahci-cd`. This leaves stdout for a single
 binary P6 PPM image. Serial output, firmware debug text and the stop
 reason go to stderr. Without this option the runner sends serial bytes
 to stdout as usual.
@@ -103,7 +103,7 @@ The stock disc also showed the same menu at `--frame=1000000000`.
 ## Send PS/2 input
 
 The limit counts runner steps from reset, including firmware execution
-and interrupt handling. Set a limit of 1 to 10,000,000,000 and append
+and interrupt handling. Set a limit of 1 to 1,000,000,000,000 and append
 up to 64 comma-separated events. The step indices start at zero, must
 increase strictly and must be smaller than the limit. The runner
 offers each event to the emulated controller before that step. If the
@@ -125,7 +125,34 @@ build/reset/osemu_reset \
 The control run with `--frame=1650000000` and no key events still
 matched the held menu. With the events above, the menu cleared to a
 cursor and the log showed OVMF loading the Linux EFI image at
-`0xCF14000`, entry point `0xDA44F6D`. Both runs reached the step limit.
+`0xCF13000`, entry point `0xDA43F6D` with writable OVMF variables.
+Both runs reached the step limit.
+
+## Capture several steps in one boot
+
+Join up to 64 strictly increasing step numbers with `+` before the
+optional input events. The last number is the stop limit. Each earlier
+number requests a P6 frame after that many attempts, before input at
+that boundary. This lets a single run capture the menu before Enter
+and the display after Linux starts loading.
+
+```
+build/reset/osemu_reset \
+  '--frame=1300000000+1650000000,1300000000:key:90:0:1,1304000000:key:90:0:0' \
+  --cdrom build/menu.iso "$VARS" < "$CODE" > build/sequence.ppm 2> build/sequence.log
+```
+
+Stdout carries consecutive PPM images. Each has its own header and
+resolution. Some image viewers show only the first. The final image
+captures the actual stop, which can precede the requested limit on
+guest exit. Start after the guest enables VBE. A missing viewport or
+incomplete write returns 2 and the stream should be discarded. Multiple
+frames cannot share stdout with a disk or VARS export.
+
+The held-menu run yielded 6,144,032 bytes. The first frame matched
+the menu reference and the second matched a separate boot with the
+same events and only the final capture. Both stopped at RIP
+`0xDA3C9F4` after `0x5C2DCDD2` retired instructions.
 
 ## Boot the Alpine initramfs on the serial console
 

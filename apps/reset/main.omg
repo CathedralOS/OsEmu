@@ -301,9 +301,13 @@ machine boot_media(
     let capture: bool8 = !serial && layout.flag_size != 0u64;
     mutable plan: |schedule|::Plan = |schedule|::Plan { limit: budget, .. };
     let valid: bool8 = budget > 0u64 && budget <= |choice|::MAX_STEPS && ready && (!capture || (layout.flag_size > 8u64 && layout.flag_size <= options.length
-        && |schedule|::parse(@options[8u64..layout.flag_size], @mutable plan)));
+        && |schedule|::cold(@options[8u64..layout.flag_size], @mutable plan)));
     mutable empty: [u8; 1];
     let code_status: i32 = match {
+        profile.output && plan.frame_count != 0u64 -> {
+            |stderr|::ErrorConsole::write_line("multiple frames and --sparse-out both require stdout");
+            2i32
+        },
         profile.optical && layout.media != |choice|::CD -> 2i32,
         valid && layout.valid && layout.offset <= options.length && layout.media == |choice|::DISK ->
             with_disk(code, vars, ram, vram, media, @options[layout.offset..options.length], @mutable plan, capture, @mutable session, profile),
@@ -506,6 +510,7 @@ machine start_system<'s>(
                 },
                 profile.output -> |disk|::emit(@memory.disk.drive, status),
                 profile.vars_out -> emit_vars(@memory.memory.rom.vars[..], status),
+                capture && status == 2i32 -> 2i32,
                 capture && !|frame|::emit(@memory.video, @memory.vram[..]) -> {
                     |stderr|::ErrorConsole::write_line("cannot capture VGA frame: no active VBE viewport or incomplete output");
                     2i32
@@ -550,14 +555,31 @@ machine execute<'m, 's>(
     terminates by left
     reaches |process|::StandardOutput + |process|::StandardError
 {
-    let missed: bool8 = left > 0u64 && left == plan.remaining && !|schedule|::deliver(plan, board);
+    let sample: u64 = |schedule|::frame_remaining(@$plan);
+    let failed: bool8 = match sample != 0u64 && left == sample {
+        true -> {
+            let emitted: bool8 = |frame|::emit(@memory.video, @memory.vram[..]);
+            |stderr|::ErrorConsole::write("intermediate VGA frame at step ");
+            |diag|::number(plan.limit -% left);
+            |stderr|::ErrorConsole::write_line("");
+            plan.frame_cursor = plan.frame_cursor +% 1u64;
+            !emitted
+        },
+        false -> false
+    };
+    let missed: bool8 = !failed && left > 0u64 && left == plan.remaining && !|schedule|::deliver(plan, board);
+    let next: u64 = |schedule|::frame_remaining(@$plan);
+    let boundary: u64 = match next > plan.remaining {
+        true -> next,
+        false -> plan.remaining
+    };
     let limit: u64 = match {
         session.active -> 1u64,
-        left > plan.remaining -> left - plan.remaining,
+        left > boundary -> left - boundary,
         _ -> left
     };
     let progress: |pc|::Advance = match {
-        left == 0u64 || missed -> |pc|::Advance {
+        left == 0u64 || missed || failed -> |pc|::Advance {
                 event: |pc|::Event::Stop { reason: |cpu|::Exit::Budget },
                 steps: 0u64
             },
@@ -587,12 +609,21 @@ machine execute<'m, 's>(
     };
     let wake: bool8 = state.long_mode && event in |pc|::Event::Stop && event.reason in |cpu|::Exit::Halted && |cold|::wake(board, memory);
     transition {
+        failed -> frame_failure(),
         missed -> refused(plan.limit -% left),
         event in |pc|::Event::Reset -> |diag|::reset(),
         event in |pc|::Event::Stop && !wake -> stopped(state, board, event.reason, @memory.memory.ram.data_bytes[..]),
         session.done -> 0i32,
         steps > 0u64 && steps <= left -> execute(state, board, memory, plan, capture, session, left - steps),
         _ -> 1i32
+    }
+
+    machine frame_failure(
+    ) -> i32
+        reaches |process|::StandardError
+    {
+        |stderr|::ErrorConsole::write_line("cannot capture intermediate VGA frame: no active VBE viewport or incomplete output");
+        2i32
     }
 
     machine refused(

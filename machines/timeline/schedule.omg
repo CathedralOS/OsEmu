@@ -11,9 +11,14 @@ public data Plan {
     cursor: u64;
     remaining: u64;
     items: [|wire|::Event; 64];
+    // Intermediate frame boundaries in absolute attempts. The final
+    // frame remains the normal stop limit, including early guest exits.
+    frames: [u64; 63];
+    frame_count: u64;
+    frame_cursor: u64;
 }
 
-const INVALID: u64 = 10000000001u64;
+const INVALID: u64 = 1000000000001u64;
 
 machine decimal(
     text: @[u8],
@@ -22,7 +27,7 @@ machine decimal(
 ) -> u64
     reaches none
 {
-    transition offset < end && end <= text.length && end -% offset <= 11u64 {
+    transition offset < end && end <= text.length && end -% offset <= 13u64 {
         true -> digits(text, offset, end, 0u64),
         false -> INVALID
     }
@@ -112,16 +117,72 @@ public machine parse(
 ) -> bool8
     reaches none
 {
+    configure(text, plan, false)
+}
+
+// The cold runner accepts STEP[+STEP...] followed by the usual inputs.
+// Synthetic EFI keeps its single-frame, ten-billion-attempt contract.
+public machine cold(
+    text: @[u8],
+    plan: @mutable Plan
+) -> bool8
+    reaches none
+{
+    configure(text, plan, true)
+}
+
+machine configure(
+    text: @[u8],
+    plan: @mutable Plan,
+    extended: bool8
+) -> bool8
+    reaches none
+{
     let end: u64 = |slice|::find_byte(text, 44u8, 0u64);
-    let limit: u64 = decimal(text, 0u64, end);
+    plan.frame_count = 0u64;
+    plan.frame_cursor = 0u64;
+    let limit: u64 = match {
+        extended && end <= text.length -> frames(@text[..end], plan, 0u64, 0u64, 0u64),
+        end <= 11u64 -> decimal(text, 0u64, end),
+        _ -> INVALID
+    };
     plan.limit = limit;
     plan.count = 0u64;
     plan.cursor = 0u64;
     plan.remaining = 0u64;
     transition {
-        limit == INVALID || limit == 0u64 -> false,
+        limit == INVALID || limit == 0u64 || (!extended && limit > 10000000000u64) -> false,
         end == text.length -> true,
         _ -> entries(text, end + 1u64, plan, 0u64, 0u64)
+    }
+
+    machine frames(
+        text: @[u8],
+        plan: @mutable Plan,
+        first: u64,
+        count: u64,
+        previous: u64
+    ) -> u64
+        requires first <= text.length
+        terminates by text.length - first
+        reaches none
+    {
+        let at: u64 = |slice|::find_byte(text, 43u8, first);
+        let step: u64 = decimal(text, first, at);
+        let valid: bool8 = step > previous && step < INVALID;
+        match valid && count < 63u64 && at < text.length {
+            true -> {
+                plan.frames[count] = step;
+                plan.frame_count = count + 1u64;
+            },
+            false -> {}
+        };
+        transition {
+            !valid -> INVALID,
+            at == text.length -> step,
+            count < 63u64 && first <= at && at < text.length -> frames(text, plan, at + 1u64, count + 1u64, step),
+            _ -> INVALID
+        }
     }
 
     machine entries(
@@ -160,6 +221,20 @@ public machine parse(
             end < text.length && index < 63u64 -> entries(text, end + 1u64, plan, index + 1u64, e.step),
             _ -> false
         }
+    }
+}
+
+// Never run past an intermediate frame or input event. A frame at the
+// same boundary as input observes the display before that input.
+public machine frame_remaining(
+    plan: @Plan
+) -> u64
+    reaches none
+{
+    let index: u64 = plan.frame_cursor;
+    transition index < plan.frame_count && index < 63u64 && plan.frames[index] < plan.limit {
+        true -> plan.limit - plan.frames[index],
+        false -> 0u64
     }
 }
 

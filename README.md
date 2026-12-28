@@ -353,4 +353,35 @@ provides the amd64 pair in the last command. With 256 MiB and the
 original two-billion-step limit, its `6.17.0-14-generic` kernel reached
 PCI discovery, AppArmor and IPv4 initialization. With 1 GiB the same
 kernel freed 77220 KiB of initrd memory at 25.13 seconds and reached
-userspace at `CS=0x33`, `SS=0x2b`. Neither normal netboot has completed.
+userspace at `CS=0x33`, `SS=0x2b`. With Silicon `e214806`, the stock
+initrd started systemd-udevd 255.4-1ubuntu8.12. A separate run with
+`rdinit=/bin/sh` reached Ubuntu BusyBox 1.36.1 after 32.71 guest seconds,
+evaluated the arithmetic, reported `6.17.0-14-generic` and returned to
+the prompt. Neither normal netboot has completed.
+
+```
+build/linux-app/osemu_linux '--shell=echo OSEMU-$((11*11)); uname -a' amd64/initrd < amd64/linux
+```
+
+### Attach media during direct Linux boot
+
+The direct loader can enable the same PIIX4 IDE function used for
+cold firmware boots. Put the initrd first and a raw disk or optical
+image second. The input limit is 128 MiB per path. Disk writes stay
+private to this run. Use a whole number of 2048-byte blocks for a CD.
+This mode has no storage checkpoints.
+
+| Option | Guest entry |
+| --- | --- |
+| `--ide=CMDLINE` | Primary disk, full kernel command line supplied by caller |
+| `--cdrom=CMDLINE` | Secondary CD, full kernel command line supplied by caller |
+| `--ide-shell=COMMAND` | Primary disk and serial shell |
+| `--cdrom-shell=COMMAND` | Secondary CD and serial shell |
+
+```
+build/linux-app/osemu_linux '--ide=console=ttyS0 nokaslr noapic nosmp root=/dev/sda1 ro' initrd disk.raw < vmlinuz
+build/linux-app/osemu_linux '--cdrom-shell=mount -t proc proc /proc; cat /proc/partitions' initrd disc.iso < vmlinuz
+```
+
+The kernel and initrd must include the required device and filesystem
+drivers. The shell mode skips the initrd's normal module loading.

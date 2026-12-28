@@ -12,7 +12,9 @@ use {osemu_diagnostics}/stop.omg as diag;
 use {silicon_x86}/cpu.omg;
 use {osemu_serial}/shell.omg;
 use {system}/arguments/arguments.omg as args;
-use {omega}/language/core/collections/slice.omg;
+use {osemu_ide}/ide.omg;
+use {osemu_pc}/piix.omg;
+use {osemu_linux}/boot_options.omg as flags;
 use {osemu_checkpoint}/checkpoint.omg as snap;
 use {osemu_checkpoint}/pages.omg as sparse;
 use capture.omg;
@@ -29,14 +31,18 @@ public machine main()
     let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable flag[..]);
     mutable extra: [u8; 1];
     let second: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2u64, @mutable extra[..]);
+    let plan: |flags|::Plan = match arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 {
+        true -> |flags|::parse(@flag[0..arg.length]),
+        false -> |flags|::Plan { .. }
+    };
     let code: i32 = match {
-        arg in |args|::ArgumentRead::Ok && arg.length >= 13u64 && arg.length <= 4096u64 && |slice|::bytes_equal(@flag[0..13], "--load-shell=") ->
+        plan.load && arg in |args|::ArgumentRead::Ok && arg.length >= 13u64 && arg.length <= 4096u64 ->
             match arg.length > 13u64 && second in |args|::ArgumentRead::End {
                 true -> blocks? |input|::checkpoint::<Resume>(@flag[13..arg.length], MAX_IMAGE),
                 false -> reject_load()
             },
-        arg in |args|::ArgumentRead::Ok && arg.length >= 8u64 && arg.length <= 4096u64 && (|slice|::bytes_equal(@flag[0..8], "--shell=") || |slice|::bytes_equal(@flag[0..arg.length], "--save-shell")) ->
-            blocks? |input|::configured::<Linux>(false, 2u64, @flag[0..arg.length]),
+        plan.offset != 0u64 && arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 ->
+            blocks? |input|::configured::<Linux>(!(plan.media in |flags|::Storage::None), 2u64, @flag[0..arg.length]),
         _ -> blocks? |input|::run::<Linux>()
     };
     |exit|::ProcessExit::exit_process(code);
@@ -59,20 +65,58 @@ Linux satisfies |input|::Guest {
     ) -> i32
         reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
     {
-        let cmdline: @[u8] = match options.length > 0u64 {
-            true -> "console=ttyS0 earlyprintk=serial,ttyS0,115200 nokaslr noapic nosmp rdinit=/bin/sh",
-            false -> "console=ttyS0 earlyprintk=serial,ttyS0,115200 nokaslr noapic nosmp"
+        let plan: |flags|::Plan = |flags|::parse(options);
+        let valid: bool8 = |flags|::valid(plan, options.length, secondary.length, media.length);
+        let cmdline: @[u8] = match {
+            plan.shell -> "console=ttyS0 earlyprintk=serial,ttyS0,115200 nokaslr noapic nosmp rdinit=/bin/sh",
+            plan.offset > 0u64 && plan.offset < options.length -> @options[plan.offset..options.length],
+            _ -> "console=ttyS0 earlyprintk=serial,ttyS0,115200 nokaslr noapic nosmp"
+        };
+        let command: @[u8] = match {
+            plan.save -> options,
+            plan.shell && plan.offset < options.length -> @options[plan.offset..options.length],
+            _ -> ""
         };
         let image: |linux|::Image = |linux|::load_with_ram(primary, cmdline, secondary, ram, |linux|::MAX_RAM_SIZE);
-        let save: bool8 = |slice|::bytes_equal(options, "--save-shell");
         transition {
+            !valid -> bad_command(),
             image.status != |linux|::Status::Ready -> reject(image.status),
-            options.length == 0u64 -> enter(image, ram, "", false),
-            save && secondary.length != 0u64 -> enter(image, ram, options, true),
-            options.length > 8u64 && secondary.length != 0u64 -> enter(image, ram, @options[8u64..options.length], false),
-            _ -> bad_command()
+            plan.media in |flags|::Storage::Cdrom -> optical(image, ram, command, @media[..]),
+            _ -> primary_disk(image, ram, command, plan.save, media)
         }
     }
+}
+
+machine primary_disk(
+    image: |linux|::Image,
+    ram: @mutable [u8],
+    command: @[u8],
+    save: bool8,
+    media: @mutable [u8]
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+{
+    let attached: bool8 = media.length != 0u64;
+    mutable disk: |ide|::Controller = |ide|::attach(media);
+    match attached {
+        true -> |piix|::ready(@mutable disk),
+        false -> {}
+    };
+    enter(image, ram, command, save, @mutable disk, attached)
+}
+
+machine optical(
+    image: |linux|::Image,
+    ram: @mutable [u8],
+    command: @[u8],
+    media: @[u8]
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+{
+    mutable empty: [u8; 1];
+    mutable disk: |ide|::Controller = |ide|::attach_cd(@mutable empty[0..0], media);
+    |piix|::ready(@mutable disk);
+    enter(image, ram, command, false, @mutable disk, true)
 }
 
 machine reject_load(
@@ -118,6 +162,7 @@ Resume satisfies |input|::Guest {
         mutable board: |pc|::Pc = create(0u64, ram.length);
         mutable memory: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: ram };
         let result: |snap|::Result = |snap|::restore(@mutable board, @mutable memory, primary);
+        mutable disk: |ide|::Controller = |ide|::attach(media);
         mutable console: |shell|::Session = |shell|::Session { command: options, active: true, .. };
         match result.status in |snap|::Status::Ok {
             true -> {
@@ -129,7 +174,7 @@ Resume satisfies |input|::Guest {
             false -> {}
         };
         transition result.status in |snap|::Status::Ok {
-            true -> execute(@mutable board, @mutable memory, @mutable console, BUDGET, false),
+            true -> execute(@mutable board, @mutable memory, @mutable console, BUDGET, false, @mutable disk, false),
             false -> reject_load()
         }
     }
@@ -139,7 +184,7 @@ machine bad_command(
 ) -> i32
     reaches |process|::StandardError
 {
-    |stderr|::ErrorConsole::write_line("shell mode requires a nonempty command and an initramfs containing /bin/sh");
+    |stderr|::ErrorConsole::write_line("expected a nonempty command and initrd. Storage modes also require an aligned disk or CD image after the initrd");
     2i32
 }
 
@@ -152,11 +197,13 @@ machine reject(
     2i32
 }
 
-machine enter(
+machine enter<'d>(
     image: |linux|::Image,
     ram: @mutable [u8],
     command: @[u8],
-    save: bool8
+    save: bool8,
+    disk: @mutable |ide|::Controller<'d>,
+    attached: bool8
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
@@ -179,15 +226,17 @@ machine enter(
     |diag|::number(image.initrd_base);
     |stderr|::ErrorConsole::write_line("");
     mutable console: |shell|::Session = |shell|::Session { command: command, .. };
-    execute(@mutable board, @mutable memory, @mutable console, BUDGET, save)
+    execute(@mutable board, @mutable memory, @mutable console, BUDGET, save, disk, attached)
 }
 
-machine execute<'a, 's>(
+machine execute<'a, 's, 'd>(
     board: @mutable |pc|::Pc,
     ram: @mutable |mem|::Ram<'a>,
     console: @mutable |shell|::Session<'s>,
     left: u64,
-    save: bool8
+    save: bool8,
+    disk: @mutable |ide|::Controller<'d>,
+    attached: bool8
 ) -> i32
     requires left <= BUDGET
     terminates by left
@@ -197,7 +246,10 @@ machine execute<'a, 's>(
         true -> |pc|::Event::Stop { reason: |cpu|::Exit::Budget },
         false -> {
             |pc|::active_step(board);
-            |pc|::step(board, ram)
+            match attached {
+                true -> |piix|::step(board, ram, disk),
+                false -> |pc|::step(board, ram)
+            }
         }
     };
     match event {
@@ -220,7 +272,7 @@ machine execute<'a, 's>(
         event in |pc|::Event::Stop && !wake -> |diag|::stopped(event.reason, @board.processor, board.processor.rip),
         console.done -> 0i32,
         save && console.active && left > 0u64 -> |capture|::emit(board, ram, BUDGET - (left - 1u64)),
-        left > 0u64 -> execute(board, ram, console, left - 1u64, save),
+        left > 0u64 -> execute(board, ram, console, left - 1u64, save, disk, attached),
         _ -> 1i32
     }
 }

@@ -1,0 +1,60 @@
+// The first argument selects the guest kernel command line or a serial
+// command. Storage is explicit and incompatible with RAM-only snapshots.
+use {omega}/language/core/collections/slice.omg;
+
+public data Storage [copy] {
+    case None;
+    case Ide;
+    case Cdrom;
+}
+
+public data Plan [copy] {
+    media: Storage;
+    offset: u64;
+    shell: bool8;
+    save: bool8;
+    load: bool8;
+}
+
+machine prefix(
+    flag: @[u8],
+    key: @[u8]
+) -> bool8
+    reaches none
+{
+    flag.length >= key.length && |slice|::bytes_equal(@flag[0..key.length], key)
+}
+
+public machine parse(
+    flag: @[u8]
+) -> Plan
+    reaches none
+{
+    let value: Plan = match {
+        |slice|::bytes_equal(flag, "--save-shell") -> Plan { shell: true, save: true, offset: flag.length, .. },
+        prefix(flag, "--load-shell=") -> Plan { shell: true, load: true, offset: 13u64, .. },
+        prefix(flag, "--shell=") -> Plan { shell: true, offset: 8u64, .. },
+        prefix(flag, "--ide-shell=") -> Plan { shell: true, media: Storage::Ide, offset: 12u64, .. },
+        prefix(flag, "--cdrom-shell=") -> Plan { shell: true, media: Storage::Cdrom, offset: 14u64, .. },
+        prefix(flag, "--ide=") -> Plan { media: Storage::Ide, offset: 6u64, .. },
+        prefix(flag, "--cdrom=") -> Plan { media: Storage::Cdrom, offset: 8u64, .. },
+        _ -> Plan { .. }
+    };
+    value
+}
+
+public machine valid(
+    plan: Plan,
+    length: u64,
+    initrd: u64,
+    media: u64
+) -> bool8
+    reaches none
+{
+    let storage_ok: bool8 = match plan.media {
+        Storage::None -> media == 0u64,
+        Storage::Cdrom -> media >= 2048u64 && media % 2048u64 == 0u64,
+        Storage::Ide -> media >= 2048u64 && media % 512u64 == 0u64
+    };
+    storage_ok && !plan.load && (!plan.shell || initrd != 0u64) && (length == 0u64 || plan.save || (plan.offset != 0u64 && plan.offset < length))
+}

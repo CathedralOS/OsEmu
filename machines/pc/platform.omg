@@ -545,6 +545,40 @@ HighCode<'m> satisfies |cpu|::CodeMemory<System<'m>> {
     }
 }
 
+// The flash fetch window never establishes a data range. Only the
+// ordinary low RAM bank can service these accesses and every transfer
+// checks the live A20 and VGA routing before using the RAM backing.
+FlashData<'m> satisfies |cpu|::CodeMemory<System<'m>> {
+    machine peek(
+        board: @System<'m>,
+        address: u64,
+        value: @mutable u64
+    ) -> bool8
+        reaches none
+    {
+        let allowed: bool8 = board.memory.ram.base == 0u64 && ordinary(board, address);
+        transition allowed {
+            true -> |pc|::fetch_word(@board.memory.ram.data_bytes[..], address, value),
+            false -> false
+        }
+    }
+
+    machine poke(
+        board: @mutable System<'m>,
+        address: u64,
+        width: u8,
+        value: u64
+    ) -> bool8
+        reaches none
+    {
+        let allowed: bool8 = board.memory.ram.base == 0u64 && ordinary(@$board, address);
+        transition allowed {
+            true -> |pc|::store_word(board.memory.ram.data_bytes, address, width, value),
+            false -> false
+        }
+    }
+}
+
 Code<'m> satisfies |cpu|::CodeMemory<System<'m>> {
     machine peek(
         board: @System<'m>,
@@ -1231,9 +1265,8 @@ machine issue<'m>(
         },
         // Only the RAM window shares a code/data view.
         board.processor.code_cache.ram_start == 0x100000u64 -> |cpu|::run_clocked_cached::<System<'m>,
-        SystemBus::<'m>, BankedRam::<'m>, Clock::<'m>>(@mutable board.processor, system, budget - done, true, extra), _ ->
-            |cpu|::run_clocked_cached::<System<'m>,
-        SystemBus::<'m>, HighCode::<'m>, Clock::<'m>>(@mutable board.processor, system, budget - done, false, extra)
+        SystemBus::<'m>, BankedRam::<'m>, Clock::<'m>>(@mutable board.processor, system, budget - done, true, extra), _ -> |cpu|::run_clocked_split::<System<'m>,
+        SystemBus::<'m>, HighCode::<'m>, FlashData::<'m>, Clock::<'m>>(@mutable board.processor, system, budget - done, extra)
     };
     let reason: |cpu|::Exit = window.reason;
     settle(system);

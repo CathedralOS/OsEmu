@@ -3,6 +3,7 @@
 use uart.omg;
 use pic.omg;
 use pit.omg;
+use dma.omg;
 use {osemu_ps2}/ps2.omg;
 use {osemu_rtc}/rtc.omg;
 
@@ -15,6 +16,7 @@ public data Devices [copy] {
     clock: |rtc|::Rtc;
     fast_gate: bool8;
     fast_reset: bool8;
+    dma: |dma|::Pair;
 }
 
 public data Read [copy] {
@@ -37,6 +39,7 @@ public machine reset(
         pic: |pic|::reset(),
         input: |ps2|::reset(),
         post: 0u8,
+        dma: |dma|::reset(),
         fast_gate: false,
         fast_reset: false,
         clock: |rtc|::reset(256u64),
@@ -133,6 +136,10 @@ public machine read(
     reaches none
 {
     let result: Read = match {
+        |dma|::handles(port) -> Read {
+                handled: true,
+                value: |dma|::read(@mutable devices.dma, port)
+            },
         port == 0x92u16 -> {
             let gate: u8 = match devices.fast_gate {
                 true -> 2u8,
@@ -182,6 +189,10 @@ public machine write(
     reaches none
 {
     let result: Write = match {
+        |dma|::handles(port) -> {
+            |dma|::write(@mutable devices.dma, port, value);
+            Write { handled: true, transmitted: false, value: value }
+        },
         port == 0x92u16 -> {
             devices.fast_gate = (value & 2u8) != 0u8;
             devices.fast_reset = devices.fast_reset || (value & 1u8) != 0u8;
@@ -194,6 +205,7 @@ public machine write(
         },
         // POST codes and the conventional ISA I/O delay write. Time remains
         // under caller control and the last byte is visible to diagnostics.
+        port == 0xEDu16 -> Write { handled: true, transmitted: false, value: value },
         port == 0x80u16 -> {
             devices.post = value;
             Write { handled: true, transmitted: false, value: value }

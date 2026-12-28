@@ -1,0 +1,179 @@
+// AT dual 8237A programming interface. Each chip shares one byte pointer
+// across its address and count registers. Page latches are external.
+public data Channel [copy] {
+    base: u16;
+    address: u16;
+    initial: u16;
+    count: u16;
+    mode: u8;
+}
+
+public data Chip [copy] {
+    channels: [Channel; 4];
+    high: bool8;
+    mask: u8;
+    requests: u8;
+    terminal: u8;
+    command: u8;
+}
+
+public data Pair [copy] {
+    low: Chip;
+    high: Chip;
+    page: [u8; 16];
+}
+
+public machine reset(
+) -> Pair
+    reaches none
+{
+    Pair { low: Chip { mask: 15u8,.. }, high: Chip { mask: 15u8,.. }, .. }
+}
+
+public machine handles(
+    port: u16
+) -> bool8
+    reaches none
+{
+    port <= 15u16 || (port > 0x80u16 && port <= 0x8Fu16) || (port >= 0xC0u16 && port <= 0xDEu16 && (port & 1u16) == 0u16)
+}
+
+public machine read(
+    pair: @mutable Pair,
+    port: u16
+) -> u8
+    reaches none
+{
+    transition {
+        port <= 15u16 -> sample(@mutable pair.low, port as u8),
+        port >= 0xC0u16 -> sample(@mutable pair.high, ((port >> 1u16) & 15u16) as u8),
+        _ -> pair.page[(port as u64) & 15u64]
+    }
+}
+
+machine sample(
+    chip: @mutable Chip,
+    slot: u8
+) -> u8
+    reaches none
+{
+    let channel: Channel = chip.channels[((slot as u64) >> 1u64) & 3u64];
+    let word: u16 = match (slot & 1u8) == 0u8 {
+        true -> channel.address,
+        false -> channel.count
+    };
+    let byte: u8 = match {
+        slot < 8u8 -> {
+            let shift: u16 = match chip.high {
+                true -> 8u16,
+                false -> 0u16
+            };
+            chip.high = !chip.high;
+            ((word >>(shift & 15u16)) & 255u16) as u8
+        },
+        slot == 8u8 -> {
+            let flags: u8 = (chip.requests <<% 4u8) | chip.terminal;
+            chip.terminal = 0u8;
+            flags
+        },
+        slot == 13u8 -> 0u8,
+        slot == 15u8 -> 0xF0u8 | chip.mask,
+        _ -> 0xFFu8
+    };
+    byte
+}
+
+public machine write(
+    pair: @mutable Pair,
+    port: u16,
+    value: u8
+)
+    reaches none
+{
+    match {
+        port <= 15u16 -> program(@mutable pair.low, port as u8, value),
+        port >= 0xC0u16 -> program(@mutable pair.high, ((port >> 1u16) & 15u16) as u8, value),
+        _ -> {
+            pair.page[(port as u64) & 15u64] = value;
+        }
+    };
+}
+
+machine replace_byte(
+    original: u16,
+    value: u8,
+    high: bool8
+) -> u16
+    reaches none
+{
+    transition high {
+        true -> (original & 255u16) | ((value as u16) <<% 8u16),
+        false -> (original & 0xFF00u16) | (value as u16)
+    }
+}
+
+machine change(
+    bits: u8,
+    value: u8
+) -> u8
+    reaches none
+{
+    let bit: u8 = 1u8 <<% (value & 3u8);
+    transition (value & 4u8) != 0u8 {
+        true -> bits | bit,
+        false -> bits & (bit ^ 255u8)
+    }
+}
+
+machine program(
+    chip: @mutable Chip,
+    slot: u8,
+    value: u8
+)
+    reaches none
+{
+    let index: u64 = ((slot as u64) >> 1u64) & 3u64;
+    match {
+        slot < 8u8 && (slot & 1u8) == 0u8 -> {
+            let next: u16 = replace_byte(chip.channels[index].base, value, chip.high);
+            chip.channels[index].base = next;
+            chip.channels[index].address = next;
+            chip.high = !chip.high;
+        },
+        slot < 8u8 -> {
+            let next: u16 = replace_byte(chip.channels[index].initial, value, chip.high);
+            chip.channels[index].initial = next;
+            chip.channels[index].count = next;
+            chip.high = !chip.high;
+        },
+        slot == 8u8 -> {
+            chip.command = value;
+        },
+        slot == 9u8 -> {
+            chip.requests = change(chip.requests, value);
+        },
+        slot == 10u8 -> {
+            chip.mask = change(chip.mask, value);
+        },
+        slot == 11u8 -> {
+            chip.channels[(value as u64) & 3u64].mode = value & 0xFCu8;
+        },
+        slot == 12u8 -> {
+            chip.high = false;
+        },
+        slot == 13u8 -> {
+            chip.command = 0u8;
+            chip.mask = 15u8;
+            chip.requests = 0u8;
+            chip.terminal = 0u8;
+            chip.high = false;
+        },
+        slot == 14u8 -> {
+            chip.mask = 0u8;
+        },
+        slot == 15u8 -> {
+            chip.mask = value & 15u8;
+        },
+        _ -> {}
+    };
+}

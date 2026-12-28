@@ -1,0 +1,198 @@
+use variables.omg as vars;
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+public trait CliTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine empty_input()
+    satisfies CliTests::run
+{
+    mutable catalog: |vars|::Catalog = |vars|::Catalog { .. };
+    check(!|vars|::parse("", @mutable catalog));
+}
+
+machine sum16(
+    src: @[u8],
+    acc: u64
+) -> u64
+    terminates by src.length
+    reaches none
+{
+    let next: u64 = acc +% |vars|::word(src, 0u64);
+    transition src.length < 2u64 {
+        true -> acc,
+        false -> sum16(@src[2..], next)
+    }
+}
+
+machine fixture(
+    bank: @mutable [u8],
+    auth: bool8
+)
+    requires bank.length == 512u64
+    reaches none
+{
+    |slice|::fill_bytes(@mutable bank[..100], 0u8);
+    |slice|::fill_bytes(@mutable bank[100..], 255u8);
+    |b|::store_u64_le(bank, 16u64, 0x4C8B7696FFF12B8Du64);
+    |b|::store_u64_le(bank, 24u64, 0x504F5B07472785A9u64);
+    |b|::store_u64_le(bank, 32u64, 512u64);
+    |b|::store_u32_le(bank, 40u64, 0x4856465Fu32);
+    bank[48] = 72u8;
+    bank[55] = 2u8;
+    |b|::store_u32_le(bank, 56u64, 1u32);
+    |b|::store_u32_le(bank, 60u64, 512u32);
+    let fix: u64 = 0u64 -% sum16(@bank[..72], 0u64);
+    |b|::store_u32_le(bank, 50u64, (fix & 65535u64) as u32);
+    match auth {
+        true -> {
+            |b|::store_u64_le(bank, 72u64, 0x439A947BAAF32C78u64);
+            |b|::store_u64_le(bank, 80u64, 0x9277C34E142E80A1u64);
+        },
+        false -> {
+            |b|::store_u64_le(bank, 72u64, 0x41643275DDCF3616u64);
+            |b|::store_u64_le(bank, 80u64, 0x7DFE7F7085FEB698u64);
+        }
+    };
+    |b|::store_u32_le(bank, 88u64, 440u32);
+    |b|::store_u32_le(bank, 92u64, 0xFE5Au32);
+}
+
+machine order(
+    record: @mutable [u8],
+    auth: bool8,
+    id: u8
+)
+    requires record.length >= 84u64
+    reaches none
+{
+    |b|::store_u32_le(record, 0u64, 0x003F55AAu32);
+    |b|::store_u32_le(record, 4u64, 7u32);
+    let at: u64 = match auth {
+        true -> 36u64,
+        false -> 8u64
+    };
+    let body: @mutable [u8] = @mutable record[at..];
+    |b|::store_u32_le(body, 0u64, 20u32);
+    |b|::store_u32_le(body, 4u64, 2u32);
+    |b|::store_u64_le(body, 8u64, 0x11D293CA8BE4DF61u64);
+    |b|::store_u64_le(body, 16u64, 0x8C2B0398E0000DAAu64);
+    |b|::store_u64_le(body, 24u64, 0x0074006F006F0042u64);
+    |b|::store_u64_le(body, 32u64, 0x006500640072004Fu64);
+    |b|::store_u32_le(body, 40u64, 114u32);
+    |b|::store_u32_le(body, 44u64, 0xFFFF0000u32 | (id as u32));
+}
+
+machine reject_truncated_and_damaged_volume()
+    satisfies CliTests::run
+{
+    mutable catalog: |vars|::Catalog = |vars|::Catalog { .. };
+    mutable bank: [u8; 512];
+    fixture(@mutable bank[..], false);
+    check(|vars|::parse(@bank[..], @mutable catalog) && catalog.count == 0u64);
+    check(!|vars|::parse(@bank[..511], @mutable catalog));
+    bank[50] = bank[50] ^ 1u8;
+    check(!|vars|::parse(@bank[..], @mutable catalog));
+    bank[50] = bank[50] ^ 1u8;
+    bank[511] = 0u8;
+    check(!|vars|::parse(@bank[..], @mutable catalog));
+    |b|::store_u32_le(@mutable bank[..], 88u64, 441u32);
+    check(!|vars|::parse(@bank[..], @mutable catalog));
+}
+
+machine interrupted_update_and_deletion()
+    satisfies CliTests::run
+{
+    mutable catalog: |vars|::Catalog = |vars|::Catalog { .. };
+    mutable bank: [u8; 512];
+    fixture(@mutable bank[..], false);
+    order(@mutable bank[100..], false, 1u8);
+    order(@mutable bank[156..], false, 2u8);
+    check(!|vars|::parse(@bank[..], @mutable catalog) && catalog.count == 0u64);
+    bank[102] = 0x3Eu8;
+    bank[158] = 0x7Fu8;
+    check(|vars|::parse(@bank[..], @mutable catalog) && catalog.count == 1u64);
+    check(catalog.entries[0].transition_state && catalog.entries[0].at == 152u64);
+    bank[158] = 0x3Fu8;
+    check(|vars|::parse(@bank[..], @mutable catalog) && catalog.count == 1u64);
+    check(catalog.entries[0].key == |vars|::ORDER && !catalog.entries[0].transition_state && catalog.entries[0].at == 208u64);
+    bank[102] = 0x3Cu8;
+    bank[158] = 0x3Du8;
+    check(|vars|::parse(@bank[..], @mutable catalog) && catalog.count == 0u64);
+}
+
+machine authenticated_records_and_global_guid()
+    satisfies CliTests::run
+{
+    mutable catalog: |vars|::Catalog = |vars|::Catalog { .. };
+    mutable bank: [u8; 512];
+    fixture(@mutable bank[..], true);
+    order(@mutable bank[100..], true, 3u8);
+    check(|vars|::parse(@bank[..], @mutable catalog) && catalog.count == 1u64);
+    check(catalog.entries[0].key == |vars|::ORDER && catalog.entries[0].at == 180u64);
+    bank[144] = 1u8;
+    check(|vars|::parse(@bank[..], @mutable catalog) && catalog.count == 0u64);
+    bank[144] = 0x61u8;
+    bank[140] = 1u8;
+    check(!|vars|::parse(@bank[..], @mutable catalog));
+    |b|::store_u32_le(@mutable bank[..], 136u64, 0xFFFFFFFEu32);
+    check(!|vars|::parse(@bank[..], @mutable catalog));
+}
+
+machine boot_next_and_load_option()
+    satisfies CliTests::run
+{
+    mutable catalog: |vars|::Catalog = |vars|::Catalog { .. };
+    mutable bank: [u8; 512];
+    fixture(@mutable bank[..], false);
+    order(@mutable bank[100..], false, 3u8);
+    |b|::store_u32_le(@mutable bank[..], 108u64, 18u32);
+    |b|::store_u64_le(@mutable bank[..], 140u64, 0x007400780065004Eu64);
+    |b|::store_u32_le(@mutable bank[..], 148u64, 0x00AB0000u32);
+    |b|::store_u32_le(@mutable bank[..], 152u64, 0xFFFFFFFFu32);
+    check(|vars|::parse(@bank[..], @mutable catalog) && catalog.count == 1u64 && catalog.entries[0].key == |vars|::NEXT);
+    |b|::store_u64_le(@mutable bank[..], 140u64, 0x0042004100300030u64);
+    |b|::store_u32_le(@mutable bank[..], 112u64, 8u32);
+    |b|::store_u64_le(@mutable bank[..], 150u64, 1u64);
+    check(|vars|::parse(@bank[..], @mutable catalog) && catalog.entries[0].key == 171u64);
+    bank[156] = 65u8;
+    check(!|vars|::parse(@bank[..], @mutable catalog) && catalog.count == 0u64);
+}
+
+machine file_device_path_and_optional_data()
+    satisfies CliTests::run
+{
+    mutable data: [u8; 21] = [
+        1u8, 0u8, 0u8, 0u8, 12u8, 0u8, 0u8, 0u8, 4u8, 4u8, 8u8, 0u8, 65u8, 0u8, 0u8, 0u8, 127u8, 255u8, 4u8, 0u8, 42u8
+    ];
+    check(|vars|::payload(10u64, @data[..]));
+    check(!|vars|::payload(10u64, @data[..19]));
+    data[14] = 1u8;
+    check(!|vars|::payload(10u64, @data[..]));
+    data[14] = 0u8;
+    data[10] = 0u8;
+    check(!|vars|::payload(10u64, @data[..]));
+    data[10] = 8u8;
+    data[17] = 1u8;
+    check(!|vars|::payload(10u64, @data[..]));
+    check(!|vars|::payload(|vars|::NEXT, @data[..4]) && !|vars|::payload(|vars|::ORDER, @data[..3]));
+}

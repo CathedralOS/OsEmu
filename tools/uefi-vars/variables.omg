@@ -1,0 +1,311 @@
+// Parse a complete EDK2 variable-bank image without executing firmware.
+// All payload spans refer to the caller's immutable input.
+use {omega}/language/core/collections/byte_observation.omg as b;
+
+public const ORDER: u64 = 65536u64;
+public const NEXT: u64 = 65537u64;
+const OTHER: u64 = 65538u64;
+
+public data Entry [copy] {
+    key: u64;
+    at: u64;
+    length: u64;
+    transition_state: bool8;
+}
+
+public data Catalog [copy] {
+    entries: [Entry; 258];
+    count: u64;
+}
+
+public machine word(
+    data: @[u8],
+    pos: u64
+) -> u64
+    reaches none
+{
+    transition data.length >= 2u64 && pos <= data.length - 2u64 {
+        true -> (data[pos] as u64) | ((data[pos + 1u64] as u64) <<% 8u64),
+        false -> OTHER
+    }
+}
+
+machine checksum(
+    data: @[u8],
+    sum: u64
+) -> bool8
+    terminates by data.length
+    reaches none
+{
+    let next: u64 = sum +% word(data, 0u64);
+    transition {
+        data.length < 2u64 -> data.length == 0u64 && (sum & 65535u64) == 0u64,
+        _ -> checksum(@data[2..], next)
+    }
+}
+
+machine hex(
+    digit: u64
+) -> u64
+    reaches none
+{
+    transition {
+        digit >= 48u64 && digit <= 57u64 -> digit - 48u64,
+        digit >= 65u64 && digit <= 70u64 -> digit - 55u64,
+        _ -> OTHER
+    }
+}
+
+machine key(
+    name: @[u8]
+) -> u64
+    reaches none
+{
+    let value: u64 = match {
+        name.length < 8u64 -> OTHER,
+        |b|::load_u64_le(name, 0u64) != 0x0074006F006F0042u64 -> OTHER, // Boot
+        name.length == 18u64 && |b|::load_u64_le(name, 8u64) == 0x007400780065004Eu64 -> NEXT,
+        name.length == 20u64 && |b|::load_u64_le(name, 8u64) == 0x006500640072004Fu64 && word(name, 16u64) == 114u64 -> ORDER,
+        name.length == 18u64 -> {
+            let a: u64 = hex(word(name, 8u64));
+            let b: u64 = hex(word(name, 10u64));
+            let c: u64 = hex(word(name, 12u64));
+            let d: u64 = hex(word(name, 14u64));
+            match (a | b | c | d) < 16u64 {
+                true -> (a <<% 12u64) | (b <<% 8u64) | (c <<% 4u64) | d,
+                false -> OTHER
+            }
+        },
+        _ -> OTHER
+    };
+    value
+}
+
+public machine string_end(
+    data: @[u8],
+    at: u64
+) -> u64
+    requires at <= data.length
+    terminates by data.length - at
+    reaches none
+{
+    let code: u64 = word(data, at);
+    transition {
+        data.length - at < 2u64 -> 0u64,
+        code == 0u64 -> at + 2u64,
+        _ -> string_end(data, at + 2u64)
+    }
+}
+
+machine path(
+    data: @[u8]
+) -> bool8
+    terminates by data.length
+    reaches none
+{
+    let length: u64 = word(data, 2u64);
+    let valid: bool8 = data.length >= 4u64 && length >= 4u64 && length <= data.length;
+    let file: bool8 = data.length >= 4u64 && data[0] == 4u8 && data[1] == 4u8;
+    let ok: bool8 = !file || (length >= 6u64 && length <= data.length && string_end(@data[..length], 4u64) == length);
+    transition {
+        !valid || !ok || data.length < 4u64 || length < 4u64 || length > data.length -> false,
+        data[0] == 127u8 && data[1] == 255u8 -> length == 4u64 && data.length == 4u64,
+        data[0] == 127u8 && (data[1] != 1u8 || length != 4u64) -> false,
+        _ -> path(@data[length..])
+    }
+}
+
+public machine payload(
+    number: u64,
+    data: @[u8]
+) -> bool8
+    reaches none
+{
+    let end: u64 = match data.length >= 6u64 {
+        true -> string_end(data, 6u64),
+        false -> 0u64
+    };
+    let size: u64 = word(data, 4u64);
+    let ok: bool8 = match {
+        number == ORDER -> data.length > 0u64 && data.length <= 512u64 && data.length % 2u64 == 0u64,
+        number == NEXT -> data.length == 2u64,
+        end == 0u64 || end > data.length || size > data.length - end -> false,
+        _ -> size == 0u64 || path(@data[end..end + size])
+    };
+    ok
+}
+
+// A record in the delete transition still wins if the replacement did
+// not become live. A committed record wins over a transitional copy.
+machine remember(
+    out: @mutable Catalog,
+    e: Entry,
+    at: u64
+) -> bool8
+    requires at <= 258u64
+    terminates by 258u64 - at
+    reaches none
+{
+    let store: bool8 = at < 258u64 && (at == out.count || out.entries[at].key == e.key);
+    let ok: bool8 = match store && at < 258u64 {
+        true -> {
+            let new: bool8 = at == out.count;
+            let accept: bool8 = new || out.entries[at].transition_state != e.transition_state;
+            match accept && (new || !e.transition_state) {
+                true -> {
+                    out.entries[at] = e;
+                },
+                false -> {}
+            };
+            match new {
+                true -> {
+                    out.count = out.count +% 1u64;
+                },
+                false -> {}
+            };
+            accept
+        },
+        false -> false
+    };
+    transition {
+        store || at >= 258u64 -> ok,
+        _ -> remember(out, e, at + 1u64)
+    }
+}
+
+machine erased(
+    bytes: @[u8]
+) -> bool8
+    terminates by bytes.length
+    reaches none
+{
+    transition {
+        bytes.length == 0u64 -> true,
+        bytes[0] != 255u8 -> false,
+        _ -> erased(@bytes[1..])
+    }
+}
+
+machine records(
+    data: @[u8],
+    pos: u64,
+    header: u64,
+    out: @mutable Catalog
+) -> bool8
+    requires pos <= data.length
+    requires header == 32u64 || header == 60u64
+    terminates by data.length - pos
+    reaches none
+{
+    let raw: @[u8] = @data[pos..];
+    let marker: u64 = word(raw, 0u64);
+    let end: bool8 = raw.length < 2u64 || marker == 65535u64;
+    let used: u64 = match marker == 0x55AAu64 && raw.length >= header && header >= 32u64 && raw.length >= 32u64 {
+        true -> {
+            let state: u8 = raw[2];
+            let n: u64 = |b|::load_u32_le(raw, header - 24u64) as u64;
+            let size: u64 = |b|::load_u32_le(raw, header - 20u64) as u64;
+            let start: u64 = header +% n;
+            let next: u64 = (start +% size +% 3u64) & 0xFFFFFFFFFFFFFFFCu64;
+            let live: bool8 = state == 0x3Fu8 || state == 0x3Eu8;
+            let valid: bool8 = live || state == 0x3Du8 || state == 0x3Cu8 || state == 0x7Fu8;
+            let global: bool8 = |b|::load_u64_le(raw, header - 16u64) == 0x11D293CA8BE4DF61u64 && |b|::load_u64_le(raw, header - 8u64) == 0x8C2B0398E0000DAAu64;
+            match {
+                !valid || header > start || n < 2u64 || n % 2u64 != 0u64 || start > raw.length || size > raw.length - start || next > raw.length -> 0u64,
+                !live || !global -> next,
+                word(raw, start -% 2u64) != 0u64 -> 0u64,
+                _ -> {
+                    let id: u64 = key(@raw[header..start]);
+                    let e: Entry = Entry {
+                        key: id,
+                        at: pos +% start,
+                        length: size,
+                        transition_state: state == 0x3Eu8
+                    };
+                    match id == OTHER || remember(out, e, 0u64) {
+                        true -> next,
+                        false -> 0u64
+                    }
+                }
+            }
+        },
+        false -> 0u64
+    };
+    transition {
+        end -> erased(raw),
+        used == 0u64 || used > data.length - pos -> false,
+        _ -> records(data, pos + used, header, out)
+    }
+}
+
+machine verify(
+    data: @[u8],
+    catalog: @Catalog,
+    at: u64
+) -> bool8
+    requires at <= 258u64
+    terminates by 258u64 - at
+    reaches none
+{
+    let ok: bool8 = match at < 258u64 && at < catalog.count {
+        true -> {
+            let e: Entry = catalog.entries[at];
+            e.length <= 65536u64 && e.at <= data.length && e.length <= data.length - e.at && payload(e.key, @data[e.at..e.at + e.length])
+        },
+        false -> false
+    };
+    transition {
+        at == catalog.count -> true,
+        !ok || at >= 258u64 -> false,
+        _ -> verify(data, catalog, at + 1u64)
+    }
+}
+
+public machine parse(
+    src: @[u8],
+    out: @mutable Catalog
+) -> bool8
+    reaches none
+{
+    out.count = 0u64;
+    let valid: bool8 = match src.length >= 72u64 && |b|::load_u64_le(src, 16u64) == 0x4C8B7696FFF12B8Du64 && |b|::load_u64_le(src, 24u64) == 0x504F5B07472785A9u64
+            && |b|::load_u32_le(src, 40u64) == 0x4856465Fu32 {
+        true -> {
+            let offset: u64 = word(src, 48u64);
+            let fv: u64 = |b|::load_u64_le(src, 32u64);
+            match src[55] == 2u8 && offset >= 72u64 && offset % 4u64 == 0u64 && fv <= src.length && fv >= 28u64 && offset <= fv - 28u64 && checksum(
+                    @src[..offset],
+                    0u64
+                ) {
+                true -> {
+                    let store: @[u8] = @src[offset..fv];
+                    let length: u64 = |b|::load_u32_le(store, 16u64) as u64;
+                    let low: u64 = |b|::load_u64_le(store, 0u64);
+                    let high: u64 = |b|::load_u64_le(store, 8u64);
+                    let header: u64 = match {
+                        low == 0x439A947BAAF32C78u64 && high == 0x9277C34E142E80A1u64 -> 60u64,
+                        low == 0x41643275DDCF3616u64 && high == 0x7DFE7F7085FEB698u64 -> 32u64,
+                        _ -> 0u64
+                    };
+                    let limit: u64 = offset +% length;
+                    store.length >= 28u64 && store[20] == 0x5Au8 && store[21] == 0xFEu8 && length >= 28u64 && length <= store.length && limit <= src.length
+                        && offset <= limit && offset <= 65535u64 && offset + 28u64 <= limit && (header == 32u64 || header == 60u64) && records(
+                        @src[..limit],
+                        offset + 28u64,
+                        header,
+                        out
+                    ) && verify(src, @$out, 0u64)
+                },
+                false -> false
+            }
+        },
+        false -> false
+    };
+    match valid {
+        true -> {},
+        false -> {
+            out.count = 0u64;
+        }
+    };
+    valid
+}

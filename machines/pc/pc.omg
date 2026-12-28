@@ -47,12 +47,23 @@ public machine direct_linux(
 }
 
 // The reset CPU owns its own segment caches until the long-mode handoff.
-// These peripherals and fw_cfg describe the physical 256 MiB boot profile.
+// Keep the original 256 MiB profile for fixed-size test machines.
 public machine power_on(
 ) -> Pc
     reaches none
 {
-    mutable devices: |ports|::Devices = |ports|::reset();
+    power_on_with_ram(256u64)
+}
+
+// The contiguous low RAM bank ends below the PCI window. Firmware reads
+// the same installed capacity from fw_cfg and battery-backed CMOS.
+public machine power_on_with_ram(
+    memory_mib: u64
+) -> Pc
+    requires memory_mib >= 1u64 && memory_mib <= 3072u64
+    reaches none
+{
+    mutable devices: |ports|::Devices = |ports|::with_ram(memory_mib);
     _ = |ports|::write(@mutable devices, 0x92u16, 2u8);
     // The cold profile publishes an ACPI-only FADT without an SMI
     // command port. Start in ACPI mode before the guest enables PM I/O.
@@ -62,7 +73,7 @@ public machine power_on(
         processor: |cpu|::create(0u64),
         phase: 0u8,
         devices: devices,
-        config: |fw_cfg|::reset(256u64),
+        config: |fw_cfg|::reset(memory_mib),
         pci: pci_bus
     }
 }

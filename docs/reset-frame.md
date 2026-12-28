@@ -2,7 +2,7 @@
 
 The reset runner starts at physical `0xfffffff0`, executes the firmware
 and lets it discover the PCI display and storage devices. Use
-`--frame=STEPS` as the **first** argument. This leaves stdout for a single
+`--frame=STEPS` after optional `--ram=MIB` and `--ahci`. This leaves stdout for a single
 binary P6 PPM image. Serial output, firmware debug text and the stop
 reason go to stderr. Without this option the runner sends serial bytes
 to stdout as usual.
@@ -53,7 +53,7 @@ volume descriptor in block 16 and follows `BOOT/GRUB/GRUB.CFG;1`.
 It expects 2,048-byte logical blocks and one contiguous extent per
 selected entry. It checks the little- and big-endian lengths and
 locations, rejects oversized replacements and pads the remaining file
-bytes with spaces. It supports ISO files up to 128 MiB. Use a distinct
+bytes with spaces. It supports ISO files up to 8 GiB. Use a distinct
 output path and keep the original for comparison.
 
 Save this 142-byte input as `build/menu.cfg` with LF line endings and a

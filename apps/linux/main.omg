@@ -6,6 +6,7 @@ use {system}/virtual_memory/pages.omg;
 use {system}/console/console.omg;
 use {system}/console/stderr.omg;
 use {osemu_images}/input.omg;
+use {osemu_images}/optical.omg as disc;
 use {osemu_linux}/loader.omg as linux;
 use {osemu_core}/memory.omg as mem;
 use {osemu_pc}/pc.omg;
@@ -33,7 +34,7 @@ const MAX_IMAGE: u64 = |snap|::FIXED + (|linux|::MAX_RAM_SIZE / |sparse|::PAGE) 
 public machine main()
     blocks?
     terminates?
-    reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |exit|::ProcessExit
+    reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |exit|::ProcessExit
 {
     mutable flag: [u8; 4096];
     let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable flag[..]);
@@ -55,6 +56,8 @@ public machine main()
                 },
                 false -> reject_load()
             },
+        plan.media in |flags|::Storage::Cdrom && arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 ->
+            blocks? |disc|::run::<Linux>(2u64, true, @flag[..arg.length]),
         plan.offset != 0u64 && arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 ->
             blocks? |input|::configured::<Linux>(!(plan.media in |flags|::Storage::None), 2u64, @flag[0..arg.length]),
         _ -> blocks? |input|::run::<Linux>()
@@ -84,6 +87,7 @@ Linux satisfies |input|::Guest {
         let valid: bool8 = |flags|::valid(plan, options.length, secondary.length, media.length);
         let cmdline: @[u8] = match {
             // initramfs-tools forwards trailing options as arguments to init.
+            plan.casper -> "console=ttyS0 nokaslr noapic nosmp boot=casper ro init=/bin/sh",
             plan.local_boot -> "nokaslr noapic nosmp boot=local root=/dev/vda rootfstype=squashfs console=ttyS0 ro quiet init=/bin/sh",
             plan.root_shell -> "root=/dev/vda rootfstype=squashfs modules=virtio_blk init=/bin/sh console=ttyS0 nokaslr noapic nosmp ro",
             plan.shell -> "console=ttyS0 earlyprintk=serial,ttyS0,115200 nokaslr noapic nosmp rdinit=/bin/sh",
@@ -100,7 +104,7 @@ Linux satisfies |input|::Guest {
             !valid && plan.save && !plan.shell -> bad_step(),
             !valid -> bad_command(),
             image.status != |linux|::Status::Ready -> reject(image.status),
-            plan.media in |flags|::Storage::Cdrom -> optical(image, ram, command, @media[..]),
+            plan.media in |flags|::Storage::Cdrom -> optical(image, ram, command, plan, @media[..]),
             plan.media in |flags|::Storage::Virtio -> block(image, ram, command, plan, media),
             _ -> primary_disk(image, ram, command, plan, media)
         }
@@ -154,6 +158,7 @@ machine optical(
     image: |linux|::Image,
     ram: @mutable [u8],
     command: @[u8],
+    plan: |flags|::Plan,
     media: @[u8]
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
@@ -163,7 +168,7 @@ machine optical(
     |piix|::ready(@mutable disk);
     mutable absent: [u8; 1];
     mutable other: |blk|::Drive = |blk|::attach(@mutable absent[0..0], true);
-    enter(image, ram, command, |flags|::Plan { media: |flags|::Storage::Cdrom,.. }, @mutable disk, @mutable other)
+    enter(image, ram, command, plan, @mutable disk, @mutable other)
 }
 
 machine reject_load(
@@ -297,7 +302,7 @@ machine resume(
     mutable link: |net|::Link = |net|::Link { .. };
     mutable hba: |ahci|::Controller = |ahci|::reset(false);
     transition restored {
-        true -> execute(@mutable board, @mutable memory, @mutable console, BUDGET, plan, @mutable disk, @mutable block, @mutable link, @mutable hba),
+        true -> execute(@mutable board, @mutable memory, @mutable console, BUDGET, BUDGET, plan, @mutable disk, @mutable block, @mutable link, @mutable hba),
         false -> reject_load()
     }
 }
@@ -350,7 +355,13 @@ machine enter<'d, 'v>(
     mutable console: |shell|::Session = |shell|::Session { command: command, .. };
     mutable link: |net|::Link = |net|::isolated();
     mutable hba: |ahci|::Controller = |ahci|::reset(plan.media in |flags|::Storage::Ahci);
-    let status: i32 = execute(@mutable board, @mutable memory, @mutable console, BUDGET, plan, disk, drive, @mutable link, @mutable hba);
+    // Live media discovery and unpacking the installer overlays can
+    // exceed the normal direct kernel and checkpoint budget.
+    let budget: u64 = match plan.casper {
+        true -> 100000000000u64,
+        false -> BUDGET
+    };
+    let status: i32 = execute(@mutable board, @mutable memory, @mutable console, budget, budget, plan, disk, drive, @mutable link, @mutable hba);
     match plan.media in |flags|::Storage::Ahci {
         true -> {
             |stderr|::ErrorConsole::write("AHCI commands=");
@@ -386,6 +397,7 @@ machine execute<'a, 's, 'd, 'v>(
     board: @mutable |pc|::Pc,
     ram: @mutable |mem|::Ram<'a>,
     console: @mutable |shell|::Session<'s>,
+    budget: u64,
     left: u64,
     plan: |flags|::Plan,
     disk: @mutable |ide|::Controller<'d>,
@@ -393,14 +405,14 @@ machine execute<'a, 's, 'd, 'v>(
     link: @mutable |net|::Link,
     hba: @mutable |ahci|::Controller
 ) -> i32
-    requires left <= BUDGET
+    requires left <= budget
     terminates by left
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
     // A step checkpoint may fall anywhere in a timer period. Keep console
     // injection on single steps. Storage returns at every port access.
-    let done: u64 = BUDGET - left;
-    let limit: u64 = match plan.save && plan.step > done && plan.step <= BUDGET {
+    let done: u64 = budget - left;
+    let limit: u64 = match plan.save && plan.step > done && plan.step <= budget {
         true -> plan.step - done,
         false -> left
     };
@@ -442,10 +454,10 @@ machine execute<'a, 's, 'd, 'v>(
     transition {
         event in |pc|::Event::Reset -> |diag|::reset(),
         event in |pc|::Event::Stop && !wake -> stopped(event.reason, @board.processor, @$ram),
-        plan.save && steps > 0u64 && steps <= left && (console.done || (before_input && console.active) || plan.step == BUDGET - (left - steps)) ->
-            |capture|::emit(board, ram, drive, BUDGET - (left - steps)),
+        plan.save && steps > 0u64 && steps <= left && (console.done || (before_input && console.active) || plan.step == budget - (left - steps)) ->
+            |capture|::emit(board, ram, drive, budget - (left - steps)),
         console.done -> 0i32,
-        steps > 0u64 && steps <= left -> execute(board, ram, console, left - steps, plan, disk, drive, link, hba),
+        steps > 0u64 && steps <= left -> execute(board, ram, console, budget, left - steps, plan, disk, drive, link, hba),
         _ -> 1i32
     }
 }

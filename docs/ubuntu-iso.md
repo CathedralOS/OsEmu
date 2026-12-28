@@ -1,0 +1,58 @@
+# Ubuntu Server 24.04.4 amd64 from optical media
+
+The reference [Ubuntu release](https://releases.ubuntu.com/24.04/)
+is `ubuntu-24.04.4-live-server-amd64.iso`, 3,405,469,696 bytes.
+Its SHA-256 is
+`e907d92eeec9df64163a7e454cbc8d7755e8ddc7ed42f99dbc80c40f1a138433`.
+The runners keep a private copy of the whole disc in host RAM.
+Reads use at most 8 MiB per transfer and check for EOF at the recorded
+size. Keep the source unchanged while it loads.
+
+## Cold boot into the initramfs
+
+Use the [firmware pair and GRUB tool](reset-frame.md) with the following
+three lines in `serial.cfg`, including a final LF. The tool changes the
+GRUB configuration on a separate copy. Keep the original ISO for the
+live root test.
+
+```text
+linux /casper/vmlinuz console=ttyS0 nokaslr noapic nosmp rdinit=/bin/sh ---
+initrd /casper/initrd
+boot
+```
+
+```
+build/grub/grub_config ubuntu-24.04.4-live-server-amd64.iso < serial.cfg > serial.iso
+build/reset/osemu_reset --ram=4096 \
+  '--shell=b=/bin/busybox; $b uname -mr; $b mkdir -p /proc /sys /dev /cdrom; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b mount -t devtmpfs devtmpfs /dev; $b cat /proc/partitions; $b mount -t iso9660 -o ro /dev/sr0 /cdrom && $b cat /cdrom/.disk/info; echo DISC-$((6*7))' \
+  --cdrom serial.iso "$VARS" < "$CODE"
+```
+
+The copy hashed to
+`38acde341ee502a4e26fd4c43a7c05ec691404922c88c1c1c1e05f0412231bff`.
+OVMF started the secondary master. The EFI stub loaded the initrd and
+Linux reported `6.8.0-100-generic x86_64` and 3,325,654 KiB on `sr0`.
+The mounted disc identified itself as Ubuntu Server 24.04.4 LTS
+Noble Numbat, release amd64 (20260210). The shell printed `DISC-42`
+and returned to the prompt. This uses the initramfs as root.
+
+## Direct Linux with the unmodified disc
+
+Use the matching netboot `amd64/linux` and `amd64/initrd`. Both files
+matched the disc's `casper/hwe-vmlinuz` and `casper/hwe-initrd` byte for
+byte by SHA-256. This path starts the kernel directly with 1 GiB of RAM.
+Casper runs as part of the original initramfs. The requested final init
+is a shell so the test can inspect the installed layers.
+
+```
+omega build --build-dir build/linux-app apps/linux/build.omg
+build/linux-app/osemu_linux \
+  '--casper-shell=uname -r; readlink /proc/1/exe; grep " / " /proc/mounts; cat /etc/lsb-release; cat /cdrom/.disk/info; echo LIVE-$((7*6))' \
+  amd64/initrd ubuntu-24.04.4-live-server-amd64.iso < amd64/linux
+```
+
+The QEMU comparison uses `-machine pc -cpu Haswell -m 1024M -smp 1`,
+the same kernel and initrd, a read-only IDE CD at index 2 and
+`console=ttyS0 nokaslr noapic nosmp boot=casper ro init=/bin/sh`.
+Check for an overlay mounted on `/`, Ubuntu's release label and the
+calculated marker. An initramfs fallback prompt alone is insufficient.

@@ -26,7 +26,7 @@ an x86 Linux guest against an in-memory ARP and ICMP peer.
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `9315695` or newer for the processors and checkpoints.
+directories. Use Silicon `09acbb8` or newer for the processors and checkpoints.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```
@@ -205,9 +205,10 @@ and IRQ15. Put `--cdrom IMAGE.iso` before the optional VARS and disk
 arguments. The runner reads the entire disc into private memory. Supply
 whole 2048-byte blocks up to 8 GiB. Allow enough host RAM for the image
 and guest. A PC test exercises packet reads through PCI setup, IRQ15 and
-guest INSD. With the Alpine 3.22.2 virt ISO attached, OVMF loaded
-GRUB 2.12, which selected Linux virt and loaded the kernel EFI image.
-Booting the installer itself remains open.
+guest INSD. With a private serial GRUB configuration, Alpine 3.22.2
+reached [OpenRC and a root login](docs/reset-frame.md). The
+[Ubuntu Server 24.04.4 check](docs/ubuntu-iso.md) boots the 3.2 GiB
+disc through OVMF and reads its release label inside Linux.
 
 Use `--secondary DATA.raw` in place of `--cdrom` for a private writable
 ATA master on IRQ15. Its 4 to 262144 sectors are independent of the boot
@@ -232,12 +233,16 @@ a fresh Homebrew QEMU 11.0.2 `edk2-i386-vars.fd` template and
 messages for Boot0001 on the primary IDE master followed by all 27
 kernel stages. OsEmu reported 168 MiB owned memory, eight timer wakes,
 a Ring-3 syscall and fault, then debug exit 0x10 at retirement count
-`0x3db2a805` with the PCI root windows and interrupt routing in ACPI. The raw disk SHA-256 was
+`0x3db2bb7f` with the Intel-compatible CPUID vendor used by direct Linux.
+The raw disk SHA-256 was
 `b7d29c8d335b26d9345faee981e800d51cc52a2b86242ac0d1658c52e717f92e`.
 This path uses no synthetic EFI services. The PC reports 40 physical
 address bits to limit firmware page table construction. The same boot
 with 52 bits took `0x7e1507fe` retired instructions. The runner allows
-ten billion steps.
+ten billion steps by default. For a serial run, put `--steps=N` after
+optional `--ram` and `--ahci` and before `--shell`, `--dialog` or media
+options. The range is 1 through one trillion execution attempts.
+`--frame` takes its own limit and cannot be combined with `--steps`.
 
 To exercise the [separate user program](docs/bundle.md), give the ESP
 builder its bundle as well as the same kernel.
@@ -441,7 +446,8 @@ SATA disk to the stock Linux driver with `--ahci-shell=COMMAND`.
 The direct loader can enable the same PIIX4 IDE function used for
 cold firmware boots or a [legacy VirtIO block device](devices/virtio_blk/)
 at 00:03.0 with IRQ11. Put the initrd first and a raw disk or optical
-image second. The input limit is 128 MiB per path. Disk writes stay
+image second. The initrd and raw disks each have a 128 MiB limit.
+Optical images can be up to 8 GiB. Disk writes stay
 private to this run. Use a whole number of 2048-byte blocks for a CD.
 Only the VirtIO modes have storage checkpoints. Restoring one requires
 no additional image files.
@@ -452,6 +458,7 @@ no additional image files.
 | `--cdrom=CMDLINE` | Secondary CD, full kernel command line supplied by caller |
 | `--ide-shell=COMMAND` | Primary disk and serial shell |
 | `--cdrom-shell=COMMAND` | Secondary CD and serial shell |
+| `--casper-shell=COMMAND` | Ubuntu live CD with Casper initramfs and `init=/bin/sh`, 100 billion steps |
 | `--virtio=CMDLINE` | Private writable VirtIO disk and a caller-supplied kernel command line |
 | `--virtio-shell=COMMAND` | Private writable VirtIO disk and an initramfs shell |
 | `--root-shell=COMMAND` | Read-only VirtIO SquashFS root and a shell after the initramfs mounts it |

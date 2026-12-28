@@ -87,18 +87,13 @@ machine load<const Engine: |input|::Guest>(
         |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
             mutable buffer: |pages|::PageBuffer<u8> = move storage;
             let out: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buffer);
-            let valid: bool8 = |bytes|::no_nul(path);
             let offset: u64 = |options|::pack(out, flag, tag);
-            let count: u64 = match valid && offset > 0u64 && offset < capacity && capacity <= out.length {
-                true ->
-                    match blocks? |fs|::Filesystem::read_all(path as + |paths|::Path, @mutable out[offset..capacity], capacity - offset) {
-                        |fs|::IoResult::Ok { count } -> count,
-                        _ -> 0u64
-                    },
-                false -> 0u64
+            let end: u64 = offset +% size;
+            let complete: bool8 = match offset > 0u64 && end > offset && end <= out.length {
+                true -> blocks? |input|::read_image(path, @mutable out[offset..end]),
+                false -> false
             };
-            let end: u64 = offset +% count;
-            let status: i32 = match count == size && end > offset && end <= out.length {
+            let status: i32 = match complete && end <= out.length {
                 true -> blocks? |primary|::run::<Engine>(first, @out[0..end]),
                 false -> fail("could not read entire secondary image")
             };

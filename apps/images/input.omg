@@ -173,6 +173,76 @@ machine open<const Engine: Guest>(
     code
 }
 
+// The host may reject a single read above the signed 32-bit range.
+// Fill the exact validated image in bounded transfers, including short
+// reads. Probe EOF separately to detect growth after the metadata query.
+public machine read_image(
+    path: @[u8],
+    dst: @mutable [u8]
+) -> bool8
+    blocks?
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    let valid: bool8 = |bytes|::no_nul(path);
+    let ok: bool8 = match valid && dst.length > 0u64 {
+        true ->
+            match blocks? |fs|::Filesystem::open(path as + |paths|::Path) {
+                |fs|::OpenResult::Ok { file } -> {
+                    let complete: bool8 = blocks? fill(file, dst, 0u64);
+                    _ = blocks? |fs|::Filesystem::close(file);
+                    complete
+                },
+                _ -> false
+            },
+        false -> false
+    };
+    ok
+
+    machine fill(
+        file: |fs|::File,
+        dst: @mutable [u8],
+        pos: u64
+    ) -> bool8
+        blocks?
+        requires pos <= dst.length
+        terminates by dst.length - pos
+        reaches |access|::FilesystemContentRead
+    {
+        let left: u64 = dst.length - pos;
+        let size: u64 = match left > 0x800000u64 {
+            true -> 0x800000u64,
+            false -> left
+        };
+        let n: u64 = match size != 0u64 && size <= left {
+            true ->
+                match blocks? |fs|::Filesystem::read(file, @mutable dst[pos..pos + size], size) {
+                    |fs|::IoResult::Ok { count } -> count,
+                    _ -> 0u64
+                },
+            false -> 0u64
+        };
+        transition {
+            left == 0u64 -> blocks? eof(file),
+            n > 0u64 && n <= size && n <= dst.length - pos -> blocks? fill(file, dst, pos + n),
+            _ -> false
+        }
+    }
+
+    machine eof(
+        file: |fs|::File
+    ) -> bool8
+        blocks?
+        reaches |access|::FilesystemContentRead
+    {
+        mutable extra: [u8; 1];
+        let ok: bool8 = match blocks? |fs|::Filesystem::read(file, @mutable extra[..], 1u64) {
+            |fs|::IoResult::Ok { count } -> count == 0u64,
+            _ -> false
+        };
+        ok
+    }
+}
+
 machine read_path(
     path: @[u8],
     data_bytes: @mutable [u8]
@@ -212,6 +282,19 @@ machine load<const Engine: Guest>(
             fail("cannot read secondary image (expected 1 byte to 128 MiB)"),
         _ -> blocks? primary::<Engine>(@mutable data_bytes[0u64..size], media, options, limit)
     }
+}
+
+// For callers that have already validated and loaded a private image.
+// Keep the stdin limit unchanged regardless of the supplied file size.
+public machine with_secondary<const Engine: Guest>(
+    image: @mutable [u8]
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+{
+    mutable empty: [u8; 1];
+    blocks? primary::<Engine>(image, @mutable empty[..0], "", LIMIT)
 }
 
 machine primary<const Engine: Guest>(

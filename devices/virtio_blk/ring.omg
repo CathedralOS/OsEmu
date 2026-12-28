@@ -32,7 +32,7 @@ public machine packed(
 public data Window [copy] {
     banks: Banks;
     offset: u64;
-    large_reads: bool8;
+    read_limit: u64;
 }
 public const SIZE: u64 = 128u64;
 public const AVAIL: u64 = 2048u64;
@@ -40,8 +40,8 @@ public const USED: u64 = 4096u64;
 public const BYTES: u64 = USED + 6u64 + SIZE * 8u64;
 public const SEGMENT_MAX_BYTES: u64 = 65536u64;
 // Ubuntu's ARM64 EFI loader uses a 4,752-sector descriptor for GRUB.
-const FIRMWARE_MAX_BYTES: u64 = 4194304u64;
-const REQUEST_MAX_BYTES: u64 = (SIZE - 2u64) * SEGMENT_MAX_BYTES;
+public const FIRMWARE_MAX_BYTES: u64 = 4194304u64;
+public const REQUEST_MAX_BYTES: u64 = (SIZE - 2u64) * SEGMENT_MAX_BYTES;
 
 public machine contains(
     size: u64,
@@ -184,12 +184,12 @@ machine usable(
     d: Descriptor,
     base: u64,
     length: u64,
-    large_read: bool8
+    read_limit: u64
 ) -> bool8
     reaches none
 {
-    let limit: u64 = match large_read && d.flags == 3u64 {
-        true -> FIRMWARE_MAX_BYTES,
+    let limit: u64 = match read_limit > SEGMENT_MAX_BYTES && read_limit <= REQUEST_MAX_BYTES && d.flags == 3u64 {
+        true -> read_limit,
         false -> SEGMENT_MAX_BYTES
     };
     d.flags <= 3u64 && d.length != 0u64 && d.length <= limit && contains (length, d.address, d.length) && outside(d, base, BYTES)
@@ -231,7 +231,7 @@ public machine inspect(
         reaches none
     {
         let h: Descriptor = mapped(ram, base, head);
-        let ok: bool8 = usable(h, base.offset, ram.length, false) && h.flags == 1u64 && h.length == 16u64;
+        let ok: bool8 = usable(h, base.offset, ram.length, 0u64) && h.flags == 1u64 && h.length == 16u64;
         mutable r: Request = Request { .. };
         match ok {
             true -> {
@@ -283,7 +283,11 @@ public machine inspect(
     {
         seen[index] = 1u8;
         let d: Descriptor = mapped(ram, base, index);
-        let ok: bool8 = usable(d, base.offset, ram.length, base.large_reads && r.operation == 0u64) && outside(d, header, 16u64);
+        let limit: u64 = match r.operation == 0u64 {
+            true -> base.read_limit,
+            false -> 0u64
+        };
+        let ok: bool8 = usable(d, base.offset, ram.length, limit) && outside(d, header, 16u64);
         let tail: bool8 = (d.flags & 1u64) == 0u64;
         match {
             !ok -> {},

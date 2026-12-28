@@ -668,6 +668,36 @@ machine arm_dma()
     check(|mmio|::write(@mutable c, @mutable d, 0x64u64, 4u64, 1u32, @mutable ram[..], BANK) && !|mmio|::interrupt(@c));
 }
 
+machine pci_firmware_read()
+    satisfies VirtioBlkTests::run
+{
+    mutable ram: [u8; 82944];
+    mutable disk: [u8; 66048];
+    disk[0] = 37u8;
+    disk[66047] = 73u8;
+    mutable d: |blk|::Drive = |blk|::attach(@mutable disk[..], false);
+    let banks: |ring|::Banks = |ring|::Banks { low_end: 0xC0000000u64, high: 0x100000000u64, .. };
+    request(@mutable ram[..32768], 0u32, 0u64, 66048u32, 2u32);
+    setup(@mutable d, @mutable ram[..]);
+    check(|blk|::write_profile(@mutable d, @mutable ram[..], banks, 0xc010u16, 2u8, 0u32, true));
+    check(d.controller.ring.broken && ram[0x3100] == 255u8 && ram[0x4000] == 0u8);
+    setup(@mutable d, @mutable ram[..]);
+    put(@mutable d, @mutable ram[..], 4u16, 4u8, 0u32);
+    check(|blk|::write_mapped(@mutable d, @mutable ram[..], banks, 0xc010u16, 2u8, 0u32));
+    check(d.controller.ring.broken && ram[0x3100] == 255u8 && ram[0x4000] == 0u8);
+    setup(@mutable d, @mutable ram[..]);
+    put(@mutable d, @mutable ram[..], 4u16, 4u8, 0u32);
+    check(|blk|::write_profile(@mutable d, @mutable ram[..], banks, 0xc010u16, 2u8, 0u32, true));
+    check(!d.controller.ring.broken && d.controller.ring.sequence == 1u16 && ram[0x3100] == 0u8);
+    check(ram[0x4000] == 37u8 && ram[82431] == 73u8 && ram[82432] == 0u8 && |b|::load_u32_le(@ram[..], 0x2008u64) == 66049u32);
+    setup(@mutable d, @mutable ram[..]);
+    put(@mutable d, @mutable ram[..], 4u16, 4u8, 0u32);
+    request(@mutable ram[..32768], 1u32, 0u64, 66048u32, 0u32);
+    ram[0x4000] = 11u8;
+    check(|blk|::write_profile(@mutable d, @mutable ram[..], banks, 0xc010u16, 2u8, 0u32, true));
+    check(d.controller.ring.broken && ram[0x3100] == 255u8 && d.image.storage.length > 0u64 && d.image.storage[0] == 37u8);
+}
+
 machine firmware_read()
     satisfies VirtioBlkTests::run
 {

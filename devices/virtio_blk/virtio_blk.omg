@@ -329,6 +329,20 @@ public machine write_mapped<'disk>(
 ) -> bool8
     reaches none
 {
+    write_profile(drive, ram, banks, port, width, value, false)
+}
+
+public machine write_profile<'disk>(
+    drive: @mutable Drive<'disk>,
+    ram: @mutable [u8],
+    banks: |ring|::Banks,
+    port: u16,
+    width: u8,
+    value: u32,
+    firmware: bool8
+) -> bool8
+    reaches none
+{
     let handled: bool8 = claims(drive, port, width);
     let at: u32 = (port as u32) -% base(@drive.controller);
     let features: u32 = pci_features(@drive.controller, drive.image.read_only);
@@ -353,7 +367,13 @@ public machine write_mapped<'disk>(
         },
         at == 16u32 && width == 2u8 && (value & 65535u32) == 0u32 && ready -> {
             let accepted: u32 = drive.controller.features & features;
-            |queue|::notify_features(@mutable drive.controller.ring, ram, banks, @mutable drive.image, @mutable drive.layout, accepted, false);
+            // OVMF can read a whole EFI loader as one segment. Only
+            // cold entry opts in, and negotiating SIZE_MAX overrides it.
+            let limit: u64 = match firmware {
+                true -> |ring|::REQUEST_MAX_BYTES,
+                false -> 0u64
+            };
+            |queue|::notify_limit(@mutable drive.controller.ring, ram, banks, @mutable drive.image, @mutable drive.layout, accepted, limit);
         },
         _ -> {}
     };

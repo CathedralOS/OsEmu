@@ -163,9 +163,34 @@ The ARM64 firmware board opts into larger read descriptors with
 EFI loader in a single 1,424-sector transfer. Ubuntu's EFI loader
 reads GRUB in one 4,752-sector transfer. Each read descriptor may
 contain up to 4 MiB and the total remains bounded at 126 × 64 KiB.
-The default MMIO and PCI paths retain their 64 KiB descriptor limit.
+The default MMIO and direct-entry PCI paths retain their 64 KiB descriptor limit.
 Queue separation, direction, status and guest RAM checks still run
 before any payload write.
+
+## Read a large loader from PCI
+
+The cold PC also opts into firmware-sized reads, using the PCI
+`write_profile` entry point. When `VIRTIO_BLK_F_SIZE_MAX` is absent
+from the negotiated features, OVMF can read a whole EFI executable
+in a single descriptor. The maximum is the existing request bound
+of 126 × 64 KiB (8,257,536 bytes). The device still enforces 64 KiB
+on every guest-to-disk descriptor and on reads after negotiating
+`SIZE_MAX`. A reset clears the negotiated features.
+
+Use the [boot-order lab](../fw_cfg/#choose-the-disk-or-cd-for-a-cold-boot)
+firmware, CD and Cathedral disk.
+
+```
+build/reset/osemu_reset --ram=256 --virtio-blk --boot=disk --steps=1800000000 \
+  --cdrom build/apic.iso "$VARS" build/cathedral.raw < "$CODE" \
+  > build/virtio-efi.serial 2> build/virtio-efi.log
+```
+
+With the 5,221,888-byte Cathedral loader, the old descriptor limit
+stopped queue progress at sequence 29 and set status 47h. In the
+bounded PCI firmware profile, OVMF started `UEFI Misc Device` at
+`PciRoot(0x0)/Pci(0x3,0x0)`. Cathedral reached `Ring-3 fault ok`
+and exited through debug port F4h.
 
 ## Scope and checks
 

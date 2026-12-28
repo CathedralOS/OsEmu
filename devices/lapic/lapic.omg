@@ -25,6 +25,8 @@ public data Local [copy] {
     // Cached maxima avoid scanning every vector on every guest step.
     requested: u8;
     servicing: u8;
+    // Coalesce further NMIs while the core is unable to accept one.
+    nmi_pending: bool8;
     initial: u32;
     current: u32;
     divide: u32;
@@ -234,6 +236,17 @@ public machine selected(
     }
 }
 
+// NMI may use an explicit physical/logical destination or "all other"
+// shorthand. "Self" and "all including self" are invalid for NMI.
+public machine nmi_ipi(
+    low: u32
+) -> bool8
+    reaches none
+{
+    let shorthand: u32 = (low >> 18u32) & 3u32;
+    (low & 0x700u32) == 0x400u32 && (shorthand == 0u32 || shorthand == 3u32)
+}
+
 machine send(
     local: @mutable Local,
     low: u32
@@ -244,13 +257,17 @@ machine send(
     let mode: u32 = (low >> 8u32) & 7u32;
     let target: bool8 = selected(@$local, 0u8, 0u8, (local.icr_hi >> 24u32) as u8, low);
     let level: bool8 = (low & 0x8000u32) != 0u32;
-    let accepted: bool8 = !target || mode == 0u32 || mode == 1u32;
+    let accepted: bool8 = !target || mode == 0u32 || mode == 1u32 || nmi_ipi(low);
     match accepted {
         true -> {
             // No remote read or delivery in progress.
             local.icr_lo = low & 0x000C_CFFFu32;
             match {
-                !target || (level && (low & 0x4000u32) == 0u32) -> {},
+                !target -> {},
+                mode == 4u32 -> {
+                    local.nmi_pending = true;
+                },
+                level && (low & 0x4000u32) == 0u32 -> {},
                 vector < 16u8 -> {
                     local.esr = local.esr | 0x20u32;
                 },

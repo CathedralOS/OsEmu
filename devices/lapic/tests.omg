@@ -278,9 +278,33 @@ machine dual_ipi()
     check(cpu.requested == 0x66u8 && pair.peer.requested == 0x55u8);
     check(|cluster|::write(@mutable pair, @mutable cpu, 0x300u16, 0x80077u32));
     check(cpu.requested == 0x77u8 && pair.peer.requested == 0x77u8);
-    check(!|cluster|::write(@mutable pair, @mutable cpu, 0x300u16, 0xc0400u32));
+    check(!|cluster|::write(@mutable pair, @mutable cpu, 0x300u16, 0xc0200u32));
     check(cpu.icr_lo == 0x80077u32);
     check(!|cluster|::select_cpu(@mutable pair, @mutable cpu, 2u8));
+}
+
+machine nmi_destinations()
+    satisfies LapicTests::run
+{
+    mutable pair: |cluster|::Pair = |cluster|::create();
+    mutable cpu: |lapic|::Local = |lapic|::reset();
+    set(@mutable cpu, 0x80u16, 0xffu32);
+    // Explicit APIC ID zero, arbitrary vector, software-disabled LAPIC.
+    set(@mutable cpu, 0x300u16, 0x44ffu32);
+    check(cpu.nmi_pending && !|lapic|::pending(@cpu) && cpu.requested == 0u8 && cpu.esr == 0u32);
+    cpu.nmi_pending = false;
+    check(!|cluster|::write(@mutable pair, @mutable cpu, 0x300u16, 0x80400u32));
+    check(!cpu.nmi_pending && !pair.peer.nmi_pending);
+    check(|cluster|::write(@mutable pair, @mutable cpu, 0x300u16, 0xc0400u32));
+    check(!cpu.nmi_pending && pair.peer.nmi_pending && pair.peer.esr == 0u32);
+    check(|cluster|::select_cpu(@mutable pair, @mutable cpu, 1u8));
+    check(cpu.nmi_pending && !pair.peer.nmi_pending);
+    check(|cluster|::write(@mutable pair, @mutable cpu, 0x300u16, 0x4400u32));
+    check(cpu.nmi_pending && pair.peer.nmi_pending && pair.peer.requested == 0u8);
+    check(|cluster|::select_cpu(@mutable pair, @mutable cpu, 0u8));
+    check(|cluster|::write(@mutable pair, @mutable cpu, 0x300u16, 0xc4500u32));
+    check(|cluster|::take(@mutable pair, @mutable cpu) in |cluster|::Signal::Init);
+    check(cpu.nmi_pending && !pair.peer.nmi_pending);
 }
 
 machine dual_logical()

@@ -317,6 +317,11 @@ machine two_cpus()
     expect(|image|::save_scheduled(@board, @s, @ap, part, 151u64, 0u64, @mutable bytes[..]) in |image|::Status::Machine);
     |cpu|::set_rdtscp(@mutable ap, true);
     ap.tsc_aux = 0x5678u32;
+    // The AP has a wakeup waiting. The BSP is still inside an NMI
+    // handler, with another edge latched while delivery is blocked.
+    board.processor.nmi_blocked = true;
+    s.cores.peer.nmi_pending = true;
+    s.local.nmi_pending = true;
     expect(|image|::save_scheduled(@board, @s, @ap, part, 151u64, 0u64, @mutable bytes[..]) in |image|::Status::Ok);
     let h: |image|::Header = |image|::header(@bytes[..]);
     expect(h.dual && h.partner_start == 14552u64 && h.ram_start == bytes.length);
@@ -324,6 +329,7 @@ machine two_cpus()
     expect(|image|::inspect(@bytes[..]) in |image|::Status::Ok);
     board = |pc|::power_on();
     s.cores = |cluster|::Pair { .. };
+    s.local.nmi_pending = false;
     ap = board.processor;
     part = |partner|::Schedule { .. };
     expect(|image|::restore_fresh(@mutable board, @mutable s, @bytes[..]) in |image|::Status::Machine);
@@ -338,6 +344,8 @@ machine two_cpus()
     expect(|image|::restore_scheduled(@mutable board, @mutable s, @mutable ap, @mutable part, @bytes[..], false) in |image|::Status::Ok);
     expect(ap.rip == 0x6fffu64 && ap.halted && ap.apic_id == 1u8 && board.config.dual && board.processor.apic_id == 0u8);
     expect(ap.rdtscp && board.processor.rdtscp && board.processor.tsc_aux == 0x1234u32 && ap.tsc_aux == 0x5678u32);
+    expect(s.local.nmi_pending && |cpu|::nmi_ready(@ap));
+    expect(s.cores.peer.nmi_pending && board.processor.nmi_blocked && !|cpu|::nmi_ready(@board.processor));
     expect(s.cores.dual && s.cores.active == 1u8 && s.cores.peer.tpr == 0x51u8 && s.local.tpr == 0u8);
     expect(part.steps == 41u64 && part.remaining == 87u64 && part.turn == 0u8);
     s.cores.signal = |cluster|::Signal::Init;

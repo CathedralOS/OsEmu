@@ -97,6 +97,21 @@ public machine offer(
     here || other
 }
 
+// NMI bypasses TPR, the software enable bit, IRR and ISR.
+public machine offer_nmi(
+    pair: @mutable Pair,
+    local: @mutable |lapic|::Local,
+    mask: u8
+) -> bool8
+    reaches none
+{
+    let here: bool8 = (mask & 1u8) != 0u8;
+    let other: bool8 = pair.dual && (mask & 2u8) != 0u8;
+    local.nmi_pending = local.nmi_pending || here;
+    pair.peer.nmi_pending = pair.peer.nmi_pending || other;
+    here || other
+}
+
 public machine write(
     pair: @mutable Pair,
     local: @mutable |lapic|::Local,
@@ -131,12 +146,17 @@ machine send(
         false -> (mask & 1u8) != 0u8
     };
     // A board can restart the AP, never silently reset the BSP.
-    let accepted: bool8 = pair.signal in Signal::None && (mask == 0u8 || mode <= 1u32 || mode == 6u32 || (mode == 5u32 && (deassert || (ap && mask != 3u8))));
+    let accepted: bool8 = pair.signal in Signal::None && (mask == 0u8 || mode <= 1u32 || |lapic|::nmi_ipi(low) || mode == 6u32 || (mode == 5u32
+        && (deassert || (ap && mask != 3u8))));
     match accepted {
         true -> {
             local.icr_lo = low & 0x000c_cfffu32;
             match {
-                mask == 0u8 || deassert -> {},
+                mask == 0u8 -> {},
+                mode == 4u32 -> {
+                    _ = offer_nmi(pair, local, mask);
+                },
+                deassert -> {},
                 mode == 5u32 -> {
                     pair.signal = Signal::Init;
                 },

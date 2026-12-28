@@ -1333,6 +1333,72 @@ machine test_slice_rep_and_halt()
     expect(!board.processor.halted && board.phase == 7u8);
 }
 
+machine test_slice_nmi_before_maskable()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    board.processor.rflags = 0x202u64;
+    board.devices.pic.primary.pending = 1u8;
+    board.devices.pic.primary.mask = 0xfeu8;
+    write_mmio(@mutable system, 0xfee000f0u64, 0x1ffu64);
+    write_mmio(@mutable system, 0xfee00300u64, 0x4041u64);
+    write_mmio(@mutable system, 0xfee00300u64, 0x4400u64);
+    let nmi: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 64u64);
+    expect(nmi.steps == 1u64 && nmi.event in |pc|::Event::Stop && nmi.event.reason in |cpu|::Exit::Interrupt && nmi.event.reason.vector == 2u8);
+    expect(system.local.requested == 0x41u8 && !system.local.nmi_pending && system.local.servicing == 0u8);
+    expect(board.devices.pic.primary.pending == 1u8 && board.processor.nmi_blocked && board.processor.retired == 0u64);
+    let next: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 64u64);
+    expect(next.steps == 1u64 && next.event in |pc|::Event::Stop && next.event.reason in |cpu|::Exit::Interrupt && next.event.reason.vector == 0x41u8);
+    expect(board.devices.pic.primary.pending == 1u8 && board.phase == 2u8 && system.local.servicing == 0x41u8);
+}
+
+machine test_slice_nmi_iret()
+    satisfies BusTests::run
+{
+    // The first instruction sends an NMI to APIC ID zero. The handler
+    // re-enters exactly once after IRETQ despite two further requests.
+    mutable storage: ColdStorage = ColdStorage { .. };
+    let code: [u8; 4] = [0x89, 0x01, 0x90, 0xf4];
+    let handler: [u8; 2] = [0x48, 0xcf];
+    let gdt: [u8; 16] = [
+        0xff, 0xff, 0, 0, 0, 0x9b, 0xaf, 0, 0xff, 0xff, 0, 0, 0, 0x93, 0xcf, 0
+    ];
+    let gate: [u8; 8] = [0x10, 0, 8, 0, 0, 0x8e, 0, 0];
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    expect(|mem|::load(@mutable system.memory.ram, 0u64, @code[..]));
+    expect(|mem|::load(@mutable system.memory.ram, 16u64, @handler[..]));
+    expect(|mem|::load(@mutable system.memory.ram, 264u64, @gdt[..]));
+    expect(|mem|::load(@mutable system.memory.ram, 544u64, @gate[..]));
+    board.processor.cs = 8u16;
+    board.processor.ss = 16u16;
+    board.processor.tables.gdt_base = 256u64;
+    board.processor.tables.gdt_limit = 23u16;
+    board.processor.tables.idt_base = 512u64;
+    board.processor.tables.idt_limit = 47u16;
+    board.processor.deliver_gates = true;
+    board.processor.gpr[0] = 0x4400u64;
+    board.processor.gpr[1] = 0xfee00300u64;
+    board.processor.gpr[4] = 4096u64;
+    let first: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 64u64);
+    expect(first.steps == 2u64 && first.event in |pc|::Event::Continue && board.processor.nmi_blocked && board.processor.rip == 16u64);
+    write_mmio(@mutable system, 0xfee00300u64, 0x4400u64);
+    write_mmio(@mutable system, 0xfee00300u64, 0x4400u64);
+    let second: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 64u64);
+    expect(second.steps == 2u64 && second.event in |pc|::Event::Continue);
+    expect(board.processor.gpr[4] == 4056u64 && board.processor.rip == 16u64 && board.processor.retired == 2u64);
+    let halt: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 64u64);
+    expect(halt.steps == 3u64 && board.processor.halted && !|cpu|::interrupt_ready(@board.processor));
+    expect(!|cold|::wake(@mutable board, @mutable system));
+    write_mmio(@mutable system, 0xfee00300u64, 0x4400u64);
+    expect(|cold|::wake(@mutable board, @mutable system));
+    let third: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 64u64);
+    expect(third.steps == 1u64 && !board.processor.halted && board.processor.rip == 16u64);
+    expect(board.processor.retired == 5u64 && board.phase == 8u8 && |cpu|::timestamp(@board.processor) == 8u64);
+}
+
 machine test_slice_lapic_mmio_timer()
     satisfies BusTests::run
 {

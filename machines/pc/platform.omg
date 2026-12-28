@@ -1026,17 +1026,28 @@ machine issue<'m>(
     let writes: u64 = board.processor.cr8_writes;
     let ready: bool8 = (pic || system.local.requested != 0u8) && |cpu|::interrupt_ready(@board.processor);
     let local: bool8 = ready && |lapic|::pending(@system.local);
-    let interrupt: bool8 = local || (ready && pic);
+    let nmi: bool8 = system.local.nmi_pending && |cpu|::nmi_ready(@board.processor);
+    let interrupt: bool8 = nmi || local || (ready && pic);
     let start: u64 = |cpu|::timestamp(@board.processor);
     // The first attempt is already clocked. At most one LAPIC decrement
     // per further attempt. A pending vector requires normal arbitration.
     let limit: u64 = budget - done;
-    system.deferred = match limit >= 2u64 && !pic && !system.sata_dirty && system.local.requested == 0u8 && system.io.ready == 0u32 && (system.local.current == 0u32
-            || (system.local.current as u64) >= limit) && (!system.timer.enabled || |hpet|::quiet(@system.timer, limit -% 1u64, system.pit_shift)) {
+    system.deferred = match limit >= 2u64 && !pic && !system.local.nmi_pending && !system.sata_dirty && system.local.requested == 0u8 && system.io.ready == 0u32
+            && (system.local.current == 0u32 || (system.local.current as u64) >= limit) && (!system.timer.enabled || |hpet|::quiet(
+            @system.timer,
+            limit -% 1u64,
+            system.pit_shift
+        )) {
         true -> 1u64,
         false -> 0u64
     };
     let window: |cpu|::Window = match {
+        nmi -> {
+            // Leave PIC and LAPIC requests pending across NMI entry.
+            system.local.nmi_pending = false;
+            let exit: |cpu|::Exit = |cpu|::nonmaskable_interrupt::<System<'m>, SystemBus::<'m>>(@mutable board.processor, system);
+            |cpu|::Window { reason: exit, steps: 1u64 }
+        },
         interrupt -> {
             let vector: u8 = match local {
                 true -> |lapic|::acknowledge(@mutable system.local),
@@ -1155,8 +1166,9 @@ public machine wake<'m>(
     reaches none
 {
     synchronize(board, system);
-    let ready: bool8 = board.processor.halted && |cpu|::interrupt_ready(@board.processor);
-    let pending: bool8 = |lapic|::pending(@system.local) || |ports|::interrupt(@board.devices);
+    let nmi: bool8 = system.local.nmi_pending && |cpu|::nmi_ready(@board.processor);
+    let ready: bool8 = board.processor.halted && (nmi || |cpu|::interrupt_ready(@board.processor));
+    let pending: bool8 = nmi || |lapic|::pending(@system.local) || |ports|::interrupt(@board.devices);
     let elapsed: bool8 = match ready && !pending {
         false -> ready && pending,
         true -> {

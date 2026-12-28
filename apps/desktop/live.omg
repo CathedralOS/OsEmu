@@ -23,6 +23,9 @@ use {osemu_pc_host}/boot.omg as firmware;
 use {silicon_x86_reset}/reset.omg;
 
 use config.omg;
+use {osemu_replay}/inputs.omg;
+use {osemu_timeline}/schedule.omg;
+use {system}/arguments/arguments.omg as args;
 data Session {
     boot: |reset|::State;
     reboot: bool8;
@@ -35,9 +38,13 @@ data Session {
     missed: u64;
     redraw: bool8;
     done: bool8;
+    base: u64;
+    scripted: bool8;
+    script: |schedule|::Plan;
 }
 
 machine poll(
+    log: @mutable |inputs|::Log,
     window: @mutable |api|::Window,
     state: @mutable Session,
     board: @mutable |pc|::Pc,
@@ -52,13 +59,16 @@ machine poll(
     match next && !quit {
         true -> {
             state.redraw = state.redraw || event.kind == |api|::REDRAW || event.kind == |api|::RESIZED;
-            |events|::deliver(@mutable state.input, @mutable board.devices, @event);
+            match !state.scripted {
+                true -> |events|::deliver(log, @mutable state.input, @mutable board.devices, @event),
+                false -> {}
+            };
         },
         false -> {}
     };
     transition {
         !next || quit || count <= 1u64 -> quit,
-        _ -> poll(window, state, board, count - 1u64)
+        _ -> poll(log, window, state, board, count - 1u64)
     }
 }
 
@@ -170,7 +180,28 @@ machine run_slice<'m>(
     }
 }
 
+machine scheduled(
+    log: @mutable |inputs|::Log,
+    plan: @mutable |schedule|::Plan,
+    board: @mutable |pc|::Pc,
+    left: u64
+) -> bool8
+    reaches none
+{
+    let i: u64 = plan.cursor;
+    let ok: bool8 = match {
+        i == plan.count || plan.remaining < left -> true,
+        i < 64u64 && plan.remaining == left && |schedule|::deliver(plan, board) -> {
+            |inputs|::append(log, plan.items[i]);
+            true
+        },
+        _ -> false
+    };
+    ok
+}
+
 machine pump<'m>(
+    log: @mutable |inputs|::Log,
     window: @mutable |api|::Window,
     board: @mutable |pc|::Pc,
     system: @mutable |cold|::System<'m>,
@@ -182,14 +213,28 @@ machine pump<'m>(
     reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |streams|::ProcessArguments + |process|::ProcessExit + |vm|::OsPageMemory + |streams|::StandardError + |clock|::TimeHost
     terminates?
 {
-    |events|::flush(@mutable state.input, @mutable board.devices, false);
-    let quit: bool8 = !window.hidden && poll(window, state, board, 64u64);
+    let ready: bool8 = |inputs|::deliver(log, board, state.step -% state.base) && scheduled(log, @mutable state.script, board, left);
+    |events|::flush(log, @mutable state.input, @mutable board.devices, false);
+    let quit: bool8 = !window.hidden && poll(log, window, state, board, 64u64);
     let due: bool8 = state.redraw || left == 0u64 || |clock|::TimeHost::monotonic_ticks() -% state.last >= state.interval;
-    let budget: u64 = match left > 32768u64 {
-        true -> 32768u64,
-        false -> left
+    let remaining: u64 = |inputs|::budget(@$log, left);
+    let available: u64 = left -% state.script.remaining;
+    let budget: u64 = match {
+        remaining > 32768u64 && available > 32768u64 -> 32768u64,
+        available < remaining -> available,
+        _ -> remaining
     };
     let status: i32 = match {
+        !ready || log.failed -> {
+            |stderr|::ErrorConsole::write("input refused or journal full at step ");
+            |diag|::number(log.step);
+            |stderr|::ErrorConsole::write_line("");
+            2i32
+        },
+        quit && state.scripted && left != 0u64 -> {
+            |stderr|::ErrorConsole::write_line("playback interrupted");
+            2i32
+        },
         quit -> 0i32,
         due && !paint(window, state, system, pixels) -> {
             |stderr|::ErrorConsole::write_line("could not submit VGA surface");
@@ -200,7 +245,7 @@ machine pump<'m>(
     };
     state.done = status != MORE && !quit && budget != 0u64;
     transition {
-        status == MORE && budget > 0u64 && budget <= left -> pump(window, board, system, state, pixels, extra, left - budget),
+        status == MORE && budget > 0u64 && budget <= left -> pump(log, window, board, system, state, pixels, extra, left - budget),
         _ -> status
     }
 }
@@ -212,7 +257,8 @@ public machine start<'m>(
     extra: @mutable [|code_cache|::Entry],
     run: |config|::Run,
     step: u64,
-    recent: u64
+    recent: u64,
+    log: @mutable |inputs|::Log
 ) -> i32
     reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |streams|::ProcessArguments + |process|::ProcessExit + |vm|::OsPageMemory + |streams|::StandardError + |clock|::TimeHost
     terminates?
@@ -226,13 +272,22 @@ public machine start<'m>(
     state.reboot = run.reboot;
     state.redraw = true;
     state.step = step;
+    state.base = step;
+    state.scripted = run.playback || run.script.index != 0u64;
+    mutable command: [u8; 4096];
+    let arg: |args|::ArgumentRead = match run.script.index != 0u64 {
+        true -> |args|::ProcessArgumentReader::read_argument(run.script.index, @mutable command[..]),
+        false -> |args|::ArgumentRead::End
+    };
+    let parsed: bool8 = run.script.index == 0u64 || (arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && run.script.offset < arg.length
+        && |schedule|::cold(@command[run.script.offset..arg.length], @mutable state.script) && state.script.limit == run.limit && state.script.frame_count == 0u64);
     state.recent = recent;
     state.interval = |clock|::TimeHost::monotonic_ticks_per_second() / 30u64;
     let bounds: |api|::WindowBounds = |api|::WindowBounds { left: 80, top: 80, width: 1024, height: 768 };
-    let opened: bool8 = configured && |api|::WindowHost::open_hidden(@mutable window, "OsEmu", bounds);
+    let opened: bool8 = configured && parsed && |api|::WindowHost::open_hidden(@mutable window, "OsEmu", bounds);
     let ready: bool8 = opened && (run.hidden || |api|::WindowHost::show(@mutable window));
     let status: i32 = match ready {
-        true -> pump(@mutable window, board, system, @mutable state, pixels, extra, run.limit),
+        true -> pump(log, @mutable window, board, system, @mutable state, pixels, extra, run.limit),
         false -> {
             |stderr|::ErrorConsole::write_line("cannot open native window");
             2i32
@@ -247,15 +302,43 @@ public machine start<'m>(
     |stderr|::ErrorConsole::write(" frames=");
     |diag|::number(state.frames);
     |stderr|::ErrorConsole::write_line("");
-    |events|::flush(@mutable state.input, @mutable board.devices, true);
+    log.step = state.step -% step;
+    |events|::flush(log, @mutable state.input, @mutable board.devices, true);
     let blocked: bool8 = state.input.keys.pending || state.input.mouse.dirty;
-    transition {
-        status == 0i32 && run.save && state.done -> rejected("guest exited before desktop save"),
-        status == 0i32 && run.save && !state.boot.long_mode -> rejected("cannot save before long mode"),
-        status == 0i32 && run.save && blocked -> rejected("cannot save with pending host releases"),
-        status == 0i32 && run.save -> |checkpoint|::emit(@$board, @$system, state.step, state.recent),
-        _ -> status
-    }
+    let complete: bool8 = !run.playback || (log.step == log.plan.limit && log.cursor == log.plan.count);
+    let result: i32 = match {
+        status != 0i32 -> status,
+        log.failed || !complete -> rejected("incomplete input journal"),
+        !run.save && !log.plan.valid -> status,
+        state.done -> rejected("guest exited before desktop save"),
+        !state.boot.long_mode -> rejected("cannot save before long mode"),
+        blocked -> rejected("cannot save with pending host releases"),
+        _ -> {
+            mutable check: |checkpoint|::Verification = |checkpoint|::Verification {
+                verify: run.playback && log.plan.verify,
+                expected: log.plan.expected,
+                publish: run.save,
+                ..
+            };
+            let rc: i32 = |checkpoint|::finish(@$board, @$system, state.step, state.recent, @mutable check);
+            match rc == 0i32 && log.plan.valid {
+                true -> {
+                    log.plan.count = log.cursor;
+                    log.plan.limit = log.step;
+                    log.plan.verify = true;
+                    log.plan.expected = check.actual;
+                    |stderr|::ErrorConsole::write("journal events=");
+                    |diag|::number(log.cursor);
+                    |stderr|::ErrorConsole::write(" final OSFC=");
+                    |diag|::number(check.actual);
+                    |stderr|::ErrorConsole::write_line("");
+                },
+                false -> {}
+            };
+            rc
+        }
+    };
+    result
 
     machine rejected(
         message: @[u8]

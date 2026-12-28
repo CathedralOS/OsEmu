@@ -5,6 +5,7 @@ use {osemu_ata}/sparse.omg;
 use {osemu_ata_stream}/stream.omg;
 use {osemu_flash}/flash.omg;
 use {osemu_vga}/vga.omg;
+use {osemu_timeline}/schedule.omg;
 use {omega}/language/core/collections/slice.omg;
 
 public data File [copy] {
@@ -19,6 +20,9 @@ public data Run [copy] {
     v2: bool8;
     reboot: bool8;
     boot: bool8;
+    journal: File;
+    playback: bool8;
+    script: File;
     mib: u64;
     days: u64;
     dated: bool8;
@@ -45,7 +49,28 @@ public machine accept(
     reaches none
 {
     let ok: bool8 = match {
-        !r.reboot && |slice|::bytes_equal(text, "--reboot") -> {
+        !r.boot && !exports($r) && r.journal.index == 0u64 && text.length > 9u64 && |slice|::bytes_starts_with(text, "--record=") -> {
+            r.journal = File { index: index, offset: 9u64 };
+            true
+        },
+        !r.boot && !exports($r) && !r.reboot && r.script.index == 0u64 && r.journal.index == 0u64 && text.length > 9u64 && |slice|::bytes_starts_with(text, "--replay=") -> {
+            r.journal = File { index: index, offset: 9u64 };
+            r.playback = true;
+            true
+        },
+        !r.playback && r.limit == 0u64 && text.length > 11u64 && |slice|::bytes_starts_with(text, "--schedule=") -> {
+            mutable plan: |schedule|::Plan;
+            let valid: bool8 = |schedule|::cold(@text[11..], @mutable plan) && plan.frame_count == 0u64;
+            match valid {
+                true -> {
+                    r.script = File { index: index, offset: 11u64 };
+                    r.limit = plan.limit;
+                },
+                false -> {}
+            };
+            valid
+        },
+        !r.playback && !r.reboot && |slice|::bytes_equal(text, "--reboot") -> {
             r.reboot = true;
             true
         },
@@ -57,15 +82,15 @@ public machine accept(
             r.v2 = true;
             true
         },
-        !r.save && r.vars_out.index == 0u64 && text.length > 11u64 && |slice|::bytes_starts_with(text, "--vars-out=") -> {
+        !r.save && r.journal.index == 0u64 && r.vars_out.index == 0u64 && text.length > 11u64 && |slice|::bytes_starts_with(text, "--vars-out=") -> {
             r.vars_out = File { index: index, offset: 11u64 };
             true
         },
-        !r.save && r.disk_out.index == 0u64 && text.length > 11u64 && |slice|::bytes_starts_with(text, "--disk-out=") -> {
+        !r.save && r.journal.index == 0u64 && r.disk_out.index == 0u64 && text.length > 11u64 && |slice|::bytes_starts_with(text, "--disk-out=") -> {
             r.disk_out = File { index: index, offset: 11u64 };
             true
         },
-        !r.save && r.secondary_out.index == 0u64 && text.length > 16u64 && |slice|::bytes_starts_with(text, "--secondary-out=") -> {
+        !r.save && r.journal.index == 0u64 && r.secondary_out.index == 0u64 && text.length > 16u64 && |slice|::bytes_starts_with(text, "--secondary-out=") -> {
             r.secondary_out = File { index: index, offset: 16u64 };
             true
         },
@@ -77,7 +102,7 @@ public machine accept(
             r.limit = |options|::steps(text);
             true
         },
-        !r.boot && |slice|::bytes_equal(text, "--boot") -> {
+        !r.boot && r.journal.index == 0u64 && |slice|::bytes_equal(text, "--boot") -> {
             r.boot = true;
             true
         },

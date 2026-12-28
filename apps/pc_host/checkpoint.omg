@@ -1,4 +1,5 @@
 use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/collections/byte_observation.omg as b;
 use {system}/console/console.omg;
 use {system}/console/stderr.omg;
 use {system}/filesystem/filesystem.omg as fs;
@@ -63,6 +64,27 @@ public machine emit<'m>(
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
+    mutable check: Verification = Verification { publish: true, .. };
+    finish(board, system, step, recent, @mutable check)
+}
+
+public data Verification [copy] {
+    verify: bool8;
+    expected: u64;
+    publish: bool8;
+    actual: u64;
+}
+
+// Compare the complete canonical OSFC image before writing a byte.
+public machine finish<'m>(
+    board: @|pc|::Pc,
+    system: @|cold|::System<'m>,
+    step: u64,
+    recent: u64,
+    check: @mutable Verification
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+{
     let size: u64 = |image|::measure(system);
     let code: i32 = match {
         size == 0u64 -> {
@@ -79,11 +101,24 @@ public machine emit<'m>(
                     mutable buffer: |pages|::PageBuffer<u8> = move storage;
                     let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buffer);
                     let saved: bool8 = size <= data.length && report(|image|::save_serial(board, system, step, recent, @mutable data[..size]), step);
-                    let ok: bool8 = saved && size <= data.length && write(@data[..size], 0u64);
+                    check.actual = match saved && data.length >= 8u64 {
+                        true -> |b|::load_u64_le(@data[..], 0u64),
+                        false -> 0u64
+                    };
+                    let diverged: bool8 = saved && check.verify && check.expected != check.actual;
+                    let ok: bool8 = saved && !diverged && (!check.publish || (size <= data.length && write(@data[..size], 0u64)));
                     |pages|::release_plain::<u8>(move buffer);
-                    match ok {
-                        true -> 0i32,
-                        false -> {
+                    match {
+                        ok -> 0i32,
+                        diverged -> {
+                            |stderr|::ErrorConsole::write("OSFC replay diverged, expected ");
+                            |diag|::number(check.expected);
+                            |stderr|::ErrorConsole::write(" got ");
+                            |diag|::number(check.actual);
+                            |stderr|::ErrorConsole::write_line("");
+                            2i32
+                        },
+                        _ -> {
                             |stderr|::ErrorConsole::write_line("cannot emit complete OSFC checkpoint");
                             2i32
                         }

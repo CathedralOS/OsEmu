@@ -1,6 +1,8 @@
 // Physical USB keyboard usages to PS/2 set 2. Bit 8 denotes an E0 prefix.
 // Print Screen and Pause need multi-code sequences and are left unmapped.
 use {osemu_devices}/ports.omg;
+use {osemu_replay}/inputs.omg;
+use {osemu_replay}/wire.omg;
 
 const USAGES: [u16; 104] = [
     0, 0, 0, 0, 0x1c, 0x32, 0x21, 0x23, 0x24, 0x2b, 0x34, 0x33, 0x43, 0x3b, 0x42, 0x4b, 0x3a, 0x31, 0x44, 0x4d, 0x15, 0x2d, 0x1b, 0x2c, 0x3c, 0x2a, 0x1d, 0x22,
@@ -29,6 +31,7 @@ machine scan(
 }
 
 public machine key(
+    log: @mutable |inputs|::Log,
     keys: @mutable Keys,
     devices: @mutable |ports|::Devices,
     usage: u64,
@@ -44,6 +47,7 @@ public machine key(
             let sent: bool8 = |ports|::key(devices, (code & 255u16) as u8, code >= 256u16, down);
             match {
                 sent -> {
+                    |inputs|::append(log, |wire|::key(0u64, (code & 255u16) as u8, code >= 256u16, down));
                     keys.held[usage] = down;
                     keys.releasing[usage] = false;
                 },
@@ -61,6 +65,7 @@ public machine key(
 
 // Retry breaks after FIFO pressure or a temporarily inhibited keyboard.
 public machine release(
+    log: @mutable |inputs|::Log,
     keys: @mutable Keys,
     devices: @mutable |ports|::Devices,
     all: bool8
@@ -71,11 +76,12 @@ public machine release(
         false -> {},
         true -> {
             keys.pending = false;
-            walk(keys, devices, all, 232u64);
+            walk(log, keys, devices, all, 232u64);
         }
     };
 
     machine walk(
+        log: @mutable |inputs|::Log,
         keys: @mutable Keys,
         devices: @mutable |ports|::Devices,
         all: bool8,
@@ -90,14 +96,14 @@ public machine release(
                 let usage: u64 = left - 1u64;
                 match usage < 232u64 && keys.held[usage] && (all || keys.releasing[usage]) {
                     true -> {
-                        _ = key(keys, devices, usage, false);
+                        _ = key(log, keys, devices, usage, false);
                     },
                     false -> {}
                 };
             }
         };
         transition left > 1u64 {
-            true -> walk(keys, devices, all, left - 1u64),
+            true -> walk(log, keys, devices, all, left - 1u64),
             false -> {}
         }
     }

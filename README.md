@@ -10,13 +10,15 @@ program](docs/bundle.md) also runs and returns zero. The full Cathedral
 desktop reaches its user picker through [OVMF](docs/bundle.md#cold-boot-the-desktop)
 and synthetic UEFI. Both 1024×768 frames matched QEMU byte for byte.
 The [native desktop app](apps/desktop/) boots firmware or resumes a checkpoint
-with live VGA, PS/2 input, save on close and
+with live VGA, [PS/2 recording and replay](apps/desktop/#record-and-verify-input), save on close and
 [disk and firmware export](apps/desktop/#keep-disks-and-firmware-after-shutdown).
 The [osfc tool](tools/osfc/) inspects checkpoints and extracts their disks.
 For serial guests,
 [terminal_grid](tools/terminal/) renders the current screen from a UART log.
 The [Alpine live CD](docs/reset-frame.md#exercise-the-live-system) boots
 through OVMF and GRUB, starts OpenRC and accepts a serial login.
+An [Alpine installation](docs/alpine-disk.md) on a 256 GiB sparse SATA
+disk booted without the CD to a login prompt in OsEmu and QEMU.
 Direct Linux boots also reached shells with Alpine and Ubuntu Base on
 VirtIO root disks. [Ubuntu Server 24.04.4](docs/ubuntu-iso.md) ran
 Casper from a stock amd64 ISO and opened a shell on its live overlay.

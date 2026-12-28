@@ -123,6 +123,56 @@ from `00` to `11`, confirming the second guest read the new disk word
 and flash byte. Both comparisons passed. A headless first boot produced
 identical OSAD and VARS files.
 
+## Record and verify input
+
+Start from a trusted OSFC. `--record=NEW.osin` collects accepted PS/2
+input, including retries and key releases on close. **Keep the file
+private. It can contain passwords.** Use a new filename. The input
+journal needs the original checkpoint and any attached ISO to play.
+
+```
+build/desktop/osemu_desktop --record=build/session.osin build/picker.osfc
+build/desktop/osemu_desktop --hidden --replay=build/session.osin build/picker.osfc
+```
+
+Close the recording window while the guest is running. The runner
+serializes the final machine to compute the OSFC checksum. Add `--save`
+to either command to write this checkpoint to stdout. Redirect it to
+a new file. A guest exit before the final checkpoint prevents recording.
+Disk and VARS export are separate operations.
+
+Playback checks the journal CRC, initial checksum, inputs, order and
+step limit. The journal supplies the reboot setting and duration.
+`--steps=N` sets an optional ceiling of up to one trillion attempts.
+Live key and mouse input is ignored during playback. Closing early,
+refused input or a mismatched final checksum returns status 2 without
+publishing a checkpoint. Use the same emulator revision for exact
+comparisons. Changes to CPU or device behavior can change the checksum.
+See the [journal format](../../machines/replay/#checkpoint-input-journals).
+
+### Compare a scheduled run
+
+`--schedule=` accepts a single stop and up to 64
+[timed PS/2 events](../../docs/reset-frame.md#send-ps2-input) on boot or
+resume. It sets the step limit and disables live input. Recording and
+replay require a checkpoint. From the Cathedral user picker, run
+
+```
+PLAN='5000000,0:mouse:118:-86:0,120001:mouse:118:-86:0,270002:key:90:0:1,1100003:key:90:0:0,3100004:mouse:4:5:1,4999999:mouse:0:0:0'
+build/desktop/osemu_desktop --hidden --save --schedule="$PLAN" \
+  --record=build/cat.osin build/picker.osfc > build/orig.osfc
+build/desktop/osemu_desktop --hidden --save --replay=build/cat.osin \
+  build/picker.osfc > build/play.osfc
+build/reset/osemu_reset --load --save-at="$PLAN" < build/picker.osfc > build/head.osfc
+cmp build/orig.osfc build/play.osfc
+cmp build/orig.osfc build/head.osfc
+```
+
+On macOS arm64 this recorded six events in 248 bytes. Each runner
+produced the same 161,228,280-byte OSFC. Replaying with a different
+starting checkpoint, truncated journal or a 4,999,999-step ceiling
+failed before guest execution. Reusing the recording path failed too.
+
 ## Display and input
 
 The frontend polls between batches of at most 32,768 steps and samples the

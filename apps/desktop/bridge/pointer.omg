@@ -1,4 +1,6 @@
 use {osemu_devices}/ports.omg;
+use {osemu_replay}/inputs.omg;
+use {osemu_replay}/wire.omg;
 
 public data Pointer {
     anchored: bool8;
@@ -21,6 +23,7 @@ machine limit(
 }
 
 public machine flush(
+    log: @mutable |inputs|::Log,
     p: @mutable Pointer,
     devices: @mutable |ports|::Devices
 )
@@ -28,6 +31,7 @@ public machine flush(
 {
     match p.dirty && |ports|::mouse(devices, 0i32, 0i32, p.buttons) {
         true -> {
+            |inputs|::append(log, |wire|::mouse(0u64, 0i32, 0i32, p.buttons));
             p.dirty = false;
         },
         false -> {}
@@ -35,6 +39,7 @@ public machine flush(
 }
 
 public machine cancel(
+    log: @mutable |inputs|::Log,
     p: @mutable Pointer,
     devices: @mutable |ports|::Devices
 )
@@ -43,10 +48,11 @@ public machine cancel(
     p.anchored = false;
     p.dirty = p.dirty || p.buttons != 0u8;
     p.buttons = 0u8;
-    flush(p, devices);
+    flush(log, p, devices);
 }
 
 public machine motion(
+    log: @mutable |inputs|::Log,
     p: @mutable Pointer,
     devices: @mutable |ports|::Devices,
     x: i32,
@@ -77,6 +83,10 @@ public machine motion(
         true -> true,
         false -> {
             let sent: bool8 = |ports|::mouse(devices, dx, dy, next);
+            match sent {
+                true -> |inputs|::append(log, |wire|::mouse(0u64, dx, dy, next)),
+                false -> {}
+            };
             p.dirty = p.dirty && !sent;
             sent
         }
@@ -85,6 +95,7 @@ public machine motion(
 }
 
 public machine scroll(
+    log: @mutable |inputs|::Log,
     p: @Pointer,
     devices: @mutable |ports|::Devices,
     up: i32
@@ -96,5 +107,10 @@ public machine scroll(
         up < -7i32 -> 7i32,
         _ -> 0i32 -% up
     };
-    up != 0i32 && |ports|::wheel(devices, dz, p.buttons)
+    let sent: bool8 = up != 0i32 && |ports|::wheel(devices, dz, p.buttons);
+    match sent {
+        true -> |inputs|::append(log, |wire|::wheel(0u64, dz, p.buttons)),
+        false -> {}
+    };
+    sent
 }

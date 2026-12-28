@@ -22,6 +22,9 @@ use {osemu_storage_state}/payload.omg as drives;
 use {osemu_images}/input.omg;
 use config.omg;
 use output.omg;
+use {osemu_replay}/inputs.omg;
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {osemu_reset_scanout}/options.omg;
 use {osemu_flash}/flash.omg;
 use {osemu_pc_host}/arena.omg;
 use {osemu_ata_stream}/paged.omg;
@@ -36,6 +39,7 @@ machine usage(
     |stderr|::ErrorConsole::write_line("usage: osemu_desktop [--hidden] [--steps=N] [--save] [--reboot] [--cpu=x86-64-v2] CHECKPOINT.osfc [ORIGINAL.iso]");
     |stderr|::ErrorConsole::write_line("  or: osemu_desktop --boot [options] [--disk=FILE | --sparse=GiB,MiB [--osad=FILE]] [--cdrom=FILE | --secondary=FILE] CODE.fd VARS.fd");
     |stderr|::ErrorConsole::write_line("  export instead of --save: [--disk-out=NEW] [--secondary-out=NEW] [--vars-out=NEW]");
+    |stderr|::ErrorConsole::write_line("  checkpoint input: [--record=NEW.osin | --replay=FILE.osin] [--schedule=N,STEP:key:SCAN:EXT:DOWN,...]");
     2i32
 }
 
@@ -87,7 +91,7 @@ machine option_or_path(
     let option: bool8 = |slice|::bytes_starts_with(text, "--");
     transition {
         accepted && index < 24u64 -> blocks? parse(run, index + 1u64),
-        text.length == 0u64 || option || (run.hidden && run.limit == 0u64) -> usage(),
+        text.length == 0u64 || option || (run.hidden && run.limit == 0u64 && !run.playback) -> usage(),
         _ -> blocks? source(text, index +% 1u64, $run)
     }
 }
@@ -380,7 +384,7 @@ machine disks(
                             };
                             let ready: bool8 = blocks? |output|::files(run, @system, false);
                             let status: i32 = match ready {
-                                true -> resume(src, run, h, @mutable system),
+                                true -> blocks? session(src, run, h, @mutable system),
                                 false -> fail("export requires attached drives and distinct new output paths")
                             };
                             let complete: bool8 = match status == 0i32 || status == 1i32 {
@@ -405,11 +409,98 @@ machine disks(
     result
 }
 
-machine resume<'m>(
+machine session<'m>(
     src: @[u8],
     run: |config|::Run,
     h: |config|::Plan,
     system: @mutable |cold|::System<'m>
+) -> i32
+    blocks?
+    terminates?
+    reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |streams|::ProcessArguments + |process|::ProcessExit + |vm|::OsPageMemory + |streams|::StandardError + |clock|::TimeHost
+{
+    mutable buf: [u8; 4096];
+    mutable empty: [u8; 1];
+    let f: |config|::File = run.journal;
+    let arg: |args|::ArgumentRead = match f.index == 0u64 {
+        true -> |args|::ArgumentRead::End,
+        false -> |args|::ProcessArgumentReader::read_argument(f.index, @mutable buf[..])
+    };
+    let result: i32 = match {
+        f.index == 0u64 -> {
+            mutable log: |inputs|::Log = |inputs|::Log { buffer: @mutable empty[..0], .. };
+            resume(src, run, h, system, @mutable log)
+        },
+        arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && f.offset < arg.length && src.length >= 8u64 -> {
+            let path: @[u8] = @buf[f.offset..arg.length];
+            let size: u64 = match run.playback {
+                true -> blocks? |input|::image_length(path),
+                false -> |inputs|::MAX_BYTES
+            };
+            let available: bool8 = match run.playback {
+                true -> true,
+                false -> blocks? |output|::unused(path)
+            };
+            match {
+                !available -> fail("recording requires a new journal path"),
+                size < 56u64 || size > |inputs|::MAX_BYTES -> fail("invalid input journal size"),
+                _ ->
+                    match bank(size) {
+                        |pages|::ZeroedAllocation::<u8>::Failed -> fail("could not allocate input journal"),
+                        |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
+                            mutable memory: |pages|::PageBuffer<u8> = move storage;
+                            let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable memory);
+                            let start: u64 = |b|::load_u64_le(src, 0u64);
+                            let cap: u64 = match run.limit != 0u64 {
+                                true -> run.limit,
+                                false -> |options|::MAX_STEPS
+                            };
+                            let plan: |inputs|::Plan = match run.playback {
+                                true -> {
+                                    let read: bool8 = blocks? |input|::read_image(path, data);
+                                    match read {
+                                        true -> |inputs|::inspect(@data[..], start, cap),
+                                        false -> |inputs|::Plan { .. }
+                                    }
+                                },
+                                false -> |inputs|::Plan { valid: true, start: start, limit: cap, reboot: run.reboot, .. }
+                            };
+                            mutable log: |inputs|::Log = |inputs|::Log { buffer: data, plan: plan, recording: !run.playback, .. };
+                            let status: i32 = match plan.valid && plan.limit <= 0xffffffffffffffffu64 - h.step {
+                                true -> resume(src, run, h, system, @mutable log),
+                                false -> fail("journal validation failed, check source checkpoint and step limit")
+                            };
+                            let rc: i32 = match status == 0i32 && log.recording {
+                                true -> {
+                                    let n: u64 = |inputs|::seal(log.buffer, log.plan);
+                                    let sent: bool8 = match n > 0u64 && n <= log.buffer.length {
+                                        true -> blocks? |input|::write_new(path, @log.buffer[..n]),
+                                        false -> false
+                                    };
+                                    match sent {
+                                        true -> 0i32,
+                                        false -> fail("could not create complete input journal")
+                                    }
+                                },
+                                false -> status
+                            };
+                            |pages|::release_plain::<u8>(move memory);
+                            rc
+                        }
+                    }
+            }
+        },
+        _ -> usage()
+    };
+    result
+}
+
+machine resume<'m>(
+    src: @[u8],
+    run: |config|::Run,
+    h: |config|::Plan,
+    system: @mutable |cold|::System<'m>,
+    log: @mutable |inputs|::Log
 ) -> i32
     terminates?
     reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |streams|::ProcessArguments + |process|::ProcessExit + |vm|::OsPageMemory + |streams|::StandardError + |clock|::TimeHost
@@ -424,7 +515,11 @@ machine resume<'m>(
         false -> 0xffffffffffffffffu64 - h.step
     };
     mutable bounded: |config|::Run = run;
-    bounded.limit = limit;
+    bounded.limit = match log.plan.valid {
+        true -> log.plan.limit,
+        false -> limit
+    };
+    bounded.reboot = run.reboot || log.plan.reboot;
     bounded.v2 = run.v2 || (!run.boot && |image|::processor_summary(src).x86_64_v2);
     let result: i32 = match {
         !|cpu|::set_x86_64_v2(@mutable board.processor, bounded.v2) -> fail("CPU profile requires atomic RAM"),
@@ -438,7 +533,7 @@ machine resume<'m>(
                     let status: i32 = match |pages|::allocate_zeroed::<|code_cache|::Entry>(|code_cache|::EXTRA) {
                         |pages|::ZeroedAllocation::<|code_cache|::Entry>::Failed -> {
                             mutable empty: [|code_cache|::Entry; 1];
-                            |live|::start(@mutable board, system, pixels, @mutable empty[..0], bounded, h.step, h.recent)
+                            |live|::start(@mutable board, system, pixels, @mutable empty[..0], bounded, h.step, h.recent, log)
                         },
                         |pages|::ZeroedAllocation::<|code_cache|::Entry>::Ready { storage as cache } -> {
                             mutable extra: |pages|::PageBuffer<|code_cache|::Entry> = move cache;
@@ -449,7 +544,8 @@ machine resume<'m>(
                                 |pages|::as_mut_slice::<|code_cache|::Entry>(@mutable extra),
                                 bounded,
                                 h.step,
-                                h.recent
+                                h.recent,
+                                log
                             );
                             |pages|::release_plain::<|code_cache|::Entry>(move extra);
                             rc

@@ -3,6 +3,7 @@ use config.omg;
 use {window}/window.omg as api;
 use {window}/input.omg;
 use {osemu_devices}/ports.omg;
+use {osemu_replay}/inputs.omg;
 
 public trait DesktopTests {
     machine run()
@@ -35,6 +36,29 @@ machine boot_options()
     let p: |config|::Plan = |config|::cold(r, 65536u64, 4096u64, 0u64, 0u64, 0x1_2000_0000u64);
     check(p.valid && p.profile.network && p.profile.sata && p.profile.optical && p.profile.msi && p.profile.pit_shift == 4u8);
     check(p.ram == 0x100000000u64 && p.first == 0x10400000u64 && p.iso == 0x1_2000_0000u64);
+}
+
+machine journal_options()
+    satisfies DesktopTests::run
+{
+    mutable r: |config|::Run;
+    check(!|config|::accept(@mutable r, 1u64, "--record="));
+    check(!|config|::accept(@mutable r, 1u64, "--schedule=0"));
+    check(!|config|::accept(@mutable r, 1u64, "--schedule=10+20"));
+    check(|config|::accept(@mutable r, 1u64, "--record=input.osin"));
+    check(!|config|::accept(@mutable r, 2u64, "--replay=input.osin"));
+    check(!|config|::accept(@mutable r, 2u64, "--boot"));
+    check(!|config|::accept(@mutable r, 2u64, "--vars-out=file"));
+    check(|config|::accept(@mutable r, 2u64, "--schedule=300,30:key:90:0:1"));
+    check(!|config|::accept(@mutable r, 3u64, "--steps=100"));
+    check(r.limit == 300u64 && r.script.index == 2u64 && !r.playback);
+    mutable p: |config|::Run;
+    check(|config|::accept(@mutable p, 1u64, "--replay=input.osin"));
+    check(p.playback && p.journal.offset == 9u64 && p.journal.index == 1u64);
+    check(!|config|::accept(@mutable p, 2u64, "--reboot"));
+    check(!|config|::accept(@mutable p, 2u64, "--schedule=300"));
+    check(|config|::accept(@mutable p, 2u64, "--steps=1000"));
+    check(|config|::accept(@mutable p, 3u64, "--save"));
 }
 
 machine output_options()
@@ -119,6 +143,8 @@ machine pop(
 machine focus_loss()
     satisfies DesktopTests::run
 {
+    mutable buf: [u8; 184];
+    mutable log: |inputs|::Log = |inputs|::Log { recording: true, buffer: @mutable buf[..], .. };
     mutable e: |api|::Event;
     mutable s: |events|::Input;
     mutable d: |ports|::Devices = |ports|::reset();
@@ -127,33 +153,36 @@ machine focus_loss()
     e.kind = |input|::KEY;
     e.input.physical = 225u32;
     e.input.pressed = true;
-    |events|::deliver(@mutable s, @mutable d, @e);
+    |events|::deliver(@mutable log, @mutable s, @mutable d, @e);
     e.kind = |input|::TEXT;
     e.input.scalar = 65u32;
-    |events|::deliver(@mutable s, @mutable d, @e);
+    |events|::deliver(@mutable log, @mutable s, @mutable d, @e);
     check(pop(@mutable d) == 0x12u8 && d.input.queue.count == 0u64);
     e.kind = |input|::BUTTON;
     e.input.button = 2u32;
     e.input.horizontal = 12.5;
     e.input.vertical = 8.75;
-    |events|::deliver(@mutable s, @mutable d, @e);
+    |events|::deliver(@mutable log, @mutable s, @mutable d, @e);
     check(pop(@mutable d) == 10u8 && pop(@mutable d) == 0u8 && pop(@mutable d) == 0u8);
     e.kind = |input|::MOTION;
     e.input.motion_buttons.right = true;
     e.input.horizontal = 13.25;
     e.input.vertical = 4.5;
-    |events|::deliver(@mutable s, @mutable d, @e);
+    |events|::deliver(@mutable log, @mutable s, @mutable d, @e);
     check(pop(@mutable d) == 10u8 && pop(@mutable d) == 1u8 && pop(@mutable d) == 4u8);
     e.kind = |input|::FOCUS;
     e.input.focused = false;
-    |events|::deliver(@mutable s, @mutable d, @e);
+    |events|::deliver(@mutable log, @mutable s, @mutable d, @e);
     check(pop(@mutable d) == 0xf0u8 && pop(@mutable d) == 0x12u8);
     check(pop(@mutable d) == 8u8 && pop(@mutable d) == 0u8 && pop(@mutable d) == 0u8 && d.input.queue.count == 0u64);
+    check(log.cursor == 5u64 && !log.failed);
 }
 
 machine smooth_scroll()
     satisfies DesktopTests::run
 {
+    mutable buf: [u8; 56];
+    mutable log: |inputs|::Log = |inputs|::Log { recording: true, buffer: @mutable buf[..], .. };
     mutable e: |api|::Event;
     mutable s: |events|::Input;
     mutable d: |ports|::Devices = |ports|::reset();
@@ -163,8 +192,9 @@ machine smooth_scroll()
     e.kind = |input|::SCROLL;
     e.input.vertical = -20.0;
     e.input.unit = |input|::PIXELS;
-    |events|::deliver(@mutable s, @mutable d, @e);
+    |events|::deliver(@mutable log, @mutable s, @mutable d, @e);
     check(d.input.queue.count == 0u64);
-    |events|::deliver(@mutable s, @mutable d, @e);
+    |events|::deliver(@mutable log, @mutable s, @mutable d, @e);
     check(pop(@mutable d) == 8u8 && pop(@mutable d) == 0u8 && pop(@mutable d) == 0u8 && pop(@mutable d) == 1u8);
+    check(log.cursor == 1u64 && !log.failed);
 }

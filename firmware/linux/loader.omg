@@ -1,0 +1,192 @@
+// Direct x86-64 Linux boot protocol 2.12+, docs.kernel.org/arch/x86/boot.html
+// §1.14. The caller starts long mode at entry with IRQs disabled, RSI set
+// to ZERO_PAGE, CS:DS:ES:SS = CS:DS:DS:DS and the supplied GDT and CR3.
+// This path enters the kernel decompressor, not a BIOS or an EFI stub.
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+use parameters.omg;
+
+public const RAM_SIZE: u64 = |parameters|::RAM_SIZE;
+public const KERNEL_BASE: u64 = |parameters|::KERNEL_BASE;
+public const ZERO_PAGE: u64 = |parameters|::ZERO_PAGE;
+public const COMMAND_LINE: u64 = |parameters|::COMMAND_LINE;
+public const GDT: u64 = |parameters|::GDT;
+public const CR3: u64 = |parameters|::CR3;
+public const STACK: u64 = 0x80000u64;
+public const GDT_LIMIT: u16 = 31u16;
+public const CS: u16 = 0x10u16;
+public const DS: u16 = 0x18u16;
+// setup_header ends at the target of the forward EB disp8 at offset 0x200.
+const MAX_HEADER_END: u64 = 0x202u64 + 0x7Fu64;
+
+public data Status [copy] {
+    case Ready;
+    case Truncated;
+    case BadSignature;
+    case UnsupportedProtocol;
+    case NotLongMode;
+    case NotRelocatable;
+    case BadLayout;
+    case BadCommandLine;
+    case ShortRam;
+    case InitrdTooLarge;
+}
+
+public machine message(
+    status: Status
+) -> @[u8]
+    reaches none
+{
+    transition status {
+        Status::Ready -> "ready",
+        Status::Truncated -> "truncated bzImage",
+        Status::BadSignature -> "invalid Linux boot signature",
+        Status::UnsupportedProtocol -> "requires Linux boot protocol 2.12 or later",
+        Status::NotLongMode -> "expected a 64-bit high-load kernel",
+        Status::NotRelocatable -> "expected a relocatable kernel",
+        Status::BadLayout -> "invalid kernel layout or decompression window",
+        Status::BadCommandLine -> "embedded NUL or excessive command line",
+        Status::ShortRam -> "requires 256 MiB of guest RAM",
+        Status::InitrdTooLarge -> "initrd does not fit above decompression window"
+    }
+}
+
+public data Image [copy] {
+    status: Status;
+    entry: u64;
+    kernel_size: u64;
+    init_size: u64;
+    initrd_base: u64;
+    setup_size: u64;
+    header_end: u64;
+}
+
+public machine inspect(
+    kernel: @[u8],
+    command_line: @[u8],
+    initrd_size: u64
+) -> Image
+    reaches none
+{
+    transition kernel.length >= 0x264u64 {
+        false -> Image { status: Status::Truncated, .. },
+        true -> header(kernel, command_line, initrd_size)
+    }
+
+    machine header(
+        kernel: @[u8],
+        command_line: @[u8],
+        initrd_size: u64
+    ) -> Image
+        requires kernel.length >= 0x264u64
+        reaches none
+    {
+        let signature: u32 = |bytes|::load_u32_le(kernel, 0x202u64);
+        let version: u64 = (kernel[0x206u64] as u64) | ((kernel[0x207u64] as u64) << 8u64);
+        let header_end: u64 = 0x202u64 + (kernel[0x201u64] as u64);
+        let sectors: u64 = match kernel[0x1F1u64] == 0u8 {
+            true -> 4u64,
+            false -> kernel[0x1F1u64] as u64
+        };
+        let setup_size: u64 = (sectors +% 1u64) <<% 9u64;
+        let cmd_limit: u64 = |bytes|::load_u32_le(kernel, 0x238u64) as u64;
+        let clean: bool8 = |bytes|::no_nul(command_line);
+        transition {
+            kernel[0x1FEu64] != 0x55u8 || kernel[0x1FFu64] != 0xAAu8 || kernel[0x200u64] != 0xEBu8 || signature != 0x5372_6448u32 ->
+                Image { status: Status::BadSignature, .. },
+            version < 0x20Cu64 || header_end < 0x264u64 || header_end > MAX_HEADER_END -> Image { status: Status::UnsupportedProtocol, .. },
+            (kernel[0x211u64] & 1u8) == 0u8 || (kernel[0x236u64] & 1u8) == 0u8 -> Image { status: Status::NotLongMode, .. },
+            kernel[0x234u64] == 0u8 -> Image { status: Status::NotRelocatable, .. },
+            setup_size > kernel.length -> Image { status: Status::Truncated, .. },
+            !clean || command_line.length >= 4096u64 || command_line.length > cmd_limit -> Image { status: Status::BadCommandLine, .. },
+            _ -> geometry(kernel, setup_size, header_end, initrd_size)
+        }
+    }
+
+    machine geometry(
+        kernel: @[u8],
+        setup_size: u64,
+        header_end: u64,
+        initrd_size: u64
+    ) -> Image
+        requires kernel.length >= 0x264u64 && setup_size <= kernel.length
+        reaches none
+    {
+        // syssize counts the protected-mode image in 16-byte paragraphs.
+        // Ignore any certificate or file trailer following that extent.
+        let size: u64 = (|bytes|::load_u32_le(kernel, 0x1F4u64) as u64) <<% 4u64;
+        let alignment: u64 = |bytes|::load_u32_le(kernel, 0x230u64) as u64;
+        let mask: u64 = alignment -% 1u64;
+        let init_size: u64 = |bytes|::load_u32_le(kernel, 0x260u64) as u64;
+        let payload: u64 = |bytes|::load_u32_le(kernel, 0x248u64) as u64;
+        let payload_size: u64 = |bytes|::load_u32_le(kernel, 0x24Cu64) as u64;
+        let highest: u64 = |bytes|::load_u32_le(kernel, 0x22Cu64) as u64;
+        let ceiling: u64 = match highest < RAM_SIZE {
+            true -> highest + 1u64,
+            false -> RAM_SIZE
+        };
+        let initrd_base: u64 = match initrd_size == 0u64 {
+            true -> 0u64,
+            false -> (ceiling -% initrd_size) & 0xFFFF_FFFF_FFFF_F000u64
+        };
+        transition {
+            size > kernel.length - setup_size -> Image { status: Status::Truncated, .. },
+            size <= 0x200u64 || init_size < size || init_size > RAM_SIZE - KERNEL_BASE -> Image { status: Status::BadLayout, .. },
+            alignment == 0u64 || (alignment & mask) != 0u64 || (KERNEL_BASE & mask) != 0u64 -> Image { status: Status::BadLayout, .. },
+            payload +% payload_size > size -> Image { status: Status::BadLayout, .. },
+            initrd_size > ceiling || (initrd_size > 0u64 && initrd_base < KERNEL_BASE +% init_size) -> Image { status: Status::InitrdTooLarge, .. },
+            _ ->
+                Image {
+                    status: Status::Ready,
+                    entry: KERNEL_BASE + 0x200u64,
+                    kernel_size: size,
+                    init_size: init_size,
+                    initrd_base: initrd_base,
+                    setup_size: setup_size,
+                    header_end: header_end
+                }
+        }
+    }
+}
+
+// All writable ranges are checked against one fixed physical layout before
+// any guest byte is touched. Image and initrd stay opaque to the loader.
+public machine load(
+    kernel: @[u8],
+    command_line: @[u8],
+    initrd: @[u8],
+    ram: @mutable [u8]
+) -> Image
+    reaches none
+{
+    let plan: Image = inspect(kernel, command_line, initrd.length);
+    transition {
+        plan.status != Status::Ready -> plan,
+        ram.length < RAM_SIZE -> Image { status: Status::ShortRam, .. },
+        plan.header_end < 0x264u64 || plan.header_end > MAX_HEADER_END || plan.header_end > kernel.length -> Image { status: Status::BadLayout, .. },
+        command_line.length >= 4096u64 || initrd.length > RAM_SIZE || plan.initrd_base > RAM_SIZE -> Image { status: Status::BadLayout, .. },
+        _ -> commit(kernel, command_line, initrd, ram, plan)
+    }
+
+    machine commit(
+        kernel: @[u8],
+        command_line: @[u8],
+        initrd: @[u8],
+        ram: @mutable [u8],
+        plan: Image
+    ) -> Image
+        requires ram.length >= RAM_SIZE
+            && plan.header_end >= 0x264u64
+            && plan.header_end <= MAX_HEADER_END
+            && plan.header_end <= kernel.length
+            && command_line.length < 4096u64
+            && initrd.length <= RAM_SIZE
+            && plan.initrd_base <= RAM_SIZE
+        reaches none
+    {
+        |parameters|::write(@kernel[0x1F1u64..plan.header_end], command_line, plan.initrd_base, initrd.length, @mutable ram[ZERO_PAGE..0xD000u64]);
+        _ = |slice|::copy_bytes_range(kernel, ram, plan.setup_size, KERNEL_BASE, plan.kernel_size);
+        _ = |slice|::copy_bytes_range(initrd, ram, 0u64, plan.initrd_base, initrd.length);
+        plan
+    }
+}

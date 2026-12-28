@@ -1,0 +1,88 @@
+// Low RAM layout, relative to the 4 KiB boot_params page. Keep the
+// command line, descriptors and early page tables away from the stack.
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+
+public const RAM_SIZE: u64 = 0x1000_0000u64;
+public const KERNEL_BASE: u64 = 0x0100_0000u64;
+public const ZERO_PAGE: u64 = 0x7000u64;
+public const COMMAND_LINE: u64 = 0x8000u64;
+public const GDT: u64 = 0x9000u64;
+public const CR3: u64 = 0xA000u64;
+
+public machine write(
+    header: @[u8],
+    command_line: @[u8],
+    initrd_base: u64,
+    initrd_size: u64,
+    low: @mutable [u8]
+)
+    requires header.length <= 0xDFu64 && command_line.length < 4096u64 && initrd_base <= RAM_SIZE && initrd_size <= RAM_SIZE && low.length == 0x6000u64
+    reaches none
+{
+    |slice|::fill_bytes(low, 0u8);
+    _ = |slice|::copy_bytes_range(header, low, 0u64, 0x1F1u64, header.length);
+    _ = |slice|::copy_bytes_range(command_line, low, 0u64, COMMAND_LINE - ZERO_PAGE, command_line.length);
+    // Direct entry uses no 16-bit setup heap, hooks or setup_data chain.
+    low[0x210u64] = 0xFFu8;
+    low[0x211u64] = low[0x211u64] & 1u8;
+    |bytes|::store_u32_le(low, 0x208u64, 0u32);
+    |bytes|::store_u32_le(low, 0x214u64, KERNEL_BASE as u32);
+    |bytes|::store_u32_le(low, 0x218u64, initrd_base as u32);
+    |bytes|::store_u32_le(low, 0x21Cu64, initrd_size as u32);
+    |bytes|::store_u64_le(low, 0x220u64, 0u64);
+    |bytes|::store_u32_le(low, 0x228u64, COMMAND_LINE as u32);
+    |bytes|::store_u64_le(low, 0x250u64, 0u64);
+    // Conventional RAM, EBDA/legacy device hole, high RAM.
+    low[0x1E8u64] = 3u8;
+    e820(low, 0x2D0u64, 0u64, 0x9FC00u64, 1u32);
+    e820(low, 0x2E4u64, 0x9FC00u64, 0x60400u64, 2u32);
+    e820(low, 0x2F8u64, 0x100000u64, RAM_SIZE - 0x100000u64, 1u32);
+    // Flat 4 GiB code/data descriptors with accessed bits set. CS.L=1.
+    |bytes|::store_u64_le(low, GDT - ZERO_PAGE + 16u64, 0x00AF_9B00_0000_FFFFu64);
+    |bytes|::store_u64_le(low, GDT - ZERO_PAGE + 24u64, 0x00CF_9300_0000_FFFFu64);
+    |bytes|::store_u64_le(low, CR3 - ZERO_PAGE, (CR3 + 4096u64) | 3u64);
+    |bytes|::store_u64_le(low, CR3 - ZERO_PAGE + 4096u64, (CR3 + 8192u64) | 3u64);
+    map(low, 0u64)
+
+    machine map(
+        low: @mutable [u8],
+        index: u64
+    )
+        requires low.length == 0x6000u64 && index <= 128u64
+        terminates by 128u64 - index
+        reaches none
+    {
+        transition index < 128u64 {
+            true -> page(low, index),
+            false -> {}
+        }
+    }
+
+    machine page(
+        low: @mutable [u8],
+        index: u64
+    )
+        requires low.length == 0x6000u64 && index < 128u64
+        terminates by 128u64 - index
+        reaches none
+    {
+        |bytes|::store_u64_le(low, CR3 - ZERO_PAGE + 8192u64 + index * 8u64, (index <<% 21u64) | 0x83u64);
+        map(low, index + 1u64)
+    }
+}
+
+machine e820(
+    low: @mutable [u8],
+    offset: u64,
+    start: u64,
+    size: u64,
+    kind: u32
+)
+    requires low.length == 0x6000u64 && offset <= 0x2F8u64
+    reaches none
+{
+    |bytes|::store_u64_le(low, offset, start);
+    |bytes|::store_u64_le(low, offset + 8u64, size);
+    |bytes|::store_u32_le(low, offset + 16u64, kind);
+}

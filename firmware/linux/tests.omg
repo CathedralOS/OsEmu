@@ -1,0 +1,240 @@
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+use loader.omg;
+use parameters.omg;
+
+public trait LinuxBootTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+data Fixture {
+    bz: [u8; 4096];
+    low: [u8; 24576];
+}
+
+machine setup(
+    f: @mutable Fixture
+)
+    reaches none
+{
+    // setup_sects == 0 means four setup sectors plus the boot sector.
+    |bytes|::store_u32_le(@mutable f.bz[..], 0x1F4u64, 96u32);
+    |bytes|::store_u32_le(@mutable f.bz[..], 0x1FEu64, 0x6AEB_AA55u32);
+    |bytes|::store_u32_le(@mutable f.bz[..], 0x202u64, 0x5372_6448u32);
+    f.bz[0x206] = 15u8;
+    f.bz[0x207] = 2u8;
+    f.bz[0x211] = 1u8;
+    |bytes|::store_u32_le(@mutable f.bz[..], 0x22Cu64, 0x7FFF_FFFFu32);
+    |bytes|::store_u32_le(@mutable f.bz[..], 0x230u64, 0x0100_0000u32);
+    f.bz[0x234] = 1u8;
+    f.bz[0x236] = 59u8;
+    |bytes|::store_u32_le(@mutable f.bz[..], 0x238u64, 2047u32);
+    |bytes|::store_u32_le(@mutable f.bz[..], 0x248u64, 0x2C4u32);
+    |bytes|::store_u32_le(@mutable f.bz[..], 0x24Cu64, 256u32);
+    |bytes|::store_u32_le(@mutable f.bz[..], 0x260u64, 0x025E_5000u32);
+    f.bz[0x26C] = 0x88u8;
+    f.bz[0xC00] = 0xFCu8;
+}
+
+machine test_bzimage_header()
+    satisfies LinuxBootTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    setup(@mutable f);
+    let plan: |loader|::Image = |loader|::inspect(@f.bz[..], "console=ttyS0", 8193u64);
+    check(plan.status == |loader|::Status::Ready);
+    check(plan.setup_size == 2560u64 && plan.header_end == 0x26Cu64);
+    check(plan.kernel_size == 1536u64 && plan.init_size == 0x025E_5000u64);
+    check(plan.entry == 0x0100_0200u64 && plan.initrd_base == 0x0FFF_D000u64);
+    let error: |loader|::Image = |loader|::load(@f.bz[..], "", "", @mutable f.low[..]);
+    check(error.status == |loader|::Status::ShortRam && f.low[0] == 0u8);
+}
+
+machine test_zero_page_and_command_line()
+    satisfies LinuxBootTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    setup(@mutable f);
+    |slice|::fill_bytes(@mutable f.low[..], 0xCCu8);
+    |bytes|::store_u64_le(@mutable f.bz[..], 0x250u64, 0x8000u64);
+    |parameters|::write(@f.bz[0x1F1u64..0x26Cu64], "console=ttyS0", 0x0FFF_D000u64, 8193u64, @mutable f.low[..]);
+    // Sentinel and first post-header byte have to be zero even on reuse.
+    check(f.low[0x1EF] == 0u8 && f.low[0x26C] == 0u8);
+    check(|bytes|::load_u32_le(@f.low[..], 0x202u64) == 0x5372_6448u32);
+    check(f.low[0x210] == 0xFFu8 && f.low[0x211] == 1u8);
+    check(|bytes|::load_u32_le(@f.low[..], 0x214u64) == 0x0100_0000u32);
+    check(|bytes|::load_u32_le(@f.low[..], 0x218u64) == 0x0FFF_D000u32);
+    check(|bytes|::load_u32_le(@f.low[..], 0x21Cu64) == 8193u32);
+    check(|bytes|::load_u32_le(@f.low[..], 0x228u64) == 0x8000u32);
+    check(|bytes|::load_u64_le(@f.low[..], 0x250u64) == 0u64);
+    check(|slice|::bytes_equal(@f.low[0x1000u64..0x100Du64], "console=ttyS0") && f.low[0x100D] == 0u8);
+    |bytes|::store_u64_le(@mutable f.bz[..], 0x218u64, 0x0000_1000_0800_0000u64);
+    |parameters|::write(@f.bz[0x1F1u64..0x26Cu64], "", 0u64, 0u64, @mutable f.low[..]);
+    check(|bytes|::load_u64_le(@f.low[..], 0x218u64) == 0u64);
+    check(|bytes|::load_u32_le(@f.low[..], 0x228u64) == 0x8000u32 && f.low[0x1000] == 0u8);
+}
+
+machine test_e820()
+    satisfies LinuxBootTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    setup(@mutable f);
+    |parameters|::write(@f.bz[0x1F1u64..0x26Cu64], "", 0u64, 0u64, @mutable f.low[..]);
+    check(f.low[0x1E8] == 3u8);
+    check(|bytes|::load_u64_le(@f.low[..], 0x2D0u64) == 0u64);
+    check(|bytes|::load_u64_le(@f.low[..], 0x2D8u64) == 0x9FC00u64);
+    check(|bytes|::load_u32_le(@f.low[..], 0x2E0u64) == 1u32);
+    check(|bytes|::load_u64_le(@f.low[..], 0x2E4u64) == 0x9FC00u64);
+    check(|bytes|::load_u64_le(@f.low[..], 0x2ECu64) == 0x60400u64);
+    check(|bytes|::load_u32_le(@f.low[..], 0x2F4u64) == 2u32);
+    check(|bytes|::load_u64_le(@f.low[..], 0x2F8u64) == 0x10_0000u64);
+    check(|bytes|::load_u64_le(@f.low[..], 0x300u64) == 0x0FF0_0000u64);
+    check(|bytes|::load_u32_le(@f.low[..], 0x308u64) == 1u32);
+}
+
+machine test_long_mode_tables()
+    satisfies LinuxBootTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    setup(@mutable f);
+    |slice|::fill_bytes(@mutable f.low[..], 0xCCu8);
+    |parameters|::write(@f.bz[0x1F1u64..0x26Cu64], "", 0u64, 0u64, @mutable f.low[..]);
+    check(|bytes|::load_u64_le(@f.low[..], 0x2000u64) == 0u64);
+    check(|bytes|::load_u64_le(@f.low[..], 0x2010u64) == 0x00AF_9B00_0000_FFFFu64);
+    check(|bytes|::load_u64_le(@f.low[..], 0x2018u64) == 0x00CF_9300_0000_FFFFu64);
+    check(|bytes|::load_u64_le(@f.low[..], 0x3000u64) == 0xB003u64);
+    check(|bytes|::load_u64_le(@f.low[..], 0x4000u64) == 0xC003u64);
+    check(|bytes|::load_u64_le(@f.low[..], 0x5400u64) == 0u64);
+    verify_slot(@f.low[..], 127u64)
+
+    machine verify_slot(
+        low: @[u8],
+        slot: u64
+    )
+        requires low.length == 0x6000u64 && slot <= 127u64
+        terminates by slot
+        crashes? Trap
+    {
+        check(|bytes|::load_u64_le(low, 0x5000u64 + slot * 8u64) == slot * 0x20_0000u64 + 0x83u64);
+        transition slot == 0u64 {
+            true -> {},
+            false -> verify_slot(low, slot - 1u64)
+        }
+    }
+}
+
+machine reject(
+    f: @mutable Fixture,
+    length: u64,
+    reason: |loader|::Status
+)
+    requires length <= 4096u64
+    crashes? Trap
+{
+    mutable expected: [u8; 24576];
+    |slice|::fill_bytes(@mutable expected[..], 0xCCu8);
+    |slice|::fill_bytes(@mutable f.low[..], 0xCCu8);
+    let result: |loader|::Image = |loader|::load(@f.bz[0u64..length], "", "", @mutable f.low[..]);
+    check(result.status == reason && result.entry == 0u64);
+    check(|slice|::bytes_equal(@expected[..], @f.low[..]));
+}
+
+machine test_header_refusal()
+    satisfies LinuxBootTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    setup(@mutable f);
+    reject(@mutable f, 4096u64, |loader|::Status::ShortRam);
+    reject(@mutable f, 0x263u64, |loader|::Status::Truncated);
+    reject(@mutable f, 2559u64, |loader|::Status::Truncated);
+    reject(@mutable f, 4095u64, |loader|::Status::Truncated);
+    f.bz[0x206] = 11u8;
+    reject(@mutable f, 4096u64, |loader|::Status::UnsupportedProtocol);
+    f.bz[0x206] = 12u8;
+    f.bz[0x201] = 0x61u8;
+    reject(@mutable f, 4096u64, |loader|::Status::UnsupportedProtocol);
+    f.bz[0x201] = 0x80u8;
+    reject(@mutable f, 4096u64, |loader|::Status::UnsupportedProtocol);
+    f.bz[0x201] = 0x6Au8;
+    f.bz[0x1FE] = 0u8;
+    reject(@mutable f, 4096u64, |loader|::Status::BadSignature);
+    f.bz[0x1FE] = 0x55u8;
+    f.bz[0x202] = 0u8;
+    reject(@mutable f, 4096u64, |loader|::Status::BadSignature);
+}
+
+machine test_layout_refusal()
+    satisfies LinuxBootTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    setup(@mutable f);
+    f.bz[0x211] = 0u8;
+    reject(@mutable f, 4096u64, |loader|::Status::NotLongMode);
+    f.bz[0x211] = 1u8;
+    f.bz[0x236] = 58u8;
+    reject(@mutable f, 4096u64, |loader|::Status::NotLongMode);
+    f.bz[0x236] = 59u8;
+    f.bz[0x234] = 0u8;
+    reject(@mutable f, 4096u64, |loader|::Status::NotRelocatable);
+    f.bz[0x234] = 1u8;
+    |bytes|::store_u32_le(@mutable f.bz[..], 0x230u64, 0x0200_0000u32);
+    reject(@mutable f, 4096u64, |loader|::Status::BadLayout);
+    |bytes|::store_u32_le(@mutable f.bz[..], 0x230u64, 0x0030_0000u32);
+    reject(@mutable f, 4096u64, |loader|::Status::BadLayout);
+    |bytes|::store_u32_le(@mutable f.bz[..], 0x230u64, 0x0020_0000u32);
+    |bytes|::store_u32_le(@mutable f.bz[..], 0x260u64, 0x0F00_0001u32);
+    reject(@mutable f, 4096u64, |loader|::Status::BadLayout);
+    |bytes|::store_u32_le(@mutable f.bz[..], 0x260u64, 1535u32);
+    reject(@mutable f, 4096u64, |loader|::Status::BadLayout);
+    |bytes|::store_u32_le(@mutable f.bz[..], 0x260u64, 4096u32);
+    |bytes|::store_u32_le(@mutable f.bz[..], 0x24Cu64, 0xFFFF_FFFFu32);
+    reject(@mutable f, 4096u64, |loader|::Status::BadLayout);
+}
+
+machine test_command_line_limits()
+    satisfies LinuxBootTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    setup(@mutable f);
+    let bad: [u8; 3] = [65u8, 0u8, 66u8];
+    |bytes|::store_u32_le(@mutable f.bz[..], 0x238u64, 3u32);
+    check(|loader|::inspect(@f.bz[..], @bad[..], 0u64).status == |loader|::Status::BadCommandLine);
+    check(|loader|::inspect(@f.bz[..], "abc", 0u64).status == |loader|::Status::Ready);
+    check(|loader|::inspect(@f.bz[..], "abcd", 0u64).status == |loader|::Status::BadCommandLine);
+    |bytes|::store_u32_le(@mutable f.bz[..], 0x238u64, 4096u32);
+    |slice|::fill_bytes(@mutable f.low[..], 65u8);
+    check(|loader|::inspect(@f.bz[..], @f.low[0u64..4095u64], 0u64).status == |loader|::Status::Ready);
+    check(|loader|::inspect(@f.bz[..], @f.low[0u64..4096u64], 0u64).status == |loader|::Status::BadCommandLine);
+}
+
+machine test_initrd_limits()
+    satisfies LinuxBootTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    setup(@mutable f);
+    // Last permissible byte is inclusive. A single page fits exactly.
+    |bytes|::store_u32_le(@mutable f.bz[..], 0x22Cu64, 0x035E_5FFFu32);
+    let plan: |loader|::Image = |loader|::inspect(@f.bz[..], "", 4096u64);
+    check(plan.status == |loader|::Status::Ready && plan.initrd_base == 0x035E_5000u64);
+    check(|loader|::inspect(@f.bz[..], "", 4097u64).status == |loader|::Status::InitrdTooLarge);
+    check(|loader|::inspect(@f.bz[..], "", 0xFFFF_FFFF_FFFF_FFFFu64).status == |loader|::Status::InitrdTooLarge);
+    check(|loader|::inspect(@f.bz[..], "", 0u64).initrd_base == 0u64);
+}

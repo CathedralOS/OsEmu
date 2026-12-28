@@ -141,3 +141,23 @@ variable number of owned MiB.
 omega run --target windows_x86_64 tools/boot-check/build.omg -- --legacy < build/guest.serial
 omega build --compare-tests tools/boot-check/build.omg
 ```
+
+## Enter a Linux x86-64 bzImage
+
+```
+omega build --compare-tests firmware/linux/build.omg
+omega build --build-dir build/linux-app apps/linux/build.omg
+build/linux-app/osemu_linux < vmlinuz-virt
+build/linux-app/osemu_linux initramfs-virt < vmlinuz-virt
+```
+
+The [direct loader](firmware/linux/) accepts a relocatable 64-bit bzImage
+following [Linux boot protocol 2.12 or newer](https://docs.kernel.org/arch/x86/boot.html).
+It prepares the zero page, E820 map, serial command line, GDT, identity
+translations and an optional initrd. The kernel and initrd each have a
+64 MiB input limit. The PC starts in long mode at the decompressor with
+interrupts disabled. No EFI callbacks are available here.
+
+Alpine 3.22.2's `6.12.51-0-virt` image entered at `0x1000200` both with
+and without an initramfs. This verifies loader and initial CPU execution.
+Reaching the kernel console and starting userspace remain open.

@@ -57,7 +57,7 @@ machine print(
 
 machine inspect(
     data_bytes: @[u8],
-    arm: bool8
+    arch: |fat|::Architecture
 ) -> i32
     reaches |process|::StandardError
 {
@@ -69,10 +69,11 @@ machine inspect(
         true -> "FAT16",
         false -> "FAT12"
     };
-    let loader: u64 = |fat|::loader(data_bytes, volume, arm);
-    let label: @[u8] = match arm {
-        true -> "EFI/BOOT/BOOTAA64.EFI bytes=",
-        false -> "EFI/BOOT/BOOTX64.EFI bytes="
+    let loader: u64 = |fat|::loader(data_bytes, volume, arch);
+    let label: @[u8] = match arch {
+        |fat|::Architecture::Ia32 -> "EFI/BOOT/BOOTIA32.EFI bytes=",
+        |fat|::Architecture::X64 -> "EFI/BOOT/BOOTX64.EFI bytes=",
+        |fat|::Architecture::Arm64 -> "EFI/BOOT/BOOTAA64.EFI bytes="
     };
     let code: i32 = match {
         volume.count == 0u64 -> fail("invalid or unsupported EFI boot volume, expected FAT12 or FAT16"),
@@ -89,7 +90,7 @@ machine inspect(
 machine run(
     file: |fs|::File,
     length: u64,
-    arm: bool8,
+    arch: |fat|::Architecture,
     bios: bool8
 ) -> i32
     blocks?
@@ -133,7 +134,7 @@ machine run(
                             print("catalog_lba=", v.catalog);
                             print("efi_lba=", image.lba);
                             print("efi_bytes=", image.bytes);
-                            inspect(@bytes[..image.bytes], arm)
+                            inspect(@bytes[..image.bytes], arch)
                         }
                     };
                     |pages|::release_plain::<u8>(move buffer);
@@ -178,7 +179,7 @@ machine windows(
 
 machine open(
     path: @[u8],
-    arm: bool8,
+    arch: |fat|::Architecture,
     bios: bool8,
     files: bool8
 ) -> i32
@@ -203,7 +204,7 @@ machine open(
                 |fs|::OpenResult::Ok { file } -> {
                     let status: i32 = match files {
                         true -> blocks? windows(file, size),
-                        false -> blocks? run(file, size, arm, bios)
+                        false -> blocks? run(file, size, arch, bios)
                     };
                     let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
                     match closed in |fs|::UnitResult::Ok {
@@ -232,9 +233,15 @@ public machine main()
     let arm: bool8 = a in |args|::ArgumentRead::Ok && a.length == 7u64 && |slice|::bytes_equal(@flag[..7], "--arm64");
     let bios: bool8 = a in |args|::ArgumentRead::Ok && a.length == 6u64 && |slice|::bytes_equal(@flag[..6], "--bios");
     let files: bool8 = a in |args|::ArgumentRead::Ok && a.length == 5u64 && |slice|::bytes_equal(@flag[..5], "--udf");
-    let code: i32 = match (x64 || arm || bios || files) && b in |args|::ArgumentRead::Ok && b.length != 0u64 && b.length <= 4096u64 && end in |args|::ArgumentRead::End {
-        true -> blocks? open(@path[..b.length], arm, bios, files),
-        false -> fail("usage: boot_media (--bios | --x64 | --arm64 | --udf) IMAGE.iso")
+    let ia32: bool8 = a in |args|::ArgumentRead::Ok && a.length == 6u64 && |slice|::bytes_equal(@flag[..6], "--ia32");
+    let arch: |fat|::Architecture = match {
+        ia32 -> |fat|::Architecture::Ia32,
+        arm -> |fat|::Architecture::Arm64,
+        _ -> |fat|::Architecture::X64
+    };
+    let code: i32 = match (ia32 || x64 || arm || bios || files) && b in |args|::ArgumentRead::Ok && b.length != 0u64 && b.length <= 4096u64 && end in |args|::ArgumentRead::End {
+        true -> blocks? open(@path[..b.length], arch, bios, files),
+        false -> fail("usage: boot_media (--bios | --ia32 | --x64 | --arm64 | --udf) IMAGE.iso")
     };
     |exit|::ProcessExit::exit_process(code);
 }

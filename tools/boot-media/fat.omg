@@ -179,27 +179,40 @@ machine chain(
     }
 }
 
+public data Architecture [copy] {
+    case Ia32;
+    case X64;
+    case Arm64;
+}
+
 public machine application(
     first: @[u8],
     bytes: u64,
-    arm: bool8
+    arch: Architecture
 ) -> bool8
     requires first.length == 512u64
     reaches none
 {
     let at: u64 = |b|::load_u32_le(first, 60u64) as u64;
-    let arch: u8 = match arm {
-        true -> 0xAAu8,
-        false -> 0x86u8
+    let target: u16 = match arch {
+        Architecture::Ia32 -> 0x14cu16,
+        Architecture::X64 -> 0x8664u16,
+        Architecture::Arm64 -> 0xaa64u16
     };
-    first[0] == 77u8 && first[1] == 90u8 && at >= 64u64 && at <= 418u64 && at + 94u64 <= bytes && |b|::load_u32_le(first, at) == 0x4550u32 && first[at + 4u64] == 0x64u8
-        && first[at + 5u64] == arch && first[at + 24u64] == 11u8 && first[at + 25u64] == 2u8 && first[at + 92u64] == 10u8 && first[at + 93u64] == 0u8
+    let magic: u16 = match arch in Architecture::Ia32 {
+        true -> 0x10bu16,
+        false -> 0x20bu16
+    };
+    first[0] == 77u8 && first[1] == 90u8 && at >= 64u64 && at <= 418u64 && at + 94u64 <= bytes && |b|::load_u32_le(first, at) == 0x4550u32 && |catalog|::word(
+        first,
+        at + 4u64
+    ) == (target as u64) && |catalog|::word(first, at + 24u64) == (magic as u64) && |catalog|::word(first, at + 92u64) == 10u64
 }
 
 public machine loader(
     image: @[u8],
     v: Volume,
-    arm: bool8
+    arch: Architecture
 ) -> u64
     reaches none
 {
@@ -208,14 +221,15 @@ public machine loader(
         false -> Entry { .. }
     };
     let boot: Entry = find(image, v, efi.cluster, "BOOT       ", true, 64u64);
-    let name: @[u8] = match arm {
-        true -> "BOOTAA64EFI",
-        false -> "BOOTX64 EFI"
+    let name: @[u8] = match arch {
+        Architecture::Ia32 -> "BOOTIA32EFI",
+        Architecture::X64 -> "BOOTX64 EFI",
+        Architecture::Arm64 -> "BOOTAA64EFI"
     };
     let file: Entry = find(image, v, boot.cluster, name, false, 64u64);
     let at: u64 = offset(v, file.cluster);
     let ok: bool8 = at > 0u64 && at < image.length && image.length - at >= 512u64 && v.unit > 0u64 && file.bytes > 0u64 && file.bytes <= image.length
-        && application(@image[at..at + 512u64], file.bytes, arm) && chain(image, v, file.cluster, (file.bytes - 1u64) / v.unit +% 1u64);
+        && application(@image[at..at + 512u64], file.bytes, arch) && chain(image, v, file.cluster, (file.bytes - 1u64) / v.unit +% 1u64);
     transition ok {
         true -> file.bytes,
         false -> 0u64

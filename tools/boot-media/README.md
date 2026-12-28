@@ -19,16 +19,18 @@ Alternatively, build and run the native tool.
 ```
 omega build --compare-tests tools/boot-media/build.omg
 omega build --build-dir build/media tools/boot-media/build.omg
+build/media/boot_media --ia32 build/linux/alpine-virt-3.22.2-x86.iso
 build/media/boot_media --x64 build/ubuntu/ubuntu-24.04.4-live-server-amd64.iso
 build/media/boot_media --arm64 build/arm64/casper/ubuntu-24.04.5-live-server-arm64.iso
 ```
 
-Both paths returned the following results. LBAs use 2,048-byte
+The native checks returned these results. LBAs use 2,048-byte
 optical sectors. The loader size comes from the FAT directory entry.
-All three volumes were FAT12.
+All four volumes were FAT12.
 
 | ISO | Catalog LBA | EFI LBA | EFI volume bytes | Fallback path | Loader bytes |
 | --- | ---: | ---: | ---: | --- | ---: |
+| Alpine 3.22.2 virt x86 | 55 | 77 | 1,474,560 | `EFI/BOOT/BOOTIA32.EFI` | 503,808 |
 | Alpine 3.22.2 virt x86-64 | 55 | 77 | 1,474,560 | `EFI/BOOT/BOOTX64.EFI` | 724,992 |
 | Ubuntu 24.04.4 live server amd64 | 998 | 1660121 | 5,201,920 | `EFI/BOOT/BOOTX64.EFI` | 966,664 |
 | Ubuntu 24.04.5 live server arm64 | 1048 | 1864128 | 7,471,104 | `EFI/BOOT/BOOTAA64.EFI` | 987,336 |
@@ -75,8 +77,9 @@ The ISO limit is 16 GiB. The tool reads a single embedded FAT12 or
 FAT16 volume of 2 to 65,535 sectors of 512 bytes. It checks volume
 geometry and FAT capacity, compares mirrors if present, searches
 the short names through at most 64 clusters per subdirectory and
-validates the loader chain against its length. The required PE32+
-machine and EFI application fields must fit in the first 512 bytes
+validates the loader chain against its length. IA32 requires PE32.
+The x64 and ARM64 checks require PE32+. The signature, machine,
+optional header magic and EFI application fields must fit in the first 512 bytes
 of the loader. Multisector catalogs, image-size sentinels, FAT32
 and other layouts outside this profile can be bootable elsewhere.
 

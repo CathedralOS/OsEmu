@@ -1,0 +1,89 @@
+// Direct-entry kernel for testing the Cathedral user task against real
+// IA-32e gates. The same memory image can run after an external firmware shim.
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+use {silicon_x86}/gates.omg;
+use cathedral.omg;
+use pc.omg;
+
+public const BYTES: u64 = 0xE000u64;
+public const ENTRY: u64 = 0xD200u64;
+public const INITIAL_STACK: u64 = 0xCFD8u64;
+public const FAULT_STACK: u64 = 0xCFD0u64;
+
+public machine prepare(
+    ram: @mutable [u8]
+) -> |pc|::Pc
+    requires ram.length >= BYTES
+    reaches none
+{
+    mutable board: |pc|::Pc = |cathedral|::user_task(ram);
+    |slice|::fill_bytes(@mutable ram[0x8000u64..BYTES], 0u8);
+    // Supervisor identity map for the first 2 MiB. User addresses use PML4[1].
+    |bytes|::store_u64_le(ram, 0x1000u64, 0x8003u64);
+    |bytes|::store_u64_le(ram, 0x8000u64, 0x9003u64);
+    |bytes|::store_u64_le(ram, 0x9000u64, 0x0083u64);
+
+    // GDT entries 1 and 2 are kernel code and data, 3 is bootstrap code,
+    // 5 and 6 are user code and data, 7 and 8 describe the TSS.
+    |bytes|::store_u64_le(ram, 0xB008u64, 0x00AF9B000000FFFFu64);
+    |bytes|::store_u64_le(ram, 0xB010u64, 0x00CF93000000FFFFu64);
+    |bytes|::store_u64_le(ram, 0xB018u64, 0x00CF9B000000FFFFu64);
+    |bytes|::store_u64_le(ram, 0xB028u64, 0x00AFFB000000FFFFu64);
+    |bytes|::store_u64_le(ram, 0xB030u64, 0x00CFF3000000FFFFu64);
+    |bytes|::store_u64_le(ram, 0xB038u64, 0x00008900B1000067u64);
+    |bytes|::store_u64_le(ram, 0xB104u64, 0xD000u64);
+    ram[0xB166u64] = 0x68u8;
+    // DPL3 syscall interrupt gate and supervisor page-fault gate.
+    |bytes|::store_u64_le(ram, 0xA800u64, 0x0000EE000008D000u64);
+    |bytes|::store_u64_le(ram, 0xA0E0u64, 0x00008E000008D100u64);
+
+    // IRETQ starts the same Ring-3 task as the isolated exit test.
+    |bytes|::store_u64_le(ram, INITIAL_STACK, |cathedral|::USER_RIP);
+    |bytes|::store_u64_le(ram, 0xCFE0u64, 0x2Bu64);
+    |bytes|::store_u64_le(ram, 0xCFE8u64, 0x202u64);
+    |bytes|::store_u64_le(ram, 0xCFF0u64, |cathedral|::USER_RSP);
+    |bytes|::store_u64_le(ram, 0xCFF8u64, 0x33u64);
+    ram[ENTRY] = 0x48u8;
+    ram[ENTRY + 1u64] = 0xCFu8;
+    handlers(ram);
+    board.processor.cpl = 0u8;
+    board.processor.cs = 8u16;
+    board.processor.ss = 16u16;
+    board.processor.rip = ENTRY;
+    board.processor.rflags = 2u64;
+    board.processor.gpr[4u64] = INITIAL_STACK;
+    board.processor.tables = |gates|::Tables {
+        gdt_base: 0xB000u64,
+        gdt_limit: 71u16,
+        idt_base: 0xA000u64,
+        idt_limit: 4095u16,
+        tss_base: 0xB100u64,
+        tss_limit: 103u32
+    };
+    board.processor.deliver_gates = true;
+    board
+}
+
+machine handlers(
+    ram: @mutable [u8]
+)
+    requires ram.length >= BYTES
+    reaches none
+{
+    // cmp eax,1 / jne second / cmp edi,1234h / jne fail / mov eax,5678h / iretq
+    // second: cmp eax,2 / jne fail / cmp ebx,5678h / jne fail / emit 'S' / iretq
+    let syscall: [u8; 54] = [
+        0x3Du8, 1u8, 0u8, 0u8, 0u8, 0x75u8, 15u8, 0x81u8, 0xFFu8, 0x34u8, 0x12u8, 0u8, 0u8, 0x75u8, 34u8, 0xB8u8, 0x78u8, 0x56u8, 0u8, 0u8, 0x48u8, 0xCFu8,
+        0x3Du8, 2u8, 0u8, 0u8, 0u8, 0x75u8, 20u8, 0x81u8, 0xFBu8, 0x78u8, 0x56u8, 0u8, 0u8, 0x75u8, 12u8, 0xBAu8, 0xF8u8, 3u8, 0u8, 0u8, 0xB0u8, 83u8, 0xEEu8,
+        0x48u8, 0xCFu8, 0x90u8, 0x90u8, 0xB0u8, 17u8, 0xE6u8, 0xF4u8, 0xF4u8
+    ];
+    // mov rcx,rsp / mov eax,[rcx] / cmp eax,4 / jne fail / emit 'P'
+    // A pass writes 0x10 to the lab exit port. Failure writes 0x11.
+    let page_fault: [u8; 30] = [
+        0x48u8, 0x89u8, 0xE1u8, 0x8Bu8, 1u8, 0x3Du8, 4u8, 0u8, 0u8, 0u8, 0x75u8, 13u8, 0xBAu8, 0xF8u8, 3u8, 0u8, 0u8, 0xB0u8, 80u8, 0xEEu8, 0xB0u8, 16u8,
+        0xE6u8, 0xF4u8, 0xF4u8, 0xB0u8, 17u8, 0xE6u8, 0xF4u8, 0xF4u8
+    ];
+    _ = |slice|::copy_bytes_range(@syscall[..], ram, 0u64, 0xD000u64, syscall.length);
+    _ = |slice|::copy_bytes_range(@page_fault[..], ram, 0u64, 0xD100u64, page_fault.length);
+}

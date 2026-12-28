@@ -8,7 +8,7 @@ No operating system boots yet.
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `102ea47` or newer for the x86-64 interpreter and 64-bit bus.
+directories. Use Silicon `67f7528` or newer for the x86-64 interpreter and 64-bit bus.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```
@@ -67,3 +67,24 @@ maps the kernel's 43-byte Ring-3 smoke program at `0x0000008000000000`.
 The test checks the two software interrupt exits, supplies the first return
 value, and verifies the final faulting RIP, CR2, error code and registers.
 This starts inside the user task. No kernel or firmware is loaded.
+
+## Cross-check Ring 3 against QEMU
+
+[The smoke kernel](machines/pc/smoke.omg) installs a GDT, IDT and TSS.
+It uses IRETQ to enter the same user task. The guest's own interrupt handler
+checks both requests and returns the value used by the second call. It sends
+`S` through COM1 after checking the response and `P` after checking the page
+fault error on the new kernel stack. The PC test also checks saved RIP and CR2.
+
+```
+omega run --target windows_x86_64 apps/headless/build.omg -- --smoke
+omega run --target windows_x86_64 tools/smoke-rom/build.omg > smoke.rom
+qemu-system-x86_64 -machine q35 -accel tcg -cpu max -smp 1 -m 256M -nodefaults -monitor none -display none -serial stdio -no-reboot -bios smoke.rom -device isa-debug-exit,iobase=0xf4,iosize=4
+```
+
+Use byte-preserving redirection for the ROM. Both runs should write exactly
+`SP` without a newline. OsEmu returns 0. QEMU returns 33 because the guest
+writes 0x10 to isa-debug-exit. Guest validation failure writes 0x11 (status 35).
+The [ROM generator](tools/smoke-rom/main.omg) adds a reset-to-long-mode
+bootstrap for QEMU only. OsEmu starts at the kernel's first IRETQ.
+This checks a small guest kernel, not Cathedral's UEFI boot.

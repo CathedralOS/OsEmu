@@ -5,6 +5,9 @@ use {system}/console/console.omg;
 use {system}/console/stderr.omg;
 use {osemu_core}/memory.omg as mem;
 use {osemu_pc}/pc.omg;
+use {osemu_pc}/smoke.omg;
+use {osemu_pc}/cathedral.omg;
+use {omega}/language/core/collections/slice.omg;
 use {silicon_x86}/cpu.omg;
 
 data Input {
@@ -119,6 +122,13 @@ machine report(
             " unsupported"
         },
         |cpu|::Exit::GeneralProtection -> "#GP",
+        |cpu|::Exit::GateFault { vector, error } -> {
+            |stderr|::ErrorConsole::write("exception ");
+            number(vector as u64);
+            |stderr|::ErrorConsole::write(" error=");
+            number(error as u64);
+            " gate fault"
+        },
         |cpu|::Exit::PageFault { address, error } -> {
             number(address);
             " #PF"
@@ -173,11 +183,89 @@ machine execute<'mem>(
     }
 }
 
+data KernelImage {
+    ram: [u8; 57344];
+}
+
+machine run_smoke(
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError
+{
+    mutable image: KernelImage = KernelImage { .. };
+    mutable board: |pc|::Pc = |smoke|::prepare(@mutable image.ram[..]);
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable image.ram[..] };
+    let syscall: |pc|::Event = |pc|::run(@mutable board, @mutable ram, 48u64);
+    let first: bool8 = match syscall {
+        |pc|::Event::Transmit { byte } -> {
+            |console|::Console::write_byte(byte as i32);
+            byte == 83u8
+        },
+        _ -> false
+    };
+    transition first {
+        false -> failed(@board),
+        true -> fault(@mutable board, @mutable ram)
+    }
+
+    machine fault<'a>(
+        board: @mutable |pc|::Pc,
+        ram: @mutable |mem|::Ram<'a>
+    ) -> i32
+        reaches |process|::StandardOutput + |process|::StandardError
+    {
+        let event: |pc|::Event = |pc|::run(board, ram, 32u64);
+        let second: bool8 = match event {
+            |pc|::Event::Transmit { byte } -> {
+                |console|::Console::write_byte(byte as i32);
+                byte == 80u8
+            },
+            _ -> false
+        };
+        transition second && board.processor.cr2 == |cathedral|::FAULT_ADDRESS && board.processor.gpr[4u64] == |smoke|::FAULT_STACK {
+            true -> finish(board, ram),
+            false -> failed(@$board)
+        }
+    }
+
+    machine finish<'a>(
+        board: @mutable |pc|::Pc,
+        ram: @mutable |mem|::Ram<'a>
+    ) -> i32
+        reaches |process|::StandardError
+    {
+        let last: |pc|::Event = |pc|::run(board, ram, 8u64);
+        let ok: bool8 = match last {
+            |pc|::Event::Stop { reason } ->
+                match reason {
+                    |cpu|::Exit::Out { port, width, value } -> port == 244u16 && width == 1u8 && value == 16u32,
+                    _ -> false
+                },
+            _ -> false
+        };
+        transition ok {
+            true -> 0i32,
+            false -> failed(@$board)
+        }
+    }
+
+    machine failed(
+        board: @|pc|::Pc
+    ) -> i32
+        reaches |process|::StandardError
+    {
+        |stderr|::ErrorConsole::write("smoke failed at rip=");
+        number(board.processor.rip);
+        |stderr|::ErrorConsole::write_line("");
+        1i32
+    }
+}
+
 public machine main()
     reaches |process|::ProcessArguments + |process|::StandardOutput + |process|::StandardError + |exit|::ProcessExit
 {
     mutable input: Input = Input { .. };
     let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable input.text[..]);
+    let smoke: bool8 = arg in |args|::ArgumentRead::Ok && arg.length == 7u64 && |slice|::bytes_equal(@input.text[0u64..7u64], "--smoke");
     let count: u64 = match arg {
         |args|::ArgumentRead::End -> {
             // mov edx,3f8h / mov al,'O' / out dx,al / ... / hlt
@@ -187,21 +275,22 @@ public machine main()
         },
         |args|::ArgumentRead::Ok { length } -> {
             let extra: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2u64, @mutable input.image[..]);
-            match extra in |args|::ArgumentRead::End && length <= 8192u64 && parse(@input.text[0u64..length], @mutable input.image[..], 0u64) {
+            match extra in |args|::ArgumentRead::End && length <= 8192u64 && (smoke || parse(@input.text[0u64..length], @mutable input.image[..], 0u64)) {
                 true -> length >> 1u64,
                 false -> 0u64
             }
         },
         _ -> 0u64
     };
-    let result: i32 = match count > 0u64 && count <= 4096u64 {
-        true -> {
+    let result: i32 = match {
+        count > 0u64 && smoke -> run_smoke(),
+        count > 0u64 && count <= 4096u64 -> {
             mutable board: |pc|::Pc = |pc|::start(0u64);
             mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable input.image[0u64..count] };
             execute(@mutable board, @mutable ram, 65536u64)
         },
-        false -> {
-            |stderr|::ErrorConsole::write_line("usage: osemu [1..4096 bytes of hexadecimal x86-64 code]");
+        _ -> {
+            |stderr|::ErrorConsole::write_line("usage: osemu [--smoke | 1..4096 bytes of hexadecimal x86-64 code]");
             2i32
         }
     };

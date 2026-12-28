@@ -1,3 +1,5 @@
+use smoke.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
 use cathedral.omg;
 use {osemu_core}/memory.omg as mem;
 use {silicon_x86}/cpu.omg;
@@ -103,4 +105,57 @@ machine unknown_io_and_incomplete_fetch_stop()
     };
     expect(stopped);
     expect(board.processor.rip == 2u64 && board.processor.gpr[0u64] == 10u64);
+}
+
+data Guest {
+    ram: [u8; 57344];
+}
+
+machine cathedral_guest_gate_round_trip()
+    satisfies PcTests::run
+{
+    mutable storage: Guest = Guest { .. };
+    mutable board: |pc|::Pc = |smoke|::prepare(@mutable storage.ram[..]);
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable storage.ram[..] };
+    let user: |pc|::Event = |pc|::step(@mutable board, @mutable ram);
+    expect(user in |pc|::Event::Continue && board.processor.cpl == 3u8 && board.processor.rip == |cathedral|::USER_RIP);
+    let call: |pc|::Event = |pc|::run(@mutable board, @mutable ram, 48u64);
+    expect(call in |pc|::Event::Transmit && call.byte == 83u8);
+    expect(board.processor.cpl == 0u8 && board.processor.gpr[3u64] == 0x5678u64);
+    let fault: |pc|::Event = |pc|::run(@mutable board, @mutable ram, 32u64);
+    expect(fault in |pc|::Event::Transmit && fault.byte == 80u8);
+    expect(board.processor.cpl == 0u8 && board.processor.cr2 == |cathedral|::FAULT_ADDRESS);
+    expect(board.processor.gpr[4u64] == |smoke|::FAULT_STACK);
+    expect(|bytes|::load_u64_le(@ram.data_bytes[..], 0xCFD0u64) == 4u64);
+    expect(|bytes|::load_u64_le(@ram.data_bytes[..], 0xCFD8u64) == |cathedral|::USER_RIP + 38u64);
+    let last: |pc|::Event = |pc|::run(@mutable board, @mutable ram, 8u64);
+    let ok: bool8 = match last {
+        |pc|::Event::Stop { reason } ->
+            match reason {
+                |cpu|::Exit::Out { port, width, value } -> port == 244u16 && width == 1u8 && value == 16u32,
+                _ -> false
+            },
+        _ -> false
+    };
+    expect(ok);
+}
+
+machine syscall_rejects_wrong_argument_in_guest()
+    satisfies PcTests::run
+{
+    mutable storage: Guest = Guest { .. };
+    mutable board: |pc|::Pc = |smoke|::prepare(@mutable storage.ram[..]);
+    // Change the immediate of mov rdi,1234h in the user program.
+    storage.ram[0x600Au64] = 0x35u8;
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable storage.ram[..] };
+    let stop: |pc|::Event = |pc|::run(@mutable board, @mutable ram, 32u64);
+    let rejected: bool8 = match stop {
+        |pc|::Event::Stop { reason } ->
+            match reason {
+                |cpu|::Exit::Out { port, width, value } -> port == 244u16 && width == 1u8 && value == 17u32,
+                _ -> false
+            },
+        _ -> false
+    };
+    expect(rejected && board.processor.cpl == 0u8 && board.processor.cr2 == 0u64);
 }

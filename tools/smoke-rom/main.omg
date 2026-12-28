@@ -1,0 +1,197 @@
+// Emit a 64 KiB PC firmware ROM. QEMU executes the reset bootstrap, which
+// copies the direct-entry fixture to RAM and establishes its initial CPU state.
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+use {system}/console/console.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {osemu_pc}/smoke.omg;
+
+data Rom {
+    image: [u8; 65536];
+}
+
+machine bootstrap(
+    rom: @mutable [u8]
+)
+    requires rom.length == 65536u64
+    reaches none
+{
+    // Far jump from the architectural reset vector to F000:E000.
+    let reset: [u8; 5] = [0xEAu8, 0u8, 0xE0u8, 0u8, 0xF0u8];
+    _ = |slice|::copy_bytes_range(@reset[..], rom, 0u64, 0xFFF0u64, reset.length);
+    // GDTR for the ROM, then GDTR/IDTR for the RAM copy.
+    |bytes|::store_u64_le(rom, 0xE800u64, 0x000F_B000_0047u64);
+    |bytes|::store_u64_le(rom, 0xB080u64, 0xB000_0047u64);
+    |bytes|::store_u64_le(rom, 0xB090u64, 0xA000_0FFFu64);
+    let real: [u8; 30] = [
+        // cli / mask both PICs / lgdt cs:[e800]
+        0xFAu8,
+        0xB0u8,
+        0xFFu8,
+        0xE6u8,
+        0x21u8,
+        0xE6u8,
+        0xA1u8,
+        0x2Eu8,
+        0x0Fu8,
+        1u8,
+        0x16u8,
+        0u8,
+        0xE8u8,
+        // CR0.PE / far jump to flat 32-bit code
+        0x0Fu8,
+        0x20u8,
+        0xC0u8,
+        0x83u8,
+        0xC8u8,
+        1u8,
+        0x0Fu8,
+        0x22u8,
+        0xC0u8,
+        0x66u8,
+        0xEAu8,
+        0x40u8,
+        0xE0u8,
+        0x0Fu8,
+        0u8,
+        0x18u8,
+        0u8
+    ];
+    _ = |slice|::copy_bytes_range(@real[..], rom, 0u64, 0xE000u64, real.length);
+    let flat: [u8; 73] = [
+        // DS, ES, SS = flat kernel data / cld
+        0x66u8,
+        0xB8u8,
+        0x10u8,
+        0u8,
+        0x8Eu8,
+        0xD8u8,
+        0x8Eu8,
+        0xC0u8,
+        0x8Eu8,
+        0xD0u8,
+        0xFCu8,
+        // Copy E000 bytes from F0000 into low RAM.
+        0xBEu8,
+        0u8,
+        0u8,
+        15u8,
+        0u8,
+        0x31u8,
+        0xFFu8,
+        0xB9u8,
+        0u8,
+        0x38u8,
+        0u8,
+        0u8,
+        0xF3u8,
+        0xA5u8,
+        // CR4.PAE, CR3 = 1000
+        0xB8u8,
+        32u8,
+        0u8,
+        0u8,
+        0u8,
+        0x0Fu8,
+        0x22u8,
+        0xE0u8,
+        0xB8u8,
+        0u8,
+        0x10u8,
+        0u8,
+        0u8,
+        0x0Fu8,
+        0x22u8,
+        0xD8u8,
+        // EFER.LME | EFER.NXE
+        0xB9u8,
+        0x80u8,
+        0u8,
+        0u8,
+        0xC0u8,
+        0x0Fu8,
+        0x32u8,
+        0x0Du8,
+        0u8,
+        9u8,
+        0u8,
+        0u8,
+        0x0Fu8,
+        0x30u8,
+        // CR0.PG | CR0.WP, far jump to long code selector
+        0x0Fu8,
+        0x20u8,
+        0xC0u8,
+        0x0Du8,
+        0u8,
+        0u8,
+        1u8,
+        0x80u8,
+        0x0Fu8,
+        0x22u8,
+        0xC0u8,
+        0xEAu8,
+        0u8,
+        0xE1u8,
+        15u8,
+        0u8,
+        8u8,
+        0u8
+    ];
+    _ = |slice|::copy_bytes_range(@flat[..], rom, 0u64, 0xE040u64, flat.length);
+    let long_mode: [u8; 35] = [
+        // LGDT, LIDT, LTR, set the IRET frame pointer and enter the fixture.
+        0x0Fu8,
+        1u8,
+        0x14u8,
+        0x25u8,
+        0x80u8,
+        0xB0u8,
+        0u8,
+        0u8,
+        0x0Fu8,
+        1u8,
+        0x1Cu8,
+        0x25u8,
+        0x90u8,
+        0xB0u8,
+        0u8,
+        0u8,
+        0x66u8,
+        0xB8u8,
+        0x38u8,
+        0u8,
+        0x0Fu8,
+        0u8,
+        0xD8u8,
+        0xBCu8,
+        0xD8u8,
+        0xCFu8,
+        0u8,
+        0u8,
+        0xB8u8,
+        0u8,
+        0xD2u8,
+        0u8,
+        0u8,
+        0xFFu8,
+        0xE0u8
+    ];
+    _ = |slice|::copy_bytes_range(@long_mode[..], rom, 0u64, 0xE100u64, long_mode.length);
+}
+
+public machine main()
+    reaches |process|::StandardOutput + |exit|::ProcessExit
+{
+    mutable rom: Rom = Rom { .. };
+    _ = |smoke|::prepare(@mutable rom.image[..]);
+    bootstrap(@mutable rom.image[..]);
+    let result: |fs|::IoResult = |console|::Console::write_stdout_bytes(@rom.image[..]);
+    let status: i32 = match result in |fs|::IoResult::Ok && result.count == 65536u64 {
+        true -> 0i32,
+        false -> 1i32
+    };
+    |exit|::ProcessExit::exit_process(status);
+}

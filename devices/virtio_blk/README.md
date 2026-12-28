@@ -92,8 +92,9 @@ and validates offsets against the full span before any DMA.
 The ARM64 firmware board opts into larger read descriptors with
 `write_profile`. The read-only disk and absence of a negotiated
 `VIRTIO_BLK_F_SIZE_MAX` are both required. EDK2 reads the Alpine
-EFI loader in a single 1,424-sector transfer. Each read descriptor
-may contain up to 1 MiB and the total remains bounded at 126 × 64 KiB.
+EFI loader in a single 1,424-sector transfer. Ubuntu's EFI loader
+reads GRUB in one 4,752-sector transfer. Each read descriptor may
+contain up to 4 MiB and the total remains bounded at 126 × 64 KiB.
 The default MMIO and PCI paths retain their 64 KiB descriptor limit.
 Queue separation, direction, status and guest RAM checks still run
 before any payload write.

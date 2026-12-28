@@ -2,11 +2,13 @@ use {omega}/language/core/authority/process_authority.omg as process;
 use {omega}/language/core/authority/filesystem_authority.omg as access;
 use {omega}/language/core/process/process_exit.omg as exit;
 use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
 use {system}/virtual_memory/virtual_memory.omg as vm;
 use {system}/virtual_memory/pages.omg;
 use {system}/console/console.omg;
 use {system}/console/stderr.omg;
 use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
 use {system}/arguments/arguments.omg as args;
 use {osemu_images}/input.omg;
 use {osemu_images}/optical.omg;
@@ -22,7 +24,7 @@ use {osemu_serial}/dialog.omg;
 use frame.omg;
 
 const BUDGET: u64 = 10000000000u64;
-const SCALED_BUDGET: u64 = 100000000000u64;
+const EXTENDED_BUDGET: u64 = 100000000000u64;
 const PROMPT: u64 = 0xFFFFFFFFFFFFFFFFu64;
 
 public machine target(
@@ -103,7 +105,7 @@ public machine systemd(
 {
     let step: u64 = target (mode);
     |slice|::bytes_equal(mode, "--systemd-login") || |slice|::bytes_equal(mode, "--systemd-dtb") || |slice|::bytes_starts_with(mode, "--systemd-dialog=")
-        || (|slice|::bytes_starts_with(mode, "--save-systemd-at=") && step > 0u64 && step <= SCALED_BUDGET)
+        || (|slice|::bytes_starts_with(mode, "--save-systemd-at=") && step > 0u64 && step <= EXTENDED_BUDGET)
 }
 
 public machine casper(
@@ -115,7 +117,7 @@ public machine casper(
     |slice|::bytes_equal(mode, "--casper-dtb") || (mode.length > 15u64 && |slice|::bytes_starts_with(mode, "--casper-shell=")) || |slice|::bytes_equal(
         mode,
         "--save-casper-prompt"
-    ) || (|slice|::bytes_starts_with(mode, "--save-casper-at=") && step > 0u64 && step <= SCALED_BUDGET)
+    ) || (|slice|::bytes_starts_with(mode, "--save-casper-at=") && step > 0u64 && step <= EXTENDED_BUDGET)
 }
 
 public machine casper_load(
@@ -142,7 +144,7 @@ public machine uefi(
 {
     let step: u64 = target (mode);
     |slice|::bytes_equal(mode, "--uefi-shell") || |slice|::bytes_equal(mode, "--uefi-dtb") || |slice|::bytes_starts_with(mode, "--uefi-dialog=")
-        || (|slice|::bytes_starts_with(mode, "--save-uefi-at=") && step > 0u64 && step <= BUDGET)
+        || (|slice|::bytes_starts_with(mode, "--save-uefi-at=") && step > 0u64 && step <= EXTENDED_BUDGET)
 }
 
 public machine uefi_load(
@@ -166,6 +168,44 @@ public machine invalid_dialog(
     let restore: bool8 = |slice|::bytes_starts_with(mode, "--load-uefi-dialog=");
     (restore && (mode.length <= 19u64 || !|dialog|::valid(@mode[19u64..]))) || (full && (mode.length <= 17u64 || !|dialog|::valid(@mode[17u64..])))
         || (requested && (mode.length <= 14u64 || !|dialog|::valid(@mode[14u64..])))
+}
+
+public machine firmware_ram(
+    media_size: u64
+) -> u64
+    reaches none
+{
+    transition media_size > 0x8000000u64 {
+        true -> |loader|::LARGE_SIZE,
+        false -> |loader|::SIZE
+    }
+}
+
+// Keep the standard raw-disk reader for ordinary sector images. Larger
+// firmware media use the same checked ISO loader as direct Casper boots.
+machine large_disk(
+    index: u64
+) -> bool8
+    blocks?
+    reaches |process|::ProcessArguments + |access|::FilesystemMetadataQuery
+{
+    mutable name: [u8; 4096];
+    let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(index, @mutable name[..]);
+    let large: bool8 = match arg in |args|::ArgumentRead::Ok && arg.length > 0u64 && arg.length <= 4096u64 {
+        true -> {
+            let path: @[u8] = @name[..arg.length];
+            match |bytes|::no_nul(path) {
+                true ->
+                    match blocks? |fs|::Filesystem::metadata_path(path as + |paths|::Path) {
+                        |fs|::MetadataResult::Ok { meta } -> |fs|::metadata_is_file(@meta) && meta.length > 0x8000000,
+                        _ -> false
+                    },
+                false -> false
+            }
+        },
+        false -> false
+    };
+    large
 }
 
 public machine main()
@@ -200,10 +240,16 @@ public machine main()
     let input: @[u8] = @flag[..count];
     let mode: @[u8] = @flag[skip..count];
     let step: u64 = target (mode);
+    let large: bool8 = match uefi(mode) || uefi_load(mode) {
+        true -> blocks? large_disk(base +% 2u64),
+        false -> false
+    };
     let code: i32 = match {
         rtc && (loading(mode) || |slice|::bytes_equal(mode, "--raw") || |slice|::bytes_equal(mode, "--fb-ppm") || |slice|::bytes_equal(mode, "--gzip-payload") || |slice|::bytes_equal(mode, "--zstd-payload")) ->
             fail("--rtc applies only to a fresh Linux boot or device tree"),
         invalid_dialog(mode) -> fail("expected alternating serial waits and input lines, ending with a wait"),
+        large && uefi(mode) -> blocks? |optical|::run::<Virt>(base +% 1u64, true, input, 0u64),
+        large && uefi_load(mode) -> blocks? |optical|::run::<Virt>(2u64, true, mode, |snapshot|::MAX),
         uefi(mode) -> blocks? |input|::configured::<Virt>(true, base +% 1u64, input),
         uefi_load(mode) -> blocks? |input|::configured_checkpoint::<Virt>(2u64, mode, |snapshot|::MAX),
         casper(mode) -> blocks? |optical|::run_limit::<Virt>(base +% 1u64, true, input, 0u64, |loader|::MAX_IMAGE),
@@ -361,7 +407,7 @@ Virt satisfies |input|::Guest {
                             _ -> ""
                         };
                         let limit: u64 = match b.scaled {
-                            true -> SCALED_BUDGET,
+                            true -> EXTENDED_BUDGET,
                             false -> BUDGET
                         };
                         boot(@mutable b, image.pc, image.dtb, command, save, (media_boot || distro) && save == 0u64, limit, scanout)
@@ -382,28 +428,34 @@ machine cold(
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
+    let size: u64 = firmware_ram(media.length);
+    let limit: u64 = match size == |loader|::LARGE_SIZE {
+        true -> EXTENDED_BUDGET,
+        false -> BUDGET
+    };
+    let save: u64 = target (options);
     let result: i32 = match {
         code.length != |nor|::BANK || variables.length != |nor|::BANK -> fail("expected separate 64 MiB firmware and variable images"),
-        ram.length >= |loader|::SIZE -> {
-            let length: u64 = |tree|::firmware(@mutable ram[..4096], |loader|::SIZE, media.length != 0u64);
+        save > limit -> fail("firmware target exceeds the boot budget"),
+        ram.length >= size && size >= 4096u64 -> {
+            let length: u64 = |tree|::firmware(@mutable ram[..4096], size, media.length != 0u64);
             match {
                 length == 0u64 || length > 4096u64 -> fail("cannot create firmware device tree"),
                 |slice|::bytes_equal(options, "--uefi-dtb") -> output(@ram[..length]),
                 _ -> {
-                    mutable b: |board|::Board = |board|::disk(@mutable ram[..|loader|::SIZE], media, true);
+                    mutable b: |board|::Board = |board|::disk(@mutable ram[..size], media, true);
                     b.flash = |nor|::attach(code, variables);
                     |board|::install_rtc(@mutable b);
                     mutable state: |cpu|::Cpu = |cpu|::create(0u64);
                     state.nzcv = 0x40000000u64;
                     state.deliver_exceptions = true;
                     |cpu|::set_tlb(@mutable state, true);
-                    let save: u64 = target (options);
                     let plan: @[u8] = match {
                         save != 0u64 -> "",
                         options.length > 14u64 -> @options[14u64..],
                         _ -> "Shell> "
                     };
-                    run(@mutable state, @mutable b, plan, save, 0u64, 0u64, save == 0u64, BUDGET, false)
+                    run(@mutable state, @mutable b, plan, save, 0u64, 0u64, save == 0u64, limit, false)
                 }
             }
         },
@@ -423,10 +475,15 @@ machine firmware_resume(
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
     let info: |snapshot|::Info = |snapshot|::inspect(src);
-    let ok: bool8 = info.valid && info.firmware && info.ram == |loader|::SIZE && info.disk == media.length && code.length == |nor|::BANK;
+    let size: u64 = firmware_ram(media.length);
+    let limit: u64 = match size == |loader|::LARGE_SIZE {
+        true -> EXTENDED_BUDGET,
+        false -> BUDGET
+    };
+    let ok: bool8 = info.valid && info.firmware && info.ram == size && info.disk == media.length && code.length == |nor|::BANK;
     let result: i32 = match {
         !ok || info.step > 1000000000000u64 -> fail("expected an ARM64 firmware checkpoint with original code and disk"),
-        save != 0u64 && (save <= info.step || save -% info.step > BUDGET) -> fail("invalid firmware checkpoint target"),
+        save != 0u64 && (save <= info.step || save -% info.step > limit) -> fail("invalid firmware checkpoint target"),
         info.ram <= ram.length ->
             match |pages|::allocate_bytes(|nor|::BANK) {
                 |pages|::ZeroedAllocation::<u8>::Failed -> fail("cannot allocate variable bank"),
@@ -444,7 +501,7 @@ machine firmware_resume(
                                 false -> ""
                             };
                             match |snapshot|::restore(@mutable state, @mutable b, src) {
-                                true -> run(@mutable state, @mutable b, plan, save, info.step, info.recent, save == 0u64, BUDGET, false),
+                                true -> run(@mutable state, @mutable b, plan, save, info.step, info.recent, save == 0u64, limit, false),
                                 false -> fail("damaged firmware checkpoint or mismatched code or disk")
                             }
                         },
@@ -518,7 +575,7 @@ machine resume(
 {
     let info: |snapshot|::Info = |snapshot|::inspect(src);
     let limit: u64 = match info.scaled {
-        true -> SCALED_BUDGET,
+        true -> EXTENDED_BUDGET,
         false -> BUDGET
     };
     let size: u64 = match info.disk == 0u64 {

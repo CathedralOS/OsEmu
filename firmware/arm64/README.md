@@ -36,7 +36,11 @@ following 64 MiB files distributed with QEMU 11.0.2.
 The board resets at EL1h with PC and X0–X30 zero, NZCV.Z set and
 interrupts masked. The first two instructions branch to `0x1000` and
 `0x50c8`. EDK2 finds the board's DTB at `0x40000000`, the start of
-256 MiB of RAM. PL031 is present. The first 64 MiB flash bank is
+RAM. Firmware boots with no disk or a disk up to 128 MiB use 256 MiB
+of RAM and a 10 billion step budget. Larger disks use 512 MiB and
+100 billion steps. Supply those as regular files of whole 2,048-byte
+sectors up to 8 GiB. The launcher reads the entire disk into memory.
+PL031 is present. The first 64 MiB flash bank is
 read-only code and the next is a private copy of the variable image.
 The [flash model](../../machines/virt/nor.omg) handles 32-bit paired
 commands, status, block lock queries, programming, 128-byte write
@@ -126,6 +130,63 @@ OsEmu reached `localhost login: ` at PC `0xffff8000808426b4` after
 banner through the trailing space matched QEMU, including GRUB's menu
 and terminal escapes. The serial SHA-256 was
 `c21ea736d93908d0213b297a8228369fcc0dea66aca00ebb49d5a38e0bc0c138`.
+
+A second run saved just after GRUB handed control to Linux. The
+resumed system reached the same login prompt at the same instruction
+count. The 5,917 guest bytes before the save and the 4,792 bytes
+after it matched the uninterrupted transcript.
+
+```
+app/osemu_arm64 --save-uefi-at=1000000003 /opt/homebrew/share/qemu/edk2-arm-vars.fd ../live/alpine-virt-3.22.2-aarch64.iso </opt/homebrew/share/qemu/edk2-aarch64-code.fd >alpine.osav 2>alpine.log
+app/osemu_arm64 '--load-uefi-dialog=localhost login: ' /opt/homebrew/share/qemu/edk2-aarch64-code.fd ../live/alpine-virt-3.22.2-aarch64.iso <alpine.osav >resumed.serial
+head -c 5917 alpine.log >joined.serial
+cat resumed.serial >>joined.serial
+cmp alpine.serial joined.serial
+```
+
+### Ubuntu Server from firmware reset
+
+Place the verified [Ubuntu Server ARM64 ISO](#ubuntu-server-live-iso-with-casper)
+in `build/arm64/casper/`. Run these commands from `build/arm64/edk/`.
+EDK2 loads GRUB from the intact ISO. The serial dialog opens GRUB's
+command line with `c`, then selects the HWE kernel and initrd with a
+PL011 console. Casper mounts the live installer root. The kernel runs
+`/bin/sh` there as PID 1. This stops before launching the installer.
+
+```
+app/osemu_arm64 $'--uefi-dialog=The highlighted entry will be executed automatically\nc\ngrub> \nlinux /casper/hwe-vmlinuz earlycon=pl011,0x09000000 console=ttyAMA0 nokaslr rootfstype=ramfs boot=casper ro init=/bin/sh\ngrub> \ninitrd /casper/hwe-initrd\ngrub> \nboot\njob control turned off\nuname -mr; readlink /proc/1/exe; grep \' /cdrom \' /proc/mounts; grep \' / \' /proc/mounts | cut -c1-170; cat /cdrom/.disk/info; head -2 /etc/os-release; echo CASPER-$((6*7))\nCASPER-42' /opt/homebrew/share/qemu/edk2-arm-vars.fd ../casper/ubuntu-24.04.5-live-server-arm64.iso </opt/homebrew/share/qemu/edk2-aarch64-code.fd >ubuntu.serial
+app/osemu_arm64 --uefi-dtb /opt/homebrew/share/qemu/edk2-arm-vars.fd ../casper/ubuntu-24.04.5-live-server-arm64.iso </opt/homebrew/share/qemu/edk2-aarch64-code.fd >ubuntu.dtb
+qemu-system-aarch64 -machine virt,accel=tcg,gic-version=2 -cpu cortex-a53 -smp 1 -m 512M -nodefaults -display none -serial mon:stdio -rtc base=2026-01-01T00:00:00,clock=vm -dtb ubuntu.dtb -drive if=pflash,format=raw,unit=0,file=/opt/homebrew/share/qemu/edk2-aarch64-code.fd,readonly=on -drive if=pflash,format=raw,unit=1,file=/opt/homebrew/share/qemu/edk2-arm-vars.fd,snapshot=on -drive if=none,file=../casper/ubuntu-24.04.5-live-server-arm64.iso,readonly=on,format=raw,id=disk -device virtio-blk-device,drive=disk,bus=virtio-mmio-bus.0 >reference.serial
+```
+
+For QEMU, press `c` at the menu and enter these three commands at
+successive `grub>` prompts. Enter the last line at the shell prompt.
+Use Ctrl-A and X to quit after the command returns.
+
+```
+linux /casper/hwe-vmlinuz earlycon=pl011,0x09000000 console=ttyAMA0 nokaslr rootfstype=ramfs boot=casper ro init=/bin/sh
+initrd /casper/hwe-initrd
+boot
+uname -mr; readlink /proc/1/exe; grep ' /cdrom ' /proc/mounts; grep ' / ' /proc/mounts | cut -c1-170; cat /cdrom/.disk/info; head -2 /etc/os-release; echo CASPER-$((6*7))
+```
+
+Linux reported `efi: EFI v2.7 by EDK II`. The command reported
+`7.0.0-31-generic aarch64`, `/usr/bin/dash`, read-only ISO9660 at
+`/cdrom` on `/dev/vda1`, the writable installer overlay and Ubuntu
+24.04.5 LTS. OsEmu matched `CASPER-42` at PC `0xffff800081086bb8`
+after `0x664a61584` instructions. The 434 output bytes from the
+kernel version through the marker matched QEMU byte for byte.
+The boot timing and input echoes differ. With QEMU 11.0.2, the final
+prompt and monitor termination message added 22 bytes after the marker.
+
+```
+tail -c 434 ubuntu.serial >ubuntu.result
+tail -c 456 reference.serial | head -c 434 | cmp - ubuntu.result
+shasum -a 256 ubuntu.result
+```
+
+Expected SHA-256 is
+`77f290b7e7830ed335078a5a153a3b159f620a9655d188eae790edc941312e12`.
 
 ## Alpine live boot through getty
 

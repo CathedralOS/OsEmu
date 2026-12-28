@@ -101,6 +101,26 @@ Both saves at 490,000,007 steps matched byte for byte, with SHA-256
 The resumed `ver` command reached the second prompt at the same PC
 and retired instruction count as the cold boot.
 
+Use `--save-uefi-dialog=PLAN` or `--resave-uefi-dialog=PLAN` to save
+when the final serial wait matches. A failed wait writes no checkpoint.
+The plan belongs to the launcher, so each resume waits for *new* guest
+output. This example takes two checkpoints and issues `ver` between them.
+Use the same paths as above.
+
+```
+app/osemu_arm64 '--save-uefi-dialog=UEFI Interactive Shell v2.2' /opt/homebrew/share/qemu/edk2-arm-vars.fd </opt/homebrew/share/qemu/edk2-aarch64-code.fd >snap1.osav 2>snap1.log
+app/osemu_arm64 $'--resave-uefi-dialog=Shell> \nver\nUEFI v2.70' /opt/homebrew/share/qemu/edk2-aarch64-code.fd <snap1.osav >snap2.osav 2>snap2.log
+app/osemu_arm64 '--load-uefi-dialog=Shell> ' /opt/homebrew/share/qemu/edk2-aarch64-code.fd <snap2.osav >snap3.serial
+head -c 1001 snap1.log >joined.serial
+head -c 987 snap2.log >>joined.serial
+cat snap3.serial >>joined.serial
+cmp ver.serial joined.serial
+```
+
+The two captures stopped at `0x197b8066` and `0x2cc3ff07` retired
+instructions. The final stop and all 2,040 serial bytes matched the
+uninterrupted run.
+
 The v5 payload between the RTC registers and sparse RAM holds two
 64-bit FNV-1a fingerprints for code and media (zero for absent media),
 five 64-bit fields for the flash command phase, error flags, start

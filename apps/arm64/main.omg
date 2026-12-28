@@ -26,6 +26,7 @@ use frame.omg;
 const BUDGET: u64 = 10000000000u64;
 const EXTENDED_BUDGET: u64 = 100000000000u64;
 const PROMPT: u64 = 0xFFFFFFFFFFFFFFFFu64;
+const DIALOG: u64 = 0xFFFFFFFFFFFFFFFEu64;
 
 public machine target(
     mode: @[u8]
@@ -52,8 +53,10 @@ public machine target(
         mode,
         "--resave-casper-prompt"
     );
+    let capture: bool8 = |slice|::bytes_starts_with(mode, "--save-uefi-dialog=") || |slice|::bytes_starts_with(mode, "--resave-uefi-dialog=");
     transition {
         prompt -> PROMPT,
+        capture -> DIALOG,
         skip != 0u64 && skip < mode.length -> parse(mode, skip, 0u64),
         _ -> 0u64
     }
@@ -144,7 +147,7 @@ public machine uefi(
 {
     let step: u64 = target (mode);
     |slice|::bytes_equal(mode, "--uefi-shell") || |slice|::bytes_equal(mode, "--uefi-dtb") || |slice|::bytes_starts_with(mode, "--uefi-dialog=")
-        || (|slice|::bytes_starts_with(mode, "--save-uefi-at=") && step > 0u64 && step <= EXTENDED_BUDGET)
+        || |slice|::bytes_starts_with(mode, "--save-uefi-dialog=") || (|slice|::bytes_starts_with(mode, "--save-uefi-at=") && step > 0u64 && step <= EXTENDED_BUDGET)
 }
 
 public machine uefi_load(
@@ -152,7 +155,26 @@ public machine uefi_load(
 ) -> bool8
     reaches none
 {
-    |slice|::bytes_starts_with(mode, "--load-uefi-dialog=") || (|slice|::bytes_starts_with(mode, "--resave-uefi-at=") && target (mode) != 0u64)
+    |slice|::bytes_starts_with(mode, "--load-uefi-dialog=") || |slice|::bytes_starts_with(mode, "--resave-uefi-dialog=") || (|slice|::bytes_starts_with(
+        mode,
+        "--resave-uefi-at="
+    ) && target (mode) != 0u64)
+}
+
+public machine dialog_offset(
+    mode: @[u8]
+) -> u64
+    reaches none
+{
+    let offset: u64 = match {
+        |slice|::bytes_starts_with(mode, "--live-dialog=") || |slice|::bytes_starts_with(mode, "--load-dialog=") || |slice|::bytes_starts_with(mode, "--uefi-dialog=") ->
+            14u64,
+        |slice|::bytes_starts_with(mode, "--systemd-dialog=") -> 17u64,
+        |slice|::bytes_starts_with(mode, "--load-uefi-dialog=") || |slice|::bytes_starts_with(mode, "--save-uefi-dialog=") -> 19u64,
+        |slice|::bytes_starts_with(mode, "--resave-uefi-dialog=") -> 21u64,
+        _ -> 0u64
+    };
+    offset
 }
 
 public machine invalid_dialog(
@@ -160,14 +182,8 @@ public machine invalid_dialog(
 ) -> bool8
     reaches none
 {
-    let requested: bool8 = |slice|::bytes_starts_with(mode, "--live-dialog=") || |slice|::bytes_starts_with(mode, "--load-dialog=") || |slice|::bytes_starts_with(
-        mode,
-        "--uefi-dialog="
-    );
-    let full: bool8 = |slice|::bytes_starts_with(mode, "--systemd-dialog=");
-    let restore: bool8 = |slice|::bytes_starts_with(mode, "--load-uefi-dialog=");
-    (restore && (mode.length <= 19u64 || !|dialog|::valid(@mode[19u64..]))) || (full && (mode.length <= 17u64 || !|dialog|::valid(@mode[17u64..])))
-        || (requested && (mode.length <= 14u64 || !|dialog|::valid(@mode[14u64..])))
+    let offset: u64 = dialog_offset(mode);
+    offset != 0u64 && (mode.length <= offset || !|dialog|::valid(@mode[offset..]))
 }
 
 public machine firmware_ram(
@@ -280,8 +296,8 @@ machine usage(
     reaches |process|::StandardError
 {
     |stderr|::ErrorConsole::write_line("usage: osemu_arm64 [--rtc] [--dtb|--shell=COMMAND|--root-shell=COMMAND|--local-shell=COMMAND|--save-[root-|local-]at=STEP|--save-[root-|local-]prompt] [initrd [disk]] < Image");
-    |stderr|::ErrorConsole::write_line("       osemu_arm64 --uefi-shell|--uefi-dialog=PLAN|--uefi-dtb|--save-uefi-at=STEP vars.fd [disk] < code.fd");
-    |stderr|::ErrorConsole::write_line("       osemu_arm64 --load-uefi-dialog=PLAN|--resave-uefi-at=STEP code.fd [disk] < checkpoint.osav");
+    |stderr|::ErrorConsole::write_line("       osemu_arm64 --uefi-shell|--uefi-dialog=PLAN|--uefi-dtb|--save-uefi-at=STEP|--save-uefi-dialog=PLAN vars.fd [disk] < code.fd");
+    |stderr|::ErrorConsole::write_line("       osemu_arm64 --load-uefi-dialog=PLAN|--resave-uefi-dialog=PLAN|--resave-uefi-at=STEP code.fd [disk] < checkpoint.osav");
     |stderr|::ErrorConsole::write_line("       osemu_arm64 [--rtc] --fb-dtb|--fb-shell=COMMAND initrd [disk] < Image");
     |stderr|::ErrorConsole::write_line("       osemu_arm64 --fb-ppm < frame.xrgb > frame.ppm");
     |stderr|::ErrorConsole::write_line("       osemu_arm64 [--rtc] --live-login|--live-dialog=PLAN|--live-dtb|--save-live-at=STEP initrd disk.iso < Image");
@@ -436,7 +452,7 @@ machine cold(
     let save: u64 = target (options);
     let result: i32 = match {
         code.length != |nor|::BANK || variables.length != |nor|::BANK -> fail("expected separate 64 MiB firmware and variable images"),
-        save > limit -> fail("firmware target exceeds the boot budget"),
+        save != DIALOG && save > limit -> fail("firmware target exceeds the boot budget"),
         ram.length >= size && size >= 4096u64 -> {
             let length: u64 = |tree|::firmware(@mutable ram[..4096], size, media.length != 0u64);
             match {
@@ -450,12 +466,13 @@ machine cold(
                     state.nzcv = 0x40000000u64;
                     state.deliver_exceptions = true;
                     |cpu|::set_tlb(@mutable state, true);
+                    let offset: u64 = dialog_offset(options);
                     let plan: @[u8] = match {
+                        offset != 0u64 && offset < options.length -> @options[offset..],
                         save != 0u64 -> "",
-                        options.length > 14u64 -> @options[14u64..],
                         _ -> "Shell> "
                     };
-                    run(@mutable state, @mutable b, plan, save, 0u64, 0u64, save == 0u64, limit, false)
+                    run(@mutable state, @mutable b, plan, save, 0u64, 0u64, plan.length != 0u64, limit, false)
                 }
             }
         },
@@ -483,7 +500,7 @@ machine firmware_resume(
     let ok: bool8 = info.valid && info.firmware && info.ram == size && info.disk == media.length && code.length == |nor|::BANK;
     let result: i32 = match {
         !ok || info.step > 1000000000000u64 -> fail("expected an ARM64 firmware checkpoint with original code and disk"),
-        save != 0u64 && (save <= info.step || save -% info.step > limit) -> fail("invalid firmware checkpoint target"),
+        save != 0u64 && save != DIALOG && (save <= info.step || save -% info.step > limit) -> fail("invalid firmware checkpoint target"),
         info.ram <= ram.length ->
             match |pages|::allocate_bytes(|nor|::BANK) {
                 |pages|::ZeroedAllocation::<u8>::Failed -> fail("cannot allocate variable bank"),
@@ -496,12 +513,13 @@ machine firmware_resume(
                             b.flash = |nor|::attach(code, @mutable variables[..|nor|::BANK]);
                             |board|::install_rtc(@mutable b);
                             mutable state: |cpu|::Cpu = |cpu|::create(0u64);
-                            let plan: @[u8] = match save == 0u64 && options.length > 19u64 {
-                                true -> @options[19u64..],
+                            let offset: u64 = dialog_offset(options);
+                            let plan: @[u8] = match offset != 0u64 && offset < options.length {
+                                true -> @options[offset..],
                                 false -> ""
                             };
                             match |snapshot|::restore(@mutable state, @mutable b, src) {
-                                true -> run(@mutable state, @mutable b, plan, save, info.step, info.recent, save == 0u64, limit, false),
+                                true -> run(@mutable state, @mutable b, plan, save, info.step, info.recent, plan.length != 0u64, limit, false),
                                 false -> fail("damaged firmware checkpoint or mismatched code or disk")
                             }
                         },
@@ -716,7 +734,7 @@ machine run<'a>(
         true -> |shell|::feed_pl011(@mutable session, @mutable b.uart),
         false -> {}
     };
-    let budget: u64 = match save != PROMPT && save > start {
+    let budget: u64 = match save != PROMPT && save != DIALOG && save > start {
         true -> save - start,
         false -> limit
     };
@@ -726,7 +744,8 @@ machine run<'a>(
     };
     let event: |board|::Event = outcome.event;
     let step: u64 = start +% budget -% outcome.remaining;
-    let saving: bool8 = save != 0u64 && event in |board|::Event::Continue && (save != PROMPT || |shell|::at_prompt(session.recent));
+    let saving: bool8 = save != 0u64 && event in |board|::Event::Continue && (save != PROMPT || |shell|::at_prompt(session.recent)) && (save != DIALOG
+        || (dialog && session.done));
     field("pc=0x", state.pc);
     field(" retired=0x", state.retired);
     match {
@@ -743,9 +762,9 @@ machine run<'a>(
                 |cpu|::Exit::Waiting -> |stderr|::ErrorConsole::write(" waiting for interrupt"),
                 _ -> |stderr|::ErrorConsole::write(" CPU stop")
             },
+        saving -> field(" saving step=0x", step),
         session.done && dialog -> |stderr|::ErrorConsole::write(" serial dialog matched"),
         session.done -> |stderr|::ErrorConsole::write(" shell prompt returned"),
-        saving -> field(" saving step=0x", step),
         event in |board|::Event::Continue -> |stderr|::ErrorConsole::write(" budget exhausted"),
         event in |board|::Event::Reset -> |stderr|::ErrorConsole::write(" system reset"),
         _ -> |stderr|::ErrorConsole::write(" system off")

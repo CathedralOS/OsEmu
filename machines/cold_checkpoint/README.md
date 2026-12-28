@@ -2,11 +2,13 @@
 
 The Omega reset runner saves a running machine after the reset CPU has
 handed execution to the long-mode core. OSFC v1 supports 64 through
-4096 MiB of RAM, the reset runner's 16 MiB VGA card and an optional PIIX
-optical drive. Use the same OsEmu and Silicon builds when comparing runs.
+4096 MiB of RAM, the reset runner's 16 MiB VGA card, PIIX and AHCI
+including MSI, raw disks and sparse primary storage. Use the same
+OsEmu and Silicon builds when comparing runs.
 The guest sees no special save or resume instructions.
 
-The checkpoint contains RAM, video memory, firmware CODE and writable VARS.
+The checkpoint contains RAM, video memory, firmware CODE, writable VARS
+and private copies of all attached hard disks.
 Keep it private. The ISO is external. Supply the same image at restore.
 FNV-1a checksums detect accidental damage or mismatched media and provide
 no authentication. Load only trusted files.
@@ -61,12 +63,47 @@ A separate 4 GiB
 38,119 with `--tsc-per-pit=1024`. Restoring its 133,448-byte checkpoint
 emitted `B` and retired 0x4000037 instructions before the debug exit.
 
+## Resume with writable media
+
+For a [Cathedral boot](../../docs/cathedral.md), keep the original raw
+disk only on the first invocation.
+
+```
+build/reset/osemu_reset --save-at=700000023 /opt/homebrew/share/qemu/edk2-i386-vars.fd build/cathedral.raw </opt/homebrew/share/qemu/edk2-x86_64-code.fd >build/cat.osfc 2>build/cat.log
+build/reset/osemu_reset --load <build/cat.osfc >build/cat.serial
+```
+
+The resumed PIIX run and an independent cold boot produced identical
+serial output, passed all 27 Cathedral checks and exited at the same
+retirement count of 0x3c1e672d.
+
+For the [ext4 lab](../../devices/ahci/#exercise-trim-in-linux) use a
+64 GiB sparse primary with a 256 MiB allocation budget. Reattach the
+original ISO on resume. The image supplies the controller configuration,
+MSI state and disk allocation budget.
+
+```
+build/reset/osemu_reset --ram=512 --ahci-cd-msi --save-at=2400000011 --sparse=64,256 --cdrom build/apic.iso /opt/homebrew/share/qemu/edk2-i386-vars.fd build/ext4.osad </opt/homebrew/share/qemu/edk2-x86_64-code.fd >build/sata.osfc 2>build/sata.log
+build/reset/osemu_reset --ram=512 --load '--shell=b=/bin/busybox; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b mount -t devtmpfs devtmpfs /dev; $b modprobe sd_mod; $b modprobe ext4; $b mkdir -p /mnt; if $b mount -t ext4 /dev/sda /mnt; then $b cat /mnt/controller /mnt/new; $b wc -c /mnt/padding; echo DISK-$((6*7)) >/mnt/resume; $b sync; $b cat /mnt/resume; $b umount /mnt; echo UNMOUNT-$?; fi; $b cat /proc/interrupts | $b grep ahci' --cdrom build/apic.iso <build/sata.osfc
+```
+
+The 152,293,000-byte image held 56 allocated disk pages. Alpine read
+`FILE-72` and `QUEUE-32`, reported 3,145,728 bytes for the padding file,
+wrote and read `DISK-42` and unmounted successfully. The guest and host
+agreed on 61 MSI messages. The controller recorded no errors.
+
+The complete OSFC file must fit in 8 GiB. A sparse disk can be much
+larger because only allocated pages are included. Use a raw disk for
+the optional secondary drive. A CD and secondary disk share one slot.
+Omit separate disk and VARS exports when saving.
+
 ## Record layout
 
 Integers are little endian. The 128-byte header contains the checksum
 over bytes 8 through EOF, magic and version, absolute step, backing
 sizes, ISO fingerprint, RAM payload size, fw_cfg cursor, PIT state,
-flash command and pending device synchronization. Records follow in
+flash command, pending device synchronization and the disk payload
+length at offset 112. Records follow in
 this order.
 
 | Bytes | Contents |
@@ -77,9 +114,11 @@ this order.
 | 1144 | VGA PCI, DISPI and legacy registers, latches and palette |
 | 2048 | [OSST storage controllers](../../devices/storage_state/) |
 | Variable | Firmware CODE, then VARS, then sparse RAM and VRAM page streams |
+| Variable | Raw or OSAD primary followed by any raw secondary disk |
 
 The next active slice recomputes the fetch aperture, A20 and PAM
 mapping. Decoded host cache entries are never deserialized. Restore
 checks all page streams and device candidates before publishing state.
-The OSST codec supports additional disk topologies independently.
-The runner currently rejects hard disks and AHCI for OSFC saves.
+Call `restore_fresh` with private disk backing and discard it on failure.
+Task file checks can need bytes from the restored media. The original
+in-place `restore` interface accepts diskless machines only.

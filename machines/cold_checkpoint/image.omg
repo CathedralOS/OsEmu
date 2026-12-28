@@ -10,6 +10,7 @@ use {osemu_fw_cfg}/fw_cfg.omg;
 use {osemu_ide}/ide.omg;
 use {osemu_devices}/checkpoint.omg as devices;
 use {osemu_storage_state}/storage_state.omg as drives;
+use {osemu_storage_state}/payload.omg;
 use {osemu_ioapic}/checkpoint.omg as apic;
 use {osemu_vga}/checkpoint.omg as video;
 use {osemu_vga}/vga.omg;
@@ -26,6 +27,7 @@ const IRQ: u64 = IO + |devices|::SIZE;
 const VGA: u64 = IRQ + |apic|::SIZE;
 const STORAGE: u64 = VGA + |video|::SIZE;
 public const FIXED: u64 = STORAGE + |drives|::SIZE;
+public const MAX_IMAGE: u64 = 0x200000000u64;
 
 public data Status [copy] {
     case Ok;
@@ -50,6 +52,7 @@ public data Header [copy] {
     vars: u64;
     ram_start: u64;
     vram_start: u64;
+    disk_start: u64;
 }
 
 // Untrusted lengths are checked before the caller takes any sub-slices.
@@ -75,11 +78,10 @@ public machine header(
         let vram: u64 = |b|::load_u64_le(src, 32u64);
         let start: u64 = FIXED +% code +% vars;
         let split: u64 = start +% |b|::load_u64_le(src, 72u64);
+        let disks: u64 = |b|::load_u64_le(src, 112u64);
         let ok: bool8 = |b|::load_u64_le(src, 8u64) == MAGIC && |flash|::layout(code, vars).valid && |pages|::supported(ram) && |pages|::supported(vram)
-            && split >= start && split <= src.length && |b|::load_u32_le(src, 100u64) == 0u32 && |b|::load_u64_le(src, 112u64) == 0u64 && |b|::load_u64_le(
-            src,
-            120u64
-        ) == 0u64;
+            && split >= start && split <= src.length && src.length <= MAX_IMAGE && disks <= src.length -% split && |b|::load_u32_le(src, 100u64) == 0u32
+            && |b|::load_u64_le(src, 120u64) == 0u64;
         Header {
             valid: ok,
             step: |b|::load_u64_le(src, 16u64),
@@ -88,8 +90,25 @@ public machine header(
             ram: ram,
             vram: vram,
             ram_start: start,
-            vram_start: split
+            vram_start: split,
+            disk_start: src.length -% disks
         }
+    }
+}
+
+public machine topology(
+    src: @[u8]
+) -> |payload|::Layout
+    reaches none
+{
+    let h: Header = header(src);
+    let layout: |payload|::Layout = match h.valid && src.length >= FIXED {
+        true -> |payload|::header(@src[STORAGE..FIXED]),
+        false -> |payload|::Layout { .. }
+    };
+    transition layout.valid && layout.size == src.length -% h.disk_start {
+        true -> layout,
+        false -> |payload|::Layout { .. }
     }
 }
 
@@ -114,8 +133,7 @@ machine supported<'m>(
     system.memory.ram.base == 0u64 && system.memory.rom.legacy && system.memory.rom.ignore_code_writes && |flash|::layout(
         system.memory.rom.code.length,
         system.memory.rom.vars.length
-    ).valid && system.video.capacity == system.vram.length && system.disk.fixed_ports && system.disk.drive.media.length == 0u64 && !system.sata.present
-        && system.disk.second in |ide|::Secondary::Absent && !system.optical.present && system.disk.cd.media.length == system.disc.length
+    ).valid && system.video.capacity == system.vram.length && system.disk.fixed_ports && (system.optical.present || system.disk.cd.media.length == system.disc.length)
 }
 
 public machine measure<'m>(
@@ -125,9 +143,11 @@ public machine measure<'m>(
 {
     let ram: u64 = |pages|::measure(@system.memory.ram.data_bytes[..]);
     let vram: u64 = |pages|::measure(@system.vram[..]);
-    let ok: bool8 = supported(system) && ram != |pages|::INVALID && vram != |pages|::INVALID;
+    let disks: u64 = |payload|::measure(@system.disk);
+    let total: u64 = FIXED +% system.memory.rom.code.length +% system.memory.rom.vars.length +% ram +% vram +% disks;
+    let ok: bool8 = supported(system) && ram != |pages|::INVALID && vram != |pages|::INVALID && disks <= MAX_IMAGE && total <= MAX_IMAGE;
     transition ok {
-        true -> FIXED +% system.memory.rom.code.length +% system.memory.rom.vars.length +% ram +% vram,
+        true -> total,
         false -> 0u64
     }
 }
@@ -167,6 +187,8 @@ public machine save<'m>(
 {
     let start: u64 = FIXED +% system.memory.rom.code.length +% system.memory.rom.vars.length;
     let split: u64 = start +% |pages|::measure(@system.memory.ram.data_bytes[..]);
+    let disks: u64 = |payload|::measure(@system.disk);
+    let last: u64 = out.length -% disks;
     let flash_ok: bool8 = valid_flash(
         system.memory.rom.vars.length,
         system.memory.rom.target,
@@ -178,20 +200,21 @@ public machine save<'m>(
         && (system.pit_group as u64) < (1u64 <<% (system.pit_shift as u64));
     let result: Status = match {
         !ready -> Status::Machine,
-        out.length < FIXED -> Status::Format,
+        out.length < FIXED || out.length > MAX_IMAGE || disks > out.length -> Status::Format,
         !save_cpu(@board.processor, @mutable out[CPU..IO]) -> Status::Cpu,
         !|devices|::save(@board.devices, @board.pci, @mutable out[IO..IRQ]) -> Status::Ports,
         !|apic|::save(@system.local, @system.io, @mutable out[IRQ..VGA]) -> Status::Interrupts,
         !|video|::save(@system.video, @mutable out[VGA..STORAGE]) -> Status::Display,
         !|drives|::save(@system.disk, @system.sata, @system.optical, system.disc.length, @mutable out[STORAGE..FIXED]) -> Status::Storage,
-        start >= FIXED && split >= start && split <= out.length -> {
+        start >= FIXED && split >= start && split <= out.length && split <= last && last <= out.length -> {
             let ok: bool8 = |slice|::copy_bytes_range(system.memory.rom.code, out, 0u64, FIXED, system.memory.rom.code.length) && |slice|::copy_bytes_range(
                 @system.memory.rom.vars[..],
                 out,
                 0u64,
                 FIXED +% system.memory.rom.code.length,
                 system.memory.rom.vars.length
-            ) && |pages|::save(@system.memory.ram.data_bytes[..], @mutable out[start..split]) && |pages|::save(@system.vram[..], @mutable out[split..]);
+            ) && |pages|::save(@system.memory.ram.data_bytes[..], @mutable out[start..split]) && |pages|::save(@system.vram[..], @mutable out[split..last])
+                && |payload|::save(@system.disk, @mutable out[last..]);
             match ok {
                 true -> seal(board, system, step, split - start, out),
                 false -> Status::Pages
@@ -233,14 +256,30 @@ machine seal<'m>(
     out[98] = bit(system.memory.rom.cleared);
     out[99] = bit(system.sata_dirty);
     |b|::store_u64_le(out, 104u64, system.memory.rom.target);
+    |b|::store_u64_le(out, 112u64, |payload|::measure(@system.disk));
     let sum: u64 = |codec|::fnv1a_hash_bytes(@out[8..]);
     |b|::store_u64_le(out, 0u64, sum);
     Status::Ok
 }
 
-// Validate variable-length payloads and all candidate devices before
-// publishing RAM, VRAM or flash. The storage decoder is itself atomic.
+// The original in-place API accepts only diskless destinations.
 public machine restore<'m>(
+    board: @mutable |pc|::Pc,
+    system: @mutable |cold|::System<'m>,
+    src: @[u8]
+) -> Status
+    reaches none
+{
+    transition system.disk.drive.media.length == 0u64 && system.disk.second in |ide|::Secondary::Absent {
+        true -> restore_fresh(board, system, src),
+        false -> Status::Storage
+    }
+}
+
+// Restore into a private candidate. The task file decoder validates
+// partial sector data against the restored drives. Discard their private
+// backing if a subsequent check fails. RAM, VRAM and VARS commit last.
+public machine restore_fresh<'m>(
     board: @mutable |pc|::Pc,
     system: @mutable |cold|::System<'m>,
     src: @[u8]
@@ -255,18 +294,19 @@ public machine restore<'m>(
             Status::Machine,
         |b|::load_u64_le(src, 0u64) != |codec|::fnv1a_hash_bytes(@src[8..]) -> Status::Checksum,
         |b|::load_u64_le(src, 56u64) != system.disc.length || |b|::load_u64_le(src, 64u64) != |codec|::fnv1a_hash_bytes(system.disc) -> Status::Disc,
-        FIXED <= end && end <= h.ram_start && h.ram_start <= h.vram_start && h.vram_start <= src.length -> {
+        FIXED <= end && end <= h.ram_start && h.ram_start <= h.vram_start && h.vram_start <= h.disk_start && h.disk_start <= src.length -> {
             let ready: bool8 = |slice|::bytes_equal(@src[FIXED..end], system.memory.rom.code) && |pages|::validate(h.ram, @src[h.ram_start..h.vram_start])
-                && |pages|::validate(h.vram, @src[h.vram_start..]);
-            let status: Status = match ready {
-                true -> registers(board, system, @src[..FIXED]),
-                false -> Status::Pages
+                && |pages|::validate(h.vram, @src[h.vram_start..h.disk_start]);
+            let status: Status = match {
+                !ready -> Status::Pages,
+                !|payload|::restore(@mutable system.disk, @src[STORAGE..FIXED], @src[h.disk_start..]) -> Status::Storage,
+                _ -> registers(board, system, @src[..FIXED])
             };
             match status in Status::Ok {
                 true -> {
                     _ = |slice|::copy_bytes_range(src, system.memory.rom.vars, end, 0u64, h.vars);
                     _ = |pages|::restore(system.memory.ram.data_bytes, @src[h.ram_start..h.vram_start]);
-                    _ = |pages|::restore(system.vram, @src[h.vram_start..]);
+                    _ = |pages|::restore(system.vram, @src[h.vram_start..h.disk_start]);
                 },
                 false -> {}
             };

@@ -92,8 +92,9 @@ host-side input schedules are outside this format.
 
 The [cold PC checkpoint](machines/cold_checkpoint/) preserves a
 long-mode OVMF boot, including firmware, interrupt controllers, VGA and
-PIIX optical transfers. The reset runner can resume with a new serial
-command, input schedule or frame capture. Reattach the original ISO.
+PIIX or AHCI transfers, MSI and private raw or sparse hard disks. The
+reset runner can resume with a new serial command, input schedule or
+frame capture. Reattach the original ISO if one was present.
 
 ```
 omega build --compare-tests machines/replay/build.omg

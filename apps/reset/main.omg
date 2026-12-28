@@ -5,6 +5,7 @@ use {system}/virtual_memory/virtual_memory.omg as vm;
 use {osemu_images}/input.omg;
 use {osemu_images}/optical.omg as iso;
 use {osemu_cold_checkpoint}/image.omg as snapshot;
+use {osemu_storage_state}/payload.omg as drives;
 use checkpoint.omg as savepoint;
 use {omega}/language/core/collections/slice.omg;
 use {omega}/language/core/collections/byte_observation.omg as bytes;
@@ -154,8 +155,8 @@ public machine main()
             |stderr|::ErrorConsole::write_line("expected --steps=1..1000000000000 before serial or media options, incompatible with --frame");
             2i32
         },
-        (saving || load) && (vars_out || named || !(controller in |choice|::Bus::Piix) || mib > 4096u64 || (saving && timed)) -> {
-            |stderr|::ErrorConsole::write_line("cold checkpoints require up to 4096 MiB, PIIX and no VARS export. Use --save-at instead of --steps");
+        (saving || load) && (vars_out || named || (load && !(controller in |choice|::Bus::Piix)) || mib > 4096u64 || (saving && timed)) -> {
+            |stderr|::ErrorConsole::write_line("checkpoints support up to 4096 MiB. Use --save-at instead of --steps, omit VARS export and let --load restore the controller");
             2i32
         },
         load && selected && arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 -> blocks? resume_source(first +% 1u64, @flag[..8u64 + arg.length], mib),
@@ -212,6 +213,10 @@ machine select_media(
     let result: i32 = match {
         !valid -> {
             |stderr|::ErrorConsole::write_line("--disk-out=NEW.osad needs a separate new path immediately after --sparse=GIB[,MIB]");
+            2i32
+        },
+        (output || named) && flag.length >= 8u64 && |slice|::bytes_starts_with(@flag[8..], "--save-at=") -> {
+            |stderr|::ErrorConsole::write_line("--save-at includes the disk and cannot be combined with a disk export");
             2i32
         },
         output && run.vars_out -> {
@@ -277,9 +282,7 @@ machine resume_source(
     let end: u64 = |choice|::board_header(@mutable options[..], flag, mib, false);
     mutable name: [u8; 16];
     let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(first, @mutable name[..]);
-    // Each possible RAM page costs 4104 bytes. Allow another 32 MiB
-    // for video pages, firmware images and register records.
-    let bound: u64 = mib *% 256u64 *% 4104u64 +% 0x2000000u64;
+    let bound: u64 = |snapshot|::MAX_IMAGE;
     let result: i32 = match {
         end < 12u64 || end > 4108u64 -> 2i32,
         arg in |args|::ArgumentRead::End -> blocks? |input|::checkpoint::<Resume>(@options[..end], bound),
@@ -508,19 +511,19 @@ machine boot_media(
         && |schedule|::cold(@options[8u64..layout.flag_size], @mutable plan)));
     mutable empty: [u8; 1];
     let code_status: i32 = match {
-        saving && (media.length != 0u64 || layout.media == |choice|::DISK || profile.sectors != 0u64 || budget == 0u64) -> {
-            |stderr|::ErrorConsole::write_line("expected --save-at=1..1000000000000 without a hard disk");
+        saving && budget == 0u64 -> {
+            |stderr|::ErrorConsole::write_line("expected --save-at=1..1000000000000");
             2i32
         },
         image.length != 0u64 && valid && layout.media == 0u8 && layout.valid ->
-            start_system(code, vars, ram, vram, media, attached_disc, @mutable empty[..0], @mutable plan, capture, @mutable session, profile, image, saving),
+            resume_disks(code, vars, ram, vram, attached_disc, @mutable plan, capture, @mutable session, image, saving),
         profile.output && plan.frame_count != 0u64 -> {
             |stderr|::ErrorConsole::write_line("multiple frames and --sparse-out both require stdout");
             2i32
         },
         profile.optical && layout.media != |choice|::CD -> 2i32,
         valid && layout.valid && layout.offset <= options.length && layout.media == |choice|::DISK ->
-            with_disk(code, vars, ram, vram, media, @options[layout.offset..options.length], @mutable plan, capture, @mutable session, profile),
+            with_disk(code, vars, ram, vram, media, @options[layout.offset..options.length], @mutable plan, capture, @mutable session, profile, saving),
         valid && layout.valid && layout.offset <= options.length && (layout.media == 0u8 || layout.media == |choice|::CD) ->
             start_system(
                 code,
@@ -557,7 +560,8 @@ machine with_disk<'s>(
     plan: @mutable |schedule|::Plan,
     capture: bool8,
     session: @mutable |shell|::Session<'s>,
-    profile: @mutable |disk|::Profile
+    profile: @mutable |disk|::Profile,
+    saving: bool8
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
@@ -571,7 +575,7 @@ machine with_disk<'s>(
             let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable backing);
             let copied: bool8 = |slice|::copy_bytes_range(source, data, 0u64, 0u64, source.length);
             let result: i32 = match copied && source.length <= data.length {
-                true -> start_system(code, vars, ram, vram, media, "", @mutable data[..source.length], plan, capture, session, profile, "", false),
+                true -> start_system(code, vars, ram, vram, media, "", @mutable data[..source.length], plan, capture, session, profile, "", saving),
                 false -> 2i32
             };
             |pages|::release_plain::<u8>(move backing);
@@ -579,6 +583,105 @@ machine with_disk<'s>(
         }
     };
     status
+}
+
+// Rebuild disk topology from OSST. Allocate new private media, never
+// reuse an open disk file or initialize the controller by issuing I/O.
+machine resume_disks<'s>(
+    code: @[u8],
+    vars: @mutable [u8],
+    ram: @mutable [u8],
+    vram: @mutable [u8],
+    disc: @[u8],
+    plan: @mutable |schedule|::Plan,
+    capture: bool8,
+    session: @mutable |shell|::Session<'s>,
+    image: @[u8],
+    saving: bool8
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+{
+    let layout: |drives|::Layout = |snapshot|::topology(image);
+    let size: u64 = layout.first.bytes;
+    let capacity: u64 = match size == 0u64 {
+        true -> 1u64,
+        false -> size
+    };
+    let result: i32 = match {
+        !layout.valid || !layout.fixed_ports || layout.second.sparse || layout.second.bytes > 0x8000000u64 || layout.wide != (ram.length > 0xC0000000u64) -> {
+            |stderr|::ErrorConsole::write_line("invalid OSFC storage geometry");
+            2i32
+        },
+        layout.disc_bytes != disc.length -> {
+            |stderr|::ErrorConsole::write_line("OSFC needs the original --cdrom image");
+            2i32
+        },
+        _ ->
+            match |pages|::allocate_bytes(capacity) {
+                |pages|::ZeroedAllocation::<u8>::Failed -> {
+                    |stderr|::ErrorConsole::write_line("cannot allocate checkpoint disk");
+                    2i32
+                },
+                |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
+                    mutable buffer: |pages|::PageBuffer<u8> = move storage;
+                    let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buffer);
+                    let value: i32 = match size <= data.length {
+                        true -> resume_pair(code, vars, ram, vram, @mutable data[..size], disc, plan, capture, session, image, saving, layout),
+                        false -> 2i32
+                    };
+                    |pages|::release_plain::<u8>(move buffer);
+                    value
+                }
+            }
+    };
+    result
+}
+
+machine resume_pair<'s>(
+    code: @[u8],
+    vars: @mutable [u8],
+    ram: @mutable [u8],
+    vram: @mutable [u8],
+    media: @mutable [u8],
+    disc: @[u8],
+    plan: @mutable |schedule|::Plan,
+    capture: bool8,
+    session: @mutable |shell|::Session<'s>,
+    image: @[u8],
+    saving: bool8,
+    layout: |drives|::Layout
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+{
+    mutable profile: |disk|::Profile = |disk|::Profile {
+        sata: layout.sata,
+        optical: layout.sata_cd,
+        msi: layout.msi,
+        ..
+    };
+    mutable empty: [u8; 1];
+    let size: u64 = layout.second.bytes;
+    let result: i32 = match {
+        size == 0u64 -> start_system(code, vars, ram, vram, media, disc, @mutable empty[..0], plan, capture, session, @mutable profile, image, saving),
+        _ ->
+            match |pages|::allocate_bytes(size) {
+                |pages|::ZeroedAllocation::<u8>::Failed -> {
+                    |stderr|::ErrorConsole::write_line("cannot allocate secondary checkpoint disk");
+                    2i32
+                },
+                |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
+                    mutable buffer: |pages|::PageBuffer<u8> = move storage;
+                    let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buffer);
+                    let value: i32 = match size <= data.length {
+                        true -> start_system(code, vars, ram, vram, media, disc, @mutable data[..size], plan, capture, session, @mutable profile, image, saving),
+                        false -> 2i32
+                    };
+                    |pages|::release_plain::<u8>(move buffer);
+                    value
+                }
+            }
+    };
+    result
 }
 
 machine start_system<'s>(

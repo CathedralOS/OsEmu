@@ -1,0 +1,174 @@
+// Legacy split-ring layout and descriptor reads are shared with the
+// block transport. Packet completions have no trailing status byte.
+use {osemu_virtio_blk}/ring.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+
+public const HEADER: u64 = 10u64;
+public const MIN: u64 = 14u64;
+public const MAX: u64 = 1518u64;
+
+public data Chain [copy] {
+    base: u64;
+    head: u64;
+    total: u64;
+    count: u64;
+    receive: bool8;
+    valid: bool8;
+}
+
+machine outside(
+    d: |ring|::Descriptor,
+    start: u64,
+    length: u64
+) -> bool8
+    reaches none
+{
+    d.address >= start +% length || d.address +% d.length <= start
+}
+
+// Reject overlapping writable buffers even when only a prefix is used.
+machine separate(
+    ram: @[u8],
+    base: u64,
+    index: u64,
+    left: u64,
+    current: |ring|::Descriptor
+) -> bool8
+    terminates by left
+    reaches none
+{
+    let prev: |ring|::Descriptor = |ring|::descriptor(ram, base, index);
+    let distinct: bool8 = outside(current, prev.address, prev.length);
+    transition {
+        left == 0u64 -> true,
+        !distinct -> false,
+        _ -> separate(ram, base, prev.next, left - 1u64, current)
+    }
+}
+
+public machine inspect(
+    ram: @[u8],
+    base: u64,
+    other: u64,
+    seq: u16,
+    receive: bool8,
+    seen: @mutable [u8; 128]
+) -> Chain
+    reaches none
+{
+    let slot: u64 = ((seq as u64) & 127u64) <<% 1u64;
+    let head: u64 = |ring|::word(ram, base +% |ring|::AVAIL +% 4u64 +% slot);
+    mutable chain: Chain = Chain { base: base, head: head, receive: receive, .. };
+    walk(ram, @mutable chain, other, head, |ring|::SIZE, seen);
+    chain
+
+    machine walk(
+        ram: @[u8],
+        chain: @mutable Chain,
+        other: u64,
+        index: u64,
+        left: u64,
+        seen: @mutable [u8; 128]
+    )
+        terminates by left
+        reaches none
+    {
+        transition left == 0u64 || index >= |ring|::SIZE || seen[index] != 0u8 {
+            true -> {},
+            false -> visit(ram, chain, other, index, left, seen)
+        }
+    }
+
+    machine visit(
+        ram: @[u8],
+        chain: @mutable Chain,
+        other: u64,
+        index: u64,
+        left: u64,
+        seen: @mutable [u8; 128]
+    )
+        requires left > 0u64 && index < |ring|::SIZE
+        terminates by left
+        reaches none
+    {
+        seen[index] = 1u8;
+        let d: |ring|::Descriptor = |ring|::descriptor(ram, chain.base, index);
+        let valid: bool8 = d.flags <= 3u64 && ((d.flags & 2u64) != 0u64) == chain.receive && d.length > 0u64 && d.length <= |ring|::SEGMENT_MAX_BYTES
+            && |ring|::contains (ram.length, d.address, d.length) && outside(d, chain.base, |ring|::BYTES) && (other == 0u64 || outside(d, other, |ring|::BYTES))
+            && (!chain.receive || separate(ram, chain.base, chain.head, chain.count, d));
+        chain.count = chain.count +% 1u64;
+        chain.total = chain.total +% d.length;
+        let last: bool8 = (d.flags & 1u64) == 0u64;
+        chain.valid = valid && last;
+        transition valid && !last {
+            true -> walk(ram, chain, other, d.next, left - 1u64, seen),
+            false -> {}
+        }
+    }
+}
+
+// Only called after inspection of the full chain. Both queue regions
+// remain stable while walking it, including during scatter to guest RAM.
+public machine transfer(
+    ram: @mutable [u8],
+    chain: Chain,
+    packet: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    transition chain.valid && chain.total >= packet.length {
+        true -> copy(ram, chain, packet, chain.head, 0u64, chain.count),
+        false -> false
+    }
+
+    machine copy(
+        ram: @mutable [u8],
+        chain: Chain,
+        packet: @mutable [u8],
+        index: u64,
+        offset: u64,
+        left: u64
+    ) -> bool8
+        terminates by left
+        reaches none
+    {
+        let d: |ring|::Descriptor = |ring|::descriptor(ram, chain.base, index);
+        let remain: u64 = packet.length -% offset;
+        let size: u64 = match d.length < remain {
+            true -> d.length,
+            false -> remain
+        };
+        let ok: bool8 = match {
+            left == 0u64 -> false,
+            chain.receive -> |slice|::copy_bytes_range(packet, ram, offset, d.address, size),
+            _ -> |slice|::copy_bytes_range(ram, packet, d.address, offset, size)
+        };
+        transition {
+            left == 0u64 || !ok -> false,
+            size == remain -> true,
+            _ -> copy(ram, chain, packet, d.next, offset +% size, left - 1u64)
+        }
+    }
+}
+
+public machine complete(
+    ram: @mutable [u8],
+    chain: Chain,
+    seq: u16,
+    written: u32
+) -> bool8
+    reaches none
+{
+    let pos: u64 = chain.base +% |ring|::USED +% 4u64 +% (((seq as u64) & 127u64) <<% 3u64);
+    let index: u64 = chain.base +% |ring|::USED +% 2u64;
+    let next: u16 = seq +% 1u16;
+    let notify: bool8 = (|ring|::word(ram, chain.base +% |ring|::AVAIL) & 1u64) == 0u64;
+    mutable entry: [u8; 10];
+    |bytes|::store_u32_le(@mutable entry[..], 0u64, (chain.head & 127u64) as u32);
+    |bytes|::store_u32_le(@mutable entry[..], 4u64, written);
+    entry[8] = (next & 255u16) as u8;
+    entry[9] = (next >> 8u16) as u8;
+    let posted: bool8 = |slice|::copy_bytes_range(@entry[..], ram, 0u64, pos, 8u64) && |slice|::copy_bytes_range(@entry[..], ram, 8u64, index, 2u64);
+    posted && notify
+}

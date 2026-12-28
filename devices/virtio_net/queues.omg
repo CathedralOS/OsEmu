@@ -1,0 +1,295 @@
+use {osemu_virtio_blk}/ring.omg;
+use {omega}/language/core/collections/slice.omg;
+use frames.omg;
+
+public data Frame {
+    length: u64;
+    packet: [u8; 1528];
+}
+
+public data Queue [copy] {
+    pfn: u32;
+    seq: u16;
+}
+
+public data Pair {
+    rx: Queue;
+    tx: Queue;
+    isr: u8;
+    broken: bool8;
+    pending: bool8;
+    fifo: [Frame; 8];
+    front: u64;
+    count: u64;
+}
+
+public data Delivery [copy] {
+    case Delivered;
+    case InvalidFrame;
+    case Disabled;
+    case NoBuffer;
+    case Broken;
+}
+
+public data Result [copy] {
+    case Empty;
+    case TooSmall(needed: u64);
+    case Packet(length: u64);
+}
+
+machine fail(
+    pair: @mutable Pair
+)
+    reaches none
+{
+    pair.broken = true;
+    pair.isr = pair.isr | 2u8;
+}
+
+machine base(
+    q: Queue
+) -> u64
+    reaches none
+{
+    (q.pfn as u64) <<% 12u64
+}
+
+machine valid(
+    pair: @Pair,
+    size: u64
+) -> bool8
+    reaches none
+{
+    let rx: u64 = base(pair.rx);
+    let tx: u64 = base(pair.tx);
+    (rx == 0u64 || |ring|::contains (size, rx, |ring|::BYTES)) && (tx == 0u64 || |ring|::contains (size, tx, |ring|::BYTES)) && (rx == 0u64 || tx == 0u64
+        || rx +% |ring|::BYTES <= tx || tx +% |ring|::BYTES <= rx)
+}
+
+public machine select(
+    pair: @mutable Pair,
+    size: u64,
+    selector: u16,
+    pfn: u32
+)
+    reaches none
+{
+    match selector {
+        0u16 -> {
+            pair.rx = Queue { pfn: pfn, .. };
+        },
+        1u16 -> {
+            pair.tx = Queue { pfn: pfn, .. };
+            pair.pending = false;
+        },
+        _ -> {}
+    };
+    match !valid(pair, size) {
+        true -> fail(pair),
+        false -> {}
+    };
+}
+
+machine available(
+    q: Queue,
+    ram: @[u8]
+) -> u64
+    reaches none
+{
+    let end: u64 = |ring|::word(ram, base(q) +% |ring|::AVAIL +% 2u64);
+    (end -% (q.seq as u64)) & 65535u64
+}
+
+machine post(
+    pair: @mutable Pair,
+    ram: @mutable [u8],
+    chain: |frames|::Chain,
+    written: u32
+)
+    reaches none
+{
+    let seq: u16 = match chain.receive {
+        true -> pair.rx.seq,
+        false -> pair.tx.seq
+    };
+    let irq: bool8 = |frames|::complete(ram, chain, seq, written);
+    match chain.receive {
+        true -> {
+            pair.rx.seq = seq +% 1u16;
+        },
+        false -> {
+            pair.tx.seq = seq +% 1u16;
+        }
+    };
+    match irq {
+        true -> {
+            pair.isr = pair.isr | 1u8;
+        },
+        false -> {}
+    };
+}
+
+public machine receive(
+    pair: @mutable Pair,
+    ram: @mutable [u8],
+    frame: @[u8]
+) -> Delivery
+    reaches none
+{
+    let count: u64 = available(pair.rx, ram);
+    let safe: bool8 = valid(pair, ram.length);
+    transition {
+        pair.broken -> Delivery::Broken,
+        frame.length < |frames|::MIN || frame.length > |frames|::MAX -> Delivery::InvalidFrame,
+        pair.rx.pfn == 0u32 -> Delivery::NoBuffer,
+        !safe || count > |ring|::SIZE -> reject(pair),
+        count == 0u64 -> Delivery::NoBuffer,
+        _ -> scatter(pair, ram, frame)
+    }
+
+    machine reject(
+        pair: @mutable Pair
+    ) -> Delivery
+        reaches none
+    {
+        fail(pair);
+        Delivery::Broken
+    }
+
+    machine scatter(
+        pair: @mutable Pair,
+        ram: @mutable [u8],
+        frame: @[u8]
+    ) -> Delivery
+        reaches none
+    {
+        mutable packet: [u8; 1528];
+        mutable seen: [u8; 128];
+        |slice|::fill_bytes(@mutable seen[..], 0u8);
+        |slice|::fill_bytes(@mutable packet[0..10], 0u8);
+        let chain: |frames|::Chain = |frames|::inspect(ram, base(pair.rx), base(pair.tx), pair.rx.seq, true, @mutable seen);
+        let bytes: u64 = |frames|::HEADER +% frame.length;
+        let ok: bool8 = chain.valid && bytes <= 1528u64 && |slice|::copy_bytes_range(frame, @mutable packet[..], 0u64, |frames|::HEADER, frame.length)
+            && |frames|::transfer(ram, chain, @mutable packet[0..bytes]);
+        let result: Delivery = match ok {
+            true -> {
+                post(pair, ram, chain, bytes as u32);
+                Delivery::Delivered
+            },
+            false -> reject(pair)
+        };
+        result
+    }
+}
+
+machine gather(
+    ram: @mutable [u8],
+    chain: |frames|::Chain,
+    out: @mutable Frame
+) -> bool8
+    reaches none
+{
+    let size: u64 = chain.total;
+    let ok: bool8 = chain.valid && size >= |frames|::HEADER + |frames|::MIN && size <= |frames|::HEADER + |frames|::MAX && |frames|::transfer(
+        ram,
+        chain,
+        @mutable out.packet[0..size]
+    ) && out.packet[0] == 0u8 && out.packet[1] == 0u8;
+    match ok {
+        true -> {
+            out.length = size -% |frames|::HEADER;
+        },
+        false -> {}
+    };
+    ok
+}
+
+// Queue notification owns a bounded amount of work. If the FIFO fills,
+// leave the next available entry untouched until the caller drains space.
+public machine notify(
+    pair: @mutable Pair,
+    ram: @mutable [u8],
+    link: bool8
+)
+    reaches none
+{
+    let count: u64 = available(pair.tx, ram);
+    let safe: bool8 = valid(pair, ram.length);
+    mutable seen: [u8; 128];
+    |slice|::fill_bytes(@mutable seen[..], 0u8);
+    transition {
+        pair.broken || pair.tx.pfn == 0u32 -> {},
+        !safe || count > |ring|::SIZE -> fail(pair),
+        _ -> service(pair, ram, link, count, @mutable seen)
+    }
+
+    machine service(
+        pair: @mutable Pair,
+        ram: @mutable [u8],
+        link: bool8,
+        left: u64,
+        seen: @mutable [u8; 128]
+    )
+        terminates by left
+        reaches none
+    {
+        pair.pending = left != 0u64;
+        transition left == 0u64 || pair.count == 8u64 {
+            true -> {},
+            false -> send(pair, ram, link, left, seen)
+        }
+    }
+
+    machine send(
+        pair: @mutable Pair,
+        ram: @mutable [u8],
+        link: bool8,
+        left: u64,
+        seen: @mutable [u8; 128]
+    )
+        requires left > 0u64
+        terminates by left
+        reaches none
+    {
+        let chain: |frames|::Chain = |frames|::inspect(ram, base(pair.tx), base(pair.rx), pair.tx.seq, false, seen);
+        let slot: u64 = (pair.front +% pair.count) % 8u64;
+        let ok: bool8 = gather(ram, chain, @mutable pair.fifo[slot]);
+        match ok {
+            true -> {
+                match link {
+                    true -> {
+                        pair.count = pair.count +% 1u64;
+                    },
+                    false -> {}
+                };
+                post(pair, ram, chain, 0u32);
+            },
+            false -> fail(pair)
+        };
+        transition ok {
+            true -> service(pair, ram, link, left - 1u64, seen),
+            false -> {}
+        }
+    }
+}
+
+public machine drain(
+    pair: @mutable Pair,
+    out: @mutable [u8]
+) -> Result
+    reaches none
+{
+    let slot: u64 = pair.front % 8u64;
+    let size: u64 = pair.fifo[slot].length;
+    let ok: bool8 = pair.count != 0u64 && |slice|::copy_bytes_range(@pair.fifo[slot].packet[..], out, |frames|::HEADER, 0u64, size);
+    let result: Result = match {
+        pair.count == 0u64 -> Result::Empty,
+        !ok -> Result::TooSmall { needed: size },
+        _ -> {
+            pair.front = (slot +% 1u64) % 8u64;
+            pair.count = pair.count -% 1u64;
+            Result::Packet { length: size }
+        }
+    };
+    result
+}

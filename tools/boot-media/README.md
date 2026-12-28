@@ -1,4 +1,4 @@
-# Check a UEFI installer ISO
+# Check a BIOS or UEFI installer ISO
 
 Use this Omega tool before an optical boot to check for a firmware
 boot image of the requested architecture. Supply a trusted, regular
@@ -38,7 +38,29 @@ unsupported layout or I/O failure returns 2. The Alpine ISO failed
 the ARM64 check, the Ubuntu ARM64 ISO failed the x64 check, and
 both a directory and raw GPT disk were refused as ISO input.
 
-## What the check covers
+## Check the legacy PC boot entry
+
+```
+omega run --run-directories-readonly "$PWD/build/linux::/iso" \
+  tools/boot-media/build.omg -- --bios /iso/alpine-virt-3.22.2-x86_64.iso
+build/media/boot_media --bios build/ubuntu/ubuntu-24.04.4-live-server-amd64.iso
+```
+
+The [SeaBIOS CD boot path](https://github.com/coreboot/seabios/blob/rel-1.17.0/src/cdrom.c)
+uses the initial catalog entry. A zero segment defaults to 07c0h and the
+transfer rounds up to whole optical sectors. This check requires the x86
+platform, no emulation, a valid catalog checksum and a nonempty transfer
+within the disc and conventional memory from 0x500 up to 0xa0000. It reads
+that transfer without trying to interpret its instructions. Later entries
+are ignored in this mode.
+
+Both Alpine 3.22.2 virt x86-64 and Ubuntu 24.04.4 Server amd64 requested
+2,048 bytes at physical address 31,744 (0x7c00). The catalog and boot
+LBAs were 55 and 56 for Alpine, 998 and 999 for Ubuntu. The ARM64 Ubuntu
+ISO failed the BIOS check and passed the UEFI ARM64 check. See the
+[SeaBIOS lab](../../docs/seabios.md) for execution from reset.
+
+## What the UEFI check covers
 
 The [UEFI optical boot format](https://uefi.org/specs/UEFI/2.10/13_Protocols_Media_Access.html#iso-9660-and-el-torito)
 uses an EFI partition referenced by the

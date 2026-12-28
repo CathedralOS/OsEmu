@@ -190,3 +190,21 @@ read as zeroes. The controller recorded 35 commands, zero errors and
 reported 144 sectors written, including the 128 sectors zeroed with
 [Write Zeroes](https://github.com/torvalds/linux/blob/v6.8/drivers/nvme/host/core.c#L847-L868).
 One sparse page remained allocated.
+
+### Format, trim and remount ext4
+
+This test creates a 32 MiB filesystem at the start of another blank
+64 GiB namespace. It writes a file, trims free space, unmounts,
+evicts Linux caches and reads the file after remounting. It uses
+only the installer initramfs.
+
+```
+build/reset/osemu_reset --ram=4096 --nvme-msi --boot=cd --steps=30000000000 \
+  '--shell=b=/bin/busybox; $b mkdir -p /proc /sys /dev /mnt; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b mount -t devtmpfs devtmpfs /dev; /sbin/modprobe nvme; /sbin/modprobe ext4; $b sleep 2; n=/dev/nvme0n1; /sbin/mkfs.ext4 -F -b 4096 -E discard,lazy_itable_init=0,lazy_journal_init=0 $n 8192 && $b mount -t ext4 $n /mnt && { echo NVME-$((13*17)) > /mnt/proof; $b sync; /bin/fstrim -v /mnt; $b umount /mnt && echo 3 > /proc/sys/vm/drop_caches && $b mount -t ext4 $n /mnt && $b cat /mnt/proof && $b umount /mnt; }; $b cat /sys/block/nvme0n1/stat' \
+  --sparse=64,64 --map-iso build/nvme.iso "$VARS" < "$CODE" \
+  > build/nvme-ext4.serial 2> build/nvme-ext4.log
+```
+
+The same kernel returned `/mnt: 25112576 bytes trimmed` and
+`NVME-221`. The controller completed 182 commands without errors and
+delivered 160 MSI messages. The final sparse image used 97 pages.

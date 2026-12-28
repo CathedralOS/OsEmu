@@ -90,6 +90,11 @@ a step boundary. It includes the CPU, RAM, device state, chipset, clock
 phase and caller's step number. Cold firmware, attached storage and
 host-side input schedules are outside this format.
 
+The [cold PC checkpoint](machines/cold_checkpoint/) preserves a
+long-mode OVMF boot, including firmware, interrupt controllers, VGA and
+PIIX optical transfers. The reset runner can resume with a new serial
+command, input schedule or frame capture. Reattach the original ISO.
+
 ```
 omega build --compare-tests machines/replay/build.omg
 omega build --compare-tests machines/checkpoint/build.omg

@@ -1,0 +1,332 @@
+// OSFC v1. All integer fields are little endian. The immutable firmware
+// and mutable variable store travel with the image. The ISO stays external.
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+use {osemu_core}/pages.omg;
+use {osemu_pc}/platform.omg as cold;
+use {osemu_pc}/pc.omg;
+use {osemu_flash}/flash.omg;
+use {osemu_fw_cfg}/fw_cfg.omg;
+use {osemu_ide}/ide.omg;
+use {osemu_devices}/checkpoint.omg as devices;
+use {osemu_storage_state}/storage_state.omg as drives;
+use {osemu_ioapic}/checkpoint.omg as apic;
+use {osemu_vga}/checkpoint.omg as video;
+use {osemu_vga}/vga.omg;
+use {osemu_lapic}/lapic.omg;
+use {osemu_ioapic}/ioapic.omg;
+use {silicon_core}/binary_codec.omg as codec;
+use {silicon_x86}/checkpoint.omg as processor;
+use {silicon_x86}/cpu.omg;
+
+const MAGIC: u64 = 0x0080_0001_4346534Fu64;
+const CPU: u64 = 128u64;
+const IO: u64 = CPU + |processor|::SIZE;
+const IRQ: u64 = IO + |devices|::SIZE;
+const VGA: u64 = IRQ + |apic|::SIZE;
+const STORAGE: u64 = VGA + |video|::SIZE;
+public const FIXED: u64 = STORAGE + |drives|::SIZE;
+
+public data Status [copy] {
+    case Ok;
+    case Format;
+    case Checksum;
+    case Machine;
+    case Disc;
+    case Cpu;
+    case Ports;
+    case Interrupts;
+    case Display;
+    case Storage;
+    case Pages;
+}
+
+public data Header [copy] {
+    valid: bool8;
+    step: u64;
+    ram: u64;
+    vram: u64;
+    code: u64;
+    vars: u64;
+    ram_start: u64;
+    vram_start: u64;
+}
+
+// Untrusted lengths are checked before the caller takes any sub-slices.
+public machine header(
+    src: @[u8]
+) -> Header
+    reaches none
+{
+    transition src.length >= FIXED {
+        true -> parse(src),
+        false -> Header { .. }
+    }
+
+    machine parse(
+        src: @[u8]
+    ) -> Header
+        requires src.length >= FIXED
+        reaches none
+    {
+        let code: u64 = |b|::load_u64_le(src, 40u64);
+        let vars: u64 = |b|::load_u64_le(src, 48u64);
+        let ram: u64 = |b|::load_u64_le(src, 24u64);
+        let vram: u64 = |b|::load_u64_le(src, 32u64);
+        let start: u64 = FIXED +% code +% vars;
+        let split: u64 = start +% |b|::load_u64_le(src, 72u64);
+        let ok: bool8 = |b|::load_u64_le(src, 8u64) == MAGIC && |flash|::layout(code, vars).valid && |pages|::supported(ram) && |pages|::supported(vram)
+            && split >= start && split <= src.length && |b|::load_u32_le(src, 100u64) == 0u32 && |b|::load_u64_le(src, 112u64) == 0u64 && |b|::load_u64_le(
+            src,
+            120u64
+        ) == 0u64;
+        Header {
+            valid: ok,
+            step: |b|::load_u64_le(src, 16u64),
+            code: code,
+            vars: vars,
+            ram: ram,
+            vram: vram,
+            ram_start: start,
+            vram_start: split
+        }
+    }
+}
+
+machine valid_flash(
+    size: u64,
+    target: u64,
+    command: u8,
+    errors: u8,
+    cleared: bool8
+) -> bool8
+    reaches none
+{
+    target < size && (errors & 0x30u8) == errors && (!cleared || errors == 0u8) && (command == 0u8 || command == 0x70u8 || command == 0x40u8 || (command == 0x20u8
+        && (target & 4095u64) == 0u64))
+}
+
+machine supported<'m>(
+    system: @|cold|::System<'m>
+) -> bool8
+    reaches none
+{
+    system.memory.ram.base == 0u64 && system.memory.rom.legacy && system.memory.rom.ignore_code_writes && |flash|::layout(
+        system.memory.rom.code.length,
+        system.memory.rom.vars.length
+    ).valid && system.video.capacity == system.vram.length && system.disk.fixed_ports && system.disk.drive.media.length == 0u64 && !system.sata.present
+        && system.disk.second in |ide|::Secondary::Absent && !system.optical.present && system.disk.cd.media.length == system.disc.length
+}
+
+public machine measure<'m>(
+    system: @|cold|::System<'m>
+) -> u64
+    reaches none
+{
+    let ram: u64 = |pages|::measure(@system.memory.ram.data_bytes[..]);
+    let vram: u64 = |pages|::measure(@system.vram[..]);
+    let ok: bool8 = supported(system) && ram != |pages|::INVALID && vram != |pages|::INVALID;
+    transition ok {
+        true -> FIXED +% system.memory.rom.code.length +% system.memory.rom.vars.length +% ram +% vram,
+        false -> 0u64
+    }
+}
+
+machine bit(
+    flag: bool8
+) -> u8
+    reaches none
+{
+    transition flag {
+        true -> 1u8,
+        false -> 0u8
+    }
+}
+
+// The next cold active_slice derives a new fetch aperture before any
+// instruction. Exclude the previous aperture from the durable CPU policy.
+machine save_cpu(
+    state: @|cpu|::Cpu,
+    out: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    mutable next: |cpu|::Cpu = $state;
+    next.code_cache.ram_start = 0u64;
+    next.code_cache.ram_end = 0u64;
+    |processor|::save(@next, out) in |processor|::Status::Ok
+}
+
+public machine save<'m>(
+    board: @|pc|::Pc,
+    system: @|cold|::System<'m>,
+    step: u64,
+    out: @mutable [u8]
+) -> Status
+    reaches none
+{
+    let start: u64 = FIXED +% system.memory.rom.code.length +% system.memory.rom.vars.length;
+    let split: u64 = start +% |pages|::measure(@system.memory.ram.data_bytes[..]);
+    let flash_ok: bool8 = valid_flash(
+        system.memory.rom.vars.length,
+        system.memory.rom.target,
+        system.memory.rom.command,
+        system.memory.rom.errors,
+        system.memory.rom.cleared
+    );
+    let ready: bool8 = supported(system) && flash_ok && |fw_cfg|::valid_cursor(@board.config) && board.phase < 64u8 && system.pit_shift <= 4u8
+        && (system.pit_group as u64) < (1u64 <<% (system.pit_shift as u64));
+    let result: Status = match {
+        !ready -> Status::Machine,
+        out.length < FIXED -> Status::Format,
+        !save_cpu(@board.processor, @mutable out[CPU..IO]) -> Status::Cpu,
+        !|devices|::save(@board.devices, @board.pci, @mutable out[IO..IRQ]) -> Status::Ports,
+        !|apic|::save(@system.local, @system.io, @mutable out[IRQ..VGA]) -> Status::Interrupts,
+        !|video|::save(@system.video, @mutable out[VGA..STORAGE]) -> Status::Display,
+        !|drives|::save(@system.disk, @system.sata, @system.optical, system.disc.length, @mutable out[STORAGE..FIXED]) -> Status::Storage,
+        start >= FIXED && split >= start && split <= out.length -> {
+            let ok: bool8 = |slice|::copy_bytes_range(system.memory.rom.code, out, 0u64, FIXED, system.memory.rom.code.length) && |slice|::copy_bytes_range(
+                @system.memory.rom.vars[..],
+                out,
+                0u64,
+                FIXED +% system.memory.rom.code.length,
+                system.memory.rom.vars.length
+            ) && |pages|::save(@system.memory.ram.data_bytes[..], @mutable out[start..split]) && |pages|::save(@system.vram[..], @mutable out[split..]);
+            match ok {
+                true -> seal(board, system, step, split - start, out),
+                false -> Status::Pages
+            }
+        },
+        _ -> Status::Format
+    };
+    result
+}
+
+machine seal<'m>(
+    board: @|pc|::Pc,
+    system: @|cold|::System<'m>,
+    step: u64,
+    payload: u64,
+    out: @mutable [u8]
+) -> Status
+    requires out.length >= FIXED
+    reaches none
+{
+    |slice|::fill_bytes(@mutable out[..CPU], 0u8);
+    |b|::store_u64_le(out, 8u64, MAGIC);
+    |b|::store_u64_le(out, 16u64, step);
+    |b|::store_u64_le(out, 24u64, system.memory.ram.data_bytes.length);
+    |b|::store_u64_le(out, 32u64, system.vram.length);
+    |b|::store_u64_le(out, 40u64, system.memory.rom.code.length);
+    |b|::store_u64_le(out, 48u64, system.memory.rom.vars.length);
+    |b|::store_u64_le(out, 56u64, system.disc.length);
+    |b|::store_u64_le(out, 64u64, |codec|::fnv1a_hash_bytes(system.disc));
+    |b|::store_u64_le(out, 72u64, payload);
+    |b|::store_u64_le(out, 80u64, board.config.cursor);
+    |b|::store_u32_le(out, 88u64, board.config.selector as u32);
+    out[92] = board.phase;
+    out[93] = system.pit_shift;
+    out[94] = system.pit_group;
+    out[95] = bit(system.pit_edge);
+    out[96] = system.memory.rom.command;
+    out[97] = system.memory.rom.errors;
+    out[98] = bit(system.memory.rom.cleared);
+    out[99] = bit(system.sata_dirty);
+    |b|::store_u64_le(out, 104u64, system.memory.rom.target);
+    let sum: u64 = |codec|::fnv1a_hash_bytes(@out[8..]);
+    |b|::store_u64_le(out, 0u64, sum);
+    Status::Ok
+}
+
+// Validate variable-length payloads and all candidate devices before
+// publishing RAM, VRAM or flash. The storage decoder is itself atomic.
+public machine restore<'m>(
+    board: @mutable |pc|::Pc,
+    system: @mutable |cold|::System<'m>,
+    src: @[u8]
+) -> Status
+    reaches none
+{
+    let h: Header = header(src);
+    let end: u64 = FIXED +% h.code;
+    let result: Status = match {
+        !h.valid || src.length < FIXED -> Status::Format,
+        !supported(@$system) || h.ram != system.memory.ram.data_bytes.length || h.vram != system.vram.length || h.vars != system.memory.rom.vars.length || h.code != system.memory.rom.code.length ->
+            Status::Machine,
+        |b|::load_u64_le(src, 0u64) != |codec|::fnv1a_hash_bytes(@src[8..]) -> Status::Checksum,
+        |b|::load_u64_le(src, 56u64) != system.disc.length || |b|::load_u64_le(src, 64u64) != |codec|::fnv1a_hash_bytes(system.disc) -> Status::Disc,
+        FIXED <= end && end <= h.ram_start && h.ram_start <= h.vram_start && h.vram_start <= src.length -> {
+            let ready: bool8 = |slice|::bytes_equal(@src[FIXED..end], system.memory.rom.code) && |pages|::validate(h.ram, @src[h.ram_start..h.vram_start])
+                && |pages|::validate(h.vram, @src[h.vram_start..]);
+            let status: Status = match ready {
+                true -> registers(board, system, @src[..FIXED]),
+                false -> Status::Pages
+            };
+            match status in Status::Ok {
+                true -> {
+                    _ = |slice|::copy_bytes_range(src, system.memory.rom.vars, end, 0u64, h.vars);
+                    _ = |pages|::restore(system.memory.ram.data_bytes, @src[h.ram_start..h.vram_start]);
+                    _ = |pages|::restore(system.vram, @src[h.vram_start..]);
+                },
+                false -> {}
+            };
+            status
+        },
+        _ -> Status::Format
+    };
+    result
+}
+
+machine registers<'m>(
+    board: @mutable |pc|::Pc,
+    system: @mutable |cold|::System<'m>,
+    src: @[u8]
+) -> Status
+    requires src.length == FIXED
+    reaches none
+{
+    mutable next: |pc|::Pc = |pc|::start(0u64);
+    next.config = board.config;
+    next.config.selector = (|b|::load_u32_le(src, 88u64) & 65535u32) as u16;
+    next.config.cursor = |b|::load_u64_le(src, 80u64);
+    next.phase = src[92];
+    next.processor = board.processor;
+    next.processor.code_cache.ram_start = 0u64;
+    next.processor.code_cache.ram_end = 0u64;
+    mutable local: |lapic|::Local = |lapic|::reset();
+    mutable io: |ioapic|::Controller = |ioapic|::reset();
+    mutable display: |vga|::Controller = |vga|::reset(system.vram.length);
+    let target: u64 = |b|::load_u64_le(src, 104u64);
+    let valid: bool8 = |fw_cfg|::valid_cursor(@next.config) && |b|::load_u32_le(src, 88u64) <= 65535u32 && next.phase < 64u8 && src[93] <= 4u8
+        && (src[94] as u64) < (1u64 <<% (src[93] as u64)) && src[95] <= 1u8 && src[98] <= 1u8 && src[99] <= 1u8 && valid_flash(
+        system.memory.rom.vars.length,
+        target,
+        src[96],
+        src[97],
+        src[98] == 1u8
+    );
+    let status: Status = match {
+        !valid -> Status::Format,
+        !(|processor|::restore(@mutable next.processor, @src[CPU..IO]) in |processor|::Status::Ok) -> Status::Cpu,
+        !|devices|::restore(@mutable next.devices, @mutable next.pci, @src[IO..IRQ]) -> Status::Ports,
+        !|apic|::restore(@mutable local, @mutable io, @src[IRQ..VGA]) -> Status::Interrupts,
+        !|video|::restore(@mutable display, @src[VGA..STORAGE]) -> Status::Display,
+        !|drives|::restore(@mutable system.disk, @mutable system.sata, @mutable system.optical, system.disc.length, @src[STORAGE..FIXED]) -> Status::Storage,
+        _ -> {
+            $board = next;
+            system.local = local;
+            system.io = io;
+            system.video = display;
+            system.pit_shift = src[93];
+            system.pit_group = src[94];
+            system.pit_edge = src[95] == 1u8;
+            system.memory.rom.command = src[96];
+            system.memory.rom.errors = src[97];
+            system.memory.rom.cleared = src[98] == 1u8;
+            system.memory.rom.target = target;
+            system.sata_dirty = src[99] == 1u8;
+            Status::Ok
+        }
+    };
+    status
+}

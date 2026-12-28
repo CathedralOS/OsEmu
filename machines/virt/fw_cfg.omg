@@ -1,0 +1,279 @@
+// ARM's MMIO fw_cfg selector and directory numbers are big endian.
+// The file stream is byte-addressed. The optional DMA feature is absent.
+use acpi.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+
+public const BASE: u64 = 0x09020000u64;
+public const LOADER: u64 = 18u64 * 128u64;
+public const SIZE: u64 = 8u64;
+
+public data Position [copy] {
+    valid: bool8;
+    selector: u16;
+    cursor: u64;
+}
+
+public data Device [copy] {
+    present: bool8;
+    selector: u16;
+    cursor: u64;
+    tables: |acpi|::Tables;
+}
+
+public machine install(
+    d: @mutable Device,
+    disk: bool8,
+    target: bool8
+)
+    reaches none
+{
+    d.present = true;
+    d.cursor = 0u64;
+    d.selector = 0u16;
+    |acpi|::build(@mutable d.tables, disk, target);
+}
+
+// Table bytes are a pure function of attached devices. Keep only the
+// selected file and the offset of the next byte in OSAV.
+public machine save(
+    d: @Device,
+    out: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let valid: bool8 = out.length == SIZE && d.present && d.cursor <= length(d.selector);
+    match valid && out.length == SIZE {
+        true -> |bytes|::store_u64_le(out, 0u64, (d.cursor <<% 16u64) | (d.selector as u64)),
+        false -> {}
+    };
+    valid
+}
+
+public machine decode(
+    src: @[u8]
+) -> Position
+    reaches none
+{
+    let value: u64 = match src.length == SIZE {
+        true -> |bytes|::load_u64_le(src, 0u64),
+        false -> 0u64
+    };
+    let selector: u16 = (value & 65535u64) as u16;
+    let cursor: u64 = value >> 16u64;
+    Position {
+        valid: src.length == SIZE && cursor <= length(selector),
+        selector: selector,
+        cursor: cursor
+    }
+}
+
+public machine select(
+    d: @mutable Device,
+    value: u64
+)
+    reaches none
+{
+    d.selector = ((((value & 255u64) << 8u64) | ((value >> 8u64) & 255u64)) & 65535u64) as u16;
+    d.cursor = 0u64;
+}
+
+machine literal(
+    name: @[u8],
+    at: u64
+) -> u8
+    reaches none
+{
+    transition at < name.length {
+        true -> name[at],
+        false -> 0u8
+    }
+}
+
+machine little(
+    value: u64,
+    at: u64
+) -> u8
+    reaches none
+{
+    ((value >>((at & 7u64) * 8u64)) & 255u64) as u8
+}
+
+machine filename(
+    root: bool8,
+    at: u64
+) -> u8
+    reaches none
+{
+    transition root {
+        true -> literal("etc/acpi/rsdp", at),
+        false -> literal("etc/acpi/tables", at)
+    }
+}
+
+machine allocate(
+    root: bool8,
+    at: u64
+) -> u8
+    reaches none
+{
+    transition {
+        at == 0u64 -> 1u8,
+        at == 60u64 && root -> 16u8,
+        at == 60u64 -> 64u8,
+        at == 64u64 && root -> 2u8,
+        at == 64u64 -> 1u8,
+        _ -> filename(root, at -% 4u64)
+    }
+}
+
+machine pointer(
+    root: bool8,
+    offset: u64,
+    at: u64
+) -> u8
+    reaches none
+{
+    transition {
+        at == 0u64 -> 2u8,
+        at < 60u64 -> filename(root, at -% 4u64),
+        at < 116u64 -> filename(false, at -% 60u64),
+        at < 120u64 -> little(offset, at -% 116u64),
+        at == 120u64 -> 8u8,
+        _ -> 0u8
+    }
+}
+
+machine checksum(
+    root: bool8,
+    start: u64,
+    length: u64,
+    at: u64
+) -> u8
+    reaches none
+{
+    transition {
+        at == 0u64 -> 3u8,
+        at < 60u64 -> filename(root, at -% 4u64),
+        at < 64u64 && root && length == 20u64 -> little(8u64, at -% 60u64),
+        at < 64u64 && root -> little(32u64, at -% 60u64),
+        at < 64u64 -> little(start +% 9u64, at -% 60u64),
+        at < 68u64 -> little(start, at -% 64u64),
+        at < 72u64 -> little(length, at -% 68u64),
+        _ -> 0u8
+    }
+}
+
+// BIOS linker loader. EDK2 discovers the installed tables from the
+// source of each ADD_POINTER command, in dependency order.
+machine loader(
+    dsdt: u64,
+    position: u64
+) -> u8
+    reaches none
+{
+    let record: u64 = position >> 7u64;
+    let at: u64 = position & 127u64;
+    transition {
+        record < 2u64 -> allocate(record == 1u64, at),
+        record == 2u64 -> pointer(false, |acpi|::FADT + 140u64, at),
+        record < 8u64 -> pointer(false, |acpi|::XSDT + 36u64 +% ((record -% 3u64) *% 8u64), at),
+        record == 8u64 -> pointer(true, 24u64, at),
+        record == 9u64 -> checksum(false, 0u64, dsdt, at),
+        record == 10u64 -> checksum(false, |acpi|::FADT, 276u64, at),
+        record == 11u64 -> checksum(false, |acpi|::MADT, 148u64, at),
+        record == 12u64 -> checksum(false, |acpi|::GTDT, 96u64, at),
+        record == 13u64 -> checksum(false, |acpi|::MCFG, 44u64, at),
+        record == 14u64 -> checksum(false, |acpi|::SPCR, 80u64, at),
+        record == 15u64 -> checksum(false, |acpi|::XSDT, 76u64, at),
+        record == 16u64 -> checksum(true, 0u64, 20u64, at),
+        _ -> checksum(true, 0u64, |acpi|::RSDP, at)
+    }
+}
+
+public machine length(
+    key: u16
+) -> u64
+    reaches none
+{
+    transition {
+        key == 0u16 || key == 1u16 -> 4u64,
+        key == 5u16 || key == 15u16 -> 2u64,
+        key == 0x19u16 -> 196u64,
+        key == 0x20u16 -> |acpi|::RSDP,
+        key == 0x21u16 -> |acpi|::SIZE,
+        key == 0x22u16 -> LOADER,
+        _ -> 0u64
+    }
+}
+
+machine directory(
+    position: u64
+) -> u8
+    reaches none
+{
+    let at: u64 = (position -% 4u64) & 63u64;
+    let index: u64 = (position -% 4u64) >> 6u64;
+    let key: u16 = ((0x20u64 +% index) & 255u64) as u16;
+    let size: u64 = length(key);
+    transition {
+        position < 3u64 -> 0u8,
+        position == 3u64 -> 3u8,
+        at < 4u64 -> little(size, 3u64 -% at),
+        at == 5u64 -> (key & 255u16) as u8,
+        index == 2u64 -> literal("etc/table-loader", at -% 8u64),
+        _ -> filename(index == 0u64, at -% 8u64)
+    }
+}
+
+machine byte(
+    d: @Device,
+    at: u64
+) -> u8
+    reaches none
+{
+    transition {
+        d.selector == 0u16 -> literal("QEMU", at),
+        d.selector == 0x19u16 -> directory(at),
+        d.selector == 0x20u16 && at < |acpi|::RSDP -> d.tables.root[at],
+        d.selector == 0x21u16 && at < |acpi|::SIZE -> d.tables.blob[at],
+        d.selector == 0x22u16 -> loader(d.tables.dsdt, at),
+        at == 0u64 -> 1u8,
+        _ -> 0u8
+    }
+}
+
+public machine read(
+    d: @mutable Device,
+    width: u64
+) -> u64
+    reaches none
+{
+    let limit: u64 = length(d.selector);
+    collect(d, width, limit, 0u64, 0u64)
+}
+
+machine collect(
+    d: @mutable Device,
+    width: u64,
+    limit: u64,
+    i: u64,
+    value: u64
+) -> u64
+    requires i <= 8u64
+    terminates by 8u64 - i
+    reaches none
+{
+    let active: bool8 = i < width && i < 8u64 && d.cursor < limit;
+    let next: u64 = match active {
+        true -> {
+            let v: u8 = byte(d, d.cursor);
+            d.cursor = d.cursor +% 1u64;
+            value | ((v as u64) << (i *% 8u64))
+        },
+        false -> value
+    };
+    transition active && i < 8u64 {
+        true -> collect(d, width, limit, i + 1u64, next),
+        false -> next
+    }
+}

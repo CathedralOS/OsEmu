@@ -419,13 +419,25 @@ public machine main()
         @flag[skip..skip + 8u64],
         "--reboot"
     );
-    let next: u64 = match reboot {
+    let profile: u64 = match reboot {
         true -> index +% 1u64,
         false -> index
     };
-    let selected: |args|::ArgumentRead = match reboot && skip <= 29u64 {
-        true -> |args|::ProcessArgumentReader::read_argument(next, @mutable flag[skip..skip + 4096u64]),
+    let platform: |args|::ArgumentRead = match reboot && skip <= 29u64 {
+        true -> |args|::ProcessArgumentReader::read_argument(profile, @mutable flag[skip..skip + 4096u64]),
         false -> policy
+    };
+    let acpi: bool8 = platform in |args|::ArgumentRead::Ok && platform.length == 6u64 && skip <= 29u64 && |slice|::bytes_equal(
+        @flag[skip..skip + 6u64],
+        "--acpi"
+    );
+    let next: u64 = match acpi {
+        true -> profile +% 1u64,
+        false -> profile
+    };
+    let selected: |args|::ArgumentRead = match acpi && skip <= 29u64 {
+        true -> |args|::ProcessArgumentReader::read_argument(next, @mutable flag[skip..skip + 4096u64]),
+        false -> platform
     };
     let view: bool8 = selected in |args|::ArgumentRead::Ok && selected.length == 9u64 && skip <= 29u64 && |slice|::bytes_equal(
         @flag[skip..skip + 9u64],
@@ -453,14 +465,15 @@ public machine main()
     };
     let step: u64 = target (mode);
     let max_save: u64 = |snapshot|::firmware_limit(memory);
-    let staged_boot: bool8 = store.length != 0u64 || view || reboot;
+    let staged_boot: bool8 = store.length != 0u64 || view || reboot || acpi;
     let large: bool8 = match !staged_boot && (uefi(mode) || uefi_load(mode)) {
         true -> blocks? large_disk(base +% 2u64),
         false -> false
     };
     let code: i32 = match {
         invalid -> fail("expected --rtc or --rtc=YYYY-MM-DD in 2000..2099"),
-        |drive|::selected(mode) && skip <= input.length -> blocks? target_mode(mode, @input[..skip], base +% 1u64, max_save, view, store, reboot),
+        |drive|::selected(mode) && skip <= input.length -> blocks? target_mode(mode, @input[..skip], base +% 1u64, max_save, view, store, reboot, acpi),
+        acpi && !uefi(mode) -> fail("--acpi requires a fresh firmware boot or device tree"),
         reboot && ((!uefi(mode) && !uefi_load(mode)) || |slice|::bytes_equal(mode, "--uefi-dtb")) -> fail("--reboot requires a firmware boot or restore"),
         store.length != 0u64 && !exports(mode) -> fail("--vars-out requires a UEFI shell or a non-saving firmware dialog"),
         view && !uefi(mode) && !uefi_load(mode) -> fail("--map-iso requires an ARM64 firmware mode"),
@@ -473,7 +486,7 @@ public machine main()
                 true -> max_save,
                 false -> 0u64
             };
-            blocks? |drive|::launch::<TargetVirt, MappedVirt>("", "", base +% 1u64, input, limit, view, store, reboot)
+            blocks? |drive|::launch::<TargetVirt, MappedVirt>("", "", base +% 1u64, input, limit, view, store, reboot, acpi)
         },
         large && uefi(mode) -> blocks? |optical|::run::<Virt>(base +% 1u64, true, input, 0u64),
         large && uefi_load(mode) -> blocks? |optical|::run::<Virt>(base +% 1u64, true, input, max_save),
@@ -516,6 +529,7 @@ machine usage(
     |stderr|::ErrorConsole::write_line("       --rtc=YYYY-MM-DD after any --server option sets midnight UTC on a fresh boot (2000..2099)");
     |stderr|::ErrorConsole::write_line("       put --vars-out[=NEW.fd] first to export the variable bank after a matched firmware dialog");
     |stderr|::ErrorConsole::write_line("       --reboot after any RAM and clock options follows PSCI reset within the firmware run budget");
+    |stderr|::ErrorConsole::write_line("       --acpi after any --reboot and before --map-iso enables ACPI for a fresh UEFI boot");
     |stderr|::ErrorConsole::write_line("       osemu_arm64 [--rtc] --fb-dtb|--fb-shell=COMMAND initrd [disk] < Image");
     |stderr|::ErrorConsole::write_line("       osemu_arm64 --fb-ppm < frame.xrgb > frame.ppm");
     |stderr|::ErrorConsole::write_line("       osemu_arm64 [--rtc] --live-login|--live-dialog=PLAN|--live-dtb|--save-live-at=STEP initrd disk.iso < Image");
@@ -534,7 +548,8 @@ machine target_mode(
     maximum: u64,
     view: bool8,
     store: @[u8],
-    reboot: bool8
+    reboot: bool8,
+    acpi: bool8
 ) -> i32
     blocks?
     terminates?
@@ -562,6 +577,7 @@ machine target_mode(
                     };
                     match {
                         limit != 0u64 && prefix(header).rtc -> fail("a firmware checkpoint restores its own RTC"),
+                        acpi && limit != 0u64 -> fail("a firmware checkpoint restores its own ACPI profile"),
                         reboot && |slice|::bytes_equal(mode, "--uefi-dtb") -> fail("--reboot requires a firmware boot or restore"),
                         store.length != 0u64 && !exports(mode) -> fail("--vars-out requires a UEFI shell or a non-saving firmware dialog"),
                         (limit != 0u64 || uefi(mode)) && !invalid_dialog(mode) -> {
@@ -573,7 +589,8 @@ machine target_mode(
                                 limit,
                                 view,
                                 store,
-                                reboot
+                                reboot,
+                                acpi
                             )
                         },
                         _ -> fail("expected a UEFI mode after --target-out=NEW.osad")
@@ -661,7 +678,11 @@ machine staged(
     };
     let code: i32 = match {
         cut >= |drive|::HEADER && cut <= media.length && media.length >= |drive|::HEADER -> {
-            let policy: |drive|::Policy = |drive|::Policy { store: media[24], reboot: media[25] == 1u8 };
+            let policy: |drive|::Policy = |drive|::Policy {
+                store: media[24],
+                reboot: media[25] == 1u8,
+                acpi: media[26] == 1u8
+            };
             let result: i32 = match uefi_load(mode) {
                 true ->
                     firmware_resume(
@@ -868,7 +889,7 @@ machine cold(
         save != DIALOG && save != STOP && save > limit -> fail("firmware target exceeds the boot budget"),
         ram.length >= size && size >= 4096u64 -> {
             let attached: bool8 = arena.length != 0u64;
-            let length: u64 = |tree|::firmware_disks(@mutable ram[..4096], size, media.length != 0u64 || iso.length != 0u64, attached);
+            let length: u64 = |tree|::firmware_profile(@mutable ram[..4096], size, media.length != 0u64 || iso.length != 0u64, attached, policy.acpi);
             match {
                 length == 0u64 || length > 4096u64 -> fail("cannot create firmware device tree"),
                 |slice|::bytes_equal(options, "--uefi-dtb") -> output(@ram[..length]),
@@ -876,6 +897,10 @@ machine cold(
                     mutable b: |board|::Board = |board|::boot_disk(@mutable ram[..size], media, iso);
                     b.target = |mmio|::attach_target(arena, $layout);
                     b.flash = |nor|::attach(code, variables);
+                    match policy.acpi {
+                        true -> |board|::install_acpi(@mutable b),
+                        false -> {}
+                    };
                     b.scaled = |snapshot|::server_ram(size);
                     install_clock(@mutable b, seconds);
                     mutable state: |cpu|::Cpu = |board|::firmware_cpu();
@@ -1304,7 +1329,7 @@ public machine renew_boot_tree<'a, 's>(
     let attached: bool8 = b.target in |mmio|::Socket::Disk;
     let ok: bool8 = match !session.active && b.ram.data_bytes.length >= 4096u64 {
         true -> {
-            let length: u64 = |tree|::firmware_disks(@mutable b.ram.data_bytes[..4096], size, disk, attached);
+            let length: u64 = |tree|::firmware_profile(@mutable b.ram.data_bytes[..4096], size, disk, attached, b.cfg.present);
             length > 0u64 && length <= 4096u64
         },
         false -> false

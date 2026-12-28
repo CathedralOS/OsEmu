@@ -3,6 +3,8 @@ use nor.omg;
 use firmware_state.omg;
 use state.omg as registers;
 use snapshot.omg;
+use fw_cfg.omg;
+use acpi.omg;
 use {osemu_gic}/gic.omg;
 use {osemu_ata}/sparse.omg;
 use {osemu_virtio_blk}/mmio.omg;
@@ -542,6 +544,9 @@ machine firmware_restart()
     b.transport.ring.isr = 1u8;
     b.target_transport.ring.sequence = 41u16;
     |board|::install_rtc(@mutable b);
+    |board|::install_acpi(@mutable b);
+    |fw_cfg|::select(@mutable b.cfg, 0x2200u64);
+    check(|fw_cfg|::read(@mutable b.cfg, 4u64) == 1u64);
     b.rtc.phase = 100u64;
     b.rtc.enabled = true;
     b.rtc.raw = true;
@@ -553,6 +558,7 @@ machine firmware_restart()
     b.pending = true;
     b.byte = 42u8;
     check(|board|::restart(@mutable c, @mutable b));
+    check(b.cfg.present && b.cfg.selector == 0u16 && b.cfg.cursor == 0u64 && b.cfg.tables.dsdt == 274u64);
     check(c.pc == 0u64 && c.x[0] == 0u64 && c.nzcv == 0x40000000u64 && c.exclusive_bytes == 0u64);
     check(c.retired == 27u64 && c.cycles == 1u64 && c.sys.clock.count == 280u64 && c.sys.clock.virtual.control == 0u64);
     check(b.cpu_phase == 7u64 && b.scaled && b.uart_phase == 92u64 && !b.pending && b.byte == 0u8);
@@ -729,7 +735,7 @@ machine server_snapshot_header()
     |bytes|::store_u64_le(@mutable header[..], 16u64, 0x40000000u64);
     |bytes|::store_u64_le(@mutable header[..], 24u64, 3825512448u64);
     header[32] = 63u8; // read-only disk, RTC and CPU phase 15
-    let max: u64 = |snapshot|::firmware_limit(0x40000000u64);
+    let max: u64 = |snapshot|::firmware_limit(0x40000000u64) -% |fw_cfg|::SIZE;
     let info: |snapshot|::Info = |snapshot|::inspect_header(@header[..], max);
     check(info.valid && info.firmware && info.scaled && info.rtc && info.cpu_phase == 15u64 && info.read_only);
     check(!|snapshot|::inspect_header(@header[..39], max).valid);
@@ -757,6 +763,23 @@ machine server_snapshot_header()
     header[32] = 63u8;
     let large: |snapshot|::Info = |snapshot|::inspect_header(@header[..], max +% |registers|::TARGET_SIZE);
     check(large.valid && large.target && large.firmware && large.scaled && large.cpu_phase == 15u64);
+    header[4] = 8u8;
+    let bound: u64 = |snapshot|::firmware_limit(0x40000000u64);
+    let tables: |snapshot|::Info = |snapshot|::inspect_header(@header[..], bound);
+    check(tables.valid && tables.acpi && tables.scaled && !tables.target);
+    check(!|snapshot|::inspect_header(@header[..], max).valid);
+    header[32] = 127u8;
+    check(!|snapshot|::inspect_header(@header[..], bound).valid);
+    let both: |snapshot|::Info = |snapshot|::inspect_header(@header[..], bound +% |registers|::TARGET_SIZE);
+    check(both.valid && both.acpi && both.target && both.cpu_phase == 15u64);
+    header[32] = 255u8;
+    check(!|snapshot|::inspect_header(@header[..], bound +% |registers|::TARGET_SIZE).valid);
+    |bytes|::store_u64_le(@mutable header[..], 16u64, 0x10000000u64);
+    header[32] = 1u8;
+    let empty: u64 = minimal +% |fw_cfg|::SIZE;
+    check(|snapshot|::inspect_header(@header[..], empty).valid);
+    header[32] = 3u8;
+    check(!|snapshot|::inspect_header(@header[..], empty).valid);
 }
 
 machine scaled_timer_window()
@@ -894,4 +917,121 @@ machine virtio_aperture()
     _ = |board|::write(@mutable b, a, 2u64);
     _ = |board|::synchronize(@state, @mutable b);
     check(b.controller.pins == 0u64);
+}
+
+machine firmware_config_mmio()
+    satisfies VirtTests::run
+{
+    mutable ram: [u8; 32];
+    mutable b: |board|::Board = |board|::create(@mutable ram[..]);
+    mutable a: |bus|::BusAccess64 = |bus|::BusAccess64 {
+        address: |fw_cfg|::BASE,
+        width: |bus|::BusWidth::Word32,
+        kind: |bus|::BusAccessKind::DataRead,
+        privilege: |bus|::BusPrivilege::Supervisor,
+        ..
+    };
+    check(|board|::read(@mutable b, a).fault_kind == |fault|::HardwareFaultKind::UnmappedRead);
+    |board|::install_acpi(@mutable b);
+    check(|board|::read(@mutable b, a).value == 0x554d4551u64); // QEMU
+    check(|board|::read(@mutable b, a).value == 0u64 && b.cfg.cursor == 4u64);
+    a.address = |fw_cfg|::BASE + 8u64;
+    a.kind = |bus|::BusAccessKind::DataWrite;
+    check(|board|::write(@mutable b, a, 0x1900u64).fault_kind == |fault|::HardwareFaultKind::UnmappedWrite);
+    check(b.cfg.cursor == 4u64);
+    a.width = |bus|::BusWidth::Halfword16;
+    check(|board|::write(@mutable b, a, 0x1900u64).fault_kind == |fault|::HardwareFaultKind::None);
+    check(b.cfg.selector == 0x19u16 && b.cfg.cursor == 0u64);
+    a.address = |fw_cfg|::BASE;
+    a.kind = |bus|::BusAccessKind::InstructionFetch;
+    check(|board|::read(@mutable b, a).fault_kind == |fault|::HardwareFaultKind::UnmappedInstructionFetch && b.cfg.cursor == 0u64);
+    a.kind = |bus|::BusAccessKind::DataRead;
+    a.width = |bus|::BusWidth::Word32;
+    check(|board|::read(@mutable b, a).value == 0x03000000u64);
+    a.width = |bus|::BusWidth::Doubleword64;
+    check(|board|::read(@mutable b, a).value == 0x0000200024000000u64);
+    check(|board|::read(@mutable b, a).value == 0x697063612f637465u64); // etc/acpi
+    b.cfg.cursor = 68u64;
+    check(|board|::read(@mutable b, a).value == 0x00002100ec040000u64);
+    b.cfg.cursor = 132u64;
+    check(|board|::read(@mutable b, a).value == 0x0000220000090000u64);
+    |fw_cfg|::select(@mutable b.cfg, 0x19u64); // wrong byte order
+    check(|board|::read(@mutable b, a).value == 0u64 && b.cfg.cursor == 0u64);
+}
+
+machine firmware_config_position()
+    satisfies VirtTests::run
+{
+    mutable d: |fw_cfg|::Device = |fw_cfg|::Device { .. };
+    mutable dst: [u8; 8];
+    check(!|fw_cfg|::save(@d, @mutable dst[..]));
+    |fw_cfg|::install(@mutable d, true, true);
+    |fw_cfg|::select(@mutable d, 0x2100u64);
+    check(|fw_cfg|::read(@mutable d, 2u64) == 0x5344u64);
+    check(|fw_cfg|::save(@d, @mutable dst[..]));
+    let state: |fw_cfg|::Position = |fw_cfg|::decode(@dst[..]);
+    check(state.valid && state.selector == 0x21u16 && state.cursor == 2u64);
+    check(!|fw_cfg|::decode(@dst[..7]).valid && !|fw_cfg|::save(@d, @mutable dst[..7]));
+    dst[7] = 1u8;
+    check(!|fw_cfg|::decode(@dst[..]).valid);
+    d.cursor = |acpi|::SIZE + 1u64;
+    check(!|fw_cfg|::save(@d, @mutable dst[..]));
+    d.cursor = |acpi|::SIZE;
+    check(|fw_cfg|::save(@d, @mutable dst[..]) && |fw_cfg|::decode(@dst[..]).valid);
+    d.selector = 0xffffu16;
+    check(!|fw_cfg|::save(@d, @mutable dst[..]));
+    d.cursor = 0u64;
+    check(|fw_cfg|::save(@d, @mutable dst[..]) && |fw_cfg|::decode(@dst[..]).valid);
+}
+
+machine acpi_namespace()
+    satisfies VirtTests::run
+{
+    mutable t: |acpi|::Tables = |acpi|::Tables { .. };
+    |acpi|::build(@mutable t, true, true);
+    check(t.dsdt == 274u64 && |bytes|::load_u32_le(@t.blob[..], 4u64) == 274u32);
+    check(|slice|::bytes_equal(@t.blob[58..66], "ACPI0007"));
+    check(|slice|::bytes_equal(@t.blob[87..95], "ARMH0011"));
+    check(t.blob[117] == 0x86u8 && t.blob[129] == 0x89u8);
+    check(|bytes|::load_u32_le(@t.blob[..], 121u64) == |board|::UART as u32 && |bytes|::load_u32_le(@t.blob[..], 134u64) == 33u32);
+    check(|slice|::bytes_equal(@t.blob[154..162], "LNRO0005") && |slice|::bytes_equal(@t.blob[221..229], "LNRO0005"));
+    check(|bytes|::load_u32_le(@t.blob[..], 188u64) == |board|::VIRTIO as u32 && |bytes|::load_u32_le(@t.blob[..], 201u64) == 48u32);
+    check(|bytes|::load_u32_le(@t.blob[..], 255u64) == |board|::TARGET as u32 && |bytes|::load_u32_le(@t.blob[..], 268u64) == 49u32);
+    check(t.blob[|acpi|::FADT + 129u64] == 3u8 && t.blob[|acpi|::FADT + 114u64] == 16u8);
+    check(|bytes|::load_u64_le(@t.blob[..], |acpi|::MADT + 52u64) == |board|::GIC);
+    check(|bytes|::load_u64_le(@t.blob[..], |acpi|::MADT + 100u64) == |board|::GIC + 0x10000u64);
+    check(|bytes|::load_u32_le(@t.blob[..], |acpi|::GTDT + 64u64) == 27u32);
+    check(|bytes|::load_u64_le(@t.blob[..], |acpi|::SPCR + 44u64) == |board|::UART);
+    check(|bytes|::load_u64_le(@t.root[..], 24u64) == |acpi|::XSDT);
+    check(|bytes|::load_u64_le(@t.blob[..], |acpi|::XSDT + 36u64) == |acpi|::FADT);
+    |acpi|::build(@mutable t, false, true);
+    check(t.dsdt == 207u64 && |slice|::bytes_equal(@t.blob[144..148], "VR01"));
+    check(|bytes|::load_u32_le(@t.blob[..], 201u64) == 49u32 && t.blob[207] == 0u8);
+    |acpi|::build(@mutable t, false, false);
+    check(t.dsdt == 140u64 && t.blob[140] == 0u8);
+}
+
+machine acpi_linker()
+    satisfies VirtTests::run
+{
+    mutable d: |fw_cfg|::Device = |fw_cfg|::Device { .. };
+    |fw_cfg|::install(@mutable d, true, false);
+    |fw_cfg|::select(@mutable d, 0x2200u64);
+    check(|fw_cfg|::read(@mutable d, 4u64) == 1u64);
+    d.cursor = 60u64;
+    check(|fw_cfg|::read(@mutable d, 8u64) == 0x100000040u64);
+    d.cursor = 2u64 * 128u64;
+    check(|fw_cfg|::read(@mutable d, 4u64) == 2u64);
+    d.cursor = 2u64 * 128u64 + 116u64;
+    check(|fw_cfg|::read(@mutable d, 4u64) == |acpi|::FADT + 140u64 && |fw_cfg|::read(@mutable d, 1u64) == 8u64);
+    d.cursor = 7u64 * 128u64 + 116u64;
+    check(|fw_cfg|::read(@mutable d, 4u64) == |acpi|::XSDT + 68u64);
+    d.cursor = 8u64 * 128u64 + 116u64;
+    check(|fw_cfg|::read(@mutable d, 4u64) == 24u64);
+    d.cursor = 9u64 * 128u64 + 60u64;
+    check(|fw_cfg|::read(@mutable d, 8u64) == 9u64 && |fw_cfg|::read(@mutable d, 4u64) == 207u64);
+    d.cursor = 16u64 * 128u64 + 60u64;
+    check(|fw_cfg|::read(@mutable d, 8u64) == 8u64 && |fw_cfg|::read(@mutable d, 4u64) == 20u64);
+    d.cursor = 17u64 * 128u64 + 60u64;
+    check(|fw_cfg|::read(@mutable d, 8u64) == 32u64 && |fw_cfg|::read(@mutable d, 4u64) == 36u64);
 }

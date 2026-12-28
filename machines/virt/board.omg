@@ -10,6 +10,7 @@ use {osemu_gic}/gic.omg;
 use {osemu_virtio_blk}/mmio.omg;
 use {osemu_virtio_blk}/virtio_blk.omg as block;
 use nor.omg;
+use fw_cfg.omg as config;
 
 public const RAM: u64 = 0x40000000u64;
 public const UART: u64 = 0x09000000u64;
@@ -36,6 +37,7 @@ public data Board<'a> {
     target_transport: |mmio|::State;
     target: |mmio|::Socket<'a>;
     flash: |nor|::Socket<'a>;
+    cfg: |config|::Device;
     pending: bool8;
     byte: u8;
 }
@@ -59,9 +61,20 @@ public machine create<'a>(
         target_transport: |mmio|::State { .. },
         target: |mmio|::Socket::Empty,
         flash: |nor|::Socket::Empty,
+        cfg: |config|::Device { .. },
         pending: false,
         byte: 0u8
     }
+}
+
+public machine install_acpi<'a>(
+    b: @mutable Board<'a>
+)
+    reaches none
+{
+    let disk: bool8 = b.socket in |mmio|::Socket::Disk;
+    let target: bool8 = b.target in |mmio|::Socket::Disk;
+    |config|::install(@mutable b.cfg, disk, target);
 }
 
 public machine install_rtc<'a>(
@@ -97,6 +110,7 @@ public machine restart<'a>(
         false -> false,
         true -> {
             b.flash.state = |nor|::State { phase: |nor|::Phase::Array, .. };
+            |config|::select(@mutable b.cfg, 0u64);
             mutable fresh: |cpu|::Cpu = firmware_cpu();
             fresh.retired = state.retired;
             fresh.cycles = state.cycles;
@@ -210,6 +224,15 @@ machine read_low<'a>(
 {
     let result: |bus|::BusReadResult64 = match {
         b.flash in |nor|::Socket::Pair && access.address < |nor|::LIMIT -> |nor|::read(@b.flash, access),
+        b.cfg.present && access.address == |config|::BASE && access.kind == |bus|::BusAccessKind::DataRead -> {
+            let size: u64 = match access.width == |bus|::BusWidth::Doubleword64 {
+                true -> 8u64,
+                false -> width(access)
+            };
+            let value: u64 = |config|::read(@mutable b.cfg, size);
+            |bus|::ok_read64(value, 0u32)
+        },
+        b.cfg.present && access.address == |config|::BASE + 16u64 && access.kind == |bus|::BusAccessKind::DataRead -> |bus|::ok_read64(0u64, 0u32),
         access.address >= GIC && access.address < GIC + 0x20000u64 && access.kind == |bus|::BusAccessKind::DataRead -> {
             let reply: |gic|::Reply = |gic|::read(@mutable b.controller, access.address - GIC, width(access));
             match reply.handled {
@@ -266,6 +289,10 @@ machine write_low<'a>(
     let narrow: u64 = value & mask(access.width);
     let result: |bus|::BusWriteResult = match {
         b.flash in |nor|::Socket::Pair && access.address < |nor|::LIMIT -> |nor|::write(@mutable b.flash, access, value),
+        b.cfg.present && access.address == |config|::BASE + 8u64 && access.width == |bus|::BusWidth::Halfword16 && access.kind == |bus|::BusAccessKind::DataWrite -> {
+            |config|::select(@mutable b.cfg, value);
+            |bus|::ok_write(0u32)
+        },
         access.address >= GIC && access.address < GIC + 0x20000u64 && access.kind == |bus|::BusAccessKind::DataWrite -> {
             let accepted: bool8 = |gic|::write(@mutable b.controller, access.address - GIC, width(access), narrow);
             match accepted {

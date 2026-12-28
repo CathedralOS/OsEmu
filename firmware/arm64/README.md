@@ -46,6 +46,7 @@ The [flash model](../../machines/virt/nor.omg) handles 32-bit paired
 commands, status, block lock queries, programming, 128-byte write
 buffers and 256 KiB erase blocks. Variable changes are private by default.
 OSAV v5 captures the private variable bank and pending flash commands.
+Add [`--acpi`](#acpi-through-edk2) for firmware-installed ACPI tables.
 
 From the repository root, substitute your local QEMU data directory.
 The first invocation waits for `Shell> ` including its trailing space.
@@ -205,6 +206,61 @@ Linux printed `reboot: Restarting system`. The runner reported the
 restart at `0x6bd1d33f` retired instructions, then started `Boot0001`
 again and reached GRUB at `0x858a0c20`. Linux used the firmware
 device tree in this test and reported the ACPI interpreter disabled.
+
+### ACPI through EDK2
+
+Add `--acpi` to a fresh firmware boot or `--uefi-dtb`, after any
+`--reboot` and before `--map-iso` or target options. The default board
+keeps its original DTB. Direct Linux entry has no firmware table loader.
+
+EDK2 finds a [QEMU fw_cfg](https://www.qemu.org/docs/master/specs/fw_cfg.html)
+MMIO node at `0x09020000`. Its byte stream exposes `etc/table-loader`,
+`etc/acpi/tables` and `etc/acpi/rsdp`. The firmware performs allocation,
+relocation, checksums and publication through EFI. There is no DMA
+interface. The [board tables](../../machines/virt/acpi.omg) describe
+one CPU, PSCI over HVC, GICv2, the generic timer, PL011 and only the
+attached VirtIO devices. The MCFG has no PCI segments. Linux gets time
+through EFI RTC services. See the [Linux ARM64 table guide](https://docs.kernel.org/arch/arm64/acpi_object_usage.html).
+
+Use the Alpine ISO and firmware from the login lab below. In Bash or
+Zsh, boot through GRUB with its default kernel options and log in
+as the live image's root user.
+
+```
+ISO=../live/alpine-virt-3.22.2-aarch64.iso
+ROM=/opt/homebrew/share/qemu/edk2-aarch64-code.fd
+VARS=/opt/homebrew/share/qemu/edk2-arm-vars.fd
+PLAN=$'localhost login: \nroot\nlocalhost:~# \nls /sys/firmware/acpi/tables; cat /proc/interrupts | grep -E "arch_timer|ttyAMA|virtio"; ls /dev/vd*; dmesg | grep -E "ACPI: Using|psci: probing|ttyAMA0 at|virtio_blk virtio0: \\[vda\\]"\nlocalhost:~# '
+app/osemu_arm64 --acpi --map-iso "--uefi-dialog=$PLAN" "$VARS" "$ISO" <"$ROM" >acpi.serial 2>acpi.stop
+app/osemu_arm64 --acpi --map-iso --save-uefi-at=22000000 "$VARS" "$ISO" <"$ROM" >acpi.osav 2>save.log
+app/osemu_arm64 --map-iso "--load-uefi-dialog=$PLAN" "$ROM" "$ISO" <acpi.osav >resumed.serial 2>resumed.stop
+tail -c +95 acpi.serial | cmp - resumed.serial
+cmp acpi.stop resumed.stop
+```
+
+The save followed the 94-byte firmware banner. All 11,753 remaining
+serial bytes and the stop at `0x24c48dde3` retired instructions matched.
+OSAV v8 restores ACPI automatically. It inserts an eight-byte little-endian
+word after RTC state with the selector in the low 16 bits and byte
+cursor above it. The header's flag bit 6 marks a detached target.
+The second queue, if present, follows the cursor. Restoring regenerates
+the tables from the validated disk layout. Warm reset preserves the
+profile and clears the selector and cursor.
+
+For the QEMU comparison, use the command in the boot order lab above
+with `-machine virt,accel=tcg,gic-version=2,acpi=on`, the original
+`"$VARS"` in place of `first.fd` and the DTB generated here.
+
+```
+app/osemu_arm64 --acpi --map-iso --uefi-dtb "$VARS" "$ISO" <"$ROM" >alpine.dtb
+```
+
+Both guests listed APIC, DSDT, FACP, GTDT, MCFG and SPCR. Both
+reported PSCI from ACPI, GIC routing, timer interrupt 27, VirtIO
+interrupt 48, `ARMH0011:00` at `0x9000000` and 156,744 sectors on
+`vda`. QEMU also published DBG2, IORT and PPTT. The
+[installed Alpine disk](../../docs/arm64-disk.md) booted by itself
+with `--acpi` and reached `ARMSETUP login: ` after mounting `vda2`.
 
 ### Saving and restoring firmware
 

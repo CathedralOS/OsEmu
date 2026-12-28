@@ -1,0 +1,228 @@
+// Hardware-reduced ACPI for one AArch64 EL1 CPU. Pointers are offsets
+// until the EDK2 linker places the table file in guest memory.
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+
+public const FADT: u64 = 512u64;
+public const MADT: u64 = 800u64;
+public const GTDT: u64 = 960u64;
+public const MCFG: u64 = 1056u64;
+public const SPCR: u64 = 1104u64;
+public const XSDT: u64 = 1184u64;
+public const SIZE: u64 = 1260u64;
+public const RSDP: u64 = 36u64;
+
+public data Tables [copy] {
+    blob: [u8; 1260];
+    root: [u8; 36];
+    dsdt: u64;
+}
+
+machine text(
+    dst: @mutable [u8],
+    offset: u64,
+    value: @[u8]
+)
+    reaches none
+{
+    _ = |slice|::copy_bytes_range(value, dst, 0u64, offset, value.length);
+}
+
+machine put(
+    dst: @mutable [u8],
+    at: u64,
+    value: u8
+)
+    reaches none
+{
+    match at < dst.length {
+        true -> {
+            dst[at] = value;
+        },
+        false -> {}
+    };
+}
+
+machine number(
+    dst: @mutable [u8],
+    at: u64,
+    value: u64
+)
+    reaches none
+{
+    match at <= dst.length && dst.length - at >= 4u64 {
+        true -> |bytes|::store_u32_le(dst, at, (value & 0xffffffffu64) as u32),
+        false -> {}
+    };
+}
+
+machine header(
+    dst: @mutable [u8],
+    at: u64,
+    name: @[u8],
+    length: u64,
+    revision: u8
+)
+    reaches none
+{
+    text(dst, at, name);
+    number(dst, at +% 4u64, length);
+    put(dst, at +% 8u64, revision);
+    text(dst, at +% 10u64, "OSEMU ");
+    text(dst, at +% 16u64, "ARMVIRT ");
+    number(dst, at +% 24u64, 1u64);
+    text(dst, at +% 28u64, "OMGA");
+    number(dst, at +% 32u64, 1u64);
+}
+
+// AML PkgLength includes both of its encoding bytes here.
+machine package_size(
+    dst: @mutable [u8],
+    at: u64,
+    size: u64
+)
+    reaches none
+{
+    put(dst, at, 0x40u8 | ((size & 15u64) as u8));
+    put(dst, at +% 1u64, ((size >> 4u64) & 255u64) as u8);
+}
+
+machine device(
+    dst: @mutable [u8],
+    at: u64,
+    name: @[u8],
+    hid: @[u8],
+    uid: u8,
+    length: u64
+)
+    reaches none
+{
+    put(dst, at, 0x5Bu8);
+    put(dst, at +% 1u64, 0x82u8);
+    package_size(dst, at +% 2u64, length -% 2u64);
+    text(dst, at +% 4u64, name);
+    text(dst, at +% 8u64, "\x08_HID\x0D");
+    text(dst, at +% 14u64, hid);
+    text(dst, at +% 23u64, "\x08_UID");
+    put(dst, at +% 28u64, uid);
+}
+
+// _CCA = One, _CRS = Memory32Fixed + one level-high, exclusive GSI.
+machine mmio(
+    dst: @mutable [u8],
+    at: u64,
+    name: @[u8],
+    hid: @[u8],
+    uid: u8,
+    base: u64,
+    length: u64,
+    irq: u64
+)
+    reaches none
+{
+    device(dst, at, name, hid, uid, 67u64);
+    text(dst, at +% 29u64, "\x08_CCA\x01\x08_CRS");
+    text(dst, at +% 40u64, "\x11\x1A\x0A\x17\x86\x09\x00\x01");
+    number(dst, at +% 48u64, base);
+    number(dst, at +% 52u64, length);
+    text(dst, at +% 56u64, "\x89\x06\x00\x01\x01");
+    number(dst, at +% 61u64, irq);
+    put(dst, at +% 65u64, 0x79u8);
+}
+
+machine namespace_table(
+    dst: @mutable [u8],
+    disk: bool8,
+    target: bool8
+) -> u64
+    reaches none
+{
+    let second: u64 = match disk {
+        true -> 207u64,
+        false -> 140u64
+    };
+    let size: u64 = match target {
+        true -> second +% 67u64,
+        false -> second
+    };
+    header(dst, 0u64, "DSDT", size, 2u8);
+    put(dst, 36u64, 0x10u8);
+    package_size(dst, 37u64, size -% 37u64);
+    text(dst, 39u64, "\\_SB_");
+    device(dst, 44u64, "CP00", "ACPI0007", 0u8, 29u64);
+    mmio(dst, 73u64, "COM0", "ARMH0011", 0u8, 0x09000000u64, 4096u64, 33u64);
+    match disk {
+        true -> mmio(dst, 140u64, "VR00", "LNRO0005", 0u8, 0x0A000000u64, 512u64, 48u64),
+        false -> {}
+    };
+    match target {
+        true -> mmio(dst, second, "VR01", "LNRO0005", 1u8, 0x0A000200u64, 512u64, 49u64),
+        false -> {}
+    };
+    size
+}
+
+public machine build(
+    t: @mutable Tables,
+    disk: bool8,
+    target: bool8
+)
+    reaches none
+{
+    |slice|::fill_bytes(@mutable t.blob[..], 0u8);
+    |slice|::fill_bytes(@mutable t.root[..], 0u8);
+    t.dsdt = namespace_table(@mutable t.blob[..], disk, target);
+    let dst: @mutable [u8] = @mutable t.blob[..];
+    // ACPI 6.2, no fixed PC hardware, PSCI over HVC. X_DSDT
+    // starts at offset zero and is relocated by the table loader.
+    header(dst, FADT, "FACP", 276u64, 6u8);
+    number(dst, FADT + 112u64, 0x100000u64);
+    put(dst, FADT + 129u64, 3u8);
+    put(dst, FADT + 131u64, 2u8);
+
+    header(dst, MADT, "APIC", 148u64, 4u8);
+    put(dst, MADT + 44u64, 12u8);
+    put(dst, MADT + 45u64, 24u8);
+    number(dst, MADT + 52u64, 0x08000000u64);
+    put(dst, MADT + 64u64, 2u8);
+    put(dst, MADT + 68u64, 11u8);
+    put(dst, MADT + 69u64, 80u8);
+    number(dst, MADT + 80u64, 1u64);
+    number(dst, MADT + 100u64, 0x08010000u64);
+
+    header(dst, GTDT, "GTDT", 96u64, 2u8);
+    number(dst, GTDT + 36u64, 0xFFFFFFFFu64);
+    number(dst, GTDT + 40u64, 0xFFFFFFFFu64);
+    number(dst, GTDT + 48u64, 29u64);
+    number(dst, GTDT + 56u64, 30u64);
+    number(dst, GTDT + 60u64, 4u64);
+    number(dst, GTDT + 64u64, 27u64);
+    number(dst, GTDT + 72u64, 26u64);
+    number(dst, GTDT + 80u64, 0xFFFFFFFFu64);
+    number(dst, GTDT + 84u64, 0xFFFFFFFFu64);
+
+    // There are no PCI host bridges on this board.
+    header(dst, MCFG, "MCFG", 44u64, 1u8);
+    header(dst, SPCR, "SPCR", 80u64, 2u8);
+    put(dst, SPCR + 36u64, 3u8);
+    put(dst, SPCR + 41u64, 32u8);
+    put(dst, SPCR + 43u64, 3u8);
+    number(dst, SPCR + 44u64, 0x09000000u64);
+    put(dst, SPCR + 52u64, 8u8);
+    number(dst, SPCR + 54u64, 33u64);
+    put(dst, SPCR + 58u64, 7u8);
+    put(dst, SPCR + 60u64, 1u8);
+    number(dst, SPCR + 64u64, 0xFFFFFFFFu64);
+
+    header(dst, XSDT, "XSDT", 76u64, 1u8);
+    number(dst, XSDT + 36u64, FADT);
+    number(dst, XSDT + 44u64, MADT);
+    number(dst, XSDT + 52u64, GTDT);
+    number(dst, XSDT + 60u64, MCFG);
+    number(dst, XSDT + 68u64, SPCR);
+    text(@mutable t.root[..], 0u64, "RSD PTR ");
+    text(@mutable t.root[..], 9u64, "OSEMU ");
+    t.root[15] = 2u8;
+    number(@mutable t.root[..], 20u64, RSDP);
+    number(@mutable t.root[..], 24u64, XSDT);
+}

@@ -438,11 +438,12 @@ matched `--save-uefi-at=22000000` byte for byte.
 
 ### Optional UEFI server profiles
 
-Put `--server=1024` or `--server=2048` before the firmware option to
-select 1 or 2 GiB of RAM and a 1 GHz CPU. The 62.5 MHz timers tick
-once per 16 CPU steps, including during firmware startup. Both profiles
-use the 100 billion step budget and PL031. Standard firmware options
-retain their original memory size and timing.
+Put `--server=1024`, `--server=2048`, `--server=3072` or `--server=4096`
+before the firmware option to select 1 to 4 GiB of RAM and a 1 GHz CPU.
+The 62.5 MHz timers tick once per 16 CPU steps, including during
+firmware startup. Each server profile defaults to 100 billion steps
+and enables PL031. Standard firmware options retain their original
+memory size and timing.
 
 Use the same profile on resume. Server profiles use OSAV v6 with the
 same firmware payload as v5. The header requires RTC flag bit 1 and
@@ -458,6 +459,32 @@ cmp split.osav direct.osav
 
 Both captures at 50,000,017 steps had SHA-256
 `be8d0daab41acb0cf397f33fed47f00a84f4c2bdc9d90c2f794e226c3f0ecfdf`.
+
+RAM starts at physical address `0x40000000`. The 3 GiB profile ends
+at `0xffffffff`. In the 4 GiB profile the last GiB lives above that
+boundary. The DTB uses two cells for the size. This example takes
+a checkpoint while EDK2 is executing above 4 GiB, then presses Enter
+to skip the countdown and asks the shell for its memory map.
+
+```
+ROM=/opt/homebrew/share/qemu/edk2-aarch64-code.fd
+VARS=/opt/homebrew/share/qemu/edk2-arm-vars.fd
+app/osemu_arm64 --server=4096 --acpi '--save-uefi-dialog=or any other key to continue.' "$VARS" <"$ROM" >high.osav 2>high.log
+app/osemu_arm64 --server=4096 --steps=1550000000 $'--resave-uefi-send=\nShell> \nmemmap\nShell> ' "$ROM" <high.osav >follow.osav 2>follow.log
+app/osemu_arm64 --server=4096 --acpi --steps=2000000000 $'--save-uefi-dialog=or any other key to continue.\n\nShell> \nmemmap\nShell> ' "$VARS" <"$ROM" >full.osav 2>full.log
+test -s follow.osav && cmp follow.osav full.osav
+```
+
+Both captures matched with SHA-256
+`5eec0f7501f294db79ddb483b3de30ff211131151000f6ae55df18d2133dc3fd`.
+The resumed shell reported 4,294,967,296 bytes and stopped at
+`0x13fdd3c34`. Restoring with `--server=3072` rejected the mismatched
+RAM size. A fresh 3 GiB boot reported 3,221,225,472 bytes at
+`0xffdd3c34`. A separate Alpine 3.22.2 virt ISO boot with `--server=4096`,
+`--acpi` and `--map-iso` found the ACPI RSDP at `0x13cb43018`.
+Linux reported 4,194,304 KiB of physical memory and a Normal zone
+from `0x100000000` through `0x13fffffff`. The initramfs shell read
+`MemTotal: 4008176 kB` in `/proc/meminfo` after reservations.
 
 ### From firmware reset to the Alpine login prompt
 

@@ -720,11 +720,14 @@ machine server_snapshot_size_bounds()
 {
     check(!|snapshot|::server_ram(0x20000000u64) && !|snapshot|::server_ram(0x40001000u64));
     check(|snapshot|::server_ram(0x40000000u64) && |snapshot|::server_ram(0x80000000u64));
+    check(|snapshot|::server_ram(0xC0000000u64) && |snapshot|::server_ram(0x100000000u64));
+    check(!|snapshot|::server_ram(0xC0001000u64) && !|snapshot|::server_ram(0x140000000u64));
     check(|snapshot|::firmware_limit(0x20000000u64) == |snapshot|::MAX);
     check(|snapshot|::firmware_limit(0x80000001u64) == |snapshot|::MAX);
     let one: u64 = |snapshot|::firmware_limit(0x40000000u64);
     let two: u64 = |snapshot|::firmware_limit(0x80000000u64);
     check(one > |snapshot|::MAX && two -% one == 262144u64 * 4104u64);
+    check(|snapshot|::firmware_limit(0x100000000u64) -% two == 524288u64 * 4104u64);
 }
 
 machine server_snapshot_header()
@@ -772,6 +775,15 @@ machine server_snapshot_header()
     check(!|snapshot|::inspect_header(@header[..], bound).valid);
     let both: |snapshot|::Info = |snapshot|::inspect_header(@header[..], bound +% |registers|::TARGET_SIZE);
     check(both.valid && both.acpi && both.target && both.cpu_phase == 15u64);
+    let large_bound: u64 = |snapshot|::firmware_limit(0x100000000u64) +% |registers|::TARGET_SIZE;
+    |bytes|::store_u64_le(@mutable header[..], 16u64, 0x100000000u64);
+    let full: |snapshot|::Info = |snapshot|::inspect_header(@header[..], large_bound);
+    check(full.valid && full.acpi && full.target && full.scaled && full.ram == 0x100000000u64);
+    check(!|snapshot|::inspect_header(@header[..], large_bound +% 4104u64).valid);
+    |bytes|::store_u64_le(@mutable header[..], 16u64, 0xC0000000u64);
+    check(!|snapshot|::inspect_header(@header[..], large_bound).valid);
+    check(|snapshot|::inspect_header(@header[..], |snapshot|::firmware_limit(0xC0000000u64) +% |registers|::TARGET_SIZE).valid);
+    |bytes|::store_u64_le(@mutable header[..], 16u64, 0x40000000u64);
     header[32] = 255u8;
     check(!|snapshot|::inspect_header(@header[..], bound +% |registers|::TARGET_SIZE).valid);
     |bytes|::store_u64_le(@mutable header[..], 16u64, 0x10000000u64);

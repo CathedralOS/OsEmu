@@ -389,3 +389,43 @@ machine test_planar_latches_all_write_modes_and_compare()
     store(@mutable f, 0xA0003u64, 1u8, 3u64);
     expect(load(@mutable f, FB + 12u64, 4u8) == 0x817E817Eu64);
 }
+
+machine test_monitor_identification()
+    satisfies VgaTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    attach(@mutable f);
+    expect(load(@mutable f, MMIO, 8u8) == 0x00ffffffffffff00u64);
+    expect(load(@mutable f, MMIO + 8u64, 4u8) == 0x0001653eu64);
+    expect(load(@mutable f, MMIO + 18u64, 2u8) == 0x0401u64);
+    expect(load(@mutable f, MMIO + 54u64, 2u8) == 8350u64);
+    expect(load(@mutable f, MMIO + 56u64, 1u8) == 0u64 && (load(@mutable f, MMIO + 58u64, 1u8) >> 4u64) == 5u64);
+    expect(load(@mutable f, MMIO + 59u64, 1u8) == 32u64 && (load(@mutable f, MMIO + 61u64, 1u8) >> 4u64) == 3u64);
+    expect(load(@mutable f, MMIO + 126u64, 1u8) == 0u64);
+    expect(sum(@mutable f, 0u64, 0u64) == 0u64);
+    let check: u64 = load(@mutable f, MMIO + 127u64, 1u8);
+    expect(load(@mutable f, MMIO + 126u64, 8u8) == check <<% 8u64);
+    expect(load(@mutable f, MMIO + 1020u64, 4u8) == 0u64);
+    expect(!|vga|::memory_read(@mutable f.ctl, @f.memory[..], MMIO + 1023u64, 2u8).handled);
+    expect(!|vga|::memory_write(@mutable f.ctl, @mutable f.memory[..], MMIO + 8u64, 1u8, 99u64));
+    expect(load(@mutable f, MMIO + 8u64, 1u8) == 0x3eu64);
+
+    machine sum(
+        f: @mutable Fixture,
+        i: u64,
+        total: u64
+    ) -> u64
+        requires i <= 128u64
+        terminates by 128u64 - i
+        crashes? Trap
+    {
+        let value: u64 = match i < 128u64 {
+            true -> load(f, MMIO +% i, 1u8),
+            false -> 0u64
+        };
+        transition i < 128u64 {
+            true -> sum(f, i + 1u64, total +% value),
+            false -> total & 255u64
+        }
+    }
+}

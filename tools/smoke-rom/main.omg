@@ -191,6 +191,7 @@ data Mode {
     case Loop;
     case Wide;
     case Smbus;
+    case Edid;
     case Bnd;
     case BadRip;
     case Reset;
@@ -217,6 +218,8 @@ public machine main()
             emit(Mode::Wide),
         kind in |args|::ArgumentRead::Ok && kind.length == 7u64 && |slice|::bytes_equal(@flag[..7], "--smbus") && end in |args|::ArgumentRead::End ->
             emit(Mode::Smbus),
+        kind in |args|::ArgumentRead::Ok && kind.length == 6u64 && |slice|::bytes_equal(@flag[..6], "--edid") && end in |args|::ArgumentRead::End ->
+            emit(Mode::Edid),
         kind in |args|::ArgumentRead::Ok && kind.length == 5u64 && |slice|::bytes_equal(@flag[..5], "--bnd") && end in |args|::ArgumentRead::End ->
             emit(Mode::Bnd),
         kind in |args|::ArgumentRead::Ok && kind.length == 9u64 && |slice|::bytes_equal(@flag[..9], "--bad-rip") && end in |args|::ArgumentRead::End ->
@@ -228,7 +231,7 @@ public machine main()
         kind in |args|::ArgumentRead::Ok && kind.length == 6u64 && |slice|::bytes_equal(@flag[..6], "--vars") && end in |args|::ArgumentRead::End ->
             emit(Mode::Vars),
         _ -> {
-            |stderr|::ErrorConsole::write_line("usage: smoke_rom [--ata-bulk|--high-ram|--high-cpu|--wide-cpu|--smbus|--bnd|--bad-rip|--reset|--persist|--vars]");
+            |stderr|::ErrorConsole::write_line("usage: smoke_rom [--ata-bulk|--high-ram|--high-cpu|--wide-cpu|--smbus|--edid|--bnd|--bad-rip|--reset|--persist|--vars]");
             2i32
         }
     };
@@ -868,6 +871,110 @@ machine persist(
     _ = |slice|::copy_bytes_range(@off[..], rom, 0u64, data +% send.length, off.length);
 }
 
+machine monitor(
+    rom: @mutable [u8]
+)
+    requires rom.length == 65536u64
+    reaches none
+{
+    // Map VGA BAR2 at F0000000h through the second 2 MiB page.
+    |bytes|::store_u64_le(rom, 0x9008u64, 0xf0000083u64);
+    let program: [u8; 87] = [
+        // PCI 00:02.0, configure BAR2 and enable memory decoding.
+        0xba,
+        0xf8,
+        12,
+        0,
+        0,
+        0xb8,
+        0x18,
+        0x10,
+        0,
+        0x80,
+        0xef,
+        0xb2,
+        0xfc,
+        0xb8,
+        0,
+        0,
+        0,
+        0xf0,
+        0xef,
+        0xb2,
+        0xf8,
+        0xb8,
+        4,
+        0x10,
+        0,
+        0x80,
+        0xef,
+        0xb2,
+        0xfc,
+        0xb8,
+        2,
+        0,
+        0,
+        0,
+        0xef,
+        // ESI = 2 MiB, DX = COM1, ECX = base block size, BL = sum.
+        0xbe,
+        0,
+        0,
+        0x20,
+        0,
+        0xba,
+        0xf8,
+        3,
+        0,
+        0,
+        0xb9,
+        128,
+        0,
+        0,
+        0,
+        0x31,
+        0xdb,
+        // Read and transmit a byte, add into BL, advance, repeat.
+        0x8a,
+        6,
+        0xee,
+        0,
+        0xc3,
+        0xff,
+        0xc6,
+        0xff,
+        0xc9,
+        0x75,
+        0xf5,
+        // Check the sum and header before writing the success code.
+        0x80,
+        0xfb,
+        0,
+        0x75,
+        14,
+        0x81,
+        0x7e,
+        0x80,
+        0,
+        255,
+        255,
+        255,
+        0x75,
+        5,
+        0xb0,
+        0x10,
+        0xe6,
+        0xf4,
+        0xf4,
+        0xb0,
+        0x11,
+        0xe6,
+        0xf4,
+        0xf4
+    ];
+    _ = |slice|::copy_bytes_range(@program[..], rom, 0u64, |smoke|::ENTRY, program.length);
+}
+
 machine emit(
     mode: Mode
 ) -> i32
@@ -882,6 +989,7 @@ machine emit(
         Mode::Loop -> high_cpu(@mutable rom.image[..], false),
         Mode::Wide -> high_cpu(@mutable rom.image[..], true),
         Mode::Smbus -> smbus(@mutable rom.image[..]),
+        Mode::Edid -> monitor(@mutable rom.image[..]),
         Mode::Bnd -> linkage(@mutable rom.image[..], false),
         Mode::BadRip -> linkage(@mutable rom.image[..], true),
         Mode::Reset -> resets(@mutable rom.image[..]),

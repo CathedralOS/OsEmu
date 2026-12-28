@@ -1,0 +1,184 @@
+// A fixed digital panel independent of host display geometry and guest
+// mode selection. EDID 1.4, 320 mm by 200 mm, RGB, no extension blocks.
+const BASE: [u8; 127] = [
+    0,
+    255,
+    255,
+    255,
+    255,
+    255,
+    255,
+    0,
+    // OSE, product 1, unspecified serial, week 1 of 2026
+    0x3e,
+    0x65,
+    1,
+    0,
+    0,
+    0,
+    0,
+    0,
+    1,
+    36,
+    1,
+    4,
+    0xa0,
+    32,
+    20,
+    120,
+    6,
+    // sRGB chromaticities
+    0xee,
+    0x91,
+    0xa3,
+    0x54,
+    0x4c,
+    0x99,
+    0x26,
+    0x0f,
+    0x50,
+    0x54,
+    // 640x480, 800x600, 1024x768 and 1280x720 at 60 Hz
+    0x21,
+    8,
+    0,
+    0x81,
+    0xc0,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    // 83.50 MHz, 1280 + 400, 800 + 31, -H +V
+    0x9e,
+    0x20,
+    0,
+    0x90,
+    0x51,
+    0x20,
+    0x1f,
+    0x30,
+    72,
+    128,
+    0x36,
+    0,
+    0x40,
+    0xc8,
+    0x10,
+    0,
+    0,
+    0x1c,
+    // 65.00 MHz, 1024 + 320, 768 + 38, -H -V
+    0x64,
+    0x19,
+    0,
+    0x40,
+    0x41,
+    0,
+    38,
+    0x30,
+    24,
+    136,
+    0x36,
+    0,
+    0x40,
+    0xc8,
+    0x10,
+    0,
+    0,
+    0x18,
+    // Monitor range limits and display name
+    0,
+    0,
+    0,
+    0xfd,
+    0,
+    50,
+    75,
+    30,
+    80,
+    9,
+    1,
+    10,
+    32,
+    32,
+    32,
+    32,
+    32,
+    32,
+    0,
+    0,
+    0,
+    0xfc,
+    0,
+    79,
+    115,
+    69,
+    109,
+    117,
+    32,
+    80,
+    97,
+    110,
+    101,
+    108,
+    10,
+    32,
+    0
+];
+
+machine checksum(
+    i: u64,
+    sum: u8
+) -> u8
+    requires i <= 127u64
+    terminates by 127u64 - i
+    reaches none
+{
+    transition i < 127u64 {
+        true -> checksum(i + 1u64, sum -% BASE[i]),
+        false -> sum
+    }
+}
+
+public machine read(
+    at: u64,
+    width: u8
+) -> u64
+    reaches none
+{
+    transition at < 128u64 && width <= 8u8 {
+        true -> collect(at, width as u64, 0u64),
+        false -> 0u64
+    }
+
+    machine collect(
+        at: u64,
+        left: u64,
+        value: u64
+    ) -> u64
+        requires left <= 8u64
+        terminates by left
+        reaches none
+    {
+        let i: u64 = at +% left -% 1u64;
+        let byte: u8 = match {
+            i < 127u64 -> BASE[i],
+            i == 127u64 -> checksum(0u64, 0u8),
+            _ -> 0u8
+        };
+        transition left > 0u64 {
+            true -> collect(at, left - 1u64, (value <<% 8u64) | (byte as u64)),
+            false -> value
+        }
+    }
+}

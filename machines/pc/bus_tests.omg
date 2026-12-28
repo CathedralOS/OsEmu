@@ -309,11 +309,12 @@ machine test_low_window_bar_remap()
     mutable system: |cold|::System = fixture(@mutable storage);
     system.memory.ram = |mem|::Ram { base: 0u64, data_bytes: @mutable low.ram[..] };
     mutable board: |pc|::Pc = |pc|::power_on();
-    // Identity-map a gigabyte. Warm MOV eax,[rsi] and JMP back, with
+    // Identity-map a gigabyte. Warm MOV rax,[rsi] and JMP back, with
     // instruction and data pages just above the legacy apertures.
     write_mmio(@mutable system, 0u64, 0x1003u64);
     write_mmio(@mutable system, 0x1000u64, 0x83u64);
-    write_mmio(@mutable system, 0x100000u64, 0xFCEB068Bu64);
+    write_mmio(@mutable system, 0x100000u64, 0xEB068B48u64);
+    write_mmio(@mutable system, 0x100004u64, 0xFBu64);
     write_mmio(@mutable system, 0x101000u64, 0xABCDu64);
     board.processor.rip = 0x100000u64;
     board.processor.gpr[6] = 0x101000u64;
@@ -328,7 +329,7 @@ machine test_low_window_bar_remap()
     send(@mutable board, @mutable system, 0xCF8u16, 4u8, 0x80001004u32);
     send(@mutable board, @mutable system, 0xCFCu16, 2u8, 2u32);
     let registers: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 2u64);
-    expect(registers.steps == 2u64 && board.processor.gpr[0] == 0u64 && board.processor.code_cache.ram_end == 0x101000u64);
+    expect(registers.steps == 2u64 && board.processor.gpr[0] == 0x00ff_ffff_ffff_ff00u64 && board.processor.code_cache.ram_end == 0x101000u64);
     send(@mutable board, @mutable system, 0xCF8u16, 4u8, 0x80001018u32);
     send(@mutable board, @mutable system, 0xCFCu16, 4u8, 0x100000u32);
     let blocked: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 2u64);
@@ -582,7 +583,9 @@ machine timer_window(
     // Five XORs, MOV EAX,[RCX], then HLT or another XOR. The last
     // possible access precedes an HPET edge by two clocks.
     mutable storage: ColdStorage = ColdStorage { .. };
-    let code: [u8; 14] = [0x31, 0xd2, 0x31, 0xd2, 0x31, 0xd2, 0x31, 0xd2, 0x31, 0xd2, 0x8b, 0x01, 0x31, 0xd2];
+    let code: [u8; 14] = [
+        0x31, 0xd2, 0x31, 0xd2, 0x31, 0xd2, 0x31, 0xd2, 0x31, 0xd2, 0x8b, 0x01, 0x31, 0xd2
+    ];
     expect(|slice|::copy_bytes_range(@code[..], @mutable storage.rom[..], 0u64, 0u64, 14u64));
     match halt {
         true -> {

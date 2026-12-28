@@ -36,8 +36,8 @@ DISPI bank maps 64 KiB at A0000h into the same storage as BAR0. Enabling
 a mode clears VRAM unless the guest requests preservation. Oversized
 viewports and banks are rejected before any backing changes.
 
-No VGA option ROM, EDID, revision 2 extended registers or host display
-is supplied. The EDID range reads zero. Legacy raster timing, font
+No VGA option ROM, revision 2 extended registers or host display
+is supplied. Legacy raster timing, font
 rendering and CRTC-driven scanout are outside this device. The VGA tests
 exercise a reduced-resolution OVMF-style setup sequence and independent
 guest port and memory operations.
@@ -46,3 +46,34 @@ Run `omega build --compare-tests devices/vga/build.omg` from OsEmu.
 The register layout follows the [standard VGA interface](https://www.qemu.org/docs/master/specs/standard-vga.html),
 [OVMF video driver](https://github.com/tianocore/edk2/blob/master/OvmfPkg/QemuVideoDxe/Driver.c)
 and [IBM VGA reference](https://www.ardent-tool.com/docs/pdf/42G2193_PS2_Hardware_Interface_Technical_Reference_Video_Subsystems_Sep92.pdf#page=109).
+
+## Monitor identification
+
+BAR2 offsets 000h through 3FFh expose a read-only [EDID](edid.omg).
+The first 128 bytes describe an OsEmu digital panel. The remainder
+reads zero. The preferred timing is 1280×800 at 60 Hz and the second
+detailed timing is 1024×768. The monitor does not change with the host
+window. Guests still need to check available VRAM before setting a mode.
+See the [Linux DMT timings](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/drm_edid.c)
+and the [Bochs display driver](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/tiny/bochs.c).
+
+From the OsEmu root, generate a ROM to exercise the discovery path.
+It assigns BAR2 on PCI slot 2, enables memory decoding, reads the base
+block one byte at a time and sends it over COM1. It checks the first
+four bytes and the block checksum before issuing debug exit 10h.
+
+```
+omega run --target windows_x86_64 tools/smoke-rom/build.omg -- --edid > build/panel.rom
+omega build --build-dir build/reset apps/reset/build.omg
+build/reset/osemu_reset < build/panel.rom > build/panel.bin
+qemu-system-x86_64 -machine pc -cpu max -smp 1 -m 256M -accel tcg \
+  -nodefaults -monitor none -display none -serial stdio -no-reboot \
+  -bios build/panel.rom -device VGA,addr=2,edid=on,xres=1280,yres=800 \
+  -device isa-debug-exit,iobase=0xf4,iosize=4 > build/reference.bin
+```
+
+Both guests emitted 128 bytes and signaled success. OsEmu returned 0
+and QEMU returned 33. Each card supplies its own manufacturer ID and
+timing descriptors. The previous all-zero aperture triggered exit 11h.
+A separate cold boot through OVMF still reached Cathedral's Ring-3
+fault check.

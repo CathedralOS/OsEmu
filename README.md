@@ -427,6 +427,8 @@ no additional image files.
 | `--virtio=CMDLINE` | Private writable VirtIO disk and a caller-supplied kernel command line |
 | `--virtio-shell=COMMAND` | Private writable VirtIO disk and an initramfs shell |
 | `--root-shell=COMMAND` | Read-only VirtIO SquashFS root and a shell after the initramfs mounts it |
+| `--local-shell=COMMAND` | Read-only VirtIO SquashFS root using initramfs-tools with `boot=local` |
+| `--save-local-shell=COMMAND` | Capture the PC and local root after running a command |
 | `--save-virtio-shell=COMMAND` | Save the PC and private writable drive after the initramfs shell command |
 | `--save-root-shell=COMMAND` | Save the PC and read-only drive after the mounted root shell command |
 | `--load-virtio-shell=COMMAND` | Restore an OSVB capture from stdin and run a new command |
@@ -445,3 +447,24 @@ mounted the Cathedral ESP on `/dev/vda1` and found `BOOTX64.EFI`.
 With the [minirootfs disk](tools/rootfs/), Alpine reported `3.22.2`,
 `/bin/busybox` as PID 1, `/dev/vda / squashfs ro,relatime,errors=continue 0 0`
 and `ROOT-42`. The latter run uses `init=/bin/sh` on the mounted root.
+
+### Ubuntu Base
+
+Use the [24.04.4 SquashFS disk](tools/rootfs/#ubuntu-base-24044)
+and the matching amd64 netboot pair. The first two commands exercise
+the initramfs and then Ubuntu's Bash inside the mounted filesystem.
+The last requests a separate boot with that filesystem mounted as
+the guest root, using `init=/bin/sh` as the first process after handoff.
+
+```
+build/linux-app/osemu_linux '--save-virtio-shell=mkdir -p /mnt /proc /sys; mount -t proc proc /proc; mount -t sysfs sysfs /sys; mount -t devtmpfs devtmpfs /dev; cat /proc/partitions; mount -t squashfs -o ro /dev/vda /mnt && cat /mnt/etc/os-release' build/ubuntu/amd64/initrd build/ubuntu-base/ubuntu.squashfs < build/ubuntu/amd64/linux > build/ubuntu.osvb
+build/linux-app/osemu_linux "--load-virtio-shell=busybox chroot /mnt /bin/bash --noprofile --norc -c 'uname -r; cat /etc/lsb-release; ls -li /usr/bin/perl /usr/bin/perl5.38.2; echo UBUNTU-\$((6*7))'" < build/ubuntu.osvb
+build/linux-app/osemu_linux '--save-local-shell=cat /etc/os-release; readlink /proc/1/exe; grep " / " /proc/mounts; ls -li /usr/bin/perl /usr/bin/perl5.38.2; echo LOCAL-$((5*7))' build/ubuntu/amd64/initrd build/ubuntu-base/ubuntu.squashfs < build/ubuntu/amd64/linux > build/local.osvb
+```
+
+The mounted disk snapshot at step `0xeee6e98d` occupied `0x15d18a00`
+bytes. A fresh process restored it and ran Bash, reporting kernel
+`6.17.0-14-generic`, Ubuntu 24.04.4 LTS, inode 361 for both Perl names
+and `UBUNTU-42`. The Ubuntu installer initrd can report missing Casper
+overlay files on a local boot. The Base archive supplies a minimal
+userspace, without those installer layers.

@@ -109,6 +109,9 @@ increase strictly and must be smaller than the limit. The runner
 offers each event to the emulated controller before that step. If the
 controller refuses an event the log identifies the step.
 
+- `STEP:serial:BYTE` injects one COM1 receive byte, decimal 0 through
+  255. Use 13 for Return. Leave enough time for the guest to drain its
+  UART between events. A full receiver or internal loopback refuses input.
 - `STEP:key:SCAN:EXTENDED:PRESSED` uses decimal set 2 scan codes and
   two flags of 0 or 1.
 - `STEP:mouse:DX:DY:BUTTONS` accepts relative movements from -255

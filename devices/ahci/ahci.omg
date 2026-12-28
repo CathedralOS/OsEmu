@@ -3,6 +3,7 @@
 // Both RAM and drive storage belong to the caller. Commands complete at
 // the deterministic issue boundary. Unavailable features are not offered.
 use {osemu_ata}/ata.omg;
+use {osemu_msi}/msi.omg;
 use transfer.omg as dma;
 use command.omg;
 use ncq.omg;
@@ -15,6 +16,9 @@ const INT_MASK: u32 = 0x6000_002bu32;
 
 public data Controller [copy] {
     command: u32;
+    msi: |msi|::Capability;
+    messages: u64;
+    refused: u64;
     bar: u32;
     line: u8;
     ghc: u32;
@@ -69,7 +73,41 @@ public machine interrupt(
 ) -> bool8
     reaches none
 {
-    c.pending != 0u32 && (c.ghc & 2u32) != 0u32 && (c.command & 0x400u32) == 0u32
+    c.pending != 0u32 && (c.ghc & 2u32) != 0u32 && (c.command & 0x400u32) == 0u32 && !c.msi.enabled
+}
+
+// Only boards with an external message route may expose this capability.
+public machine offer_msi(
+    c: @mutable Controller
+)
+    reaches none
+{
+    c.msi.present = true;
+}
+
+// Sample once after the port pair has recomputed the shared interrupt.
+// A zero vector means no LAPIC event. Unsupported targets are counted.
+public machine poll_msi(
+    c: @mutable Controller,
+    ldr: u32,
+    dfr: u32
+) -> u8
+    reaches none
+{
+    let pending: bool8 = c.pending != 0u32 && (c.ghc & 2u32) != 0u32;
+    let master: bool8 = (c.command & 4u32) != 0u32;
+    let send: bool8 = |msi|::edge(@mutable c.msi, master, pending);
+    let vector: u8 = match send {
+        true -> |msi|::vector(@c.msi, 0u8, ldr, dfr),
+        false -> 0u8
+    };
+    match send && vector == 0u8 {
+        true -> {
+            c.refused = c.refused +% 1u64;
+        },
+        false -> {}
+    };
+    vector
 }
 
 public machine reset64(
@@ -106,13 +144,26 @@ machine header(
         true -> 0x0008_0000u32,
         false -> 0u32
     };
+    let capabilities: u32 = match c.msi.present {
+        true -> 0x00100000u32,
+        false -> 0u32
+    };
+    let pointer: u32 = match c.msi.present {
+        true -> 0x50u32,
+        false -> 0u32
+    };
     transition field {
         0u8 -> 0x2922_8086u32,
-        4u8 -> c.command | pending,
+        4u8 -> c.command | pending | capabilities,
         8u8 -> 0x0106_0102u32,
         36u8 -> c.bar,
         44u8 -> 0x2922_8086u32,
+        52u8 -> pointer,
         60u8 -> 0x100u32 | (c.line as u32),
+        0x50u8 -> |msi|::read(@c.msi, 0u8),
+        0x54u8 -> |msi|::read(@c.msi, 4u8),
+        0x58u8 -> |msi|::read(@c.msi, 8u8),
+        0x5cu8 -> |msi|::read(@c.msi, 12u8),
         0x90u8 -> 0x0001_0040u32,
         _ -> 0u32
     }
@@ -152,6 +203,10 @@ public machine config_write(
         60u8 -> {
             c.line = (next & 255u32) as u8;
         },
+        0x50u8 -> |msi|::write(@mutable c.msi, 0u8, next),
+        0x54u8 -> |msi|::write(@mutable c.msi, 4u8, next),
+        0x58u8 -> |msi|::write(@mutable c.msi, 8u8, next),
+        0x5cu8 -> |msi|::write(@mutable c.msi, 12u8, next),
         _ -> {}
     };
     bits != 0u32
@@ -387,7 +442,10 @@ public machine write_port<'d, const Map: |dma|::Translate>(
                     let present: bool8 = c.present;
                     let wide: bool8 = c.wide;
                     let optical: |packet|::Device = c.optical;
+                    let capability: |msi|::Capability = c.msi;
                     $c = reset(present);
+                    c.msi = capability;
+                    c.msi.asserted = false;
                     c.wide = wide;
                     c.optical = optical;
                     c.command = cmd;
@@ -400,6 +458,12 @@ public machine write_port<'d, const Map: |dma|::Translate>(
             };
         },
         8u32 -> {
+            match (c.pending & value) != 0u32 {
+                true -> {
+                    c.msi.asserted = false;
+                },
+                false -> {}
+            };
             c.pending = c.pending & (value ^ 0xffff_ffffu32);
         },
         0x100u32 -> {

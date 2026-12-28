@@ -238,8 +238,8 @@ machine select_attachment(
         flag.length == 0u64 -> 2i32,
         arg in |args|::ArgumentRead::Ok && arg.length == 7u64 && |slice|::bytes_equal(@option[0..7], "--cdrom") ->
             blocks? |attachment|::run::<Cold>(first +% 1u64, |choice|::CD, flag, destination),
-        controller in |choice|::Bus::SataCd -> {
-            |stderr|::ErrorConsole::write_line("--ahci-cd requires --cdrom IMAGE.iso");
+        controller in |choice|::Bus::SataCd || controller in |choice|::Bus::SataCdMsi -> {
+            |stderr|::ErrorConsole::write_line("--ahci-cd or --ahci-cd-msi requires --cdrom IMAGE.iso");
             2i32
         },
         arg in |args|::ArgumentRead::Ok && arg.length == 11u64 && |slice|::bytes_equal(@option[0..11], "--secondary") ->
@@ -273,6 +273,7 @@ Cold satisfies |input|::Guest {
         |slice|::fill_bytes(@mutable erased[..], 0xFFu8);
         let sata: bool8 = |choice|::sata(options);
         let optical: bool8 = |choice|::sata_cd(options);
+        let msi: bool8 = |choice|::sata_msi(options);
         let code: i32 = match |pages|::allocate_bytes(|vga|::DEFAULT_BYTES) {
             |pages|::ZeroedAllocation::<u8>::Failed -> {
                 |stderr|::ErrorConsole::write_line("cannot allocate video RAM");
@@ -283,12 +284,12 @@ Cold satisfies |input|::Guest {
                 let status: i32 = match {
                     options.length < 4u64 -> 2i32,
                     sata && !optical && media.length == 0u64 -> {
-                        |stderr|::ErrorConsole::write_line("--ahci requires a primary raw disk or --sparse profile");
+                        |stderr|::ErrorConsole::write_line("--ahci or --ahci-msi requires a primary raw disk or --sparse profile");
                         2i32
                     },
                     secondary.length == 0u64 ->
-                        boot(primary, @mutable erased[..], ram, |pages|::as_mut_slice::<u8>(@mutable buffer), media, @options[4u64..], sata, optical),
-                    _ -> boot(primary, secondary, ram, |pages|::as_mut_slice::<u8>(@mutable buffer), media, @options[4u64..], sata, optical)
+                        boot(primary, @mutable erased[..], ram, |pages|::as_mut_slice::<u8>(@mutable buffer), media, @options[4u64..], sata, optical, msi),
+                    _ -> boot(primary, secondary, ram, |pages|::as_mut_slice::<u8>(@mutable buffer), media, @options[4u64..], sata, optical, msi)
                 };
                 |pages|::release_plain::<u8>(move buffer);
                 status
@@ -306,7 +307,8 @@ machine boot(
     media: @mutable [u8],
     options: @[u8],
     sata: bool8,
-    optical: bool8
+    optical: bool8,
+    msi: bool8
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
@@ -315,6 +317,7 @@ machine boot(
         request.gib == 0u8 -> {
             mutable raw: |disk|::Profile = |disk|::Profile {
                 sata: sata && media.length != 0u64,
+                msi: msi,
                 optical: optical,
                 vars_out: |choice|::settings(options).vars_out,
                 ..
@@ -324,6 +327,7 @@ machine boot(
         media.length >= 8u64 && options.length >= |choice|::PROFILE -> {
             mutable sparse: |disk|::Profile = |disk|::Profile {
                 sata: sata,
+                msi: msi,
                 optical: optical,
                 vars_out: |choice|::settings(@options[|choice|::PROFILE..]).vars_out,
                 sectors: (request.gib as u64) <<% 21u64,
@@ -518,6 +522,10 @@ machine start_system<'s>(
         true -> |pc|::power_on_with_ram(mib),
         false -> |pc|::power_on()
     };
+    match profile.msi {
+        true -> |ahci|::offer_msi(@mutable memory.sata),
+        false -> {}
+    };
     match attached && !profile.sata {
         true -> {
             |ports|::primary_lba(@mutable board.devices);
@@ -541,6 +549,16 @@ machine start_system<'s>(
             let status: i32 = match session.command.length > 0u64 && !session.done && result == 0i32 {
                 true -> 1i32,
                 false -> result
+            };
+            match profile.msi {
+                true -> {
+                    |stderr|::ErrorConsole::write("AHCI MSI delivered=");
+                    |diag|::number(memory.sata.messages);
+                    |stderr|::ErrorConsole::write(" refused=");
+                    |diag|::number(memory.sata.refused);
+                    |stderr|::ErrorConsole::write_line("");
+                },
+                false -> {}
             };
             match profile.sata {
                 true -> {

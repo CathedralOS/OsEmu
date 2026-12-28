@@ -332,6 +332,36 @@ machine queue(
     |transfer|::put(ram, at +% 140u64, (count <<% 9u32) -% 1u32);
 }
 
+machine msi_control()
+    satisfies AhciTests::run
+{
+    mutable ram: [u8; 16384];
+    mutable media: [u8; 4096];
+    mutable d: |ata|::Drive = |ata|::attach(@mutable media[..]);
+    mutable c: |ahci|::Controller = ready(@mutable ram[..], @mutable d);
+    check(|ahci|::config_read(@c, 0x34u8, 1u8) == 0u32 && |ahci|::config_read(@c, 0x50u8, 4u8) == 0u32);
+    check(|ahci|::config_write(@mutable c, 0x52u8, 2u8, 1u32) && !c.msi.enabled);
+    |ahci|::offer_msi(@mutable c);
+    check(|ahci|::config_read(@c, 6u8, 2u8) == 16u32 && |ahci|::config_read(@c, 0x34u8, 1u8) == 0x50u32);
+    check(|ahci|::config_write(@mutable c, 0x50u8, 4u8, 0xffffffffu32));
+    check(|ahci|::config_read(@c, 0x50u8, 4u8) == 0x00810005u32);
+    check(|ahci|::config_write(@mutable c, 0x54u8, 4u8, 0xfee00000u32));
+    check(|ahci|::config_write(@mutable c, 0x5cu8, 1u8, 0x41u32));
+    check(|ahci|::config_write(@mutable c, 0x5du8, 1u8, 0x40u32));
+    check(|ahci|::config_read(@c, 0x5cu8, 4u8) == 0x4041u32);
+    c.pending = 1u32;
+    check(!|ahci|::interrupt(@c) && |ahci|::poll_msi(@mutable c, 0u32, 0xffffffffu32) == 0x41u8);
+    check(|ahci|::poll_msi(@mutable c, 0u32, 0xffffffffu32) == 0u8);
+    check(|ahci|::config_write(@mutable c, 0x52u8, 1u8, 0u32) && |ahci|::interrupt(@c));
+    check(|ahci|::config_write(@mutable c, 0x52u8, 1u8, 1u32) && !|ahci|::interrupt(@c));
+    check(|ahci|::config_write(@mutable c, 0x58u8, 4u8, 1u32));
+    check(|ahci|::poll_msi(@mutable c, 0u32, 0xffffffffu32) == 0u8 && c.refused == 1u64);
+    check(|ahci|::poll_msi(@mutable c, 0u32, 0xffffffffu32) == 0u8 && c.refused == 1u64);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 4u32, 1u32);
+    check(c.msi.present && c.msi.enabled && !c.msi.asserted && c.msi.message == 0x4041u32 && c.msi.upper == 1u32);
+    check(c.pending == 0u32 && !|ahci|::interrupt(@c));
+}
+
 machine queued_slots()
     satisfies AhciTests::run
 {

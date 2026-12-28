@@ -43,6 +43,8 @@ disk options. Supply a primary raw disk after VARS or select a
 SATA. The PIIX secondary remains available for `--cdrom` or
 `--secondary`. To put the disc and optional disk on SATA together,
 select [`--ahci-cd`](#optical-port). Omitting both flags keeps PIIX.
+To expose one [PCI MSI vector](#message-signaled-interrupts), use
+`--ahci-msi` or `--ahci-cd-msi` in place of its corresponding flag.
 
 To check a [Cathedral kernel](../../docs/cathedral.md), set `$CODE`
 and `$VARS` to the OVMF firmware pair and `$EFI` to the guest EFI
@@ -255,6 +257,31 @@ to `/controller`, synced and unmounted it. A fresh Alpine boot with
 `--ahci-cd` mounted the exported image, read the file and unmounted
 cleanly. Both exports contained seven allocated pages.
 
+## Message-signaled interrupts
+
+The cold runner offers `--ahci-msi` for a SATA disk and
+`--ahci-cd-msi` for the optical pair. The disk and optical ports
+share a [single MSI vector](../msi/). IRQ11 remains active until the
+guest enables MSI. The original `--ahci` and `--ahci-cd` profiles
+keep their IRQ11-only behavior. Direct Linux remains on the PIC.
+
+To verify delivery, use the [Alpine optical boot](#optical-port)
+with `--ahci-cd-msi` and add the following guest commands at the
+end of the quoted shell argument.
+
+```
+$b cat /proc/interrupts | $b grep ahci
+$b ls /sys/bus/pci/devices/0000:00:03.0/msi_irqs
+```
+
+On a 512 MiB cold boot with the [ext4 data disk](#exercise-trim-in-linux)
+Alpine read `FILE-72`, wrote 3 MiB and a new marker file, synced,
+dropped caches and read both new files before unmounting. The kernel
+counted 67 edge interrupts on IRQ24 for `PCI-MSI-0000:00:03.0`.
+The runner reported 67 delivered, zero refused, 55 SATA commands,
+12 optical commands and zero errors after controller reset. The
+counts describe that run. Filesystem allocation can vary per boot.
+
 ## Optical port
 
 Use `--ahci-cd` after any `--ram=MIB` and before `--vars-out`,
@@ -343,7 +370,7 @@ count in the command header. A failed DMA cannot consume saved sense or
 change the tray. See the [OVMF command table setup](https://github.com/tianocore/edk2/blob/master/MdeModulePkg/Bus/Ata/AtaAtapiPassThru/AhciMode.c#L498-L525)
 and [QEMU optical identification](https://github.com/qemu/qemu/blob/master/hw/ide/core.c#L237-L279).
 
-The profile omits MSI, power transitions,
+The profile omits MSI-X, power transitions,
 hotplug and port multipliers. Linux can log a link power management
 warning and keep the port at full power. Windows remains unverified.
 

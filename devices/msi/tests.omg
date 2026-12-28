@@ -1,0 +1,86 @@
+use msi.omg;
+
+public trait MsiTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine programming()
+    satisfies MsiTests::run
+{
+    mutable c: |msi|::Capability = |msi|::Capability { .. };
+    |msi|::write(@mutable c, 0u8, 0xffffffffu32);
+    check(!c.enabled && |msi|::read(@c, 0u8) == 0u32);
+    c.present = true;
+    check(|msi|::read(@c, 0u8) == 0x00800005u32);
+    |msi|::write(@mutable c, 0u8, 0xffffffffu32);
+    |msi|::write(@mutable c, 4u8, 0xfee00003u32);
+    |msi|::write(@mutable c, 8u8, 1u32);
+    |msi|::write(@mutable c, 12u8, 0xffff4041u32);
+    check(c.enabled && |msi|::read(@c, 0u8) == 0x00810005u32);
+    check(|msi|::read(@c, 4u8) == 0xfee00000u32 && |msi|::read(@c, 8u8) == 1u32);
+    check(|msi|::read(@c, 12u8) == 0x4041u32 && |msi|::read(@c, 16u8) == 0u32);
+    check(|msi|::vector(@c, 0u8, 0u32, 0xffffffffu32) == 0u8);
+    |msi|::write(@mutable c, 8u8, 0u32);
+    check(|msi|::vector(@c, 0u8, 0u32, 0xffffffffu32) == 0x41u8);
+}
+
+machine rising_edge()
+    satisfies MsiTests::run
+{
+    mutable c: |msi|::Capability = |msi|::Capability { present: true, .. };
+    check(!|msi|::edge(@mutable c, true, true));
+    |msi|::write(@mutable c, 0u8, 0x10000u32);
+    check(!|msi|::edge(@mutable c, false, true));
+    check(|msi|::edge(@mutable c, true, true));
+    check(!|msi|::edge(@mutable c, true, true));
+    check(!|msi|::edge(@mutable c, true, false));
+    check(|msi|::edge(@mutable c, true, true));
+    |msi|::write(@mutable c, 0u8, 0u32);
+    check(!c.asserted && !c.enabled && !|msi|::edge(@mutable c, true, true));
+}
+
+machine destinations()
+    satisfies MsiTests::run
+{
+    mutable c: |msi|::Capability = |msi|::Capability { address: 0xfee02000u32, message: 0x44u32, .. };
+    check(|msi|::vector(@c, 0u8, 0u32, 0xffffffffu32) == 0u8);
+    check(|msi|::vector(@c, 2u8, 0u32, 0xffffffffu32) == 0x44u8);
+    c.address = 0xfeeff000u32;
+    check(|msi|::vector(@c, 0u8, 0u32, 0xffffffffu32) == 0x44u8);
+    c.address = 0xfee0200cu32;
+    c.message = 0x144u32;
+    check(|msi|::vector(@c, 0u8, 0x02000000u32, 0xffffffffu32) == 0x44u8);
+    check(|msi|::vector(@c, 0u8, 0x01000000u32, 0xffffffffu32) == 0u8);
+    c.address = 0xfee32004u32;
+    check(|msi|::vector(@c, 0u8, 0x32000000u32, 0u32) == 0x44u8);
+    check(|msi|::vector(@c, 0u8, 0x22000000u32, 0u32) == 0u8);
+    c.address = 0xfee00010u32;
+    check(|msi|::vector(@c, 0u8, 0u32, 0xffffffffu32) == 0u8);
+    c.address = 0x100000u32;
+    check(|msi|::vector(@c, 0u8, 0u32, 0xffffffffu32) == 0u8);
+    c.address = 0xfee00000u32;
+    c.message = 0x8044u32;
+    check(|msi|::vector(@c, 0u8, 0u32, 0xffffffffu32) == 0u8);
+    c.message = 0x444u32;
+    check(|msi|::vector(@c, 0u8, 0u32, 0xffffffffu32) == 0u8);
+    c.message = 15u32;
+    check(|msi|::vector(@c, 0u8, 0u32, 0xffffffffu32) == 0u8);
+}

@@ -144,6 +144,8 @@ public data Bus [copy] {
     case Piix;
     case Sata;
     case SataCd;
+    case SataMsi;
+    case SataCdMsi;
 }
 
 public machine bus(
@@ -153,9 +155,13 @@ public machine bus(
 {
     let disk: bool8 = |slice|::bytes_equal(flag, "--ahci");
     let optical: bool8 = |slice|::bytes_equal(flag, "--ahci-cd");
+    let msi: bool8 = |slice|::bytes_equal(flag, "--ahci-msi");
+    let optical_msi: bool8 = |slice|::bytes_equal(flag, "--ahci-cd-msi");
     transition {
         disk -> Bus::Sata,
         optical -> Bus::SataCd,
+        msi -> Bus::SataMsi,
+        optical_msi -> Bus::SataCdMsi,
         _ -> Bus::Piix
     }
 }
@@ -176,7 +182,8 @@ public machine board_header(
 }
 
 // RM keeps PIIX, RS moves the primary to SATA, RC moves the disc
-// and optional primary to SATA. Each preserves the following SP prefix.
+// and optional primary to SATA. RA and RD are RS and RC with MSI.
+// Each preserves the following SP prefix.
 public machine storage_header(
     out: @mutable [u8],
     flag: @[u8],
@@ -192,6 +199,8 @@ public machine storage_header(
             out[1] = match mode {
                 Bus::SataCd -> 67u8,
                 Bus::Sata -> 83u8,
+                Bus::SataCdMsi -> 68u8,
+                Bus::SataMsi -> 65u8,
                 Bus::Piix -> 77u8
             };
             out[2] = (mib & 255u64) as u8;
@@ -210,7 +219,12 @@ public machine installed(
 ) -> u64
     reaches none
 {
-    let mib: u64 = match data_bytes.length >= 4u64 && data_bytes[0] == 82u8 && (data_bytes[1] == 77u8 || data_bytes[1] == 83u8 || data_bytes[1] == 67u8) {
+    let kind: u8 = match data_bytes.length >= 4u64 {
+        true -> data_bytes[1],
+        false -> 0u8
+    };
+    let known: bool8 = kind == 77u8 || kind == 83u8 || kind == 67u8 || kind == 65u8 || kind == 68u8;
+    let mib: u64 = match data_bytes.length >= 4u64 && data_bytes[0] == 82u8 && known {
         true -> (data_bytes[2] as u64) | ((data_bytes[3] as u64) <<% 8u64),
         false -> 0u64
     };
@@ -225,7 +239,7 @@ public machine sata(
 ) -> bool8
     reaches none
 {
-    data_bytes.length >= 4u64 && (data_bytes[1] == 83u8 || data_bytes[1] == 67u8) && installed(data_bytes) != 0u64
+    data_bytes.length >= 4u64 && data_bytes[1] != 77u8 && installed(data_bytes) != 0u64
 }
 
 public machine sata_cd(
@@ -233,7 +247,15 @@ public machine sata_cd(
 ) -> bool8
     reaches none
 {
-    data_bytes.length >= 4u64 && data_bytes[1] == 67u8 && installed(data_bytes) != 0u64
+    data_bytes.length >= 4u64 && (data_bytes[1] == 67u8 || data_bytes[1] == 68u8) && installed(data_bytes) != 0u64
+}
+
+public machine sata_msi(
+    data_bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    data_bytes.length >= 4u64 && (data_bytes[1] == 65u8 || data_bytes[1] == 68u8) && installed(data_bytes) != 0u64
 }
 
 // Decode the SP prefix before scanning the following frame or shell

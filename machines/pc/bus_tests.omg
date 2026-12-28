@@ -629,6 +629,34 @@ machine test_cold_sata_pci_dma_irq()
     _ = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::Budget);
     |cold|::synchronize(@board, @mutable system);
     expect((system.io.asserted & 0x800u32) == 0u32 && !|ahci|::interrupt(@system.sata));
+    // Repeat the request with MSI enabled and INTx masked. The vector
+    // arrives at the local APIC without touching IRQ11.
+    |ahci|::offer_msi(@mutable system.sata);
+    expect(|lapic|::write(@mutable system.local, 0xf0u16, 0x1ffu32));
+    send(@mutable board, @mutable system, 0xcf8u16, 4u8, |ahci|::CONFIG_ADDRESS + 4u32);
+    send(@mutable board, @mutable system, 0xcfcu16, 2u8, 0x406u32);
+    send(@mutable board, @mutable system, 0xcf8u16, 4u8, |ahci|::CONFIG_ADDRESS + 0x54u32);
+    send(@mutable board, @mutable system, 0xcfcu16, 4u8, 0xfee00000u32);
+    send(@mutable board, @mutable system, 0xcf8u16, 4u8, |ahci|::CONFIG_ADDRESS + 0x5cu32);
+    send(@mutable board, @mutable system, 0xcfcu16, 2u8, 0x45u32);
+    send(@mutable board, @mutable system, 0xcf8u16, 4u8, |ahci|::CONFIG_ADDRESS + 0x50u32);
+    send(@mutable board, @mutable system, 0xcfeu16, 2u8, 1u32);
+    write_mmio(@mutable system, base +% 0x138u64, 1u64);
+    _ = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::Budget);
+    |cold|::synchronize(@board, @mutable system);
+    expect(system.sata.messages == 1u64 && system.sata.refused == 0u64);
+    expect((system.io.asserted & 0x800u32) == 0u32 && !|ahci|::interrupt(@system.sata));
+    expect(|lapic|::acknowledge(@mutable system.local) == 0x45u8);
+    expect(|lapic|::write(@mutable system.local, 0xb0u16, 0u32));
+    write_mmio(@mutable system, base +% 4u64, 2u64);
+    _ = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::Budget);
+    expect(system.sata.messages == 1u64 && !|lapic|::pending(@system.local));
+    write_mmio(@mutable system, base +% 0x110u64, 1u64);
+    write_mmio(@mutable system, base +% 8u64, 1u64);
+    _ = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::Budget);
+    write_mmio(@mutable system, base +% 0x138u64, 1u64);
+    _ = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::Budget);
+    expect(system.sata.messages == 2u64 && |lapic|::acknowledge(@mutable system.local) == 0x45u8);
 }
 
 machine test_cold_sata_optical_only()

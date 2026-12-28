@@ -1,0 +1,96 @@
+// One 64-bit MSI capability with no per-vector masking. Configuration
+// offsets are relative to the start of the capability. The PCI device
+// merges byte enables before calling write.
+public data Capability [copy] {
+    present: bool8;
+    enabled: bool8;
+    asserted: bool8;
+    address: u32;
+    upper: u32;
+    message: u32;
+}
+
+public machine read(
+    c: @Capability,
+    offset: u8
+) -> u32
+    reaches none
+{
+    transition {
+        !c.present -> 0u32,
+        offset == 0u8 && c.enabled -> 0x00810005u32,
+        offset == 0u8 -> 0x00800005u32,
+        offset == 4u8 -> c.address,
+        offset == 8u8 -> c.upper,
+        offset == 12u8 -> c.message,
+        _ -> 0u32
+    }
+}
+
+public machine write(
+    c: @mutable Capability,
+    offset: u8,
+    value: u32
+)
+    reaches none
+{
+    match {
+        !c.present -> {},
+        offset == 0u8 -> {
+            c.enabled = (value & 0x10000u32) != 0u32;
+            c.asserted = c.asserted && c.enabled;
+        },
+        offset == 4u8 -> {
+            c.address = value & 0xfffffffcu32;
+        },
+        offset == 8u8 -> {
+            c.upper = value;
+        },
+        offset == 12u8 -> {
+            c.message = value & 0xffffu32;
+        },
+        _ -> {}
+    };
+}
+
+// Repeated samples of an asserted device interrupt produce one message.
+// PCI bus mastering gates the write. INTx disable is independent.
+public machine edge(
+    c: @mutable Capability,
+    master: bool8,
+    pending: bool8
+) -> bool8
+    reaches none
+{
+    let high: bool8 = c.present && c.enabled && master && pending;
+    let rising: bool8 = high && !c.asserted;
+    c.asserted = high;
+    rising
+}
+
+// Decode an edge-triggered fixed or lowest-priority message for a
+// single xAPIC processor. No host or guest RAM write is performed.
+// Zero denotes invalid encoding or a different destination.
+public machine vector(
+    c: @Capability,
+    id: u8,
+    ldr: u32,
+    dfr: u32
+) -> u8
+    reaches none
+{
+    let dest: u32 = (c.address >> 12u32) & 255u32;
+    let logical: u32 = ldr >> 24u32;
+    let match_id: bool8 = match {
+        (c.address & 4u32) == 0u32 -> dest == (id as u32) || dest == 255u32,
+        (dfr >> 28u32) == 15u32 -> (logical & dest) != 0u32,
+        (dfr >> 28u32) == 0u32 -> (logical & 240u32) == (dest & 240u32) && (logical & dest & 15u32) != 0u32,
+        _ -> false
+    };
+    let vector: u8 = (c.message & 255u32) as u8;
+    transition {
+        !match_id || c.upper != 0u32 || (c.address & 0xfff00ff3u32) != 0xfee00000u32 -> 0u8,
+        (c.message & 0xb600u32) != 0u32 || vector < 16u8 -> 0u8,
+        _ -> vector
+    }
+}

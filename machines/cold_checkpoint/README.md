@@ -36,6 +36,29 @@ serial input or a frame schedule. It sends the binary image to stdout and
 all guest text to stderr. Keep the image only for exit status zero.
 A stop before the requested step or before long mode returns status 2.
 
+### Retry an unsupported instruction
+
+Use `--steps=N --save-stop` to capture the first unsupported long-mode
+instruction or the end of the budget, whichever comes first. An
+unsupported instruction prints [the fetch window](../inspect/) and
+registers to stderr. The saved step counts that attempt. RIP still
+points to the instruction and the next attempt advances device clocks
+as usual. Other early exits, including unhandled I/O and shutdown,
+do not produce an image. Exit status zero means the checkpoint was
+written. Check the log to distinguish the two save conditions.
+
+```
+omega run --target windows_x86_64 tools/smoke-rom/build.omg -- --bad-rip > build/bad.rom
+build/reset/osemu_reset --ram=3074 --save-stop < build/bad.rom > build/stop.osfc 2> build/stop.log
+build/reset/osemu_reset --ram=3074 --load --steps=1 < build/stop.osfc
+```
+
+The 129,344-byte image at step 14,408 reproduced `0f ff c0` at RIP
+0x200004, physical 0x100000004 with 45 retired instructions. The
+unchanged CPU returned status 1 on retry. A separate run with
+`--save-at=50000` returned 2 and wrote zero bytes. The working
+`--bnd` fixture resumed from a 14,400-step budget and emitted `B`.
+
 `--load` follows the RAM option and takes the checkpoint on stdin.
 It restores the PIT ratio and clock phase. A programmed HPET adds 64
 bytes between VARS and the RAM pages. The 16-bit length at header offset

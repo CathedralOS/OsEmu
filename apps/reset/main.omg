@@ -545,7 +545,6 @@ machine boot_media(
         true -> |choice|::action(@options[..layout.flag_size]),
         false -> |choice|::Action { .. }
     };
-    let saving: bool8 = action.save;
     let budget: u64 = match action.timed && layout.flag_size <= options.length {
         true -> |choice|::save_at(@options[..layout.flag_size]),
         false -> run.limit
@@ -562,7 +561,7 @@ machine boot_media(
         true -> |shell|::start_dialog(@mutable session),
         false -> !serial || command.length != 0u64
     };
-    let capture: bool8 = !serial && !saving && layout.flag_size != 0u64;
+    let capture: bool8 = !serial && !action.save && layout.flag_size != 0u64;
     mutable plan: |schedule|::Plan = |schedule|::Plan { limit: budget, .. };
     let scheduled: bool8 = match {
         action.timed ->
@@ -579,14 +578,14 @@ machine boot_media(
             2i32
         },
         image.length != 0u64 && valid && layout.media == 0u8 && layout.valid ->
-            resume_disks(code, vars, ram, vram, attached_disc, @mutable plan, capture, @mutable session, image, saving, run.v2),
+            resume_disks(code, vars, ram, vram, attached_disc, @mutable plan, capture, @mutable session, image, action, run.v2),
         profile.output && plan.frame_count != 0u64 -> {
             |stderr|::ErrorConsole::write_line("multiple frames and --sparse-out both require stdout");
             2i32
         },
         profile.optical && layout.media != |choice|::CD -> 2i32,
         valid && layout.valid && layout.offset <= options.length && layout.media == |choice|::DISK ->
-            with_disk(code, vars, ram, vram, media, @options[layout.offset..options.length], @mutable plan, capture, @mutable session, profile, saving),
+            with_disk(code, vars, ram, vram, media, @options[layout.offset..options.length], @mutable plan, capture, @mutable session, profile, action),
         valid && layout.valid && layout.offset <= options.length && (layout.media == 0u8 || layout.media == |choice|::CD) ->
             start_system(
                 code,
@@ -601,7 +600,7 @@ machine boot_media(
                 @mutable session,
                 profile,
                 "",
-                saving
+                action
             ),
         _ -> {
             |stderr|::ErrorConsole::write_line("expected --shell=COMMAND, --dialog=WAIT[LF SEND LF WAIT]... or --frame=STEPS with optional PS/2 events before media options");
@@ -624,7 +623,7 @@ machine with_disk<'s>(
     capture: bool8,
     session: @mutable |shell|::Session<'s>,
     profile: @mutable |disk|::Profile,
-    saving: bool8
+    action: |choice|::Action
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
@@ -638,7 +637,7 @@ machine with_disk<'s>(
             let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable backing);
             let copied: bool8 = |slice|::copy_bytes_range(source, data, 0u64, 0u64, source.length);
             let result: i32 = match copied && source.length <= data.length {
-                true -> start_system(code, vars, ram, vram, media, "", @mutable data[..source.length], plan, capture, session, profile, "", saving),
+                true -> start_system(code, vars, ram, vram, media, "", @mutable data[..source.length], plan, capture, session, profile, "", action),
                 false -> 2i32
             };
             |pages|::release_plain::<u8>(move backing);
@@ -660,7 +659,7 @@ machine resume_disks<'s>(
     capture: bool8,
     session: @mutable |shell|::Session<'s>,
     image: @[u8],
-    saving: bool8,
+    action: |choice|::Action,
     v2: bool8
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
@@ -690,7 +689,7 @@ machine resume_disks<'s>(
                     mutable buffer: |pages|::PageBuffer<u8> = move storage;
                     let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buffer);
                     let value: i32 = match size <= data.length {
-                        true -> resume_pair(code, vars, ram, vram, @mutable data[..size], disc, plan, capture, session, image, saving, layout, v2),
+                        true -> resume_pair(code, vars, ram, vram, @mutable data[..size], disc, plan, capture, session, image, action, layout, v2),
                         false -> 2i32
                     };
                     |pages|::release_plain::<u8>(move buffer);
@@ -712,7 +711,7 @@ machine resume_pair<'s>(
     capture: bool8,
     session: @mutable |shell|::Session<'s>,
     image: @[u8],
-    saving: bool8,
+    action: |choice|::Action,
     layout: |drives|::Layout,
     v2: bool8
 ) -> i32
@@ -730,7 +729,7 @@ machine resume_pair<'s>(
     mutable empty: [u8; 1];
     let size: u64 = layout.second.bytes;
     let result: i32 = match {
-        size == 0u64 -> start_system(code, vars, ram, vram, media, disc, @mutable empty[..0], plan, capture, session, @mutable profile, image, saving),
+        size == 0u64 -> start_system(code, vars, ram, vram, media, disc, @mutable empty[..0], plan, capture, session, @mutable profile, image, action),
         _ ->
             match |pages|::allocate_bytes(size) {
                 |pages|::ZeroedAllocation::<u8>::Failed -> {
@@ -741,7 +740,7 @@ machine resume_pair<'s>(
                     mutable buffer: |pages|::PageBuffer<u8> = move storage;
                     let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buffer);
                     let value: i32 = match size <= data.length {
-                        true -> start_system(code, vars, ram, vram, media, disc, @mutable data[..size], plan, capture, session, @mutable profile, image, saving),
+                        true -> start_system(code, vars, ram, vram, media, disc, @mutable data[..size], plan, capture, session, @mutable profile, image, action),
                         false -> 2i32
                     };
                     |pages|::release_plain::<u8>(move buffer);
@@ -765,7 +764,7 @@ machine start_system<'s>(
     session: @mutable |shell|::Session<'s>,
     profile: @mutable |disk|::Profile,
     image: @[u8],
-    saving: bool8
+    action: |choice|::Action
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
@@ -865,7 +864,8 @@ machine start_system<'s>(
                 },
                 false -> true
             };
-            mutable stop: Stop = Stop { saving: saving, elapsed: limit };
+            let saving: bool8 = action.save;
+            mutable stop: Stop = Stop { saving: saving, on_stop: action.on_stop, elapsed: limit };
             match ready && image.length != 0u64 {
                 true -> {
                     |shell|::resume(session, saved.recent);
@@ -1021,6 +1021,7 @@ machine emit_vars(
 
 data Stop {
     saving: bool8;
+    on_stop: bool8;
     elapsed: u64;
 }
 
@@ -1090,7 +1091,10 @@ machine execute<'m, 's>(
         false -> {}
     };
     let wake: bool8 = state.long_mode && event in |pc|::Event::Stop && event.reason in |cpu|::Exit::Halted && |cold|::wake(board, memory);
-    match session.done && stop.saving {
+    // Preserve the machine at an instruction the core could not execute.
+    // Never reinterpret a completed OUT or a pending IN as a retry.
+    let retry: bool8 = stop.on_stop && state.long_mode && event in |pc|::Event::Stop && event.reason in |cpu|::Exit::Unsupported;
+    match (session.done && stop.saving) || retry {
         true -> {
             stop.elapsed = plan.limit -% left +% steps;
         },
@@ -1102,11 +1106,24 @@ machine execute<'m, 's>(
         left == 0u64 && stop.saving && session.command.length == 0u64 && state.long_mode -> 3i32,
         event in |pc|::Event::Reset -> |diag|::reset(),
         event in |pc|::Event::PowerOff -> power_off(board.processor.retired, session),
+        event in |pc|::Event::Stop && retry -> unsupported(state, board, event.reason, @memory.memory.ram),
         event in |pc|::Event::Stop && !wake -> stopped(state, board, event.reason, @memory.memory.ram),
         session.done && stop.saving && state.long_mode -> 3i32,
         session.done -> 0i32,
         steps > 0u64 && steps <= left -> execute(state, board, memory, plan, capture, session, left - steps, stop),
         _ -> 1i32
+    }
+
+    machine unsupported<'a>(
+        state: @|reset|::State,
+        board: @|pc|::Pc,
+        reason: |cpu|::Exit,
+        ram: @|mem|::Ram<'a>
+    ) -> i32
+        reaches |process|::StandardError
+    {
+        _ = stopped(state, board, reason, ram);
+        3i32
     }
 
     machine power_off<'c>(

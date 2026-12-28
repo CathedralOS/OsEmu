@@ -106,6 +106,33 @@ system remounted root read/write and reached `ARMSETUP login: ` on
 skew because the firmware clock restarted at midnight. This offline
 test stops at getty without provisioning accounts.
 
+### Run with temporary writes
+
+For a boot check, replace the output argument with `--target-discard`.
+
+```
+app/osemu_arm64 --target-osad=installed8.osad --target-discard \
+  '--uefi-dialog=ARMSETUP login: ' "$VARS" <"$ROM" >temporary.serial 2>temporary.stop
+```
+
+The guest sees the same writable drive and write budget. Writes remain
+visible for the entire run, including any guest restart followed with
+`--reboot`. At exit the private arena is released without writing an OSAD.
+The original file stays unchanged. This avoids an additional output disk
+on the host. It still requires the full in-memory target arena.
+
+Use this option immediately after `--target-osad=DISK` or `--target=GIB,MIB`
+in UEFI shell and non-saving dialog modes. A non-saving checkpoint resume
+is allowed. Saving or resaving a checkpoint needs `--target-out=NEW.osad`
+so that the new checkpoint has a matching disk. Firmware variable export
+remains separate.
+
+In the Alpine test, the terminal transcript matched the persistent run
+byte for byte. The CPU stopped at the same PC after `0x1767e2777`
+instructions. The SHA-256 of `installed8.osad` was unchanged.
+
+### Set the boot date
+
 To avoid the clock warning, start a day after installation.
 
 ```

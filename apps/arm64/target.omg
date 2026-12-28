@@ -52,6 +52,14 @@ public machine variables(
     kind
 }
 
+public machine discard(
+    output: @[u8]
+) -> bool8
+    reaches none
+{
+    |slice|::bytes_equal(output, "--target-discard")
+}
+
 public machine selected(
     flag: @[u8]
 ) -> bool8
@@ -209,13 +217,16 @@ public machine launch<const Engine: |input|::Guest, const Reader: |mapped|::Read
         false -> ""
     };
     let attached: bool8 = flag.length > 0u64;
-    let fresh_path: bool8 = !attached || blocks? available(path);
+    // Discard runs still use a private writable arena. Only publication
+    // changes. Empty --target-out= and misspelled flags remain errors.
+    let temporary: bool8 = attached && discard(output);
+    let fresh_path: bool8 = !attached || temporary || blocks? available(path);
     let code: i32 = match {
         kind == INVALID || (kind == NAMED && (!blocks? available(dest) || |slice|::bytes_equal(dest, path))) ->
             fail("--vars-out=PATH requires a separate new file"),
         controls.view && second == 0u64 -> fail("--map-iso requires an ISO path"),
         controls.target_mib != 0u64 && !load -> fail("--target-budget=MIB requires --target-osad=DISK"),
-        !fresh_path -> fail("supply --target-out=NEW.osad with a new file path after the target option"),
+        !fresh_path -> fail("supply --target-out=NEW.osad with a new file path or --target-discard after the target option"),
         attached && !load && d.sectors == 0u64 -> fail("expected --target=GIB,MIB or --target-osad=DISK"),
         file in |args|::ArgumentRead::Ok && file.length > 0u64 && file.length <= 4096u64 && second <= 4096u64 -> {
             let source: |arena|::Source = match load && flag.length > 14u64 {
@@ -230,7 +241,7 @@ public machine launch<const Engine: |input|::Guest, const Reader: |mapped|::Read
                 _ -> {
                     mutable policy: Policy = controls;
                     policy.store = kind;
-                    blocks? reserve::<Engine, Reader>(source, @a[..file.length], @b[..second], size, path, options, limit, policy, dest)
+                    blocks? reserve::<Engine, Reader>(source, @a[..file.length], @b[..second], size, path, temporary, options, limit, policy, dest)
                 }
             };
             blocks? |arena|::close(source);
@@ -247,6 +258,7 @@ machine reserve<const Engine: |input|::Guest, const Reader: |mapped|::ReadOnlyGu
     boot: @[u8],
     bytes: u64,
     output: @[u8],
+    temporary: bool8,
     options: @[u8],
     limit: u64,
     policy: Policy,
@@ -268,7 +280,8 @@ machine reserve<const Engine: |input|::Guest, const Reader: |mapped|::ReadOnlyGu
     let total: u64 = cut +% size;
     let result: i32 = match {
         policy.target_mib != 0u64 && capacity == 0u64 -> fail("target budget cannot shrink or exceed the logical disk size"),
-        (need == 0u64) != (output.length == 0u64) || config.capacity > |stream|::MAX_PAGED_SLOTS || total < cut -> fail("invalid ARM64 disk geometry"),
+        (need == 0u64) != (output.length == 0u64 && !temporary) || config.capacity > |stream|::MAX_PAGED_SLOTS || total < cut ->
+            fail("invalid ARM64 disk geometry"),
         _ ->
             match |pages|::allocate_bytes(total) {
                 |pages|::ZeroedAllocation::<u8>::Failed -> fail("cannot reserve ARM64 media"),
@@ -315,7 +328,9 @@ machine reserve<const Engine: |input|::Guest, const Reader: |mapped|::ReadOnlyGu
                                 limit > 0u64 -> blocks? |input|::prepared_export_limit::<Engine>(firmware, @mutable data[..total], options, limit, destination),
                                 _ -> blocks? |input|::prepared_export::<Engine>(firmware, @mutable data[..total], options, destination)
                             };
-                            match code == 0i32 && need > 0u64 {
+                            // disk::emit uses an empty path for stdout.
+                            // Keep that stream exclusively for the guest.
+                            match code == 0i32 && need > 0u64 && !temporary {
                                 true -> {
                                     let d: |sparse|::Layout = describe(@data[..total]);
                                     blocks? |disk|::emit(@data[HEADER..cut], d, output, code)

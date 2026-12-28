@@ -1,0 +1,288 @@
+// ARM virt has two independent 64 MiB banks. The firmware bank is
+// immutable. Variable programming uses two 16-bit CFI lanes in parallel.
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+
+public const BANK: u64 = 0x4000000u64;
+public const LIMIT: u64 = 2u64 * BANK;
+const BLOCK: u64 = 0x40000u64;
+
+public data Phase [copy] {
+    case Array;
+    case Identifier;
+    case Status;
+    case Count;
+    case Words;
+    case Confirm;
+    case Erase;
+    case Program;
+}
+
+public data State [copy] {
+    phase: Phase;
+    error: u64;
+    start: u64;
+    count: u64;
+    used: u64;
+    words: [u32; 32];
+}
+
+public data Socket<'a> {
+    case Empty;
+    case Pair(code: @'a [u8], variables: @'a mutable [u8], state: State);
+}
+
+public machine attach<'a>(
+    code: @'a [u8],
+    variables: @'a mutable [u8]
+) -> Socket<'a>
+    reaches none
+{
+    transition code.length == BANK && variables.length == BANK {
+        true -> Socket::Pair {
+                code: code,
+                variables: variables,
+                state: State { phase: Phase::Array, .. }
+            },
+        false -> Socket::Empty
+    }
+}
+
+machine width(
+    size: |bus|::BusWidth
+) -> u64
+    reaches none
+{
+    transition size {
+        |bus|::BusWidth::Byte8 -> 1u64,
+        |bus|::BusWidth::Halfword16 -> 2u64,
+        |bus|::BusWidth::Word32 -> 4u64,
+        |bus|::BusWidth::Doubleword64 -> 8u64
+    }
+}
+
+machine array(
+    data_bytes: @[u8],
+    off: u64,
+    length: u64,
+    failure: |fault|::HardwareFaultKind
+) -> |bus|::BusReadResult64
+    reaches none
+{
+    let end: u64 = off +% length;
+    let result: |bus|::BusReadResult64 = match {
+        end <= off || end > data_bytes.length || end > BANK -> |bus|::fault_read64(failure, 0u64, 0u32),
+        length == 8u64 && off <= BANK && off + 8u64 <= data_bytes.length -> |bus|::ok_read64(|bytes|::load_u64_le(data_bytes, off), 0u32),
+        length == 4u64 && off <= BANK && off + 4u64 <= data_bytes.length -> |bus|::ok_read64(|bytes|::load_u32_le(data_bytes, off) as u64, 0u32),
+        length == 2u64 && off +% 1u64 < data_bytes.length && off < data_bytes.length ->
+            |bus|::ok_read64((data_bytes[off] as u64) | ((data_bytes[off +% 1u64] as u64) <<% 8u64), 0u32),
+        off < data_bytes.length -> |bus|::ok_read64(data_bytes[off] as u64, 0u32),
+        _ -> |bus|::fault_read64(failure, 0u64, 0u32)
+    };
+    result
+}
+
+public machine read<'a>(
+    f: @Socket<'a>,
+    access: |bus|::BusAccess64
+) -> |bus|::BusReadResult64
+    reaches none
+{
+    let address: u64 = access.address;
+    let off: u64 = address -% BANK;
+    let size: u64 = width(access.width);
+    let failure: |fault|::HardwareFaultKind = match access.kind == |bus|::BusAccessKind::InstructionFetch {
+        true -> |fault|::HardwareFaultKind::UnmappedInstructionFetch,
+        false -> |fault|::HardwareFaultKind::UnmappedRead
+    };
+    let result: |bus|::BusReadResult64 = match {
+        f in Socket::Pair && address < BANK -> array(f.code, address, size, failure),
+        f in Socket::Pair && address < LIMIT && f.state.phase in Phase::Array -> array(@f.variables[..], off, size, failure),
+        f in Socket::Pair && address < LIMIT && size == 4u64 && (off & 3u64) == 0u64 && access.kind == |bus|::BusAccessKind::DataRead -> {
+            let lane: u64 = match {
+                !(f.state.phase in Phase::Identifier) -> 0x80u64 | f.state.error,
+                (off & 0x3FFFFu64) == 0u64 -> 0x89u64,
+                (off & 0x3FFFFu64) == 4u64 -> 0x18u64,
+                _ -> 0u64
+            };
+            |bus|::ok_read64(lane | (lane <<% 16u64), 0u32)
+        },
+        _ -> |bus|::fault_read64(failure, 0u64, 0u32)
+    };
+    result
+}
+
+machine finish(
+    s: @mutable State,
+    error: u64
+)
+    reaches none
+{
+    s.phase = Phase::Status;
+    s.error = s.error | error;
+}
+
+machine write_word(
+    storage: @mutable [u8],
+    off: u64,
+    value: u32
+)
+    reaches none
+{
+    match off < BANK && off + 4u64 <= storage.length {
+        true -> {
+            let prior: u32 = |bytes|::load_u32_le(@$storage, off);
+            |bytes|::store_u32_le(storage, off, prior & value);
+        },
+        false -> {}
+    };
+}
+
+// Stage the whole buffer before committing. The confirm may reference
+// the start of the erase block instead of the first programmed word.
+machine commit(
+    s: @mutable State,
+    storage: @mutable [u8],
+    index: u64
+)
+    terminates by 32u64 - index
+    requires index <= 32u64
+    reaches none
+{
+    let off: u64 = s.start +% index *% 4u64;
+    match index < s.count && index < 32u64 {
+        true -> write_word(storage, off, s.words[index]),
+        false -> {}
+    };
+    transition index < 32u64 && index < s.count {
+        true -> commit(s, storage, index + 1u64),
+        false -> {}
+    }
+}
+
+public machine program(
+    s: @mutable State,
+    storage: @mutable [u8],
+    off: u64,
+    value: u32
+) -> bool8
+    reaches none
+{
+    let sector: u64 = off & 0x3FC0000u64;
+    let lane: u64 = (value as u64) & 65535u64;
+    let equal: bool8 = lane == ((value as u64) >> 16u64);
+    let same: bool8 = sector == (s.start & 0x3FC0000u64);
+    let result: bool8 = match {
+        off >= BANK || off + 4u64 > storage.length || (off & 3u64) != 0u64 -> false,
+        s.phase in Phase::Count -> {
+            match equal && lane < 32u64 && off == s.start && (off & 127u64) +% lane *% 4u64 < 128u64 && off +% (lane +% 1u64) *% 4u64 <= storage.length {
+                true -> {
+                    s.count = lane +% 1u64;
+                    s.used = 0u64;
+                    s.phase = Phase::Words;
+                },
+                false -> finish(s, 0x10u64)
+            };
+            true
+        },
+        s.phase in Phase::Words -> {
+            let i: u64 = s.used;
+            match i < 32u64 && i < s.count && off == s.start +% i *% 4u64 {
+                true -> {
+                    s.words[i] = value;
+                    s.used = i + 1u64;
+                    match s.used == s.count {
+                        true -> {
+                            s.phase = Phase::Confirm;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> finish(s, 0x10u64)
+            };
+            true
+        },
+        s.phase in Phase::Confirm -> {
+            match same && value == 0xD000D0u32 && s.count > 0u64 && s.count <= 32u64 && s.count == s.used && s.start < BANK && s.start +% s.count *% 4u64 <= storage.length {
+                true -> {
+                    commit(s, storage, 0u64);
+                    finish(s, 0u64);
+                },
+                false -> finish(s, 0x10u64)
+            };
+            true
+        },
+        s.phase in Phase::Erase -> {
+            match same && value == 0xD000D0u32 && sector <= BANK && sector + BLOCK <= storage.length {
+                true -> {
+                    |slice|::fill_bytes(@mutable storage[sector..sector + BLOCK], 255u8);
+                    finish(s, 0u64);
+                },
+                false -> finish(s, 0x20u64)
+            };
+            true
+        },
+        s.phase in Phase::Program -> {
+            match s.start == off && off <= BANK && off + 4u64 <= storage.length {
+                true -> {
+                    write_word(storage, off, value);
+                    finish(s, 0u64);
+                },
+                false -> finish(s, 0x10u64)
+            };
+            true
+        },
+        !equal -> false,
+        lane == 0xFFu64 -> {
+            s.phase = Phase::Array;
+            true
+        },
+        lane == 0x90u64 -> {
+            s.phase = Phase::Identifier;
+            true
+        },
+        lane == 0x70u64 -> {
+            s.phase = Phase::Status;
+            true
+        },
+        lane == 0x50u64 -> {
+            s.error = 0u64;
+            s.phase = Phase::Array;
+            true
+        },
+        lane == 0xE8u64 -> {
+            s.start = off;
+            s.phase = Phase::Count;
+            true
+        },
+        lane == 0x20u64 -> {
+            s.start = off;
+            s.phase = Phase::Erase;
+            true
+        },
+        lane == 0x40u64 || lane == 0x10u64 -> {
+            s.start = off;
+            s.phase = Phase::Program;
+            true
+        },
+        _ -> false
+    };
+    result
+}
+
+public machine write<'a>(
+    f: @mutable Socket<'a>,
+    access: |bus|::BusAccess64,
+    value: u64
+) -> |bus|::BusWriteResult
+    reaches none
+{
+    let accepted: bool8 = f in Socket::Pair && access.kind == |bus|::BusAccessKind::DataWrite && access.width == |bus|::BusWidth::Word32 && access.address >= BANK
+        && access.address < LIMIT && program(@mutable f.state, f.variables, access.address - BANK, (value & 0xFFFFFFFFu64) as u32);
+    transition accepted {
+        true -> |bus|::ok_write(0u32),
+        false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
+    }
+}

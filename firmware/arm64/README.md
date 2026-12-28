@@ -23,6 +23,58 @@ The independent initramfs limit is 128 MiB. The raw binary mode retains
 the 64 MiB input limit. `--dtb` emits the DTB for the supplied Image and
 initramfs without starting the CPU.
 
+## ARM64 EDK2 from reset
+
+Use an AArch64 QEMU virt firmware pair. The reference used the
+following 64 MiB files distributed with QEMU 11.0.2.
+
+| File | SHA-256 |
+| --- | --- |
+| edk2-aarch64-code.fd | `47765fe344818cbc464b1c14ae658fb4b854f5c2ceffa982411731eb4865594d` |
+| edk2-arm-vars.fd | `b3b855c5a80310168051164986855692d1bdb06e67619856177965cd87c6774f` |
+
+The board resets at EL1h with PC and X0–X30 zero, NZCV.Z set and
+interrupts masked. The first two instructions branch to `0x1000` and
+`0x50c8`. EDK2 finds the board's DTB at `0x40000000`, the start of
+256 MiB of RAM. PL031 is present. The first 64 MiB flash bank is
+read-only code and the next is a private copy of the variable image.
+The [flash model](../../machines/virt/nor.omg) handles 32-bit paired
+commands, status, block lock queries, programming, 128-byte write
+buffers and 256 KiB erase blocks. Variable changes disappear on exit.
+OSAV v1–v4 cannot capture these flash banks.
+
+From the repository root, substitute your local QEMU data directory.
+The first invocation waits for `Shell> ` including its trailing space.
+The second sends `ver` over PL011 and waits for the next prompt.
+
+```
+omega build --build-dir build/arm64/edk/app apps/arm64/build.omg
+cd build/arm64/edk
+app/osemu_arm64 --uefi-shell /opt/homebrew/share/qemu/edk2-arm-vars.fd </opt/homebrew/share/qemu/edk2-aarch64-code.fd >shell.serial
+app/osemu_arm64 $'--uefi-dialog=Shell> \nver\nShell> ' /opt/homebrew/share/qemu/edk2-arm-vars.fd </opt/homebrew/share/qemu/edk2-aarch64-code.fd >ver.serial
+```
+
+For comparison, export exactly this board's DTB. The first prompt
+appears after the EFI startup delay. Enter `ver` there and wait for
+the second prompt, then use Ctrl-A and X to stop QEMU.
+
+```
+app/osemu_arm64 --uefi-dtb /opt/homebrew/share/qemu/edk2-arm-vars.fd </opt/homebrew/share/qemu/edk2-aarch64-code.fd >firmware.dtb
+qemu-system-aarch64 -machine virt,accel=tcg,gic-version=2 -cpu cortex-a53 -smp 1 -m 256M -nodefaults -display none -serial mon:stdio -rtc base=2026-01-01T00:00:00,clock=vm -dtb firmware.dtb -drive if=pflash,format=raw,unit=0,file=/opt/homebrew/share/qemu/edk2-aarch64-code.fd,readonly=on -drive if=pflash,format=raw,unit=1,file=/opt/homebrew/share/qemu/edk2-arm-vars.fd,snapshot=on >reference.serial
+head -c 1858 reference.serial | cmp - shell.serial
+head -c 2040 reference.serial | cmp - ver.serial
+```
+
+EDK2 stable202408 reported UEFI Interactive Shell v2.2 and UEFI v2.70.
+Both emulators printed messages about unavailable optional firmware
+services including ArmTrngLib and TPM support. The complete UART
+prefixes matched, including those diagnostics and terminal escapes.
+
+| Wait | Retired instructions | Serial SHA-256 |
+| --- | ---: | --- |
+| First prompt | `0x2cb4c556` | `badf5ab1fe86d57a17d226de4ba3b5f6390110fed3cc2ca960836be55a97c424` |
+| Prompt after `ver` | `0x2cd5b9a1` | `4d82792c04cc72fb7037b71dcfb22cd313d88acc7a3939a114dc9d327120e7ef` |
+
 ## Alpine live boot through getty
 
 `--live-login` runs Alpine's normal initramfs, BusyBox init, OpenRC and

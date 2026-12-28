@@ -9,6 +9,7 @@ use {osemu_pl031}/pl031.omg as clock;
 use {osemu_gic}/gic.omg;
 use {osemu_virtio_blk}/mmio.omg;
 use {osemu_virtio_blk}/virtio_blk.omg as block;
+use nor.omg;
 
 public const RAM: u64 = 0x40000000u64;
 public const UART: u64 = 0x09000000u64;
@@ -31,6 +32,7 @@ public data Board<'a> {
     controller: |gic|::Controller;
     transport: |mmio|::State;
     socket: |mmio|::Socket<'a>;
+    flash: |nor|::Socket<'a>;
     pending: bool8;
     byte: u8;
 }
@@ -51,6 +53,7 @@ public machine create<'a>(
         controller: |gic|::reset(),
         transport: |mmio|::State { .. },
         socket: |mmio|::Socket::Empty,
+        flash: |nor|::Socket::Empty,
         pending: false,
         byte: 0u8
     }
@@ -138,6 +141,7 @@ machine read_low<'a>(
     reaches none
 {
     let result: |bus|::BusReadResult64 = match {
+        b.flash in |nor|::Socket::Pair && access.address < |nor|::LIMIT -> |nor|::read(@b.flash, access),
         access.address >= GIC && access.address < GIC + 0x20000u64 && access.kind == |bus|::BusAccessKind::DataRead -> {
             let reply: |gic|::Reply = |gic|::read(@mutable b.controller, access.address - GIC, width(access));
             match reply.handled {
@@ -190,6 +194,7 @@ machine write_low<'a>(
 {
     let narrow: u64 = value & mask(access.width);
     let result: |bus|::BusWriteResult = match {
+        b.flash in |nor|::Socket::Pair && access.address < |nor|::LIMIT -> |nor|::write(@mutable b.flash, access, value),
         access.address >= GIC && access.address < GIC + 0x20000u64 && access.kind == |bus|::BusAccessKind::DataWrite -> {
             let accepted: bool8 = |gic|::write(@mutable b.controller, access.address - GIC, width(access), narrow);
             match accepted {
@@ -457,6 +462,8 @@ public machine step<'a>(
         reason in |cpu|::Exit::Budget -> Event::Continue,
         psci && state.x[0] == 0x84000008u64 -> Event::Off,
         psci && state.x[0] == 0x84000009u64 -> Event::Reset,
+        // PSCI v0.2 with no SMCCC version service or optional TRNG.
+        psci && (state.x[0] == 0x80000000u64 || state.x[0] == 0x84000050u64) -> resume(state, 0xFFFFFFFFFFFFFFFFu64),
         psci && state.x[0] == 0x84000000u64 -> resume(state, 2u64),
         psci && state.x[0] == 0x84000006u64 -> resume(state, 2u64),
         psci && (state.x[0] == 0x84000004u64 || state.x[0] == 0xC4000004u64) && state.x[1] == 0u64 && state.x[2] <= 3u64 -> resume(state, 0u64),

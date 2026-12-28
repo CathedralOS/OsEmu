@@ -13,7 +13,9 @@ use {osemu_images}/optical.omg;
 use {osemu_core}/memory.omg as mem;
 use {osemu_virt}/board.omg;
 use {osemu_virt}/snapshot.omg;
+use {osemu_virt}/nor.omg;
 use {osemu_arm64_boot}/loader.omg;
+use {osemu_arm64_boot}/tree.omg;
 use {silicon_arm64}/cpu.omg;
 use {osemu_serial}/shell.omg;
 use {osemu_serial}/dialog.omg;
@@ -130,12 +132,23 @@ public machine display(
     |slice|::bytes_equal(mode, "--fb-dtb") || (mode.length > 11u64 && |slice|::bytes_starts_with(mode, "--fb-shell="))
 }
 
+public machine uefi(
+    mode: @[u8]
+) -> bool8
+    reaches none
+{
+    |slice|::bytes_equal(mode, "--uefi-shell") || |slice|::bytes_equal(mode, "--uefi-dtb") || |slice|::bytes_starts_with(mode, "--uefi-dialog=")
+}
+
 public machine invalid_dialog(
     mode: @[u8]
 ) -> bool8
     reaches none
 {
-    let requested: bool8 = |slice|::bytes_starts_with(mode, "--live-dialog=") || |slice|::bytes_starts_with(mode, "--load-dialog=");
+    let requested: bool8 = |slice|::bytes_starts_with(mode, "--live-dialog=") || |slice|::bytes_starts_with(mode, "--load-dialog=") || |slice|::bytes_starts_with(
+        mode,
+        "--uefi-dialog="
+    );
     let full: bool8 = |slice|::bytes_starts_with(mode, "--systemd-dialog=");
     (full && (mode.length <= 17u64 || !|dialog|::valid(@mode[17u64..]))) || (requested && (mode.length <= 14u64 || !|dialog|::valid(@mode[14u64..])))
 }
@@ -176,6 +189,7 @@ public machine main()
         rtc && (loading(mode) || |slice|::bytes_equal(mode, "--raw") || |slice|::bytes_equal(mode, "--fb-ppm") || |slice|::bytes_equal(mode, "--gzip-payload") || |slice|::bytes_equal(mode, "--zstd-payload")) ->
             fail("--rtc applies only to a fresh Linux boot or device tree"),
         invalid_dialog(mode) -> fail("expected alternating serial waits and input lines, ending with a wait"),
+        uefi(mode) -> blocks? |input|::configured::<Virt>(true, base +% 1u64, input),
         casper(mode) -> blocks? |optical|::run_limit::<Virt>(base +% 1u64, true, input, 0u64, |loader|::MAX_IMAGE),
         casper_load(mode) -> blocks? |optical|::run::<Virt>(2u64, false, mode, |snapshot|::MAX),
         loading(mode) -> {
@@ -195,7 +209,7 @@ public machine main()
         |slice|::bytes_equal(mode, "--gzip-payload") || |slice|::bytes_equal(mode, "--zstd-payload") ->
             blocks? |input|::configured_limit::<Virt>(false, 2u64, mode, |loader|::MAX_IMAGE),
         _ ->
-            fail("usage: osemu_arm64 [--rtc] [--dtb|--shell=COMMAND|--root-shell=COMMAND|--local-shell=COMMAND|--save-[root-|local-]at=STEP|--save-[root-|local-]prompt] [initrd [disk]] < Image\n       osemu_arm64 [--rtc] --fb-dtb|--fb-shell=COMMAND initrd [disk] < Image\n       osemu_arm64 --fb-ppm < frame.xrgb > frame.ppm\n       osemu_arm64 [--rtc] --live-login|--live-dialog=PLAN|--live-dtb|--save-live-at=STEP initrd disk.iso < Image\n       osemu_arm64 [--rtc] --systemd-login|--systemd-dialog=PLAN|--systemd-dtb|--save-systemd-at=STEP initrd disk.squashfs < Image\n       osemu_arm64 [--rtc] --casper-dtb|--casper-shell=COMMAND|--save-casper-at=STEP|--save-casper-prompt initrd disk.iso < Image\n       osemu_arm64 --load-casper-shell=COMMAND|--resave-casper-at=STEP|--resave-casper-prompt disk.iso < checkpoint.osav\n       osemu_arm64 --resume|--load-shell=COMMAND|--load-dialog=PLAN|--resave-at=STEP|--resave-prompt < checkpoint.osav\n       osemu_arm64 --gzip-payload|--zstd-payload < vmlinuz, or --raw < binary")
+            fail("usage: osemu_arm64 [--rtc] [--dtb|--shell=COMMAND|--root-shell=COMMAND|--local-shell=COMMAND|--save-[root-|local-]at=STEP|--save-[root-|local-]prompt] [initrd [disk]] < Image\n       osemu_arm64 --uefi-shell|--uefi-dialog=PLAN|--uefi-dtb vars.fd [disk] < code.fd\n       osemu_arm64 [--rtc] --fb-dtb|--fb-shell=COMMAND initrd [disk] < Image\n       osemu_arm64 --fb-ppm < frame.xrgb > frame.ppm\n       osemu_arm64 [--rtc] --live-login|--live-dialog=PLAN|--live-dtb|--save-live-at=STEP initrd disk.iso < Image\n       osemu_arm64 [--rtc] --systemd-login|--systemd-dialog=PLAN|--systemd-dtb|--save-systemd-at=STEP initrd disk.squashfs < Image\n       osemu_arm64 [--rtc] --casper-dtb|--casper-shell=COMMAND|--save-casper-at=STEP|--save-casper-prompt initrd disk.iso < Image\n       osemu_arm64 --load-casper-shell=COMMAND|--resave-casper-at=STEP|--resave-casper-prompt disk.iso < checkpoint.osav\n       osemu_arm64 --resume|--load-shell=COMMAND|--load-dialog=PLAN|--resave-at=STEP|--resave-prompt < checkpoint.osav\n       osemu_arm64 --gzip-payload|--zstd-payload < vmlinuz, or --raw < binary")
     };
     |exit|::ProcessExit::exit_process(code);
 }
@@ -244,6 +258,7 @@ Virt satisfies |input|::Guest {
             false -> |loader|::memory_size(primary.length)
         };
         let code: i32 = match {
+            uefi(options) -> cold(primary, secondary, ram, media, options),
             loading(options) -> resume(primary, ram, media, options, save),
             |slice|::bytes_equal(options, "--fb-ppm") ->
                 match secondary.length == 0u64 && |frame|::raw(primary) {
@@ -323,6 +338,43 @@ Virt satisfies |input|::Guest {
         };
         code
     }
+}
+
+machine cold(
+    code: @[u8],
+    variables: @mutable [u8],
+    ram: @mutable [u8],
+    media: @mutable [u8],
+    options: @[u8]
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+{
+    let result: i32 = match {
+        code.length != |nor|::BANK || variables.length != |nor|::BANK -> fail("expected separate 64 MiB firmware and variable images"),
+        ram.length >= |loader|::SIZE -> {
+            let length: u64 = |tree|::firmware(@mutable ram[..4096], |loader|::SIZE, media.length != 0u64);
+            match {
+                length == 0u64 || length > 4096u64 -> fail("cannot create firmware device tree"),
+                |slice|::bytes_equal(options, "--uefi-dtb") -> output(@ram[..length]),
+                _ -> {
+                    mutable b: |board|::Board = |board|::disk(@mutable ram[..|loader|::SIZE], media, true);
+                    b.flash = |nor|::attach(code, variables);
+                    |board|::install_rtc(@mutable b);
+                    mutable state: |cpu|::Cpu = |cpu|::create(0u64);
+                    state.nzcv = 0x40000000u64;
+                    state.deliver_exceptions = true;
+                    |cpu|::set_tlb(@mutable state, true);
+                    let plan: @[u8] = match options.length > 14u64 {
+                        true -> @options[14u64..],
+                        false -> "Shell> "
+                    };
+                    run(@mutable state, @mutable b, plan, 0u64, 0u64, 0u64, true, BUDGET, false)
+                }
+            }
+        },
+        _ -> fail("insufficient RAM for firmware")
+    };
+    result
 }
 
 machine output(

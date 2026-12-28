@@ -10,6 +10,7 @@ use {system}/filesystem/filesystem.omg as fs;
 use {system}/filesystem/filesystem_host.omg as paths;
 use {system}/arguments/arguments.omg as args;
 use {osemu_images}/input.omg;
+use {osemu_images}/mapped.omg;
 use primary.omg;
 use {osemu_reset_scanout}/options.omg;
 
@@ -22,7 +23,7 @@ machine fail(
     2i32
 }
 
-public machine run<const Engine: |input|::Guest>(
+public machine run<const Engine: |input|::Guest, const Reader: |mapped|::ReadOnlyGuest>(
     file_index: u64,
     tag: u8,
     flag: @[u8],
@@ -35,12 +36,13 @@ public machine run<const Engine: |input|::Guest>(
     mutable name: [u8; 4096];
     let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(file_index, @mutable name[..]);
     transition arg in |args|::ArgumentRead::Ok && arg.length != 0u64 && arg.length <= 4096u64 {
-        true -> blocks? open::<Engine>(@name[0..arg.length], flag, tag, file_index +% 1u64, destination),
-        false -> fail("expected --cdrom IMAGE.iso or --secondary DATA.raw before [VARS.fd [DISK.raw]]")
+        true -> blocks? open::<Engine,
+        Reader>(@name[0..arg.length], flag, tag, file_index +% 1u64, destination), false ->
+            fail("expected --cdrom IMAGE.iso or --secondary DATA.raw before [VARS.fd [DISK.raw]]")
     }
 }
 
-machine open<const Engine: |input|::Guest>(
+machine open<const Engine: |input|::Guest, const Reader: |mapped|::ReadOnlyGuest>(
     path: @[u8],
     flag: @[u8],
     tag: u8,
@@ -66,13 +68,14 @@ machine open<const Engine: |input|::Guest>(
     };
     let fits: bool8 = |options|::fits(tag, size);
     transition {
-        fits && size <= 0x2_0000_0000u64 -> blocks? load::<Engine>(path, flag, tag, first, size, size + 8192u64, destination),
-        tag == |options|::DISK -> fail("expected a raw secondary disk with 4 to 262144 whole 512-byte sectors"),
+        fits && size <= 0x2_0000_0000u64 -> blocks? load::<Engine,
+        Reader>(path, flag, tag, first, size, size + 8192u64, destination), tag == |options|::DISK ->
+            fail("expected a raw secondary disk with 4 to 262144 whole 512-byte sectors"),
         _ -> fail("expected a regular optical image of whole 2048-byte sectors up to 8 GiB")
     }
 }
 
-machine load<const Engine: |input|::Guest>(
+machine load<const Engine: |input|::Guest, const Reader: |mapped|::ReadOnlyGuest>(
     path: @[u8],
     flag: @[u8],
     tag: u8,
@@ -97,8 +100,8 @@ machine load<const Engine: |input|::Guest>(
                 false -> false
             };
             let status: i32 = match complete && end <= out.length {
-                true -> blocks? |primary|::run::<Engine>(first, @out[0..end], destination),
-                false -> fail("could not read entire secondary image")
+                true -> blocks? |primary|::run::<Engine,
+                Reader>(first, @out[0..end], destination), false -> fail("could not read entire secondary image")
             };
             |pages|::release_plain::<u8>(move buffer);
             status

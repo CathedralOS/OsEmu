@@ -60,6 +60,21 @@ public machine run<const Engine: ReadOnlyGuest>(
     terminates?
     reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
 {
+    blocks? run_export::<Engine>(firmware, iso, media, options, limit, "")
+}
+
+public machine run_export<const Engine: ReadOnlyGuest>(
+    firmware: @[u8],
+    iso: @[u8],
+    media: @mutable [u8],
+    options: @[u8],
+    limit: u64,
+    destination: @[u8]
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
     let size: u64 = blocks? |input|::image_length(iso);
     let clean: bool8 = |bytes|::no_nul(iso);
     let bound: u64 = match limit == 0u64 {
@@ -77,7 +92,7 @@ public machine run<const Engine: ReadOnlyGuest>(
                         |mapping|::MapReadResult::Ok { mapped } -> {
                             let data: @[u8] = |mapping|::as_read_slice(@mapped);
                             let code: i32 = match data.length == size {
-                                true -> blocks? load::<Engine>(firmware, media, data, options, bound),
+                                true -> blocks? load::<Engine>(firmware, media, data, options, bound, destination),
                                 false -> fail("ISO size changed while opening")
                             };
                             let released: bool8 = blocks? |mapping|::unmap_read_slice(move mapped);
@@ -105,7 +120,8 @@ machine load<const Engine: ReadOnlyGuest>(
     media: @mutable [u8],
     iso: @[u8],
     options: @[u8],
-    limit: u64
+    limit: u64,
+    destination: @[u8]
 ) -> i32
     blocks?
     terminates?
@@ -114,6 +130,7 @@ machine load<const Engine: ReadOnlyGuest>(
     let size: u64 = blocks? |input|::image_length(path);
     let result: i32 = match {
         (size == 0u64 && path.length != 0u64) || size > 0x8000000u64 -> fail("invalid secondary image, expected up to 128 MiB"),
+        size == 0u64 && destination.length != 0u64 -> fail("saving a secondary image requires an input template"),
         _ ->
             match |pages|::allocate_bytes(size +% 4096u64) {
                 |pages|::ZeroedAllocation::<u8>::Failed -> fail("cannot allocate image storage"),
@@ -129,8 +146,15 @@ machine load<const Engine: ReadOnlyGuest>(
                         ready && size < data.length -> blocks? ingest::<Engine>(@mutable data[..size], media, iso, options, limit),
                         _ -> fail("cannot read entire secondary image")
                     };
+                    let complete: bool8 = match destination.length > 0u64 && (result == 0i32 || result == 1i32) && size < data.length {
+                        true -> blocks? |input|::write_new(destination, @data[..size]),
+                        false -> true
+                    };
                     |pages|::release_plain::<u8>(move buffer);
-                    result
+                    match complete {
+                        true -> result,
+                        false -> fail("could not save complete secondary image")
+                    }
                 }
             }
     };

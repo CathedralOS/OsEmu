@@ -20,6 +20,10 @@ use {system}/arguments/arguments.omg as args;
 use {omega}/language/core/collections/slice.omg;
 use {osemu_storage_state}/payload.omg as drives;
 use {osemu_images}/input.omg;
+use {osemu_images}/mapped.omg;
+use {system}/filesystem/mapping.omg;
+use {system}/filesystem/filesystem.omg as files;
+use {system}/filesystem/filesystem_host.omg as paths;
 use config.omg;
 use output.omg;
 use {osemu_replay}/inputs.omg;
@@ -275,6 +279,8 @@ machine optical(
         !run.boot && !attached && run.osad.index != 0u64 -> fail("checkpoint already contains its disk"),
         run.detached && !sparse -> fail("--save-osad requires a sparse primary drive"),
         (run.optical.index > 0u64 && n == 0u64) || n != h.iso || n > 0x200000000u64 -> fail("OSFC needs its original optical image"),
+        run.mapped && !|mapped|::valid(n) -> fail("--map-iso requires a stable optical image of whole 2048-byte sectors"),
+        run.mapped -> blocks? map_disc(src, loaded, h),
         _ ->
             match bank(n) {
                 |pages|::ZeroedAllocation::<u8>::Failed -> fail("cannot allocate optical image"),
@@ -290,6 +296,56 @@ machine optical(
                     code
                 }
             }
+    };
+    result
+}
+
+machine map_disc(
+    src: @[u8],
+    run: |config|::Run,
+    h: |config|::Plan
+) -> i32
+    blocks?
+    terminates?
+    reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |streams|::ProcessArguments + |process|::ProcessExit + |vm|::OsPageMemory + |streams|::StandardError + |clock|::TimeHost
+{
+    mutable buf: [u8; 4096];
+    let f: |config|::File = run.optical;
+    let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(f.index, @mutable buf[..]);
+    let result: i32 = match arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && f.offset < arg.length {
+        false -> fail("missing optical image path"),
+        true -> {
+            let path: @[u8] = @buf[f.offset..arg.length];
+            match |b|::no_nul(path) {
+                false -> fail("invalid optical image path"),
+                true ->
+                    match blocks? |files|::Filesystem::open(path as + |paths|::Path) {
+                        |files|::OpenResult::Error -> fail("cannot open optical image"),
+                        |files|::OpenResult::Ok { file } -> {
+                            let code: i32 = match blocks? |mapping|::map_read_slice(file) {
+                                |mapping|::MapReadResult::Error -> fail("cannot map ISO read-only"),
+                                |mapping|::MapReadResult::Ok { mapped } -> {
+                                    let disc: @[u8] = |mapping|::as_read_slice(@mapped);
+                                    let status: i32 = match disc.length == h.iso {
+                                        true -> blocks? memory(src, disc, run, h),
+                                        false -> fail("ISO size changed while opening")
+                                    };
+                                    let released: bool8 = blocks? |mapping|::unmap_read_slice(move mapped);
+                                    match released {
+                                        true -> status,
+                                        false -> fail("cannot unmap ISO")
+                                    }
+                                }
+                            };
+                            let closed: |files|::UnitResult = blocks? |files|::Filesystem::close(file);
+                            match closed in |files|::UnitResult::Ok {
+                                true -> code,
+                                false -> fail("cannot close ISO")
+                            }
+                        }
+                    }
+            }
+        }
     };
     result
 }

@@ -173,6 +173,22 @@ from `00` to `11`, confirming the second guest read the new disk word
 and flash byte. Both comparisons passed. A headless first boot produced
 identical OSAD and VARS files.
 
+## Map large optical images
+
+Add `--map-iso` to use a read-only file mapping. On cold boot still
+provide `--cdrom=FILE`. On resume provide the original ISO after the
+checkpoint, for example
+
+```
+build/desktop/osemu_desktop --map-iso build/menu.osfc "$ISO"
+```
+
+Keep the file unchanged and available until the app exits. External
+writes can affect a live mapping and truncation may terminate the
+process. Omit the option to keep the normal private copy. The guest
+sees the same optical device either way. The [headless comparison](../../docs/installer-menu.md#map-the-installer-iso)
+measures memory use with a stock Ubuntu ISO.
+
 ## Use a serial console
 
 Add `--serial` to a boot or resume command to open COM1 in an 80 by 24

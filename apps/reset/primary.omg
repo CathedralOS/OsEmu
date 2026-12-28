@@ -9,6 +9,7 @@ use {system}/virtual_memory/virtual_memory.omg as vm;
 use {system}/console/stderr.omg;
 use {system}/arguments/arguments.omg as args;
 use {osemu_images}/input.omg;
+use {osemu_images}/mapped.omg;
 use {osemu_images}/optical.omg;
 use {osemu_reset_scanout}/options.omg;
 use {osemu_ata_stream}/stream.omg;
@@ -18,13 +19,14 @@ use {osemu_pc_host}/disk.omg as export_disk;
 use {osemu_pc_host}/arena.omg;
 
 public data Outputs<'p> {
+    view: @'p [u8];
     vars: @'p [u8];
     disk: @'p [u8];
     detached: bool8;
     limit: u64;
 }
 
-public machine resume<const Engine: |input|::Guest>(
+public machine resume<const Engine: |input|::Guest, const Reader: |mapped|::ReadOnlyGuest>(
     path: @[u8],
     budget: |options|::Budget,
     disc: @[u8],
@@ -39,7 +41,13 @@ public machine resume<const Engine: |input|::Guest>(
         true -> |arena|::blank(budget.gib <<% 21u64, budget.mib *% 16u64),
         false -> blocks? |arena|::open(path, 0u64, |stream|::MAX_PAGED_SLOTS, false)
     };
-    blocks? reserve::<Engine>(disc, flag, source, destination)
+    mutable empty: [u8; 1];
+    transition {
+        destination.view.length != 0u64 && path.length == 0u64 && budget.gib == 0u64 ->
+            blocks? |mapped|::run::<Reader>("", disc, @mutable empty[..0], flag, destination.limit),
+        _ -> blocks? reserve::<Engine,
+        Reader>(disc, flag, source, destination)
+    }
 }
 
 machine fail(
@@ -51,7 +59,7 @@ machine fail(
     2i32
 }
 
-public machine run<const Engine: |input|::Guest>(
+public machine run<const Engine: |input|::Guest, const Reader: |mapped|::ReadOnlyGuest>(
     first: u64,
     flag: @[u8],
     destination: @Outputs
@@ -64,13 +72,13 @@ public machine run<const Engine: |input|::Guest>(
         true -> |options|::unpack(@flag[4..]),
         false -> |options|::Budget { .. }
     };
-    transition request.gib != 0u64 {
-        true -> blocks? select::<Engine>(first, flag, request, destination),
-        false -> blocks? |input|::configured_export::<Engine>(true, first, flag, |input|::LIMIT, destination.vars)
+    transition request.gib != 0u64 || destination.view.length > 0u64 {
+        true -> blocks? select::<Engine,
+        Reader>(first, flag, request, destination), false -> blocks? |input|::configured_export::<Engine>(true, first, flag, |input|::LIMIT, destination.vars)
     }
 }
 
-machine select<const Engine: |input|::Guest>(
+machine select<const Engine: |input|::Guest, const Reader: |mapped|::ReadOnlyGuest>(
     first: u64,
     flag: @[u8],
     request: |options|::Budget,
@@ -93,20 +101,60 @@ machine select<const Engine: |input|::Guest>(
     };
     let blank: |arena|::Source = |arena|::blank(sectors, slots);
     let result: i32 = match {
+        request.gib == 0u64 && a in |args|::ArgumentRead::End -> blocks? raw::<Reader>("", "", flag, destination),
+        request.gib == 0u64 && a in |args|::ArgumentRead::Ok && a.length > 0u64 && a.length <= 4096u64 && b in |args|::ArgumentRead::End ->
+            blocks? raw::<Reader>(@vars[..a.length], "", flag, destination),
+        request.gib == 0u64 && a in |args|::ArgumentRead::Ok && a.length > 0u64 && a.length <= 4096u64 && b in |args|::ArgumentRead::Ok && b.length > 0u64 && b.length <= 4096u64 && extra in |args|::ArgumentRead::End ->
+            blocks? raw::<Reader>(@vars[..a.length], @disk[..b.length], flag, destination),
+        request.gib == 0u64 -> fail("expected --map-iso IMAGE.iso [VARS.fd [DISK.raw]]"),
         request.mib > 65536u64 || |sparse|::required(sectors, slots) == 0u64 -> fail("invalid sparse ATA budget"),
-        a in |args|::ArgumentRead::End -> blocks? reserve::<Engine>("", flag, blank, destination),
-        a in |args|::ArgumentRead::Ok && a.length > 0u64 && a.length <= 4096u64 && b in |args|::ArgumentRead::End ->
-            blocks? reserve::<Engine>(@vars[..a.length], flag, blank, destination),
-        a in |args|::ArgumentRead::Ok && a.length > 0u64 && a.length <= 4096u64 && b in |args|::ArgumentRead::Ok && b.length > 0u64 && b.length <= 4096u64 && extra in |args|::ArgumentRead::End -> {
+        a in |args|::ArgumentRead::End -> blocks? reserve::<Engine,
+        Reader>("", flag, blank, destination), a in |args|::ArgumentRead::Ok && a.length > 0u64 && a.length <= 4096u64 && b in |args|::ArgumentRead::End ->
+            blocks? reserve::<Engine,
+        Reader>(@vars[..a.length], flag, blank, destination), a in |args|::ArgumentRead::Ok && a.length > 0u64 && a.length <= 4096u64 && b in |args|::ArgumentRead::Ok && b.length > 0u64 && b.length <= 4096u64 && extra in |args|::ArgumentRead::End -> {
             let source: |arena|::Source = blocks? |arena|::open(@disk[..b.length], sectors, slots, request.mib != 0u64);
-            blocks? reserve::<Engine>(@vars[..a.length], flag, source, destination)
+            blocks? reserve::<Engine, Reader>(@vars[..a.length], flag, source, destination)
         },
         _ -> fail("expected [VARS.fd [PRIMARY.osad]] after sparse ATA options")
     };
     result
 }
 
-machine reserve<const Engine: |input|::Guest>(
+machine raw<const Reader: |mapped|::ReadOnlyGuest>(
+    vars: @[u8],
+    disk: @[u8],
+    flag: @[u8],
+    destination: @Outputs
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    mutable empty: [u8; 1];
+    let size: u64 = blocks? |input|::image_length(disk);
+    let result: i32 = match {
+        disk.length == 0u64 -> blocks? |mapped|::run_export::<Reader>(vars, destination.view, @mutable empty[..0], flag, 0u64, destination.vars),
+        !|options|::fits(|options|::DISK, size) -> fail("expected a raw disk of 4 or more whole sectors, up to 128 MiB"),
+        _ ->
+            match |pages|::allocate_zeroed::<u8>(size) {
+                |pages|::ZeroedAllocation::<u8>::Failed -> fail("cannot allocate primary disk"),
+                |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
+                    mutable buffer: |pages|::PageBuffer<u8> = move storage;
+                    let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buffer);
+                    let loaded: bool8 = blocks? |input|::read_image(disk, data);
+                    let code: i32 = match loaded {
+                        true -> blocks? |mapped|::run_export::<Reader>(vars, destination.view, data, flag, 0u64, destination.vars),
+                        false -> fail("cannot read primary disk")
+                    };
+                    |pages|::release_plain::<u8>(move buffer);
+                    code
+                }
+            }
+    };
+    result
+}
+
+machine reserve<const Engine: |input|::Guest, const Reader: |mapped|::ReadOnlyGuest>(
     auxiliary: @[u8],
     flag: @[u8],
     source: |arena|::Source,
@@ -148,6 +196,10 @@ machine reserve<const Engine: |input|::Guest>(
                     blocks? |arena|::close(source);
                     let code: i32 = match {
                         !(status in |stream|::Status::Ok) || size > data.length -> fail(|stream|::message(status)),
+                        destination.view.length > 0u64 && destination.limit != 0u64 ->
+                            blocks? |mapped|::run::<Reader>("", destination.view, @mutable data[..size], flag, destination.limit),
+                        destination.view.length > 0u64 ->
+                            blocks? |mapped|::run_export::<Reader>(auxiliary, destination.view, @mutable data[..size], flag, 0u64, destination.vars),
                         destination.limit != 0u64 -> blocks? |optical|::paired::<Engine>(auxiliary, @mutable data[..size], flag, destination.limit),
                         _ -> blocks? |input|::prepared_export::<Engine>(auxiliary, @mutable data[..size], flag, destination.vars)
                     };

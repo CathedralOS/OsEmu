@@ -96,6 +96,43 @@ Each 1280 × 800 P6 picture was 3,072,016 bytes.
 | After Down | `b31951ec039c20cfcf2fe8db553da83fd0117fe17efbc3533c6bf119d77c1b38` |
 | HWE editor | `b26a90e0b8116a55e184d068344a32ccf25fb00fd5bb46edada21c221e29f6e0` |
 
+## Map the installer ISO
+
+The reset runner accepts `--map-iso IMAGE.iso` in place of
+`--cdrom IMAGE.iso` on boot and resume. The desktop accepts a
+[standalone switch](../apps/desktop/#map-large-optical-images).
+Use a stable regular file. The mapping is read-only to the emulator.
+Host modifications can still affect the guest. Truncating the file
+can crash the host process. Leave it untouched until the runner exits.
+Omit this option when you need a private copy.
+
+The following comparison used the stock disc and variables above.
+On macOS arm64 each run reached the frame limit with status 1, RIP
+`0xbeb439f1`, retired count `0x1ff3c1fab` and zero AHCI errors.
+
+```
+/usr/bin/time -l build/reset/osemu_reset --ram=4096 --cpu=x86-64-v2 --ahci-cd-msi \
+  --boot=cd-once --rtc=2026-12-29 --frame=8700000000 --sparse=64,1024 \
+  --cdrom "$ISO" "$VARS" < "$CODE" > build/copied.ppm 2> build/copied.log
+/usr/bin/time -l build/reset/osemu_reset --ram=4096 --cpu=x86-64-v2 --ahci-cd-msi \
+  --boot=cd-once --rtc=2026-12-29 --frame=8700000000 --sparse=64,1024 \
+  --map-iso "$ISO" "$VARS" < "$CODE" > build/mapped.ppm 2> build/mapped.log
+cmp build/copied.ppm build/mapped.ppm
+```
+
+| Input | Maximum resident set size in bytes |
+| --- | ---: |
+| Copied | 3,487,924,224 |
+| Mapped | 87,097,344 |
+
+Both PPMs had SHA-256
+`496a47d41566b9f356c1a082f0f84d881b075c874e05ad6231c6b5d007d28b0a`.
+The firmware read only part of the disc. Later boot stages can touch
+more pages. Checkpoint creation and restore still read the complete
+image for the media checksum. Mappings and file handles stay outside
+the saved machine. A copied-media checkpoint can resume with a mapped
+ISO and vice versa.
+
 ## Other installers
 
 For a local x64 Windows ISO, try the [EFI media check](../tools/boot-media/)

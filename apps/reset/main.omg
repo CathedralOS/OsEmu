@@ -268,15 +268,25 @@ machine execute<'m, 's>(
     reaches |process|::StandardOutput + |process|::StandardError
 {
     let missed: bool8 = left > 0u64 && left == plan.remaining && !|schedule|::deliver(plan, board);
-    match left > 0u64 && !missed {
-        true -> |cold|::advance(board, memory),
-        false -> {}
+    let limit: u64 = match {
+        session.active -> 1u64,
+        left > plan.remaining -> left - plan.remaining,
+        _ -> left
     };
-    let event: |pc|::Event = match {
-        left == 0u64 || missed -> |pc|::Event::Stop { reason: |cpu|::Exit::Budget },
-        state.long_mode -> |cold|::step(board, memory),
-        _ -> bootstrap(state, board, memory)
+    let progress: |pc|::Advance = match {
+        left == 0u64 || missed -> |pc|::Advance {
+                event: |pc|::Event::Stop { reason: |cpu|::Exit::Budget },
+                steps: 0u64
+            },
+        state.long_mode && limit > 0u64 -> |cold|::active_slice(board, memory, limit),
+        _ -> {
+            |cold|::advance(board, memory);
+            let first: |pc|::Event = bootstrap(state, board, memory);
+            |pc|::Advance { event: first, steps: 1u64 }
+        }
     };
+    let event: |pc|::Event = progress.event;
+    let steps: u64 = progress.steps;
     match event {
         |pc|::Event::Transmit { byte } -> {
             |shell|::observe(session, byte);
@@ -298,7 +308,7 @@ machine execute<'m, 's>(
         event in |pc|::Event::Reset -> |diag|::reset(),
         event in |pc|::Event::Stop && !wake -> stopped(state, board, event.reason, @memory.memory.ram.data_bytes[..]),
         session.done -> 0i32,
-        left > 0u64 -> execute(state, board, memory, plan, capture, session, left - 1u64),
+        steps > 0u64 && steps <= left -> execute(state, board, memory, plan, capture, session, left - steps),
         _ -> 1i32
     }
 

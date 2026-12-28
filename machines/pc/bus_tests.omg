@@ -308,7 +308,8 @@ machine test_cold_fw_cfg_repeated_input()
     board.processor.gpr[1] = 4u64;
     board.processor.gpr[2] = 0x511u64;
     board.processor.gpr[7] = 512u64;
-    expect(|cold|::step(@mutable board, @mutable system) in |pc|::Event::Continue);
+    let first: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 32u64);
+    expect(first.steps == 1u64 && first.event in |pc|::Event::Continue);
     expect(board.processor.rip == 0u64 && board.processor.gpr[7] == 513u64 && !board.processor.ins.pending);
     expect(|cold|::step(@mutable board, @mutable system) in |pc|::Event::Continue);
     expect(|cold|::step(@mutable board, @mutable system) in |pc|::Event::Continue);
@@ -407,6 +408,129 @@ machine test_ioapic_level_eoi()
     write_mmio(@mutable system, 0xFEE000B0u64, 0u64);
     |cold|::synchronize(@board, @mutable system);
     expect(!|lapic|::pending(@system.local) && (system.io.route[9] & 0x4000u32) == 0u32);
+}
+
+machine test_slice_boundaries()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    let code: [u8; 7] = [0x90, 0x90, 0x90, 0xEE, 0x90, 0x8B, 0x01];
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    expect(|mem|::load(@mutable system.memory.ram, 0u64, @code[..]));
+    board.phase = 61u8;
+    board.processor.gpr[0] = 65u64;
+    board.processor.gpr[1] = 8192u64;
+    board.processor.gpr[2] = 0x3F8u64;
+    let before: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 80u64);
+    expect(before.steps == 2u64 && before.event in |pc|::Event::Continue && board.phase == 63u8 && board.pci.chipset.timer == 0u32);
+    let limit: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 1u64);
+    expect(limit.steps == 1u64 && limit.event in |pc|::Event::Continue && board.phase == 0u8 && board.pci.chipset.timer == 2u32);
+    let tx: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 80u64);
+    expect(tx.steps == 1u64 && tx.event in |pc|::Event::Transmit && tx.event.byte == 65u8);
+    let fault: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 80u64);
+    expect(fault.steps == 2u64 && fault.event in |pc|::Event::Stop && fault.event.reason in |cpu|::Exit::BusFault);
+    expect(board.phase == 3u8 && board.processor.rip == 5u64 && board.processor.retired == 5u64);
+}
+
+machine test_slice_pic_shadow()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    let code: [u8; 5] = [0xFB, 0x8E, 0xD0, 0x90, 0xF4];
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    expect(|mem|::load(@mutable system.memory.ram, 0u64, @code[..]));
+    board.devices.pic.primary.pending = 1u8;
+    board.devices.pic.primary.mask = 0xFEu8;
+    let irq: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 64u64);
+    expect(irq.steps == 4u64 && irq.event in |pc|::Event::Stop && irq.event.reason in |cpu|::Exit::Interrupt);
+    expect(board.phase == 4u8 && board.processor.rip == 4u64 && board.processor.retired == 3u64);
+}
+
+machine test_slice_rep_and_halt()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    let code: [u8; 4] = [0xF3, 0xAA, 0xFB, 0xF4];
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    expect(|mem|::load(@mutable system.memory.ram, 0u64, @code[..]));
+    board.processor.gpr[0] = 42u64;
+    board.processor.gpr[1] = 4u64;
+    board.processor.gpr[7] = 4u64;
+    board.devices.pic.primary.pending = 1u8;
+    board.devices.pic.primary.mask = 0xFEu8;
+    let partial: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 2u64);
+    expect(partial.steps == 2u64 && board.processor.retired == 0u64 && board.processor.gpr[1] == 2u64);
+    let halt: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 64u64);
+    expect(halt.steps == 4u64 && halt.event in |pc|::Event::Stop && halt.event.reason in |cpu|::Exit::Halted);
+    expect(board.processor.retired == 3u64 && board.phase == 6u8);
+    expect(|cold|::read(@mutable system, transaction(4u64, |bus|::BusWidth::Word32)).value == 0x2A2A2A2Au64);
+    let irq: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 64u64);
+    expect(irq.steps == 1u64 && irq.event in |pc|::Event::Stop && irq.event.reason in |cpu|::Exit::Interrupt);
+    expect(!board.processor.halted && board.phase == 7u8);
+}
+
+machine test_slice_lapic_mmio_timer()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    // Arm the timer in the first attempt. It fires before HLT precisely
+    // four subclocks later, without any intervening PIT clock or exit.
+    let code: [u8; 6] = [0x89, 0x01, 0x90, 0x90, 0x90, 0xF4];
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    expect(|mem|::load(@mutable system.memory.ram, 0u64, @code[..]));
+    write_mmio(@mutable system, 0xFEE000F0u64, 0x1FFu64);
+    write_mmio(@mutable system, 0xFEE00320u64, 0x41u64);
+    board.processor.rflags = 0x202u64;
+    board.processor.gpr[0] = 2u64;
+    board.processor.gpr[1] = 0xFEE00380u64;
+    let irq: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 64u64);
+    expect(irq.steps == 5u64 && irq.event in |pc|::Event::Stop && irq.event.reason in |cpu|::Exit::Interrupt && irq.event.reason.vector == 0x41u8);
+    expect(board.phase == 5u8 && board.processor.rip == 5u64 && board.processor.retired == 4u64 && !board.processor.halted);
+}
+
+machine test_slice_ioapic_eoi()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    let code: [u8; 3] = [0x89, 0x01, 0xF4];
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    expect(|mem|::load(@mutable system.memory.ram, 0u64, @code[..]));
+    write_mmio(@mutable system, 0xFEE000F0u64, 0x1FFu64);
+    write_mmio(@mutable system, 0xFEC00000u64, 0x22u64);
+    write_mmio(@mutable system, 0xFEC00010u64, 0x8049u64);
+    expect(|pic|::set_irq(@mutable board.devices.pic, 9u8, true));
+    |cold|::synchronize(@board, @mutable system);
+    expect(|lapic|::acknowledge(@mutable system.local) == 0x49u8);
+    board.processor.rflags = 0x202u64;
+    board.processor.gpr[1] = 0xFEE000B0u64;
+    let eoi: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 64u64);
+    expect(eoi.steps == 1u64 && eoi.event in |pc|::Event::Continue);
+    let irq: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 64u64);
+    expect(irq.steps == 1u64 && irq.event in |pc|::Event::Stop && irq.event.reason in |cpu|::Exit::Interrupt && irq.event.reason.vector == 0x49u8);
+    expect(board.phase == 2u8 && board.processor.rip == 2u64 && board.processor.retired == 1u64);
+}
+
+machine test_slice_tpr_and_cr8()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    let code: [u8; 11] = [
+        0x89, 0x01, 0x44, 0x0F, 0x20, 0xC0, 0x45, 0x0F, 0x22, 0xC2, 0xF4
+    ];
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    expect(|mem|::load(@mutable system.memory.ram, 0u64, @code[..]));
+    board.processor.gpr[0] = 0x42u64;
+    board.processor.gpr[1] = 0xFEE00080u64;
+    board.processor.gpr[10] = 4u64;
+    let write: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 64u64);
+    expect(write.steps == 3u64 && write.event in |pc|::Event::Continue && board.phase == 3u8);
+    expect(board.processor.gpr[0] == 4u64 && system.local.tpr == 0x40u8);
 }
 
 machine test_cr8_matches_mmio_priority()

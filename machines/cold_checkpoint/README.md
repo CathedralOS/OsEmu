@@ -175,11 +175,12 @@ the guest variable `b`, mounted the filesystem and read `DISK-42` from
 
 ## Select the CPU before boot
 
-Use the same CPU profile on both sides of a checkpoint.
+Choose the CPU profile at boot. Both PC runners read it from the
+checkpoint on resume. An explicit v2 request must match the saved CPU.
 
 ```
 build/reset/osemu_reset --ram=512 --cpu=x86-64-v2 --ahci-cd-msi --tsc-per-pit=1024 '--save-shell=b=/bin/busybox; $b mount -t proc proc /proc; $b grep flags /proc/cpuinfo; echo V2-$((7*6))' --sparse=64,256 --cdrom build/apic.iso /opt/homebrew/share/qemu/edk2-i386-vars.fd build/ext4.osad </opt/homebrew/share/qemu/edk2-x86_64-code.fd >build/v2.osfc 2>build/v2.log
-build/reset/osemu_reset --ram=512 --cpu=x86-64-v2 --load '--shell=$b uname -mr; echo NEXT-$((8*9))' --cdrom build/apic.iso <build/v2.osfc
+build/reset/osemu_reset --ram=512 --load '--shell=$b uname -mr; echo NEXT-$((8*9))' --cdrom build/apic.iso <build/v2.osfc
 ```
 
 Alpine reported `pni ssse3 cx16 sse4_1 sse4_2 popcnt lahf_lm` and

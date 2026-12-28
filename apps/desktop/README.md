@@ -49,12 +49,12 @@ build/desktop/osemu_desktop --save build/picker.osfc > build/next.osfc
 build/desktop/osemu_desktop build/next.osfc
 ```
 
-For an optical checkpoint, pass the original ISO as the second path. Repeat
-`--cpu=x86-64-v2` only if used for the initial boot. RAM size and storage
-topology come from the file.
+For an optical checkpoint, pass the original ISO as the second path.
+The CPU profile, RAM size and storage topology come from the file.
+An explicit `--cpu=x86-64-v2` requires a matching saved CPU.
 
 ```
-build/desktop/osemu_desktop --cpu=x86-64-v2 build/alpine.osfc build/apic.iso
+build/desktop/osemu_desktop build/alpine.osfc build/apic.iso
 ```
 
 Use `--reboot` to follow guest resets through the firmware on the same

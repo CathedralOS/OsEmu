@@ -192,9 +192,26 @@ The [terminal renderer](../../tools/terminal/) draws guest output. The
 diagnostic stream on stderr still includes raw guest bytes. Redirect
 it to a file to keep control sequences out of your host terminal.
 
-The display starts blank on resume. OSFC preserves the UART, while the
-host terminal page and scroll history are outside the machine. Ask the
-guest to repaint if needed. The input queue holds 1,024 bytes and
+OSFC preserves the UART. The terminal display starts blank on resume
+unless you supply `--transcript=FILE` after `--serial`. To show the
+page where a saved installer or shell is waiting, use the stderr log
+from the save, preferably without interleaved progress messages.
+
+```
+build/desktop/osemu_desktop --serial --transcript=build/prompt.log \
+  build/prompt.osfc build/apic.iso
+```
+
+Supply 5 bytes to 16 MiB of trusted output. The desktop feeds the
+terminal through the last match of the five saved COM1 bytes, excluding
+trailing diagnostics. A missing match fails before execution. Repeated
+prompts can match unrelated logs, so keep each transcript with its own
+checkpoint. This display hint never sends input or changes the journal.
+Resuming the two-core Alpine shell for 20,000 steps with and without the
+log produced identical checkpoints. An unrelated installer log failed
+with status 2.
+
+The input queue holds 1,024 bytes and
 delivers one at a time when the receiver is empty and out of loopback.
 Overflow stops the run. A pending queue prevents checkpoint publication.
 

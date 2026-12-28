@@ -15,6 +15,7 @@ use {osemu_vga}/vga.omg;
 use {silicon_x86}/cpu.omg;
 use {silicon_x86}/code_cache.omg;
 use live.omg;
+use transcript.omg;
 use {system}/arguments/arguments.omg as args;
 use {omega}/language/core/collections/slice.omg;
 use {osemu_storage_state}/payload.omg as drives;
@@ -451,7 +452,7 @@ machine session<'m>(
     let result: i32 = match {
         f.index == 0u64 -> {
             mutable log: |inputs|::Log = |inputs|::Log { buffer: @mutable empty[..0], .. };
-            resume(src, run, h, system, @mutable log)
+            blocks? resume(src, run, h, system, @mutable log)
         },
         arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && f.offset < arg.length && src.length >= 8u64 -> {
             let path: @[u8] = @buf[f.offset..arg.length];
@@ -489,7 +490,7 @@ machine session<'m>(
                             };
                             mutable log: |inputs|::Log = |inputs|::Log { buffer: data, plan: plan, recording: !run.playback, .. };
                             let status: i32 = match plan.valid && plan.limit <= 0xffffffffffffffffu64 - h.step {
-                                true -> resume(src, run, h, system, @mutable log),
+                                true -> blocks? resume(src, run, h, system, @mutable log),
                                 false -> fail("journal validation failed, check source checkpoint and step limit")
                             };
                             let rc: i32 = match status == 0i32 && log.recording {
@@ -524,6 +525,42 @@ machine resume<'m>(
     system: @mutable |cold|::System<'m>,
     log: @mutable |inputs|::Log
 ) -> i32
+    blocks?
+    terminates?
+    reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |streams|::ProcessArguments + |process|::ProcessExit + |vm|::OsPageMemory + |streams|::StandardError + |clock|::TimeHost
+{
+    let size: u64 = blocks? measure(run.transcript);
+    let result: i32 = match {
+        run.transcript.index == 0u64 -> present(src, run, h, system, log, ""),
+        size < 5u64 || size > 16777216u64 -> fail("expected a serial transcript of 5 bytes to 16 MiB"),
+        _ ->
+            match |pages|::allocate_zeroed::<u8>(size) {
+                |pages|::ZeroedAllocation::<u8>::Failed -> fail("cannot allocate serial transcript"),
+                |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
+                    mutable buffer: |pages|::PageBuffer<u8> = move storage;
+                    let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buffer);
+                    let ok: bool8 = blocks? read(run.transcript, data);
+                    let end: u64 = |transcript|::end(@data[..], h.recent);
+                    let status: i32 = match ok && end > 0u64 && end <= data.length {
+                        true -> present(src, run, h, system, log, @data[..end]),
+                        false -> fail("transcript must include the last five COM1 bytes of this checkpoint")
+                    };
+                    |pages|::release_plain::<u8>(move buffer);
+                    status
+                }
+            }
+    };
+    result
+}
+
+machine present<'m>(
+    src: @[u8],
+    run: |config|::Run,
+    h: |config|::Plan,
+    system: @mutable |cold|::System<'m>,
+    log: @mutable |inputs|::Log,
+    history: @[u8]
+) -> i32
     terminates?
     reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |streams|::ProcessArguments + |process|::ProcessExit + |vm|::OsPageMemory + |streams|::StandardError + |clock|::TimeHost
 {
@@ -557,7 +594,7 @@ machine resume<'m>(
                     let status: i32 = match |pages|::allocate_zeroed::<|code_cache|::Entry>(|code_cache|::EXTRA) {
                         |pages|::ZeroedAllocation::<|code_cache|::Entry>::Failed -> {
                             mutable empty: [|code_cache|::Entry; 1];
-                            |live|::start(src, @mutable board, system, pixels, @mutable empty[..0], bounded, h.step, h.recent, log)
+                            |live|::start(src, @mutable board, system, pixels, @mutable empty[..0], bounded, h.step, h.recent, log, history)
                         },
                         |pages|::ZeroedAllocation::<|code_cache|::Entry>::Ready { storage as cache } -> {
                             mutable extra: |pages|::PageBuffer<|code_cache|::Entry> = move cache;
@@ -570,7 +607,8 @@ machine resume<'m>(
                                 bounded,
                                 h.step,
                                 h.recent,
-                                log
+                                log,
+                                history
                             );
                             |pages|::release_plain::<|code_cache|::Entry>(move extra);
                             rc

@@ -27,11 +27,12 @@ public machine valid_mapped(
 ) -> bool8
     reaches none
 {
-    let features: u32 = |blk|::offered(ro);
+    let features: u32 = |blk|::pci_features(c, ro);
     let at: u64 = |ring|::packed(banks, (c.ring.pfn as u64) <<% 12u64, |ring|::BYTES);
     let fits: bool8 = |ring|::contains (ram_size, at, |ring|::BYTES);
+    let aperture: u32 = |blk|::aperture(c);
     transition {
-        (c.command & 0x405u32) != c.command || (c.bar & 63u32) != 1u32 -> false,
+        (c.wide && ro) || (c.command & 0x405u32) != c.command || (c.bar & aperture) != 1u32 -> false,
         (c.features & features) != c.features || (c.status & 0x30u8) != 0u8 -> false,
         c.ring.isr > 3u8 || c.ring.broken != ((c.status & 0x40u8) != 0u8) -> false,
         c.ring.pfn == 0u32 -> !c.ring.broken && c.ring.isr == 0u8 && c.ring.sequence == 0u16,
@@ -62,6 +63,9 @@ public machine encode(
     } | match c.ring.broken {
         true -> 2u8,
         false -> 0u8
+    } | match c.wide {
+        true -> 4u8,
+        false -> 0u8
     };
 }
 
@@ -73,6 +77,7 @@ public machine decode(
 {
     let pair: u32 = |bytes|::load_u32_le(src, 16u64);
     |blk|::Controller {
+        wide: (src[23] & 4u8) != 0u8,
         command: |bytes|::load_u32_le(src, 0u64),
         bar: |bytes|::load_u32_le(src, 4u64),
         features: |bytes|::load_u32_le(src, 8u64),

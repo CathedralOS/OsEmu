@@ -5,6 +5,7 @@ use sparse_io.omg;
 use {osemu_ata}/sparse.omg;
 use queue.omg;
 use ring.omg;
+use ranges.omg;
 
 public const CONFIG_ADDRESS: u32 = 0x8000_1800u32;
 public const BASE: u16 = 0xC000u16;
@@ -13,6 +14,8 @@ public const QUEUE_SIZE: u64 = |ring|::SIZE;
 const FEATURES: u32 = 0x246u32; // SIZE_MAX, SEG_MAX, BLK_SIZE, FLUSH
 
 public data Controller [copy] {
+    // Legacy checkpoints and read-only disks use a 64-byte BAR.
+    wide: bool8;
     command: u32;
     bar: u32;
     line: u8;
@@ -48,7 +51,7 @@ public machine attach<'disk>(
     reaches none
 {
     Drive {
-        controller: Controller { bar: (BASE as u32) | 1u32, line: IRQ, .. },
+        controller: Controller { wide: !read_only, bar: (BASE as u32) | 1u32, line: IRQ, .. },
         layout: |sparse|::Layout { mode: |sparse|::Mode::Raw, .. },
         image: |media|::Image { storage: disk, read_only: read_only }
     }
@@ -157,7 +160,7 @@ public machine config_write<'disk>(
             drive.controller.command = next & 0x405u32;
         },
         field == 16u8 -> {
-            drive.controller.bar = (next & 0xFFFF_FFC0u32) | 1u32;
+            drive.controller.bar = (next & (aperture(@drive.controller) ^ 0xFFFF_FFFFu32)) | 1u32;
         },
         field == 60u8 -> {
             drive.controller.line = (next & 255u32) as u8;
@@ -167,12 +170,23 @@ public machine config_write<'disk>(
     valid
 }
 
+public machine aperture(
+    c: @Controller
+) -> u32
+    reaches none
+{
+    transition c.wide {
+        true -> 127u32,
+        false -> 63u32
+    }
+}
+
 machine base(
     c: @Controller
 ) -> u32
     reaches none
 {
-    c.bar & 0xFFFF_FFC0u32
+    c.bar & (aperture(c) ^ 0xFFFF_FFFFu32)
 }
 
 public machine claims<'disk>(
@@ -184,7 +198,10 @@ public machine claims<'disk>(
 {
     let start: u32 = base(@drive.controller);
     let offset: u32 = (port as u32) -% start;
-    (drive.controller.command & 1u32) != 0u32 && start != 0u32 && offset < 64u32 && sectors(drive) > 0u64 && lane((offset & 63u32) as u8, width)
+    (drive.controller.command & 1u32) != 0u32 && start != 0u32 && offset <= aperture(@drive.controller) && sectors(drive) > 0u64 && lane(
+        (offset & 127u32) as u8,
+        width
+    )
 }
 
 public machine offered(
@@ -198,10 +215,23 @@ public machine offered(
     }
 }
 
+public machine pci_features(
+    c: @Controller,
+    read_only: bool8
+) -> u32
+    reaches none
+{
+    transition c.wide && !read_only {
+        true -> FEATURES | |ranges|::DISCARD | |ranges|::WRITE_ZEROES,
+        false -> offered(read_only)
+    }
+}
+
 machine reg(
     c: @Controller,
     feature_bits: u32,
     sectors: u64,
+    sparse_disk: bool8,
     field: u8
 ) -> u32
     reaches none
@@ -221,6 +251,10 @@ machine reg(
         field == 28u8 -> |ring|::SEGMENT_MAX_BYTES as u32,
         field == 32u8 -> (|ring|::SIZE - 2u64) as u32,
         field == 40u8 -> 512u32,
+        !c.wide -> 0u32,
+        field == 56u8 || field == 68u8 -> |ranges|::MAX_SECTORS,
+        field == 60u8 || field == 64u8 || field == 72u8 -> 1u32,
+        field == 76u8 && sparse_disk -> 1u32,
         _ -> 0u32
     }
 }
@@ -233,9 +267,9 @@ public machine read<'disk>(
     reaches none
 {
     let handled: bool8 = claims(drive, port, width);
-    let at: u8 = (((port as u32) -% base(@drive.controller)) & 63u32) as u8;
-    let features: u32 = offered(drive.image.read_only);
-    let value: u32 = reg(@drive.controller, features, sectors(@$drive), at & 252u8);
+    let at: u8 = (((port as u32) -% base(@drive.controller)) & 127u32) as u8;
+    let features: u32 = pci_features(@drive.controller, drive.image.read_only);
+    let value: u32 = reg(@drive.controller, features, sectors(@$drive), !raw(@$drive), at & 252u8);
     let shift: u32 = ((at as u32) & 3u32) <<% 3u32;
     let result: u32 = (value >>(shift & 31u32)) & mask(width);
     match handled && at <= 19u8 && at +% width > 19u8 {
@@ -258,7 +292,13 @@ machine status(
 {
     match {
         value == 0u8 -> {
-            $c = Controller { command: c.command, bar: c.bar, line: c.line, .. };
+            $c = Controller {
+                wide: c.wide,
+                command: c.command,
+                bar: c.bar,
+                line: c.line,
+                ..
+            };
         },
         !c.ring.broken -> {
             c.status = value & 0x8Fu8;
@@ -291,7 +331,7 @@ public machine write_mapped<'disk>(
 {
     let handled: bool8 = claims(drive, port, width);
     let at: u32 = (port as u32) -% base(@drive.controller);
-    let features: u32 = offered(drive.image.read_only);
+    let features: u32 = pci_features(@drive.controller, drive.image.read_only);
     let ready: bool8 = (drive.controller.status & 0xC7u8) == 7u8 && (drive.controller.command & 4u32) != 0u32;
     match {
         !handled -> {},
@@ -312,8 +352,8 @@ public machine write_mapped<'disk>(
             };
         },
         at == 16u32 && width == 2u8 && (value & 65535u32) == 0u32 && ready -> {
-            let flush: bool8 = (drive.controller.features & 0x200u32) != 0u32;
-            |queue|::notify_mapped(@mutable drive.controller.ring, ram, banks, @mutable drive.image, @mutable drive.layout, flush, false);
+            let accepted: u32 = drive.controller.features & features;
+            |queue|::notify_features(@mutable drive.controller.ring, ram, banks, @mutable drive.image, @mutable drive.layout, accepted, false);
         },
         _ -> {}
     };

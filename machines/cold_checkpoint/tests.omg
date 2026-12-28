@@ -2,6 +2,8 @@ use image.omg;
 use {omega}/language/core/collections/byte_observation.omg as b;
 use {osemu_core}/memory.omg as mem;
 use {osemu_pc}/pc.omg;
+use {osemu_pc}/net.omg;
+use {osemu_pc}/assembly.omg;
 use {osemu_pc}/physical.omg;
 use {osemu_pc}/platform.omg as cold;
 use {osemu_pc}/reboot.omg;
@@ -251,6 +253,69 @@ machine test_virtio_resume()
     expect(|image|::measure(@system) == 0u64);
 }
 
+machine test_network_checkpoint()
+    satisfies ColdTests::run
+{
+    mutable ram: [u8; 32768];
+    mutable video: [u8; 262144];
+    mutable vars: [u8; 4096];
+    mutable code: [u8; 4096];
+    mutable media: [u8; 2048];
+    mutable secondary: [u8; 1];
+    mutable bytes: [u8; 16680];
+    mutable board: |pc|::Pc = |pc|::power_on();
+    let profile: |assembly|::Profile = |assembly|::Profile { network: true, virtio: true, .. };
+    mutable s: |cold|::System = |assembly|::bind(
+        profile,
+        @code[..],
+        @mutable vars[..],
+        @mutable ram[..],
+        @mutable video[..],
+        @mutable media[..],
+        "",
+        @mutable secondary[..0]
+    );
+    s.network.device.command = 5u32;
+    s.network.device.status = 7u8;
+    s.network.device.features = 0x10020u32;
+    s.network.device.pair.rx.pfn = 1u32;
+    s.network.device.pair.rx.seq = 65535u16;
+    s.network.device.pair.tx.pfn = 3u32;
+    s.network.device.pair.tx.seq = 4u16;
+    s.network.device.pair.isr = 1u8;
+    s.network.device.pair.front = 4u64;
+    s.network.tx = 4u64;
+    s.network.rx = 2u64;
+    s.network.missed = 1u64;
+    s.network.device.pair.count = 1u64;
+    expect(|image|::measure(@s) == 0u64);
+    s.network.device.pair.count = 0u64;
+    expect(|image|::measure(@s) == bytes.length);
+    expect(|image|::save_serial(@board, @s, 7u64, 0x0a7e202320u64, @mutable bytes[..]) in |image|::Status::Ok);
+    let h: |image|::Header = |image|::header(@bytes[..]);
+    expect(h.network && h.virtio && h.network_start == 14576u64 && h.ram_start == 14632u64 && h.recent == 0x0a7e202320u64);
+    s.network = |net|::cold(false);
+    expect(|image|::restore_fresh(@mutable board, @mutable s, @bytes[..]) in |image|::Status::Machine);
+    s.network = |net|::cold(true);
+    bytes[125] = 55u8;
+    expect(!|image|::header(@bytes[..]).valid);
+    bytes[125] = 56u8;
+    // Restore must reject an overlapping pair before publishing state.
+    bytes[14592] = 1u8;
+    let wrong: u64 = |codec|::fnv1a_hash_bytes(@bytes[8..]);
+    |b|::store_u64_le(@mutable bytes[..], 0u64, wrong);
+    expect(|image|::restore_fresh(@mutable board, @mutable s, @bytes[..]) in |image|::Status::Machine);
+    expect(s.network.tx == 0u64 && s.network.device.pair.isr == 0u8);
+    bytes[14592] = 3u8;
+    let right: u64 = |codec|::fnv1a_hash_bytes(@bytes[8..]);
+    |b|::store_u64_le(@mutable bytes[..], 0u64, right);
+    expect(|image|::restore_fresh(@mutable board, @mutable s, @bytes[..]) in |image|::Status::Ok);
+    expect(board.config.network && s.network.device.pair.rx.seq == 65535u16 && s.network.device.pair.tx.seq == 4u16 && s.network.device.pair.isr == 1u8
+        && s.network.device.pair.front == 4u64 && s.network.tx == 4u64 && s.network.rx == 2u64 && s.network.missed == 1u64);
+    expect(|reboot|::restart(@mutable board, @mutable s, 512u64));
+    expect(s.network.device.bar == 0xc081u32 && s.network.tx == 0u64 && s.network.device.pair.rx.pfn == 0u32 && s.network.device.pair.tx.pfn == 0u32);
+}
+
 machine test_resume()
     satisfies ColdTests::run
 {
@@ -275,6 +340,7 @@ machine test_resume()
         disc: "",
         sata_dirty: false,
         virtio: |cold|::block_adapter(false),
+        network: |net|::cold(false),
         pit_edge: true,
         pit_shift: 4u8,
         pit_group: 11u8,

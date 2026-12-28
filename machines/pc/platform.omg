@@ -17,12 +17,14 @@ use {osemu_devices}/pic.omg;
 use pc.omg;
 use piix.omg;
 use virtio.omg;
+use net.omg;
 use {osemu_virtio_blk}/virtio_blk.omg as blk;
 use physical.omg;
 use {osemu_core}/memory.omg as mem;
 use {osemu_flash}/flash.omg;
 
 public data System<'mem> {
+    network: |net|::Link;
     virtio: |blk|::Controller;
     disk: |ide|::Controller<'mem>;
     sata: |ahci|::Controller;
@@ -517,7 +519,14 @@ public machine dispatch<'m>(
 {
     let attached: bool8 = system.virtio.bar != 0u32 && system.memory.ram.base == 0u64;
     let handled: bool8 = attached && |virtio|::cold(board, system.memory.ram.data_bytes, @mutable system.disk.drive, @mutable system.virtio, reason);
-    transition handled {
+    board.config.network = system.network.device.bar != 0u32;
+    let ethernet: bool8 = !handled && board.config.network && system.memory.ram.base == 0u64 && |net|::handle(
+        board,
+        system.memory.ram.data_bytes,
+        @mutable system.network,
+        reason
+    );
+    transition handled || ethernet {
         true -> |pc|::Event::Continue,
         false -> legacy(board, system, reason)
     }

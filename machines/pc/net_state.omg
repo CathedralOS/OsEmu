@@ -1,0 +1,139 @@
+// Cold Ethernet has no asynchronous frames. Every notification exchanges
+// its entire FIFO with the local peer before the next snapshot boundary.
+use net.omg;
+use virtio.omg;
+use {osemu_virtio_net}/virtio_net.omg as nic;
+use {osemu_virtio_net}/queues.omg;
+use {omega}/language/core/collections/byte_observation.omg as b;
+
+public const SIZE: u64 = 56u64;
+
+public machine measure(
+    link: @|net|::Link
+) -> u64
+    reaches none
+{
+    transition link.device.bar != 0u32 {
+        true -> SIZE,
+        false -> 0u64
+    }
+}
+
+public machine valid(
+    link: @|net|::Link,
+    ram: u64
+) -> bool8
+    reaches none
+{
+    let d: @|nic|::Device = @link.device;
+    let q: @|queues|::Pair = @d.pair;
+    let rx: |queues|::Queue = q.rx;
+    let tx: |queues|::Queue = q.tx;
+    let absent: bool8 = d.bar == 0u32;
+    let low: u64 = |virtio|::banks().low_end;
+    let high: u64 = |virtio|::banks().high;
+    transition {
+        q.count != 0u64 || q.front >= 8u64 || q.banks.origin != 0u64 || q.isr > 3u8 -> false,
+        (rx.pfn == 0u32 && rx.seq != 0u16) || (tx.pfn == 0u32 && tx.seq != 0u16) -> false,
+        absent ->
+            d.command == 0u32 && !d.link && d.line == 0u8 && d.features == 0u32 && d.selector == 0u16 && d.status == 0u8 && !q.broken && !q.pending
+                && q.isr == 0u8 && rx.pfn == 0u32 && tx.pfn == 0u32 && q.front == 0u64 && q.banks.low_end == 0u64 && q.banks.high == 0u64 && link.tx == 0u64
+                && link.rx == 0u64 && link.missed == 0u64,
+        (d.command & 0x405u32) != d.command || (d.bar & 31u32) != 1u32 || (d.features & |nic|::FEATURES) != d.features || (d.status & 0x8fu8) != d.status ->
+            false,
+        q.banks.low_end != low || q.banks.high != high -> false,
+        // Rejected PFNs and an interrupted TX drain remain visible
+        // until the driver resets the device.
+        q.broken -> rx.pfn != 0u32 || tx.pfn != 0u32,
+        q.pending -> false,
+        _ -> |queues|::valid(q, ram)
+    }
+}
+
+machine bit(
+    flag: bool8
+) -> u8
+    reaches none
+{
+    transition flag {
+        true -> 1u8,
+        false -> 0u8
+    }
+}
+
+public machine save(
+    link: @|net|::Link,
+    ram: u64,
+    out: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let d: @|nic|::Device = @link.device;
+    let q: @|queues|::Pair = @d.pair;
+    let ready: bool8 = valid(link, ram) && out.length == measure(link);
+    match ready && out.length == SIZE {
+        true -> {
+            |b|::store_u32_le(out, 0u64, d.command);
+            |b|::store_u32_le(out, 4u64, d.bar);
+            |b|::store_u32_le(out, 8u64, d.features);
+            |b|::store_u32_le(out, 12u64, q.rx.pfn);
+            |b|::store_u32_le(out, 16u64, q.tx.pfn);
+            |b|::store_u32_le(out, 20u64, (q.rx.seq as u32) | ((q.tx.seq as u32) <<% 16u32));
+            |b|::store_u32_le(out, 24u64, (d.line as u32) | ((d.status as u32) <<% 8u32) | ((d.selector as u32) <<% 16u32));
+            out[28] = q.isr;
+            out[29] = bit(d.link) | (bit(q.broken) <<% 1u8) | (bit(q.pending) <<% 2u8);
+            out[30] = (q.front & 7u64) as u8;
+            out[31] = 0u8;
+            |b|::store_u64_le(out, 32u64, link.tx);
+            |b|::store_u64_le(out, 40u64, link.rx);
+            |b|::store_u64_le(out, 48u64, link.missed);
+        },
+        false -> {}
+    };
+    ready
+}
+
+public machine restore(
+    link: @mutable |net|::Link,
+    ram: u64,
+    src: @[u8]
+) -> bool8
+    reaches none
+{
+    let result: bool8 = match {
+        src.length != measure(@$link) -> false,
+        src.length == 0u64 -> true,
+        src.length == SIZE && src[29] < 8u8 && src[31] == 0u8 -> {
+            mutable next: |net|::Link = |net|::cold(true);
+            next.device.command = |b|::load_u32_le(src, 0u64);
+            next.device.bar = |b|::load_u32_le(src, 4u64);
+            next.device.features = |b|::load_u32_le(src, 8u64);
+            next.device.pair.rx.pfn = |b|::load_u32_le(src, 12u64);
+            next.device.pair.tx.pfn = |b|::load_u32_le(src, 16u64);
+            let seq: u32 = |b|::load_u32_le(src, 20u64);
+            next.device.pair.rx.seq = (seq & 65535u32) as u16;
+            next.device.pair.tx.seq = (seq >> 16u32) as u16;
+            next.device.line = src[24];
+            next.device.status = src[25];
+            next.device.selector = (|b|::load_u32_le(src, 24u64) >> 16u32) as u16;
+            next.device.pair.isr = src[28];
+            next.device.link = (src[29] & 1u8) != 0u8;
+            next.device.pair.broken = (src[29] & 2u8) != 0u8;
+            next.device.pair.pending = (src[29] & 4u8) != 0u8;
+            next.device.pair.front = src[30] as u64;
+            next.tx = |b|::load_u64_le(src, 32u64);
+            next.rx = |b|::load_u64_le(src, 40u64);
+            next.missed = |b|::load_u64_le(src, 48u64);
+            let ok: bool8 = next.device.bar != 0u32 && valid(@next, ram);
+            match ok {
+                true -> {
+                    $link = move next;
+                },
+                false -> {}
+            };
+            ok
+        },
+        _ -> false
+    };
+    result
+}

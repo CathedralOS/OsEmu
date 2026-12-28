@@ -1,4 +1,4 @@
-// Opt-in direct Linux lab. Frames are exchanged only with net_peer.
+// Opt-in PCI lab. Frames are exchanged only with net_peer.
 // No host interface, background traffic, routing or external input.
 use {osemu_virtio_net}/virtio_net.omg as nic;
 use {osemu_virtio_net}/queues.omg;
@@ -7,6 +7,7 @@ use {osemu_devices}/pic.omg;
 use {silicon_x86}/cpu.omg;
 use pc.omg;
 use piix.omg;
+use virtio.omg;
 use net_peer.omg as peer;
 
 public data Link {
@@ -21,6 +22,24 @@ public machine isolated(
     reaches none
 {
     Link { device: |nic|::attach(), .. }
+}
+
+public machine cold(
+    enabled: bool8
+) -> Link
+    reaches none
+{
+    mutable link: Link = Link { .. };
+    match enabled {
+        true -> {
+            link.device = |nic|::attach();
+            // Do not collide with a 128-byte block adapter at C000h.
+            link.device.bar = 0xc081u32;
+            link.device.pair.banks = |virtio|::banks();
+        },
+        false -> {}
+    };
+    move link
 }
 
 public machine active_slice<'m>(
@@ -46,6 +65,21 @@ public machine dispatch(
     link: @mutable Link,
     reason: |cpu|::Exit
 ) -> |pc|::Event
+    reaches none
+{
+    let handled: bool8 = handle(board, ram, link, reason);
+    transition handled {
+        true -> |pc|::Event::Continue,
+        false -> |pc|::dispatch(board, reason)
+    }
+}
+
+public machine handle(
+    board: @mutable |pc|::Pc,
+    ram: @mutable [u8],
+    link: @mutable Link,
+    reason: |cpu|::Exit
+) -> bool8
     reaches none
 {
     let address: u32 = board.pci.address;
@@ -86,10 +120,7 @@ public machine dispatch(
         },
         false -> {}
     };
-    transition handled {
-        true -> |pc|::Event::Continue,
-        false -> |pc|::dispatch(board, reason)
-    }
+    handled
 }
 
 machine exchange(

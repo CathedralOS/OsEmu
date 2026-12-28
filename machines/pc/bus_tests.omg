@@ -6,6 +6,7 @@ use {silicon_core}/fault.omg;
 use {silicon_x86}/cpu.omg;
 use physical.omg;
 use platform.omg as cold;
+use net.omg;
 use reboot.omg;
 use pc.omg;
 use {osemu_lapic}/lapic.omg;
@@ -208,6 +209,7 @@ machine fixture<'f>(
         disc: "",
         sata_dirty: false,
         virtio: |cold|::block_adapter(false),
+        network: |net|::cold(false),
         local: |lapic|::reset(),
         timer: |hpet|::Hpet { .. },
         io: |ioapic|::reset(),
@@ -787,6 +789,41 @@ machine test_cold_virtio_pci_irq()
     _ = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::In { port: 0x8093u16, width: 1u8 });
     |cold|::synchronize(@board, @mutable system);
     expect((system.io.asserted & 0x800u32) == 0u32 && (board.processor.gpr[0] & 255u64) == 2u64);
+}
+
+machine test_isolated_network_with_block()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    send(@mutable board, @mutable system, 0xcf8u16, 4u8, 0x80002000u32);
+    _ = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::In { port: 0xcfcu16, width: 4u8 });
+    expect(board.processor.gpr[0] == 0xffffffffu64 && !board.config.network);
+    system.network = |net|::cold(true);
+    system.virtio = |cold|::block_adapter(true);
+    _ = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::In { port: 0xcfcu16, width: 4u8 });
+    expect(board.processor.gpr[0] == 0x10001af4u64 && board.config.network);
+    send(@mutable board, @mutable system, 0xcf8u16, 4u8, 0x80002004u32);
+    send(@mutable board, @mutable system, 0xcfcu16, 2u8, 5u32);
+    send(@mutable board, @mutable system, 0xcf8u16, 4u8, 0x80001804u32);
+    send(@mutable board, @mutable system, 0xcfcu16, 2u8, 5u32);
+    _ = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::In { port: 0xc080u16, width: 4u8 });
+    expect(board.processor.gpr[0] == 0x10020u64);
+    _ = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::In { port: 0xc000u16, width: 4u8 });
+    expect(board.processor.gpr[0] == 0x6246u64);
+    // Both queues are too large for the test RAM. Acknowledge each
+    // configuration interrupt separately on GSI 10 and GSI 11.
+    send(@mutable board, @mutable system, 0xc088u16, 4u8, 1u32);
+    send(@mutable board, @mutable system, 0xc008u16, 4u8, 1u32);
+    |cold|::synchronize(@board, @mutable system);
+    expect((system.io.asserted & 0xc00u32) == 0xc00u32);
+    _ = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::In { port: 0xc093u16, width: 1u8 });
+    |cold|::synchronize(@board, @mutable system);
+    expect((system.io.asserted & 0xc00u32) == 0x800u32 && (board.processor.gpr[0] & 255u64) == 2u64);
+    _ = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::In { port: 0xc013u16, width: 1u8 });
+    |cold|::synchronize(@board, @mutable system);
+    expect((system.io.asserted & 0xc00u32) == 0u32);
 }
 
 machine test_cold_sata_pci_dma_irq()

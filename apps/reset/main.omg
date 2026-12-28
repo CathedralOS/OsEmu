@@ -87,9 +87,16 @@ public machine main()
         true -> |choice|::bus(@bus[..mode.length]),
         false -> |choice|::Bus::Piix
     };
-    let output: u64 = match controller in |choice|::Bus::Piix {
+    let network_index: u64 = match controller in |choice|::Bus::Piix {
         true -> storage,
         false -> storage +% 1u64
+    };
+    mutable nic: [u8; 5];
+    let nic_arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(network_index, @mutable nic[..]);
+    let network: bool8 = nic_arg in |args|::ArgumentRead::Ok && nic_arg.length == 5u64 && |slice|::bytes_equal(@nic[..], "--net");
+    let output: u64 = match network {
+        true -> network_index +% 1u64,
+        false -> network_index
     };
     mutable save: [u8; 4096];
     let kind: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(output, @mutable save[..]);
@@ -155,7 +162,7 @@ public machine main()
     |bytes|::store_u64_le(
         @mutable flag[..],
         0u64,
-        |choice|::control(|choice|::Run { limit: budget, vars_out: vars_out, reboot: follow, pit_shift: shift, v2: v2, days: days })
+        |choice|::control(|choice|::Run { limit: budget, network: network, vars_out: vars_out, reboot: follow, pit_shift: shift, v2: v2, days: days })
     );
     let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(first, @mutable flag[8..]);
     let frame: bool8 = arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && |slice|::bytes_starts_with(@flag[8..8u64 + arg.length], "--frame=");
@@ -191,6 +198,10 @@ public machine main()
         },
         budget == 0u64 || (timed && frame) -> {
             |stderr|::ErrorConsole::write_line("expected --steps=1..1000000000000 before serial or media options, incompatible with --frame");
+            2i32
+        },
+        load && network -> {
+            |stderr|::ErrorConsole::write_line("--load restores the saved network profile. Omit --net");
             2i32
         },
         (action.save || load) && (vars_out || named || (load && !(controller in |choice|::Bus::Piix)) || (action.timed && timed)) -> {
@@ -551,6 +562,7 @@ machine boot_media(
         false -> |choice|::Action { .. }
     };
     action.reboot = run.reboot;
+    action.network = run.network || |snapshot|::header(image).network;
     let budget: u64 = match action.timed && layout.flag_size <= options.length {
         true -> |choice|::save_at(@options[..layout.flag_size]),
         false -> run.limit
@@ -778,6 +790,7 @@ machine start_system<'s>(
     let mib: u64 = ram.length >> 20u64;
     let attached: bool8 = media.length != 0u64;
     let config: |assembly|::Profile = |assembly|::Profile {
+        network: action.network,
         sata: profile.sata,
         optical: profile.optical,
         msi: profile.msi,
@@ -864,6 +877,22 @@ machine start_system<'s>(
             let status: i32 = match session.command.length > 0u64 && !session.done && result == 0i32 {
                 true -> 1i32,
                 false -> result
+            };
+            match action.network {
+                true -> {
+                    |stderr|::ErrorConsole::write("isolated Ethernet tx=");
+                    |diag|::number(memory.network.tx);
+                    |stderr|::ErrorConsole::write(" rx=");
+                    |diag|::number(memory.network.rx);
+                    |stderr|::ErrorConsole::write(" missed=");
+                    |diag|::number(memory.network.missed);
+                    |stderr|::ErrorConsole::write(" rx_pfn=");
+                    |diag|::number(memory.network.device.pair.rx.pfn as u64);
+                    |stderr|::ErrorConsole::write(" tx_pfn=");
+                    |diag|::number(memory.network.device.pair.tx.pfn as u64);
+                    |stderr|::ErrorConsole::write_line("");
+                },
+                false -> {}
             };
             match profile.virtio {
                 true -> {

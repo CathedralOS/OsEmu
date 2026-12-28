@@ -24,6 +24,7 @@ use {osemu_diagnostics}/stop.omg as diag;
 use {silicon_x86}/cpu.omg;
 use {silicon_x86_reset}/reset.omg;
 use {system}/console/console.omg;
+use {system}/filesystem/filesystem.omg as fs;
 use {system}/console/stderr.omg;
 use {system}/arguments/arguments.omg as args;
 use attachment.omg;
@@ -51,9 +52,16 @@ public machine main()
     mutable bus: [u8; 16];
     let mode: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(storage, @mutable bus[..]);
     let sata: bool8 = mode in |args|::ArgumentRead::Ok && mode.length == 6u64 && |slice|::bytes_equal(@bus[..6], "--ahci");
-    let control: u64 = match sata {
+    let output: u64 = match sata {
         true -> storage +% 1u64,
         false -> storage
+    };
+    mutable save: [u8; 16];
+    let kind: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(output, @mutable save[..]);
+    let vars_out: bool8 = kind in |args|::ArgumentRead::Ok && kind.length == 10u64 && |slice|::bytes_equal(@save[..10], "--vars-out");
+    let control: u64 = match vars_out {
+        true -> output +% 1u64,
+        false -> output
     };
     mutable limit: [u8; 4096];
     let supplied: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(control, @mutable limit[..]);
@@ -66,15 +74,18 @@ public machine main()
         true -> control +% 1u64,
         false -> control
     };
-    // Tag the budget with T, so no count can alias a sparse SP header.
     // Keep the full 4096-byte argument space for serial and frame input.
     mutable flag: [u8; 4104];
-    |bytes|::store_u64_le(@mutable flag[..], 0u64, (budget <<% 8u64) | 84u64);
+    |bytes|::store_u64_le(@mutable flag[..], 0u64, |choice|::control(|choice|::Run { limit: budget, vars_out: vars_out }));
     let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(first, @mutable flag[8..]);
     let frame: bool8 = arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && |slice|::bytes_starts_with(@flag[8..8u64 + arg.length], "--frame=");
     let code: i32 = match {
         mib == 0u64 -> {
             |stderr|::ErrorConsole::write_line("expected --ram=MIB from 64 to 16384 before other options");
+            2i32
+        },
+        vars_out && frame -> {
+            |stderr|::ErrorConsole::write_line("--vars-out and --frame both require stdout");
             2i32
         },
         budget == 0u64 || (timed && frame) -> {
@@ -108,7 +119,12 @@ machine select_media(
         false -> |choice|::Budget { .. }
     };
     let end: u64 = |choice|::profile(@mutable profile[..], flag, request);
+    let run: |choice|::Run = |choice|::settings(flag);
     let result: i32 = match {
+        output && run.vars_out -> {
+            |stderr|::ErrorConsole::write_line("--vars-out and --sparse-out both require stdout");
+            2i32
+        },
         !sparse -> blocks? select_attachment(first, flag, mib, sata),
         end > 0u64 && end <= 4112u64 -> {
             blocks? select_attachment(first +% 1u64, @profile[..end], mib, sata)
@@ -212,12 +228,17 @@ machine boot(
     let request: |choice|::Budget = |choice|::unpack(options);
     let status: i32 = match {
         request.gib == 0u8 -> {
-            let raw: |disk|::Profile = |disk|::Profile { sata: sata, .. };
+            let raw: |disk|::Profile = |disk|::Profile {
+                sata: sata,
+                vars_out: |choice|::settings(options).vars_out,
+                ..
+            };
             boot_media(code, vars, ram, vram, media, options, @raw)
         },
         media.length >= 8u64 && options.length >= |choice|::PROFILE -> {
             let sparse: |disk|::Profile = |disk|::Profile {
                 sata: sata,
+                vars_out: |choice|::settings(@options[|choice|::PROFILE..]).vars_out,
                 sectors: (request.gib as u64) <<% 21u64,
                 capacity: |bytes|::load_u32_le(@media[..], 0u64) as u64,
                 allocated: |bytes|::load_u32_le(@media[..], 4u64) as u64,
@@ -241,10 +262,7 @@ machine boot_media(
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
-    let budget: u64 = match payload.length >= 8u64 && payload[0] == 84u8 {
-        true -> |bytes|::load_u64_le(payload, 0u64) >> 8u64,
-        false -> 0u64
-    };
+    let budget: u64 = |choice|::settings(payload).limit;
     let options: @[u8] = match payload.length >= 8u64 {
         true -> @payload[8..],
         false -> ""
@@ -415,7 +433,7 @@ machine start_system<'s>(
             |diag|::number(map.vars_base);
             |stderr|::ErrorConsole::write_line("");
             let limit: u64 = plan.limit;
-            let result: i32 = execute(@mutable state, @mutable board, @mutable memory, plan, capture || profile.output, session, limit);
+            let result: i32 = execute(@mutable state, @mutable board, @mutable memory, plan, capture || profile.output || profile.vars_out, session, limit);
             let status: i32 = match session.command.length > 0u64 && !session.done && result == 0i32 {
                 true -> 1i32,
                 false -> result
@@ -456,6 +474,7 @@ machine start_system<'s>(
                     2i32
                 },
                 profile.output -> |disk|::emit(@memory.disk.drive, status),
+                profile.vars_out -> emit_vars(@memory.memory.rom.vars[..], status),
                 capture && !|frame|::emit(@memory.video, @memory.vram[..]) -> {
                     |stderr|::ErrorConsole::write_line("cannot capture VGA frame: no active VBE viewport or incomplete output");
                     2i32
@@ -469,6 +488,23 @@ machine start_system<'s>(
         }
     };
     result
+}
+
+machine emit_vars(
+    vars: @[u8],
+    status: i32
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError
+{
+    let result: |fs|::IoResult = |console|::Console::write_stdout_bytes(vars);
+    let code: i32 = match result in |fs|::IoResult::Ok && result.count == vars.length {
+        true -> status,
+        false -> {
+            |stderr|::ErrorConsole::write_line("cannot emit complete VARS image");
+            2i32
+        }
+    };
+    code
 }
 
 machine execute<'m, 's>(

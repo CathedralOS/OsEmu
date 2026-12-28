@@ -1,4 +1,4 @@
-# Single-port SATA controller
+# SATA controller
 
 The direct Linux runner can present a private writable disk through
 AHCI. Use `--ahci-shell=COMMAND INITRD DISK.raw` for a serial shell
@@ -59,8 +59,9 @@ With the 64 MiB ESP whose SHA-256 is
 OVMF chose `Pci(0x3,0x0)/Sata(0x0,0xFFFF,0x0)`. The checker verified
 both firmware lines and all 27 Cathedral markers through the ring-3
 fault test. With [PCI interrupt routing in ACPI](../fw_cfg/#cold-firmware-acpi),
-the guest exited at `0x3bdfbf43` retired instructions with the Intel-compatible CPUID vendor.
-The controller recorded 222 commands and zero errors. The original
+the guest exited at `0x3b58be89` retired instructions with a fresh
+[writable flash store](../../firmware/flash/). The controller recorded
+72 commands, zero errors and no writes to the ESP. The original
 `--cold` checker requires the PIIX path and rejects this transcript.
 
 To exercise SATA alongside ATAPI, use `build/bridge.iso` from the
@@ -137,7 +138,25 @@ either raw or sparse backing. Extended requests still fit within the
 existing drive geometry. Sparse writes check the whole page budget
 before committing the first sector.
 
-The profile omits NCQ, SATA optical drives, MSI, power transitions,
+## Optical port
+
+The optional [port pair](pair.omg) exposes one PCI function with two
+implemented ports. Port 0 is the existing disk and can have an empty
+link. Port 1 identifies as an ATAPI CD-ROM. Each port has its own
+command and received-FIS buffers, interrupt mask and status. Clearing
+one port's interrupt leaves the other pending. The PCI command register,
+host reset and global interrupt enable apply to both.
+
+The [packet engine](packet.omg) accepts 12-byte commands from the ACMD
+field and borrows a read-only disc. It shares the [MMC command set](../atapi/#command-coverage)
+with the PIIX optical device. ATAPI identification reports DMA support.
+The host can request more bytes than an inquiry returns. The controller
+validates all PRDs, copies only the reply, and reports the exact byte
+count in the command header. A failed DMA cannot consume saved sense or
+change the tray. See the [OVMF command table setup](https://github.com/tianocore/edk2/blob/master/MdeModulePkg/Bus/Ata/AtaAtapiPassThru/AhciMode.c#L498-L525)
+and [QEMU optical identification](https://github.com/qemu/qemu/blob/master/hw/ide/core.c#L237-L279).
+
+The profile omits NCQ, MSI, power transitions,
 hotplug and port multipliers. Linux can log a link power management
 warning and keep the port at full power. Windows remains unverified.
 

@@ -26,7 +26,7 @@ an x86 Linux guest against an in-memory ARP and ICMP peer.
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `b23b038` or newer for the processors and checkpoints.
+directories. Use Silicon `2edbaf6` or newer for the processors and checkpoints.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```
@@ -190,6 +190,11 @@ and processor count via [fw_cfg](devices/fw_cfg/). This profile has no
 TPM. Supervisor data probes inside the [TIS window](https://www.qemu.org/docs/master/specs/tpm.html)
 read all ones. The bus still rejects writes and instruction fetches.
 
+To retain [UEFI variables](firmware/flash/) across cold boots, use
+`--vars-out` after optional `--ram` and `--ahci` and before `--steps`
+or serial options. It writes a raw VARS image on stdout and sends COM1
+to stderr. Use a separate output file and keep the original template.
+
 The [cold PC bus](machines/pc/platform.omg) routes xAPIC MMIO and a
 [PCI VGA adapter](devices/vga/) with 16 MiB of video memory at 00:02.0.
 The [I/O APIC](devices/ioapic/) sees the external ISA lines alongside
@@ -233,7 +238,7 @@ a fresh Homebrew QEMU 11.0.2 `edk2-i386-vars.fd` template and
 messages for Boot0001 on the primary IDE master followed by all 27
 kernel stages. OsEmu reported 168 MiB owned memory, eight timer wakes,
 a Ring-3 syscall and fault, then debug exit 0x10 at retirement count
-`0x3db2bb7f` with the Intel-compatible CPUID vendor used by direct Linux.
+`0x3c1e442d` with a fresh writable variable store.
 The raw disk SHA-256 was
 `b7d29c8d335b26d9345faee981e800d51cc52a2b86242ac0d1658c52e717f92e`.
 This path uses no synthetic EFI services. The PC reports 40 physical

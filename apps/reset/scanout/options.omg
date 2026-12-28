@@ -1,5 +1,5 @@
-// Guest.options holds a plain frame argument or a frame argument followed
-// by NUL, one media tag, and the exact contents of the optional image.
+// The board, optional sparse disk and run headers precede the CLI
+// argument, then NUL, one media tag and the optional image.
 // Only the command line prefix is scanned. Image bytes are opaque.
 use {omega}/language/core/collections/slice.omg;
 use {omega}/language/core/collections/byte_observation.omg as b;
@@ -9,6 +9,42 @@ public const DISK: u8 = 2u8;
 public const MAX_MIB: u64 = 16384u64;
 public const DEFAULT_STEPS: u64 = 10000000000u64;
 public const MAX_STEPS: u64 = 1000000000000u64;
+
+public data Run [copy] {
+    limit: u64;
+    vars_out: bool8;
+}
+
+// The tag is always T or V, never the leading S of a sparse header.
+public machine control(
+    request: Run
+) -> u64
+    reaches none
+{
+    let tag: u64 = match request.vars_out {
+        true -> 86u64,
+        false -> 84u64
+    };
+    transition request.limit > 0u64 && request.limit <= MAX_STEPS {
+        true -> (request.limit <<% 8u64) | tag,
+        false -> 0u64
+    }
+}
+
+public machine settings(
+    src: @[u8]
+) -> Run
+    reaches none
+{
+    let limit: u64 = match src.length >= 8u64 {
+        true -> |b|::load_u64_le(src, 0u64) >> 8u64,
+        false -> 0u64
+    };
+    transition src.length >= 8u64 && (src[0] == 84u8 || src[0] == 86u8) && limit > 0u64 && limit <= MAX_STEPS {
+        true -> Run { limit: limit, vars_out: src[0] == 86u8 },
+        false -> Run { .. }
+    }
+}
 
 public machine steps(
     text: @[u8]

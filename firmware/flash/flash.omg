@@ -53,6 +53,9 @@ public data Flash<'mem> {
     ignore_code_writes: bool8;
     command: u8;
     errors: u8;
+    // QEMU CFI01 clears the entire status register with 50h, including
+    // ready. OVMF expects zero until a program or erase sets ready again.
+    cleared: bool8;
     target: u64;
 }
 
@@ -63,6 +66,7 @@ public machine reset<'mem>(
 {
     flash.command = 0u8;
     flash.errors = 0u8;
+    flash.cleared = false;
     flash.target = 0u64;
 }
 
@@ -154,6 +158,7 @@ public machine read<'mem>(
             count == 0u64 -> |bus|::ok_read64(value, 0u32),
             code_offset < flash.code.length -> collect(flash, map, address, count - 1u64, shifted | (flash.code[code_offset] as u64), kind),
             var_offset >= flash.vars.length -> fault_read(kind),
+            flash.command != 0u8 && flash.cleared -> collect(flash, map, address, count - 1u64, shifted, kind),
             flash.command != 0u8 -> collect(flash, map, address, count - 1u64, shifted | (flash.errors as u64) | 0x80u64, kind),
             _ -> collect(flash, map, address, count - 1u64, shifted | (flash.vars[var_offset] as u64), kind)
         }
@@ -195,6 +200,7 @@ machine issue<'mem>(
     let limit: u64 = block +% SECTOR_SIZE;
     let accepted: bool8 = match {
         flash.command == 0x40u8 -> {
+            flash.cleared = false;
             // NOR can only clear bits without a sector erase.
             let old: u8 = flash.vars[offset];
             match offset == flash.target && (old & byte) == byte {
@@ -209,6 +215,7 @@ machine issue<'mem>(
             true
         },
         flash.command == 0x20u8 -> {
+            flash.cleared = false;
             match byte == 0xD0u8 && block == flash.target && limit > block && limit <= flash.vars.length {
                 true -> {
                     |slice|::fill_bytes(@mutable flash.vars[block..limit], 0xFFu8);
@@ -227,6 +234,7 @@ machine issue<'mem>(
         },
         byte == 0x50u8 -> {
             reset(flash);
+            flash.cleared = true;
             true
         },
         byte == 0x70u8 -> {

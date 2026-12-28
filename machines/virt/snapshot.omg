@@ -15,6 +15,7 @@ use {silicon_core}/binary_codec.omg as codec;
 use {osemu_core}/pages.omg;
 use {osemu_virtio_blk}/mmio.omg;
 use {osemu_virtio_blk}/media.omg;
+use {osemu_ata_stream}/stream.omg;
 use {omega}/language/core/collections/byte_observation.omg as bytes;
 use {omega}/language/core/collections/slice.omg;
 use board.omg;
@@ -340,6 +341,143 @@ public machine inspect_header(
     info
 }
 
+// Validate into private scratch registers. Both offline inspection and
+// board restore check the same boundaries, checksum and sparse pages.
+data Sections [copy] {
+    valid: bool8;
+    target: u64;
+    base: u64;
+    offset: u64;
+    position: |fw_cfg|::Position;
+}
+
+machine decode(
+    src: @[u8],
+    info: Info,
+    next: @mutable |cpu|::Cpu,
+    d: @mutable |devices|::Devices
+) -> Sections
+    reaches none
+{
+    let cfg: u64 = DISK +% extra(info.rtc);
+    let target: u64 = cfg +% cfg_size(info.acpi);
+    let base: u64 = target +% target_size(info.target);
+    let offset: u64 = base +% payload_size(info.disk, info.external_media, info.firmware);
+    let end: u64 = src.length -% 8u64;
+    let position: |fw_cfg|::Position = match info.acpi && cfg <= target && target <= src.length {
+        true -> |fw_cfg|::decode(@src[cfg..target]),
+        false -> |fw_cfg|::Position { .. }
+    };
+    let verified: bool8 = info.valid && (!info.acpi || position.valid) && src.length >= FIXED && end <= src.length && cfg >= REGISTERS && cfg <= src.length
+        && cfg <= target && target <= src.length && target <= base && base <= src.length && base <= offset && offset <= end && |bytes|::load_u64_le(
+        src,
+        src.length - 8u64
+    ) == |codec|::fnv1a_hash_bytes(@src[..end]) && |processor|::restore(next, @src[40..REGISTERS]) && |devices|::load(d, @src[REGISTERS..cfg])
+        && |pages|::validate(info.ram, @src[offset..end]);
+    Sections {
+        valid: verified,
+        target: target,
+        base: base,
+        offset: offset,
+        position: position
+    }
+}
+
+// All offsets are in the OSAV, even for detached media. The target
+// binding holds the expected OSAD checksum and exact page allowance.
+public data Catalog [copy] {
+    valid: bool8;
+    info: Info;
+    version: u8;
+    pc: u64;
+    retired: u64;
+    cycles: u64;
+    user: bool8;
+    timer: u64;
+    pages: u64;
+    payload: u64;
+    ram_offset: u64;
+    code_hash: u64;
+    media_hash: u64;
+    exhausted: bool8;
+    target_hash: u64;
+    target: |stream|::Info;
+}
+
+public machine catalog(
+    src: @[u8]
+) -> Catalog
+    reaches none
+{
+    let info: Info = inspect(src);
+    mutable c: |cpu|::Cpu = |cpu|::create(0u64);
+    mutable d: |devices|::Devices = |devices|::Devices { .. };
+    let parts: Sections = decode(src, info, @mutable c, @mutable d);
+    let base: u64 = parts.base;
+    let offset: u64 = parts.offset;
+    let header: u64 = base -% |stream|::HEADER;
+    mutable entry: Catalog = Catalog {
+        info: info,
+        pc: c.pc,
+        retired: c.retired,
+        user: c.user,
+        cycles: c.cycles,
+        timer: c.sys.clock.count,
+        payload: base,
+        ram_offset: offset,
+        pages: (src.length -% offset -% 8u64) / |pages|::RECORD,
+        ..
+    };
+    let payload: bool8 = match {
+        !parts.valid || src.length < FIXED || base > offset || offset > src.length -> false,
+        info.firmware && base <= offset && offset <= src.length && src.length >= 16u64 && base <= src.length - 16u64 -> {
+            mutable state: |nor|::State = |nor|::State { .. };
+            entry.code_hash = |bytes|::load_u64_le(src, base);
+            let payload: @[u8] = @src[base..offset];
+            match payload.length == |firmware|::SIZE {
+                true -> {
+                    entry.media_hash = |bytes|::load_u64_le(payload, 8u64);
+                    (info.disk != 0u64 || entry.media_hash == 0u64) && |firmware|::decode(@mutable state, payload)
+                },
+                false -> false
+            }
+        },
+        info.firmware -> false,
+        info.external_media && src.length >= 8u64 && base <= src.length - 8u64 -> {
+            entry.media_hash = |bytes|::load_u64_le(src, base);
+            true
+        },
+        _ -> !info.external_media
+    };
+    let binding: bool8 = match payload && info.target && parts.target <= base && header <= base && base <= src.length {
+        true -> {
+            let disk: |devices|::Target = |devices|::decode_target(@src[parts.target..base]);
+            let raw: @[u8] = @src[header..base];
+            match disk.valid && raw.length == |stream|::HEADER {
+                true -> {
+                    let n: u64 = |bytes|::load_u32_le(raw, 24u64) as u64;
+                    entry.exhausted = disk.exhausted;
+                    entry.target_hash = |bytes|::load_u64_le(raw, 0u64);
+                    entry.target = |stream|::header(raw, |stream|::padded(n), |stream|::MAX_PAGED_SLOTS);
+                    entry.target.status in |stream|::Status::Ok
+                },
+                false -> false
+            }
+        },
+        false -> !info.target
+    };
+    match payload && binding && src.length >= FIXED {
+        true -> {
+            entry.version = src[4];
+            entry.valid = true;
+        },
+        false -> {
+            entry = Catalog { .. };
+        }
+    };
+    entry
+}
+
 public machine restore<'a>(
     c: @mutable |cpu|::Cpu,
     b: @mutable |board|::Board<'a>,
@@ -349,25 +487,20 @@ public machine restore<'a>(
 {
     let config: Info = layout(@$b);
     let info: Info = inspect(src);
-    let cfg: u64 = DISK +% extra(info.rtc);
-    let target: u64 = cfg +% cfg_size(info.acpi);
-    let base: u64 = target +% target_size(info.target);
-    let offset: u64 = base +% payload_size(info.disk, info.external_media, info.firmware);
-    let end: u64 = src.length -% 8u64;
     let fits: bool8 = info.valid && config.valid && config.ram == info.ram && config.disk == info.disk && config.read_only == info.read_only && config.external_media == info.external_media
         && config.firmware == info.firmware && config.target == info.target;
     mutable next: |cpu|::Cpu = |cpu|::create(0u64);
     mutable d: |devices|::Devices = |devices|::Devices { .. };
-    let position: |fw_cfg|::Position = match info.acpi && cfg <= target && target <= src.length {
-        true -> |fw_cfg|::decode(@src[cfg..target]),
-        false -> |fw_cfg|::Position { .. }
+    let parts: Sections = match fits {
+        true -> decode(src, info, @mutable next, @mutable d),
+        false -> Sections { .. }
     };
-    let verified: bool8 = fits && (!info.acpi || position.valid) && src.length >= FIXED && end <= src.length && cfg >= REGISTERS && cfg <= src.length
-        && cfg <= target && target <= src.length && target <= base && base <= src.length && base <= offset && offset <= end && |bytes|::load_u64_le(
-        src,
-        src.length - 8u64
-    ) == |codec|::fnv1a_hash_bytes(@src[..end]) && |processor|::restore(@mutable next, @src[40..REGISTERS]) && |devices|::load(@mutable d, @src[REGISTERS..cfg])
-        && |pages|::validate(info.ram, @src[offset..end]);
+    let verified: bool8 = parts.valid;
+    let position: |fw_cfg|::Position = parts.position;
+    let target: u64 = parts.target;
+    let base: u64 = parts.base;
+    let offset: u64 = parts.offset;
+    let end: u64 = src.length -% 8u64;
     let secondary: |devices|::Target = match verified && info.target && target <= base && base <= src.length {
         true -> |devices|::load_target(@$b, @src[target..base]),
         false -> |devices|::Target { .. }

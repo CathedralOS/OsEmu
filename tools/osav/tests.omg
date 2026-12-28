@@ -1,0 +1,111 @@
+use catalog.omg;
+use {omega}/language/core/collections/slice.omg;
+use {osemu_virt}/snapshot.omg;
+use {osemu_virt}/nor.omg;
+use {osemu_ata_stream}/paged.omg;
+use {osemu_ata_stream}/stream.omg;
+public trait CliTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine options()
+    satisfies CliTests::run
+{
+    check(|catalog|::part("--info") in |catalog|::Part::Info);
+    check(|catalog|::part("--vars") in |catalog|::Part::Vars);
+    check(|catalog|::part("--disk") in |catalog|::Part::Disk);
+    check(|catalog|::part("--verify-target=t") in |catalog|::Part::Verify);
+    check(|catalog|::part("--verify-target=") in |catalog|::Part::Invalid);
+    check(|catalog|::part("--disk=foo") in |catalog|::Part::Invalid);
+    check(|catalog|::part("") in |catalog|::Part::Invalid);
+}
+
+machine extractable()
+    satisfies CliTests::run
+{
+    mutable e: |snapshot|::Catalog = |snapshot|::Catalog { valid: true, payload: 20u64, ram_offset: 532u64, .. };
+    e.info.disk = 512u64;
+    let disk: |catalog|::Span = |catalog|::locate(|catalog|::Part::Disk, e);
+    check(disk.length == 512u64 && disk.offset == 20u64);
+    check(|catalog|::locate(|catalog|::Part::Vars, e).length == 0u64);
+    e.info.external_media = true;
+    check(|catalog|::locate(|catalog|::Part::Disk, e).length == 0u64);
+    e.info.external_media = false;
+    e.info.firmware = true;
+    check(|catalog|::locate(|catalog|::Part::Disk, e).length == 0u64);
+    check(|catalog|::locate(|catalog|::Part::Vars, e).length == 0u64);
+    e.ram_offset = 204u64 + |nor|::BANK;
+    let vars: |catalog|::Span = |catalog|::locate(|catalog|::Part::Vars, e);
+    check(vars.length == |nor|::BANK && vars.offset == 204u64);
+    e.valid = false;
+    check(|catalog|::locate(|catalog|::Part::Vars, e).length == 0u64);
+}
+
+machine binding()
+    satisfies CliTests::run
+{
+    mutable e: |snapshot|::Catalog = |snapshot|::Catalog { valid: true, target_hash: 3u64, .. };
+    e.info.target = true;
+    e.target = |stream|::Info {
+        status: |stream|::Status::Ok,
+        sectors: 1024u64,
+        capacity: 5u64,
+        allocated: 2u64,
+        ..
+    };
+    mutable c: |paged|::Cursor = |paged|::Cursor {
+        status: |stream|::Status::Ok,
+        expected: 3u64,
+        records: 2u64,
+        ..
+    };
+    c.layout.sectors = 1024u64;
+    c.layout.capacity = 5u64;
+    check(|catalog|::bound(e, c));
+    c.layout.capacity = 4u64;
+    check(!|catalog|::bound(e, c));
+    c.layout.capacity = 5u64;
+    c.layout.sectors = 2048u64;
+    check(!|catalog|::bound(e, c));
+    c.layout.sectors = 1024u64;
+    c.records = 1u64;
+    check(!|catalog|::bound(e, c));
+    c.records = 2u64;
+    c.expected = 0u64;
+    check(!|catalog|::bound(e, c));
+    c.expected = 3u64;
+    c.status = |stream|::Status::Header;
+    check(!|catalog|::bound(e, c));
+    c.status = |stream|::Status::Ok;
+    e.info.target = false;
+    check(!|catalog|::bound(e, c));
+}
+
+machine format()
+    satisfies CliTests::run
+{
+    mutable buf: [u8; 20];
+    check(|catalog|::number(0u64, false, @mutable buf) == 19u64 && buf[19] == 48u8);
+    check(|catalog|::number(0xFFFFFFFFFFFFFFFFu64, false, @mutable buf) == 0u64);
+    check(|slice|::bytes_equal(@buf[..], "18446744073709551615"));
+    check(|catalog|::number(0xF123ABu64, true, @mutable buf) == 4u64);
+    check(|slice|::bytes_equal(@buf[4..], "0000000000f123ab"));
+}

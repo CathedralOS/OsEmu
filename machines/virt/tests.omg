@@ -55,6 +55,17 @@ machine disk_checkpoint()
     check(|snapshot|::save(@c, @b, 17u64, 0x0A7E202320u64, @mutable out[..]));
     check(|snapshot|::inspect(@out[..]).recent == 0x0A7E202320u64);
     check(|snapshot|::inspect(@out[..]).step == 17u64);
+    let entry: |snapshot|::Catalog = |snapshot|::catalog(@out[..]);
+    check(entry.valid && entry.version == 1u8 && entry.pc == c.pc && entry.info.step == 17u64);
+    check(entry.pages == 1u64 && entry.ram_offset == entry.payload +% 512u64 && entry.info.disk == 512u64);
+    check(!|snapshot|::catalog(@out[..39]).valid);
+    out[40] = out[40] ^ 1u8;
+    let bad: u64 = |codec|::fnv1a_hash_bytes(@out[..7280]);
+    |bytes|::store_u64_le(@mutable out[..], 7280u64, bad);
+    check(!|snapshot|::catalog(@out[..]).valid);
+    out[40] = out[40] ^ 1u8;
+    let good: u64 = |codec|::fnv1a_hash_bytes(@out[..7280]);
+    |bytes|::store_u64_le(@mutable out[..], 7280u64, good);
     mutable next: [u8; 8192];
     mutable drive: [u8; 512];
     drive[511] = 1u8;
@@ -62,6 +73,7 @@ machine disk_checkpoint()
     c.pc = 7u64;
     mutable restored: |board|::Board = |board|::disk(@mutable next[..], @mutable drive[..], true);
     out[7287] = out[7287] ^ 1u8;
+    check(!|snapshot|::catalog(@out[..]).valid);
     check(!|snapshot|::restore(@mutable c, @mutable restored, @out[..]));
     check(c.pc == 7u64 && restored.uart_phase == 0u64 && restored.ram.data_bytes.length > 0u64 && restored.ram.data_bytes[0] == 13u8);
     out[7287] = out[7287] ^ 1u8;
@@ -84,6 +96,7 @@ machine external_checkpoint()
     ram[8191] = 31u8;
     disk[0] = 1u8;
     disk[2047] = 7u8;
+    let hash: u64 = |codec|::fnv1a_hash_bytes(@disk[..]);
     mutable b: |board|::Board = |board|::disk(@mutable ram[..], @mutable disk[..], true);
     b.external_media = true;
     check(|snapshot|::measure(@b) == 0u64);
@@ -94,6 +107,9 @@ machine external_checkpoint()
     check(|snapshot|::save(@c, @b, 37u64, 0x0A2320u64, @mutable out[..]));
     let info: |snapshot|::Info = |snapshot|::inspect(@out[..]);
     check(info.valid && info.external_media && info.read_only && info.disk == 2048u64);
+    let entry: |snapshot|::Catalog = |snapshot|::catalog(@out[..]);
+    check(entry.valid && entry.version == 4u8 && entry.info.external_media && entry.info.disk == 2048u64);
+    check(entry.ram_offset == entry.payload +% 8u64 && entry.media_hash == hash);
     check(out[4] == 4u8 && info.scaled && info.rtc && info.cpu_phase == 5u64 && info.step == 37u64 && info.recent == 0x0A2320u64);
     out[4] = 5u8;
     check(!|snapshot|::inspect(@out[..]).valid);
@@ -844,6 +860,7 @@ machine target_binding()
     check(t.valid && t.transport.ring.sequence == 17u16 && t.transport.ring.isr == 1u8 && t.exhausted);
     check(!|registers|::load_target(@b, @record[..2151]).valid);
     record[16] = 32u8; // a writable target cannot negotiate read-only
+    check(!|registers|::decode_target(@record[..]).valid);
     check(!|registers|::load_target(@b, @record[..]).valid);
     record[16] = 0u8;
     record[96] = 2u8;

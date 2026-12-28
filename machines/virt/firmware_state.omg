@@ -6,7 +6,7 @@ use {silicon_core}/binary_codec.omg as codec;
 use {omega}/language/core/collections/slice.omg;
 use {omega}/language/core/collections/byte_observation.omg as bytes;
 
-const PREFIX: u64 = 184u64;
+public const PREFIX: u64 = 184u64;
 public const SIZE: u64 = PREFIX + |nor|::BANK;
 
 machine tag(
@@ -97,15 +97,15 @@ public machine save<'a>(
     }
 }
 
-public machine restore<'a>(
-    flash: @mutable |nor|::Socket<'a>,
-    media_hash: u64,
+// Check the serialized controller independently of the original
+// immutable code and boot medium. Restore verifies both bindings.
+public machine decode(
+    state: @mutable |nor|::State,
     src: @[u8]
 ) -> bool8
     reaches none
 {
-    let ok: bool8 = match flash in |nor|::Socket::Pair && flash.code.length > 0u64 && flash.code.length <= |nor|::BANK && flash.variables.length <= |nor|::BANK
-            && src.length >= PREFIX && src.length - PREFIX == flash.variables.length {
+    let ok: bool8 = match src.length >= PREFIX && src.length <= SIZE {
         true -> {
             let id: u64 = |bytes|::load_u64_le(src, 16u64);
             mutable s: |nor|::State = |nor|::State {
@@ -117,13 +117,10 @@ public machine restore<'a>(
                 ..
             };
             words(@mutable s, src, 0u64);
-            let accept: bool8 = id < 8u64 && valid(@s, flash.variables.length) && |bytes|::load_u64_le(src, 8u64) == media_hash && |bytes|::load_u64_le(
-                src,
-                0u64
-            ) == |codec|::fnv1a_hash_bytes(flash.code) && |slice|::copy_bytes_range(src, flash.variables, PREFIX, 0u64, flash.variables.length);
+            let accept: bool8 = id < 8u64 && valid(@s, src.length - PREFIX);
             match accept {
                 true -> {
-                    flash.state = s;
+                    $state = s;
                 },
                 false -> {}
             };
@@ -148,4 +145,24 @@ public machine restore<'a>(
             false -> {}
         }
     }
+}
+
+public machine restore<'a>(
+    flash: @mutable |nor|::Socket<'a>,
+    media_hash: u64,
+    src: @[u8]
+) -> bool8
+    reaches none
+{
+    mutable state: |nor|::State = |nor|::State { .. };
+    let accept: bool8 = flash in |nor|::Socket::Pair && flash.code.length > 0u64 && flash.code.length <= |nor|::BANK && src.length >= PREFIX && src.length - PREFIX == flash.variables.length
+        && decode(@mutable state, src) && |bytes|::load_u64_le(src, 8u64) == media_hash && |bytes|::load_u64_le(src, 0u64) == |codec|::fnv1a_hash_bytes(flash.code)
+        && |slice|::copy_bytes_range(src, flash.variables, PREFIX, 0u64, flash.variables.length);
+    match accept && flash in |nor|::Socket::Pair {
+        true -> {
+            flash.state = state;
+        },
+        false -> {}
+    };
+    accept
 }

@@ -194,6 +194,10 @@ little-endian encoding. Restore checks the geometry, checksums, device
 fields and page offsets before changing the live board. Use trusted
 local checkpoints. They contain guest memory and disk data.
 
+Run [osav](../tools/osav/) to inspect a checkpoint without booting it,
+extract the embedded primary disk or firmware variables, or verify that
+a detached OSAD still matches the saved writable target.
+
 ## Ubuntu Base on ARM64
 
 Use the [Ubuntu 24.04.5 netboot kernel and initrd](../firmware/arm64/)

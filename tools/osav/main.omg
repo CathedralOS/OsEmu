@@ -1,0 +1,213 @@
+use {omega}/language/core/authority/filesystem_authority.omg as access;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {system}/arguments/arguments.omg as args;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {osemu_images}/input.omg;
+use {osemu_disk_host}/arena.omg;
+use {osemu_ata_stream}/stream.omg;
+use {osemu_virt}/snapshot.omg;
+use {osemu_virt}/state.omg as devices;
+use catalog.omg;
+
+machine fail(
+    message: @[u8]
+) -> i32
+    reaches |process|::StandardError
+{
+    |stderr|::ErrorConsole::write_line(message);
+    2i32
+}
+
+machine write(
+    data: @[u8]
+) -> bool8
+    reaches |process|::StandardOutput
+{
+    advance(data, 0u64)
+
+    machine advance(
+        data: @[u8],
+        at: u64
+    ) -> bool8
+        requires at <= data.length
+        terminates by data.length - at
+        reaches |process|::StandardOutput
+    {
+        let end: u64 = match data.length - at > 0x100000u64 {
+            true -> at + 0x100000u64,
+            false -> data.length
+        };
+        let io: |fs|::IoResult = |console|::Console::write_stdout_bytes(@data[at..end]);
+        transition {
+            io in |fs|::IoResult::Ok && io.count > 0u64 && io.count < data.length - at -> advance(data, at + io.count),
+            io in |fs|::IoResult::Ok && io.count == data.length - at -> true,
+            _ -> false
+        }
+    }
+}
+
+machine field(
+    name: @[u8],
+    value: u64,
+    hex: bool8
+) -> bool8
+    reaches |process|::StandardOutput
+{
+    mutable buffer: [u8; 20];
+    let start: u64 = |catalog|::number(value, hex, @mutable buffer);
+    start < 20u64 && write(name) && write(@buffer[start..]) && write("\n")
+}
+
+machine flag(
+    name: @[u8],
+    yes: bool8
+) -> bool8
+    reaches |process|::StandardOutput
+{
+    let value: @[u8] = match yes {
+        true -> "1\n",
+        false -> "0\n"
+    };
+    write(name) && write(value)
+}
+
+machine describe(
+    entry: |snapshot|::Catalog
+) -> bool8
+    reaches |process|::StandardOutput
+{
+    let i: |snapshot|::Info = entry.info;
+    let media: @[u8] = match {
+        i.disk == 0u64 -> "primary=absent\n",
+        i.firmware || i.external_media -> "primary=external\n",
+        _ -> "primary=embedded\n"
+    };
+    field("version=", entry.version as u64, false) && field("step=", i.step, false) && field("retired=", entry.retired, false) && field("pc=0x", entry.pc, true)
+        && flag("el0=", entry.user) && field("cycles=", entry.cycles, false) && field("timer=", entry.timer, false) && flag("scaled=", i.scaled)
+        && field("cpu_phase=", i.cpu_phase, false) && field("ram_bytes=", i.ram, false) && field("ram_pages_stored=", entry.pages, false) && flag("rtc=", i.rtc)
+        && flag("acpi=", i.acpi) && flag("firmware=", i.firmware) && (!i.firmware || field("code_hash=0x", entry.code_hash, true)) && write(media)
+        && (i.disk == 0u64 || (field("primary_bytes=", i.disk, false) && flag("read_only=", i.read_only) && ((!i.external_media && !i.firmware)
+        || field("media_hash=0x", entry.media_hash, true)))) && flag("target=", i.target) && (!i.target || (field("target_hash=0x", entry.target_hash, true)
+        && field("target_sectors=", entry.target.sectors, false) && field("target_capacity_pages=", entry.target.capacity, false) && field(
+        "target_allocated_pages=",
+        entry.target.allocated,
+        false
+    ) && field("target_osad_bytes=", |stream|::padded(entry.target.allocated), false) && flag("target_exhausted=", entry.exhausted)))
+}
+
+machine verify(
+    entry: |snapshot|::Catalog,
+    path: @[u8]
+) -> i32
+    blocks?
+    reaches |process|::StandardOutput + |process|::StandardError + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    let source: |arena|::Source = blocks? |arena|::open(path, entry.target.sectors, entry.target.capacity, false);
+    let same: bool8 = source.opened && |catalog|::bound(entry, source.cursor);
+    let status: |stream|::Status = match same {
+        true -> blocks? |arena|::verify(source),
+        false -> source.cursor.status
+    };
+    blocks? |arena|::close(source);
+    let code: i32 = match {
+        !source.opened -> fail("could not open OSAD"),
+        !(status in |stream|::Status::Ok) -> fail(|stream|::message(status)),
+        !same -> fail("OSAD does not match saved target"),
+        !describe(entry) || !write("target_verified=1\n") -> fail("could not write summary"),
+        _ -> 0i32
+    };
+    code
+}
+
+machine inspect(
+    data: @[u8],
+    option: @[u8],
+    part: |catalog|::Part
+) -> i32
+    blocks?
+    reaches |process|::StandardOutput + |process|::StandardError + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    let entry: |snapshot|::Catalog = |snapshot|::catalog(data);
+    let span: |catalog|::Span = |catalog|::locate(part, entry);
+    let result: i32 = match {
+        !entry.valid -> fail("invalid OSAV header, state, RAM records or checksum"),
+        part in |catalog|::Part::Verify && entry.info.target && option.length > |catalog|::PREFIX -> blocks? verify(entry, @option[|catalog|::PREFIX..]),
+        part in |catalog|::Part::Verify -> fail("OSAV has no detached target"),
+        part in |catalog|::Part::Info && describe(entry) -> 0i32,
+        part in |catalog|::Part::Info -> fail("could not write summary"),
+        span.length == 0u64 -> fail("requested bytes are absent or external"),
+        span.offset <= data.length && span.length <= data.length - span.offset && write(@data[span.offset..span.offset + span.length]) -> 0i32,
+        _ -> fail("could not write payload")
+    };
+    result
+}
+
+machine run(
+    path: @[u8],
+    option: @[u8],
+    part: |catalog|::Part
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    let limit: u64 = |snapshot|::firmware_limit(0x100000000u64) +% |devices|::TARGET_SIZE;
+    let n: u64 = match path.length > 0u64 {
+        true -> blocks? |input|::image_length(path),
+        false -> limit
+    };
+    let result: i32 = match {
+        n == 0u64 || n > limit -> fail("expected a nonempty regular OSAV file within the 4 GiB guest limit"),
+        _ ->
+            match |pages|::allocate_bytes(n +% 1u64) {
+                |pages|::ZeroedAllocation::<u8>::Failed -> fail("could not allocate checkpoint buffer"),
+                |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
+                    mutable buf: |pages|::PageBuffer<u8> = move storage;
+                    let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buf);
+                    mutable scratch: [u8; 65536];
+                    let size: u64 = match {
+                        path.length == 0u64 -> blocks? |input|::read_primary(data, limit),
+                        n <= data.length && (blocks? |input|::read_buffered(path, @mutable data[..n], @mutable scratch[..])) -> n,
+                        _ -> 0u64
+                    };
+                    let rc: i32 = match size > 0u64 && size <= data.length {
+                        true -> blocks? inspect(@data[..size], option, part),
+                        false -> fail("could not read complete input")
+                    };
+                    |pages|::release_plain::<u8>(move buf);
+                    rc
+                }
+            }
+    };
+    result
+}
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |process|::ProcessArguments + |exit|::ProcessExit + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    mutable option: [u8; 4112];
+    mutable path: [u8; 4096];
+    mutable extra: [u8; 1];
+    let first: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable option[..]);
+    let file: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2u64, @mutable path[..]);
+    let end: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(3u64, @mutable extra[..]);
+    let n: u64 = match first in |args|::ArgumentRead::Ok && first.length <= 4112u64 {
+        true -> first.length,
+        false -> 0u64
+    };
+    let part: |catalog|::Part = |catalog|::part(@option[..n]);
+    let code: i32 = match {
+        !(part in |catalog|::Part::Invalid) && end in |args|::ArgumentRead::End && file in |args|::ArgumentRead::End -> blocks? run("", @option[..n], part),
+        !(part in |catalog|::Part::Invalid) && end in |args|::ArgumentRead::End && file in |args|::ArgumentRead::Ok && file.length > 0u64 && file.length <= path.length ->
+            blocks? run(@path[..file.length], @option[..n], part),
+        _ -> fail("usage: osav (--info | --vars | --disk | --verify-target=DISK.osad) [INPUT.osav]")
+    };
+    |exit|::ProcessExit::exit_process(code);
+}

@@ -217,16 +217,14 @@ public machine save_target<'a>(
     ok
 }
 
-public machine load_target<'a>(
-    b: @|board|::Board<'a>,
+public machine decode_target(
     src: @[u8]
 ) -> Target
     reaches none
 {
     mutable t: Target = Target { .. };
-    mutable header: [u8; 2048];
     mutable empty: [u8; 1];
-    let ok: bool8 = match src.length == TARGET_SIZE && b.target in |mmio|::Socket::Disk && b.target.image.secondary && !b.target.image.read_only {
+    let ok: bool8 = match src.length == TARGET_SIZE {
         true -> {
             mutable s: Stream = Stream {
                 cursor: |codec|::create_cursor(),
@@ -234,12 +232,27 @@ public machine load_target<'a>(
                 dst: @mutable empty[..0],
                 valid: true
             };
-            target_fields(@mutable s, @mutable t) && |paged|::seal(@mutable header[..], @b.target.image.storage[..], b.target.layout) in |stream|::Status::Ok
-                && |slice|::bytes_equal(@header[..], @src[CONTROL..])
+            target_fields(@mutable s, @mutable t)
         },
         false -> false
     };
     t.valid = ok;
+    t
+}
+
+public machine load_target<'a>(
+    b: @|board|::Board<'a>,
+    src: @[u8]
+) -> Target
+    reaches none
+{
+    mutable t: Target = decode_target(src);
+    mutable header: [u8; 2048];
+    t.valid = t.valid && src.length == TARGET_SIZE && b.target in |mmio|::Socket::Disk && b.target.image.secondary && !b.target.image.read_only
+        && |paged|::seal(@mutable header[..], @b.target.image.storage[..], b.target.layout) in |stream|::Status::Ok && |slice|::bytes_equal(
+        @header[..],
+        @src[CONTROL..]
+    );
     t
 }
 

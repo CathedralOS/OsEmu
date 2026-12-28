@@ -1,0 +1,101 @@
+use {omega}/language/core/collections/slice.omg;
+use {osemu_virt}/snapshot.omg;
+use {osemu_virt}/nor.omg;
+use {osemu_ata_stream}/paged.omg;
+use {osemu_ata_stream}/stream.omg;
+
+public data Part [copy] {
+    case Invalid;
+    case Info;
+    case Vars;
+    case Disk;
+    case Verify;
+}
+
+public const PREFIX: u64 = 16u64;
+
+public machine part(
+    text: @[u8]
+) -> Part
+    reaches none
+{
+    let p: Part = match {
+        |slice|::bytes_equal(text, "--info") -> Part::Info,
+        |slice|::bytes_equal(text, "--vars") -> Part::Vars,
+        |slice|::bytes_equal(text, "--disk") -> Part::Disk,
+        text.length > PREFIX && |slice|::bytes_equal(@text[..PREFIX], "--verify-target=") -> Part::Verify,
+        _ -> Part::Invalid
+    };
+    p
+}
+
+public data Span [copy] {
+    offset: u64;
+    length: u64;
+}
+
+public machine locate(
+    p: Part,
+    entry: |snapshot|::Catalog
+) -> Span
+    reaches none
+{
+    let end: u64 = entry.ram_offset;
+    let start: u64 = entry.payload;
+    let span: Span = match {
+        !entry.valid || start > end -> Span { .. },
+        p in Part::Vars && entry.info.firmware && end -% start >= |nor|::BANK -> Span { offset: end -% |nor|::BANK, length: |nor|::BANK },
+        p in Part::Disk && !entry.info.firmware && !entry.info.external_media && end -% start == entry.info.disk ->
+            Span { offset: start, length: entry.info.disk },
+        _ -> Span { .. }
+    };
+    span
+}
+
+// The saved OSAD header fixes the original budget as well as the contents.
+// A larger allowance is a separate, explicit action at resume time.
+public machine bound(
+    entry: |snapshot|::Catalog,
+    cursor: |paged|::Cursor
+) -> bool8
+    reaches none
+{
+    entry.valid && entry.info.target && entry.target.status in |stream|::Status::Ok && cursor.status in |stream|::Status::Ok && entry.target_hash == cursor.expected
+        && entry.target.capacity == cursor.layout.capacity && entry.target.sectors == cursor.layout.sectors && entry.target.allocated == cursor.records
+}
+
+public machine number(
+    value: u64,
+    hex: bool8,
+    buffer: @mutable [u8; 20]
+) -> u64
+    reaches none
+{
+    let base: u64 = match hex {
+        true -> 16u64,
+        false -> 10u64
+    };
+    digits(value, base, buffer, 20u64)
+
+    machine digits(
+        value: u64,
+        base: u64,
+        buffer: @mutable [u8; 20],
+        left: u64
+    ) -> u64
+        requires left > 0u64 && left <= 20u64
+        requires base == 10u64 || base == 16u64
+        terminates by left
+        reaches none
+    {
+        let digit: u8 = ((value % base) & 15u64) as u8;
+        buffer[left - 1u64] = match digit < 10u8 {
+            true -> 48u8 + digit,
+            false -> 87u8 +% digit
+        };
+        transition {
+            left <= 1u64 || (base == 16u64 && left == 5u64) || (base == 10u64 && value < base) -> left - 1u64,
+            _ -> digits(value / base, base, buffer, left - 1u64)
+        }
+    }
+}

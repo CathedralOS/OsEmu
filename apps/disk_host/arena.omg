@@ -151,10 +151,29 @@ public machine load(
         !(c.status in |stream|::Status::Ok) -> c.status,
         data.length != |sparse|::required(c.layout.sectors, c.layout.capacity) -> |stream|::Status::Capacity,
         !source.opened -> |stream|::Status::Ok,
-        _ -> blocks? records(source.file, @mutable c, data, @mutable buf[..], count)
+        _ -> blocks? records(source.file, @mutable c, data, @mutable buf[..], count, false)
     };
     c.status = status;
     c
+}
+
+// Consume a newly opened OSAD without allocating its sparse arena.
+// This checks every page, padding byte, checksum and the final EOF.
+public machine verify(
+    source: Source
+) -> |stream|::Status
+    blocks?
+    reaches |access|::FilesystemContentRead
+{
+    mutable c: |paged|::Cursor = source.cursor;
+    let count: u64 = c.records;
+    mutable buf: [u8; 65544];
+    mutable unused: [u8; 1];
+    transition {
+        !(c.status in |stream|::Status::Ok) -> c.status,
+        !source.opened -> |stream|::Status::Size,
+        _ -> blocks? records(source.file, @mutable c, @mutable unused[..0], @mutable buf[..], count, true)
+    }
 }
 
 machine records(
@@ -162,7 +181,8 @@ machine records(
     c: @mutable |paged|::Cursor,
     data: @mutable [u8],
     buf: @mutable [u8],
-    left: u64
+    left: u64,
+    verify_only: bool8
 ) -> |stream|::Status
     blocks?
     terminates by left
@@ -189,11 +209,18 @@ machine records(
                 false -> |stream|::Status::Size
             }
         },
+        verify_only -> {
+            let ok: bool8 = |paged|::verify_record(c, @buf[..n]);
+            match ok {
+                true -> |stream|::Status::Ok,
+                false -> c.status
+            }
+        },
         |paged|::accept(c, data, @buf[..n]) -> |stream|::Status::Ok,
         _ -> c.status
     };
     transition {
         left == 0u64 || !(done in |stream|::Status::Ok) -> done,
-        _ -> blocks? records(file, c, data, buf, left - 1u64)
+        _ -> blocks? records(file, c, data, buf, left - 1u64, verify_only)
     }
 }

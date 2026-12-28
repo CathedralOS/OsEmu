@@ -110,3 +110,35 @@ capacity are checked during playback. The converter validates the journal
 CRC, record fields, length and ordering. It requires no checkpoint or ISO.
 Both the native build and `omega run` reproduced the Alpine recording
 byte for byte.
+
+### Send a whole serial line
+
+For a long command use `STEP:line:INTERVAL:TEXT`. The assembler emits the
+literal bytes of TEXT at INTERVAL steps apart, then a carriage return
+after one more interval. An empty TEXT sends just Return. Each interval
+must be positive. The entire row can occupy up to 4,096 bytes. Spaces and
+colons in TEXT are preserved. No substitutions or escapes are performed.
+Use `serial` for arbitrary control bytes. Dumping shows the expanded events.
+
+For example, use `start=` from the [Alpine DHCP checkpoint](../../docs/net.md#carry-the-lease-across-a-cold-boot-checkpoint)
+and put the following in `build/ping.txt`.
+
+```
+start=8483698380532625136
+steps=60000000
+reboot=0
+check=none
+1000000:line:200000:ip -4 addr show dev eth0; ping -c 1 -W 2 192.0.2.1; echo SERIAL-LINE-$?-$((21*6))
+```
+
+```
+build/osfc/osfc --make-inputs build/ping.txt >build/ping.osin
+build/desktop/osemu_desktop --hidden --serial --map-iso --replay=build/ping.osin \
+  --save build/live-net.osfc build/live-alpine.iso >build/ping.osfc 2>build/ping.log
+build/osfc/osfc --info build/ping.osfc
+```
+
+This sent 82 events. Alpine printed `SERIAL-LINE-0-126`. Repeating
+with `check=inline:13013493120053488089` produced an identical checkpoint
+on the same starting image. Choose timing that lets the guest drain its
+UART. If it refuses an event the runner stops at that event.

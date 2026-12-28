@@ -87,6 +87,73 @@ machine header(
     ok
 }
 
+// Expand a literal COM1 line to individual journal events. Keep the
+// implicit Return within the same ordering and duration checks.
+machine input(
+    line: @[u8],
+    out: @mutable [u8],
+    plan: @mutable |inputs|::Plan,
+    step: @mutable u64
+) -> bool8
+    reaches none
+{
+    let a: u64 = |slice|::find_byte(line, 58u8, 0u64);
+    let typing: bool8 = a < line.length && |slice|::bytes_starts_with(@line[a..], ":line:");
+    let ok: bool8 = match {
+        typing && line.length - a >= 6u64 -> {
+            let b: u64 = |slice|::find_byte(line, 58u8, a + 6u64);
+            let start: Number = field(@line[..a], "");
+            let stride: Number = field(@line[a + 6u64..b], "");
+            let valid: bool8 = start.valid && start.value >= $step && start.value <= plan.limit && stride.valid && stride.value > 0u64 && stride.value <= MAX_STEPS;
+            valid && b < line.length && type_line(@line[b + 1u64..], out, plan, step, start.value, stride.value, 0u64)
+        },
+        line.length <= 64u64 -> {
+            let e: |wire|::Event = |schedule|::journal_event(line);
+            let saved: bool8 = e.kind != 0u8 && e.step >= $step && e.step <= plan.limit && plan.count < |wire|::MAX_EVENTS - 1u64 && |wire|::put(
+                out,
+                plan.count,
+                e
+            );
+            $step = e.step;
+            plan.count = plan.count +% 1u64;
+            saved
+        },
+        _ -> false
+    };
+    ok
+
+    machine type_line(
+        line: @[u8],
+        out: @mutable [u8],
+        plan: @mutable |inputs|::Plan,
+        step: @mutable u64,
+        when: u64,
+        stride: u64,
+        i: u64
+    ) -> bool8
+        requires i <= line.length
+        terminates by line.length - i
+        reaches none
+    {
+        let byte: u8 = match i < line.length {
+            true -> line[i],
+            false -> 13u8
+        };
+        let ok: bool8 = (byte != 13u8 || i == line.length) && when <= plan.limit && plan.count < |wire|::MAX_EVENTS - 1u64 && |wire|::put(
+            out,
+            plan.count,
+            |wire|::receive(when, byte)
+        );
+        $step = when;
+        plan.count = plan.count +% 1u64;
+        transition {
+            !ok -> false,
+            i == line.length -> true,
+            _ -> type_line(line, out, plan, step, when +% stride, stride, i + 1u64)
+        }
+    }
+}
+
 public machine assemble(
     text: @[u8],
     out: @mutable [u8]
@@ -119,19 +186,9 @@ public machine assemble(
         };
         mutable step: u64 = previous;
         let ok: bool8 = match {
-            stop <= start || stop > text.length || stop -% start > 64u64 -> false,
+            stop <= start || stop > text.length || stop -% start > 4096u64 -> false,
             row < 4u64 -> header(plan, row, @text[start..stop]),
-            _ -> {
-                let e: |wire|::Event = |schedule|::journal_event(@text[start..stop]);
-                let saved: bool8 = e.kind != 0u8 && e.step >= previous && e.step <= plan.limit && plan.count < |wire|::MAX_EVENTS - 1u64 && |wire|::put(
-                    out,
-                    plan.count,
-                    e
-                );
-                step = e.step;
-                plan.count = plan.count +% 1u64;
-                saved
-            }
+            _ -> input(@text[start..stop], out, plan, @mutable step)
         };
         transition {
             start == text.length -> row >= 4u64,

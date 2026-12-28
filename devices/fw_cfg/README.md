@@ -108,10 +108,11 @@ and leaves processor startup and scheduling to the board.
 The dual-core profile describes one socket with two enabled cores and
 one thread per core. Both SMBIOS type 4 count fields and their extended
 versions report two cores, two enabled cores and two threads. The
-processor ID has EAX 600h and EDX 17818B7Dh. The single-core EDX
-value is 07818B7Dh. Both advertise debug extensions in bit 2. Resuming
+processor ID has EAX 600h and EDX 17898B7Dh. The single-core EDX
+value is 07898B7Dh. Both advertise debug extensions in bit 2 and
+CLFLUSH in bit 19. CPUID leaf 1 reports a 64-byte line. Resuming
 an earlier checkpoint preserves its existing firmware tables in RAM
-even when CPUID reports the new feature. The MADT has two enabled
+even when CPUID reports new features. The MADT has two enabled
 local APIC entries with IDs 0 and 1, corresponding to AML processors
 `CPU0` and `CPU1`. The I/O APIC ID is 2. The HPET table moves from
 390h to 3A0h to leave space for the longer DSDT with a NIC. Its MMIO

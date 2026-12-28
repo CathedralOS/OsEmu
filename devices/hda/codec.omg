@@ -1,0 +1,136 @@
+// Private output-only HD Audio codec. Node 0 contains audio function
+// group 1. DAC 2 feeds a single hardwired stereo speaker pin 3.
+public const ID: u32 = 0xfff00003u32;
+public const FORMAT: u16 = 0x11u16; // PCM, 48 kHz, 16-bit stereo
+
+public data Codec [copy] {
+    power: u8;
+    stream: u8;
+    format: u16;
+    pin: u8;
+    left: u8;
+    right: u8;
+}
+
+public machine reset(
+) -> Codec
+    reaches none
+{
+    Codec { format: FORMAT, pin: 0x40u8, .. }
+}
+
+machine parameter(
+    node: u8,
+    id: u8
+) -> u32
+    reaches none
+{
+    transition {
+        node == 0u8 && id == 0u8 -> ID,
+        node == 0u8 && id == 2u8 -> 0x00100100u32,
+        node == 0u8 && id == 4u8 -> 0x00010001u32,
+        node == 1u8 && id == 4u8 -> 0x00020002u32,
+        node == 1u8 && id == 5u8 -> 1u32,
+        node == 1u8 && id == 8u8 -> 1u32,
+        node == 1u8 && id == 15u8 -> 9u32, // D0 and D3
+        (node == 1u8 || node == 2u8) && id == 10u8 -> 0x00020040u32,
+        (node == 1u8 || node == 2u8) && id == 11u8 -> 1u32,
+        (node == 1u8 || node == 2u8) && id == 18u8 -> 0x80000000u32, // mute only
+        node == 2u8 && id == 9u8 -> 0x00010005u32, // stereo DAC, output amp
+        node == 3u8 && id == 9u8 -> 0x00400101u32, // stereo pin with connection
+        node == 3u8 && id == 12u8 -> 16u32, // output only
+        node == 3u8 && id == 14u8 -> 1u32,
+        _ -> 0u32
+    }
+}
+
+// The transport matches codec address 0 before delivering commands.
+// Unsupported verbs or parameters return a zero response.
+public machine command(
+    c: @mutable Codec,
+    word: u32
+) -> u32
+    reaches none
+{
+    let node: u8 = ((word >> 20u32) & 255u32) as u8;
+    let verb: u32 = (word >> 8u32) & 4095u32;
+    let large: u32 = verb >> 8u32;
+    let payload: u8 = (word & 255u32) as u8;
+    let reply: u32 = match {
+        (word >> 28u32) != 0u32 -> 0u32,
+        verb == 0xf00u32 -> parameter(node, payload),
+        node == 1u8 && verb == 0xf20u32 -> ID,
+        node == 1u8 && verb == 0x7ffu32 -> {
+            $c = reset();
+            0u32
+        },
+        node == 1u8 && verb == 0xf05u32 -> (c.power as u32) *% 17u32,
+        node == 1u8 && verb == 0x705u32 -> {
+            c.power = match (payload & 15u8) == 0u8 {
+                true -> 0u8,
+                false -> 3u8
+            };
+            0u32
+        },
+        node == 2u8 && large == 10u32 -> c.format as u32,
+        node == 2u8 && large == 2u32 -> {
+            c.format = (word & 65535u32) as u16;
+            0u32
+        },
+        node == 2u8 && verb == 0xf06u32 -> c.stream as u32,
+        node == 2u8 && verb == 0x706u32 -> {
+            c.stream = payload;
+            0u32
+        },
+        node == 2u8 && large == 11u32 && (word & 0x8000u32) != 0u32 ->
+            match (word & 0x2000u32) != 0u32 {
+                true -> c.left as u32,
+                false -> c.right as u32
+            },
+        node == 2u8 && large == 3u32 && (word & 0x8000u32) != 0u32 -> {
+            match (word & 0x2000u32) != 0u32 {
+                true -> {
+                    c.left = payload & 128u8;
+                },
+                false -> {}
+            };
+            match (word & 0x1000u32) != 0u32 {
+                true -> {
+                    c.right = payload & 128u8;
+                },
+                false -> {}
+            };
+            0u32
+        },
+        node == 3u8 && verb == 0xf02u32 && payload == 0u8 -> 2u32,
+        node == 3u8 && verb == 0xf1cu32 -> 0x90170110u32,
+        node == 3u8 && verb == 0xf07u32 -> c.pin as u32,
+        node == 3u8 && verb == 0x707u32 -> {
+            c.pin = payload & 64u8;
+            0u32
+        },
+        _ -> 0u32
+    };
+    reply
+}
+
+public machine render(
+    c: @Codec,
+    tag: u8,
+    frame: u32
+) -> u32
+    reaches none
+{
+    let left: u32 = match c.left == 0u8 {
+        true -> frame & 65535u32,
+        false -> 0u32
+    };
+    let right: u32 = match c.right == 0u8 {
+        true -> frame & 0xffff0000u32,
+        false -> 0u32
+    };
+    transition tag != 0u8 && tag == (c.stream >> 4u8) && (c.stream & 15u8) == 0u8 && c.format == FORMAT && c.power == 0u8 && c.pin == 64u8 {
+        true -> left | right,
+        false -> 0u32
+    }
+}

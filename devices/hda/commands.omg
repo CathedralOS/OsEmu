@@ -1,0 +1,229 @@
+// Two 256-entry rings. Each submitted codec verb completes before the
+// doorbell returns. The caller supplies contiguous low physical RAM.
+use {omega}/language/core/collections/byte_observation.omg as b;
+use codec.omg;
+use stream.omg;
+
+public data Engine [copy] {
+    codec: |codec|::Codec;
+    corb: u32;
+    rirb: u32;
+    wp: u8;
+    rp: u8;
+    resetting: bool8;
+    written: u8;
+    threshold: u8;
+    control: u8;
+    error: u8;
+    response: u8;
+    status: u8;
+    immediate: u32;
+    reply: u32;
+    valid: bool8;
+    verbs: u64;
+    absent: u64;
+    faults: u64;
+}
+
+public machine reset(
+) -> Engine
+    reaches none
+{
+    Engine { codec: |codec|::reset(), threshold: 1u8, .. }
+}
+
+public machine pending(
+    e: @Engine
+) -> bool8
+    reaches none
+{
+    (e.control & e.error & 1u8) != 0u8 || (e.response & e.status & 5u8) != 0u8
+}
+
+public machine read(
+    e: @Engine,
+    reg: u32
+) -> u32
+    reaches none
+{
+    let reset_mask: u32 = match e.resetting {
+        true -> 0x80000000u32,
+        false -> 0u32
+    };
+    let status: u32 = match {
+        (e.control & 2u8) != 0u8 -> 1u32,
+        e.valid -> 2u32,
+        _ -> 0u32
+    };
+    transition reg {
+        0x40u32 -> e.corb,
+        0x48u32 -> (e.wp as u32) | ((e.rp as u32) <<% 16u32) | reset_mask,
+        0x4cu32 -> (e.control as u32) | ((e.error as u32) <<% 8u32) | 0x420000u32,
+        0x50u32 -> e.rirb,
+        0x58u32 -> (e.written as u32) | ((e.threshold as u32) <<% 16u32),
+        0x5cu32 -> (e.response as u32) | ((e.status as u32) <<% 8u32) | 0x420000u32,
+        0x60u32 -> e.immediate,
+        0x64u32 -> e.reply,
+        0x68u32 -> status,
+        _ -> 0u32
+    }
+}
+
+// value has already been merged with the old register. ones contains
+// only the ones that the guest wrote during this transaction.
+public machine write(
+    e: @mutable Engine,
+    reg: u32,
+    value: u32,
+    ones: u32
+)
+    reaches none
+{
+    let stopped: bool8 = (e.control & 2u8) == 0u8;
+    let idle: bool8 = (e.response & 2u8) == 0u8;
+    match {
+        reg == 0x40u32 && stopped -> {
+            e.corb = value & 0xffffff80u32;
+        },
+        reg == 0x48u32 -> {
+            e.wp = (value & 255u32) as u8;
+            match stopped {
+                true -> {
+                    e.resetting = (value & 0x80000000u32) != 0u32;
+                    match e.resetting {
+                        true -> {
+                            e.rp = 0u8;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        reg == 0x4cu32 -> {
+            e.control = (value & 3u32) as u8;
+            e.error = e.error & (((ones >> 8u32) & 1u32) as u8 ^ 1u8);
+        },
+        reg == 0x50u32 && idle -> {
+            e.rirb = value & 0xffffff80u32;
+        },
+        reg == 0x58u32 && idle -> {
+            e.threshold = ((value >> 16u32) & 255u32) as u8;
+            match (ones & 0x8000u32) != 0u32 {
+                true -> {
+                    e.written = 0u8;
+                },
+                false -> {}
+            };
+        },
+        reg == 0x5cu32 -> {
+            e.response = (value & 7u32) as u8;
+            e.status = e.status & (((ones >> 8u32) & 5u32) as u8 ^ 5u8);
+        },
+        reg == 0x60u32 && stopped -> {
+            e.immediate = value;
+        },
+        reg == 0x68u32 && stopped -> {
+            match {
+                (ones & 1u32) != 0u32 && (e.immediate >> 28u32) == 0u32 -> {
+                    e.valid = true;
+                    e.reply = |codec|::command(@mutable e.codec, e.immediate);
+                    e.verbs = e.verbs +% 1u64;
+                },
+                (ones & 1u32) != 0u32 -> {
+                    e.absent = e.absent +% 1u64;
+                    e.valid = false;
+                },
+                (ones & 2u32) != 0u32 -> {
+                    e.valid = false;
+                },
+                _ -> {}
+            };
+        },
+        _ -> {}
+    };
+}
+
+public machine active(
+    e: @Engine
+) -> bool8
+    reaches none
+{
+    !e.resetting && (e.control & e.response & 2u8) != 0u8 && e.rp != e.wp
+}
+
+public machine service(
+    e: @mutable Engine,
+    ram: @mutable [u8]
+)
+    reaches none
+{
+    let source: u64 = e.corb as u64;
+    let target: u64 = e.rirb as u64;
+    let ok: bool8 = |stream|::range(source, 1024u64, ram.length) && |stream|::disjoint(source, 1024u64, target, 2048u64);
+    match {
+        !active(e) -> {},
+        !ok -> {
+            e.faults = e.faults +% 1u64;
+            e.error = 1u8;
+            e.control = e.control & 1u8;
+        },
+        !|stream|::range(target, 2048u64, ram.length) -> {
+            e.faults = e.faults +% 1u64;
+            e.status = e.status | 4u8;
+            e.response = e.response & 5u8;
+        },
+        _ -> drain(e, ram, 255u64, 0u8)
+    };
+}
+
+machine load(
+    ram: @[u8],
+    at: u64
+) -> u32
+    reaches none
+{
+    let word: u32 = match at < ram.length && ram.length - at >= 4u64 {
+        true -> |b|::load_u32_le(ram, at),
+        false -> 0u32
+    };
+    word
+}
+
+machine drain(
+    e: @mutable Engine,
+    ram: @mutable [u8],
+    budget: u64,
+    count: u8
+)
+    requires budget > 0u64
+    terminates by budget
+    reaches none
+{
+    e.rp = e.rp +% 1u8;
+    let verb: u32 = load(@ram[..], (e.corb as u64) +% ((e.rp as u64) <<% 2u64));
+    mutable completed: u8 = count;
+    match (verb >> 28u32) == 0u32 {
+        true -> {
+            let response: u32 = |codec|::command(@mutable e.codec, verb);
+            e.verbs = e.verbs +% 1u64;
+            e.written = e.written +% 1u8;
+            |stream|::store(ram, (e.rirb as u64) +% ((e.written as u64) <<% 3u64), response as u64);
+            completed = count +% 1u8;
+        },
+        false -> {
+            e.absent = e.absent +% 1u64;
+        }
+    };
+    // RINTFL asserts at the threshold or first empty response slot.
+    match completed > 0u8 && (completed == e.threshold || e.wp == e.rp) {
+        true -> {
+            e.status = e.status | 1u8;
+        },
+        false -> {}
+    };
+    transition budget > 1u64 && e.wp != e.rp {
+        true -> drain(e, ram, budget - 1u64, completed),
+        false -> {}
+    }
+}

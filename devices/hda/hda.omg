@@ -1,0 +1,423 @@
+// Intel HD Audio MMIO controller, one output stream and one codec.
+// No host clock, capture or backend. Each advance returns at most one
+// little-endian stereo frame for the caller to copy or discard.
+use codec.omg;
+use commands.omg;
+use stream.omg;
+
+public const CONFIG_ADDRESS: u32 = 0x80002800u32;
+public const BASE: u32 = 0xfebe0000u32;
+public const IRQ: u8 = 7u8;
+
+public data Device [copy] {
+    present: bool8;
+    command: u32;
+    bar: u32;
+    line: u8;
+    gctl: u32;
+    wake: u32;
+    state: u32;
+    intctl: u32;
+    sync: u32;
+    position: u32;
+    wall: u32;
+    fraction: u64;
+    engine: |commands|::Engine;
+    stream: |stream|::Stream;
+    frames: u64;
+    nonzero: u64;
+    last: u32;
+    digest: u64;
+    failures: u64;
+}
+
+public machine attach(
+) -> Device
+    reaches none
+{
+    Device {
+        present: true,
+        bar: BASE,
+        line: IRQ,
+        engine: |commands|::reset(),
+        ..
+    }
+}
+
+public machine cold(
+    enabled: bool8
+) -> Device
+    reaches none
+{
+    transition enabled {
+        true -> attach(),
+        false -> Device { .. }
+    }
+}
+
+machine status(
+    d: @Device
+) -> u32
+    reaches none
+{
+    let controller: bool8 = |commands|::pending(@d.engine) || (d.state & d.wake) != 0u32;
+    let main: u32 = match controller {
+        true -> 0x40000000u32,
+        false -> 0u32
+    };
+    let audio: u32 = match (d.stream.control & d.stream.status & 28u32) != 0u32 {
+        true -> 1u32,
+        false -> 0u32
+    };
+    transition (audio | main) == 0u32 {
+        true -> 0u32,
+        false -> 0x80000000u32 | main | audio
+    }
+}
+
+public machine interrupt(
+    d: @Device
+) -> bool8
+    reaches none
+{
+    d.present && (d.gctl & 1u32) != 0u32 && (d.command & 0x400u32) == 0u32 && (d.intctl & 0x80000000u32) != 0u32 && (d.intctl & status(d) & 0x40000001u32) != 0u32
+}
+
+machine lanes(
+    offset: u32,
+    width: u8
+) -> u32
+    reaches none
+{
+    transition {
+        width == 1u8 -> 255u32,
+        width == 2u8 && (offset & 1u32) == 0u32 -> 65535u32,
+        width == 4u8 && (offset & 3u32) == 0u32 -> 0xffffffffu32,
+        _ -> 0u32
+    }
+}
+
+machine config(
+    d: @Device,
+    field: u8
+) -> u32
+    reaches none
+{
+    let irq: u32 = match interrupt(d) {
+        true -> 0x80000u32,
+        false -> 0u32
+    };
+    transition field {
+        0u8 -> 0x26688086u32,
+        4u8 -> d.command | irq,
+        8u8 -> 0x04030001u32,
+        16u8 -> d.bar,
+        44u8 -> 0x26688086u32,
+        60u8 -> 0x100u32 | (d.line as u32),
+        _ -> 0u32
+    }
+}
+
+public machine config_read(
+    d: @Device,
+    offset: u8,
+    width: u8
+) -> u32
+    reaches none
+{
+    let mask: u32 = lanes(offset as u32, width);
+    let raw: u32 = config(d, offset & 252u8);
+    transition d.present && mask != 0u32 {
+        true -> (raw >>((offset & 3u8) * 8u8)) & mask,
+        false -> 0xffffffffu32
+    }
+}
+
+public machine config_write(
+    d: @mutable Device,
+    ram: @mutable [u8],
+    offset: u8,
+    width: u8,
+    value: u32
+) -> bool8
+    reaches none
+{
+    let field: u8 = offset & 252u8;
+    let shift: u8 = (offset & 3u8) * 8u8;
+    let mask: u32 = lanes(offset as u32, width) <<% shift;
+    let old: u32 = config(d, field);
+    let next: u32 = (old & (mask ^ 0xffffffffu32)) | ((value <<% shift) & mask);
+    match {
+        !d.present || mask == 0u32 -> {},
+        field == 4u8 -> {
+            d.command = next & 0x406u32;
+            match (d.command & 4u32) != 0u32 && (old & 4u32) == 0u32 {
+                true -> |commands|::service(@mutable d.engine, ram),
+                false -> {}
+            };
+        },
+        field == 16u8 -> {
+            d.bar = next & 0xffffc000u32;
+        },
+        field == 60u8 -> {
+            d.line = (next & 255u32) as u8;
+        },
+        _ -> {}
+    };
+    d.present && mask != 0u32
+}
+
+public machine claims(
+    d: @Device,
+    address: u64
+) -> bool8
+    reaches none
+{
+    d.present && d.bar != 0u32 && (d.command & 2u32) != 0u32 && address -% (d.bar as u64) < 16384u64
+}
+
+machine register(
+    d: @Device,
+    reg: u32
+) -> u32
+    reaches none
+{
+    let ready: u32 = match (d.stream.control & |stream|::RUN) != 0u32 {
+        true -> 0x20000000u32,
+        false -> 0u32
+    };
+    let result: u32 = match {
+        reg == 0u32 -> 0x01001000u32, // HD Audio 1.0, one output, low DMA
+        reg == 8u32 -> d.gctl,
+        reg == 12u32 -> d.wake | (d.state <<% 16u32),
+        reg == 32u32 -> d.intctl,
+        reg == 36u32 -> status(d),
+        reg == 48u32 || reg == 0x2030u32 -> d.wall,
+        reg == 52u32 || reg == 56u32 -> d.sync,
+        reg >= 64u32 && reg <= 104u32 -> |commands|::read(@d.engine, reg),
+        reg == 0x70u32 -> d.position,
+        reg == 0x80u32 -> d.stream.control | (d.stream.status <<% 24u32) | ready,
+        reg == 0x84u32 || reg == 0x2084u32 -> d.stream.position,
+        reg == 0x88u32 -> d.stream.length,
+        reg == 0x8cu32 -> d.stream.last,
+        reg == 0x90u32 -> 31u32 | (d.stream.format <<% 16u32),
+        reg == 0x98u32 -> d.stream.list,
+        _ -> 0u32
+    };
+    result
+}
+
+public machine read(
+    d: @Device,
+    offset: u32,
+    width: u8
+) -> u32
+    reaches none
+{
+    let mask: u32 = lanes(offset, width);
+    let word: u32 = register(d, offset & 0xfffffffcu32);
+    transition d.present && (d.command & 2u32) != 0u32 && mask != 0u32 && offset < 16384u32 {
+        true -> (word >>((offset & 3u32) * 8u32)) & mask,
+        false -> 0xffffffffu32
+    }
+}
+
+machine global(
+    d: @mutable Device,
+    value: u32
+)
+    reaches none
+{
+    match {
+        (value & 1u32) == 0u32 -> {
+            d.wake = 0u32;
+            d.state = 0u32;
+            d.intctl = 0u32;
+            d.sync = 0u32;
+            d.position = 0u32;
+            d.wall = 0u32;
+            d.fraction = 0u64;
+            d.stream = |stream|::Stream { .. };
+            let old: |commands|::Engine = d.engine;
+            d.engine = |commands|::reset();
+            d.engine.verbs = old.verbs;
+            d.engine.faults = old.faults;
+            d.engine.absent = old.absent;
+        },
+        (d.gctl & 1u32) == 0u32 -> {
+            d.state = 1u32;
+        },
+        _ -> {}
+    };
+    d.gctl = value & 0x101u32;
+}
+
+machine error(
+    d: @mutable Device
+)
+    reaches none
+{
+    d.failures = d.failures +% 1u64;
+    d.stream.status = d.stream.status | |stream|::ERROR;
+    d.stream.control = d.stream.control & 0xfffffffdu32;
+}
+
+machine control(
+    d: @mutable Device,
+    ram: @[u8],
+    value: u32,
+    ones: u32
+)
+    reaches none
+{
+    let stopped: bool8 = (d.stream.control & |stream|::RUN) == 0u32;
+    let request: u32 = value & |stream|::MASK;
+    d.stream.status = d.stream.status & ((ones >> 24u32) ^ 255u32);
+    match {
+        (request & 1u32) != 0u32 && stopped -> {
+            d.stream = |stream|::Stream { control: 1u32, .. };
+        },
+        (request & 1u32) != 0u32 -> {},
+        !stopped -> {
+            d.stream.control = (d.stream.control & 0xffffffe0u32) | (request & 30u32);
+        },
+        _ -> {
+            d.stream.control = request;
+            match (request & |stream|::RUN) != 0u32 {
+                true -> {
+                    let tag: u32 = (request >> 20u32) & 15u32;
+                    match tag == 0u32 || (d.command & 4u32) == 0u32 || !|stream|::valid(@d.stream, ram, d.position) {
+                        true -> error(d),
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        }
+    };
+}
+
+public machine write(
+    d: @mutable Device,
+    ram: @mutable [u8],
+    offset: u32,
+    width: u8,
+    value: u32
+) -> bool8
+    reaches none
+{
+    let reg: u32 = offset & 0xfffffffcu32;
+    let shift: u32 = (offset & 3u32) * 8u32;
+    let mask: u32 = lanes(offset, width) <<% shift;
+    let ones: u32 = (value <<% shift) & mask;
+    let next: u32 = (register(d, reg) & (mask ^ 0xffffffffu32)) | ones;
+    let ok: bool8 = d.present && (d.command & 2u32) != 0u32 && offset < 16384u32 && mask != 0u32;
+    let idle: bool8 = (d.stream.control & 3u32) == 0u32;
+    match {
+        !ok -> {},
+        reg == 8u32 -> global(d, next),
+        (d.gctl & 1u32) == 0u32 -> {},
+        reg == 12u32 -> {
+            d.wake = next & 1u32;
+            d.state = d.state & ((ones >> 16u32) ^ 1u32);
+        },
+        reg == 32u32 -> {
+            d.intctl = next & 0xc0000001u32;
+        },
+        reg == 52u32 || reg == 56u32 -> {
+            d.sync = next & 1u32;
+        },
+        reg >= 64u32 && reg <= 104u32 -> {
+            |commands|::write(@mutable d.engine, reg, next, ones);
+            match (d.command & 4u32) != 0u32 {
+                true -> |commands|::service(@mutable d.engine, ram),
+                false -> {}
+            };
+        },
+        reg == 0x70u32 && (d.stream.control & 2u32) == 0u32 -> {
+            d.position = next & 0xffffff81u32;
+        },
+        reg == 0x80u32 -> control(d, @ram[..], next, ones),
+        reg == 0x88u32 && idle -> {
+            d.stream.length = next;
+        },
+        reg == 0x8cu32 && idle -> {
+            d.stream.last = next & 255u32;
+        },
+        reg == 0x90u32 && idle -> {
+            d.stream.format = next >> 16u32;
+        },
+        reg == 0x98u32 && idle -> {
+            d.stream.list = next & 0xffffff80u32;
+        },
+        _ -> {}
+    };
+    ok
+}
+
+public machine deadline(
+    d: @Device
+) -> u64
+    reaches none
+{
+    transition d.present && (d.stream.control & |stream|::RUN) != 0u32 && d.sync == 0u32 && (d.command & 4u32) != 0u32 && d.stream.phase < |stream|::PIT {
+        true -> (|stream|::PIT -% d.stream.phase +% (|stream|::RATE - 1u64)) / |stream|::RATE,
+        false -> 0u64
+    }
+}
+
+// Advance by whole PIT clocks. Stop at the next frame when playback
+// is running. Passing more than the advertised deadline is refused.
+public machine advance(
+    d: @mutable Device,
+    ram: @mutable [u8],
+    ticks: u64
+) -> |stream|::Frame
+    reaches none
+{
+    let limit: u64 = deadline(d);
+    let ready: bool8 = d.present && (d.gctl & 1u32) != 0u32 && (limit == 0u64 || ticks <= limit);
+    match ready {
+        true -> {
+            let fraction: u64 = d.fraction +% (ticks % |stream|::PIT) *% 24000000u64;
+            let cycles: u64 = (ticks / |stream|::PIT) *% 24000000u64 +% (fraction / |stream|::PIT);
+            d.wall = d.wall +% ((cycles & 0xffffffffu64) as u32);
+            d.fraction = fraction % |stream|::PIT;
+            match limit > 0u64 {
+                true -> {
+                    d.stream.phase = d.stream.phase +% ticks *% |stream|::RATE;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    let result: |stream|::Frame = match ready && limit != 0u64 && ticks == limit {
+        true -> {
+            d.stream.phase = d.stream.phase -% |stream|::PIT;
+            let frame: |stream|::Frame = |stream|::fetch(@mutable d.stream, ram, d.position);
+            match frame.valid {
+                true -> {
+                    let tag: u8 = ((d.stream.control >> 20u32) & 15u32) as u8;
+                    let sample: u32 = |codec|::render(@d.engine.codec, tag, frame.value);
+                    d.frames = d.frames +% 1u64;
+                    d.last = sample;
+                    d.digest = (d.digest ^ (sample as u64)) *% 1099511628211u64;
+                    match sample != 0u32 {
+                        true -> {
+                            d.nonzero = d.nonzero +% 1u64;
+                        },
+                        false -> {}
+                    };
+                    |stream|::Frame { valid: true, value: sample }
+                },
+                false -> {
+                    error(d);
+                    |stream|::Frame { .. }
+                }
+            }
+        },
+        false -> |stream|::Frame { .. }
+    };
+    result
+}

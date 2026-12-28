@@ -1,0 +1,36 @@
+use {omega}/language/core/collections/byte_observation.omg as b;
+
+// This 64 KiB fixture puts the ELF directly at LBA zero. It has no
+// partition table, filesystem or boot block. Only the guest reads it.
+public machine valid(
+    elf: @[u8]
+) -> bool8
+    reaches none
+{
+    elf.length >= 64u64 && elf.length <= 65536u64 && |b|::load_u32_le(elf, 0u64) == 0x464c457fu32 && elf[4] == 2u8 && elf[5] == 1u8 && elf[6] == 1u8
+        && elf[18] == 62u8 && elf[19] == 0u8
+}
+
+public trait Tests {
+    machine run()
+        crashes? Trap;
+}
+
+machine header()
+    satisfies Tests::run
+{
+    mutable data: [u8; 65];
+    |b|::store_u32_le(@mutable data[..], 0u64, 0x464c457fu32);
+    data[4] = 2u8;
+    data[5] = 1u8;
+    data[6] = 1u8;
+    data[18] = 62u8;
+    let ok: bool8 = valid(@data[..]) && !valid(@data[..63]);
+    data[18] = 183u8;
+    match !ok || valid(@data[..]) {
+        true -> {
+            crash Trap;
+        },
+        false -> {}
+    };
+}

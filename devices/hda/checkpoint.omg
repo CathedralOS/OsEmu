@@ -1,0 +1,238 @@
+// Optional OSHD v1 record. RAM, including the live BDL and both command
+// rings, belongs to the enclosing checkpoint. Restore never executes DMA.
+use hda.omg;
+use codec.omg;
+use commands.omg;
+use stream.omg;
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+
+public const SIZE: u64 = 224u64;
+
+public machine measure(
+    d: @|hda|::Device
+) -> u64
+    reaches none
+{
+    transition d.present {
+        true -> SIZE,
+        false -> 0u64
+    }
+}
+
+machine source(
+    c: @|codec|::Codec
+) -> bool8
+    reaches none
+{
+    (c.power == 0u8 || c.power == 3u8) && (c.pin & 64u8) == c.pin && (c.left & 128u8) == c.left && (c.right & 128u8) == c.right
+}
+
+machine rings(
+    e: @|commands|::Engine
+) -> bool8
+    reaches none
+{
+    ((e.corb | e.rirb) & 127u32) == 0u32 && e.control <= 3u8 && e.error <= 1u8 && e.response <= 7u8 && (e.status & 5u8) == e.status && (!e.resetting
+        || e.rp == 0u8) && source(@e.codec)
+}
+
+machine playback(
+    s: @|stream|::Stream
+) -> bool8
+    reaches none
+{
+    let running: bool8 = (s.control & 2u32) != 0u32;
+    let config: bool8 = (s.control & |stream|::MASK) == s.control && (s.status & 20u32) == s.status && s.last <= 255u32 && s.format <= 65535u32
+        && (s.list & 127u32) == 0u32 && s.phase < |stream|::PIT && s.index <= 255u32 && s.offset <= s.position && (s.offset & 1u32) == 0u32 && (s.position & 3u32) == 0u32;
+    let reset: bool8 = s.control == 1u32 && (s.status | s.length | s.last | s.format | s.list | s.position | s.index) == 0u32 && s.phase == 0u64;
+    config && ((s.control & 1u32) == 0u32 || reset) && (!running || ((s.control >> 20u32) != 0u32 && |stream|::geometry(s)))
+}
+
+machine stopped(
+    d: @|hda|::Device
+) -> bool8
+    reaches none
+{
+    let e: |commands|::Engine = d.engine;
+    let s: |stream|::Stream = d.stream;
+    (d.wake | d.state | d.intctl | d.sync | d.position | d.wall) == 0u32 && d.fraction == 0u64 && (s.status | s.control | s.length | s.last | s.format | s.list | s.position | s.index) == 0u32
+        && s.phase == 0u64 && (e.corb | e.rirb | e.immediate | e.reply) == 0u32 && !e.resetting && !e.valid && e.threshold == 1u8 && (e.wp | e.rp | e.written | e.control | e.error | e.response | e.status | e.codec.power | e.codec.stream | e.codec.left | e.codec.right) == 0u8
+        && e.codec.format == |codec|::FORMAT && e.codec.pin == 64u8
+}
+
+public machine valid(
+    d: @|hda|::Device
+) -> bool8
+    reaches none
+{
+    let pci: bool8 = (d.command & 0x406u32) == d.command && (d.bar & 16383u32) == 0u32;
+    let regs: bool8 = (d.gctl & 0x101u32) == d.gctl && d.wake <= 1u32 && d.state <= 1u32 && d.sync <= 1u32 && (d.intctl & 0xc0000001u32) == d.intctl
+        && (d.position & 126u32) == 0u32 && d.fraction < |stream|::PIT;
+    !d.present || (pci && regs && rings(@d.engine) && playback(@d.stream) && ((d.gctl & 1u32) != 0u32 || stopped(d)))
+}
+
+machine bit(
+    v: bool8
+) -> u8
+    reaches none
+{
+    transition v {
+        true -> 1u8,
+        false -> 0u8
+    }
+}
+
+public machine save(
+    d: @|hda|::Device,
+    out: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = out.length == measure(d) && valid(d);
+    match ok && out.length == SIZE {
+        true -> {
+            |slice|::fill_bytes(out, 0u8);
+            |b|::store_u32_le(out, 0u64, 0x4448534fu32);
+            out[4] = 1u8;
+            out[5] = d.line;
+            |b|::store_u32_le(out, 8u64, d.command);
+            |b|::store_u32_le(out, 12u64, d.bar);
+            |b|::store_u32_le(out, 16u64, d.gctl);
+            |b|::store_u32_le(out, 20u64, d.wake);
+            |b|::store_u32_le(out, 24u64, d.state);
+            |b|::store_u32_le(out, 28u64, d.intctl);
+            |b|::store_u32_le(out, 32u64, d.sync);
+            |b|::store_u32_le(out, 36u64, d.position);
+            |b|::store_u32_le(out, 40u64, d.wall);
+            |b|::store_u64_le(out, 48u64, d.fraction);
+            |b|::store_u64_le(out, 56u64, d.frames);
+            |b|::store_u64_le(out, 64u64, d.nonzero);
+            |b|::store_u32_le(out, 72u64, d.last);
+            |b|::store_u64_le(out, 80u64, d.digest);
+            |b|::store_u64_le(out, 88u64, d.failures);
+            let s: |stream|::Stream = d.stream;
+            |b|::store_u32_le(out, 96u64, s.control);
+            |b|::store_u32_le(out, 100u64, s.status);
+            |b|::store_u32_le(out, 104u64, s.length);
+            |b|::store_u32_le(out, 108u64, s.last);
+            |b|::store_u32_le(out, 112u64, s.format);
+            |b|::store_u32_le(out, 116u64, s.list);
+            |b|::store_u32_le(out, 120u64, s.index);
+            |b|::store_u32_le(out, 124u64, s.offset);
+            |b|::store_u32_le(out, 128u64, s.position);
+            |b|::store_u64_le(out, 136u64, s.phase);
+            let e: |commands|::Engine = d.engine;
+            |b|::store_u32_le(out, 144u64, e.corb);
+            |b|::store_u32_le(out, 148u64, e.rirb);
+            out[152] = e.wp;
+            out[153] = e.rp;
+            out[154] = bit(e.resetting);
+            out[155] = e.written;
+            out[156] = e.threshold;
+            out[157] = e.control;
+            out[158] = e.error;
+            out[159] = e.response;
+            out[160] = e.status;
+            out[161] = bit(e.valid);
+            |b|::store_u32_le(out, 164u64, e.immediate);
+            |b|::store_u32_le(out, 168u64, e.reply);
+            |b|::store_u64_le(out, 176u64, e.verbs);
+            |b|::store_u64_le(out, 184u64, e.absent);
+            |b|::store_u64_le(out, 192u64, e.faults);
+            out[200] = e.codec.power;
+            out[201] = e.codec.stream;
+            out[202] = (e.codec.format & 255u16) as u8;
+            out[203] = (e.codec.format >> 8u16) as u8;
+            out[204] = e.codec.pin;
+            out[205] = e.codec.left;
+            out[206] = e.codec.right;
+        },
+        false -> {}
+    };
+    ok
+}
+
+public machine restore(
+    d: @mutable |hda|::Device,
+    src: @[u8]
+) -> bool8
+    reaches none
+{
+    let result: bool8 = match {
+        !d.present -> src.length == 0u64,
+        src.length != SIZE -> false,
+        _ -> {
+            let s: |stream|::Stream = |stream|::Stream {
+                control: |b|::load_u32_le(src, 96u64),
+                status: |b|::load_u32_le(src, 100u64),
+                length: |b|::load_u32_le(src, 104u64),
+                last: |b|::load_u32_le(src, 108u64),
+                format: |b|::load_u32_le(src, 112u64),
+                list: |b|::load_u32_le(src, 116u64),
+                index: |b|::load_u32_le(src, 120u64),
+                offset: |b|::load_u32_le(src, 124u64),
+                position: |b|::load_u32_le(src, 128u64),
+                phase: |b|::load_u64_le(src, 136u64)
+            };
+            let e: |commands|::Engine = |commands|::Engine {
+                corb: |b|::load_u32_le(src, 144u64),
+                rirb: |b|::load_u32_le(src, 148u64),
+                wp: src[152],
+                rp: src[153],
+                resetting: src[154] != 0u8,
+                written: src[155],
+                threshold: src[156],
+                control: src[157],
+                error: src[158],
+                response: src[159],
+                status: src[160],
+                valid: src[161] != 0u8,
+                immediate: |b|::load_u32_le(src, 164u64),
+                reply: |b|::load_u32_le(src, 168u64),
+                verbs: |b|::load_u64_le(src, 176u64),
+                absent: |b|::load_u64_le(src, 184u64),
+                faults: |b|::load_u64_le(src, 192u64),
+                codec: |codec|::Codec {
+                    power: src[200],
+                    stream: src[201],
+                    format: (src[202] as u16) | ((src[203] as u16) <<% 8u16),
+                    pin: src[204],
+                    left: src[205],
+                    right: src[206]
+                }
+            };
+            let candidate: |hda|::Device = |hda|::Device {
+                present: true,
+                line: src[5],
+                command: |b|::load_u32_le(src, 8u64),
+                bar: |b|::load_u32_le(src, 12u64),
+                gctl: |b|::load_u32_le(src, 16u64),
+                wake: |b|::load_u32_le(src, 20u64),
+                state: |b|::load_u32_le(src, 24u64),
+                intctl: |b|::load_u32_le(src, 28u64),
+                sync: |b|::load_u32_le(src, 32u64),
+                position: |b|::load_u32_le(src, 36u64),
+                wall: |b|::load_u32_le(src, 40u64),
+                fraction: |b|::load_u64_le(src, 48u64),
+                frames: |b|::load_u64_le(src, 56u64),
+                nonzero: |b|::load_u64_le(src, 64u64),
+                last: |b|::load_u32_le(src, 72u64),
+                digest: |b|::load_u64_le(src, 80u64),
+                failures: |b|::load_u64_le(src, 88u64),
+                stream: s,
+                engine: e
+            };
+            mutable canonical: [u8; 224];
+            let ok: bool8 = save(@candidate, @mutable canonical[..]) && |slice|::bytes_equal(@canonical[..], src);
+            match ok {
+                true -> {
+                    $d = candidate;
+                },
+                false -> {}
+            };
+            ok
+        }
+    };
+    result
+}

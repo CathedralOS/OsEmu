@@ -1,0 +1,249 @@
+// One 32-bit playback DMA engine. The BDL is guest-owned, so even
+// after validating it on RUN we check each live descriptor on fetch.
+use {omega}/language/core/collections/byte_observation.omg as b;
+use codec.omg;
+
+public const PIT: u64 = 1193182u64;
+public const RATE: u64 = 48000u64;
+public const RUN: u32 = 2u32;
+public const IOC: u32 = 4u32;
+public const ERROR: u32 = 16u32;
+public const MASK: u32 = 0x00f4001fu32;
+
+public data Stream [copy] {
+    control: u32;
+    status: u32;
+    length: u32;
+    last: u32;
+    format: u32;
+    list: u32;
+    index: u32;
+    offset: u32;
+    position: u32;
+    phase: u64;
+}
+
+public data Frame [copy] {
+    valid: bool8;
+    value: u32;
+}
+
+data Buffer [copy] {
+    start: u64;
+    bytes: u64;
+    ioc: bool8;
+}
+
+// All guest addresses and lengths are at most 32 bits.
+public machine disjoint(
+    first: u64,
+    bytes: u64,
+    second: u64,
+    length: u64
+) -> bool8
+    reaches none
+{
+    first +% bytes <= second || second +% length <= first
+}
+
+public machine range(
+    base: u64,
+    length: u64,
+    ram: u64
+) -> bool8
+    reaches none
+{
+    let end: u64 = base +% length;
+    end > base && end <= ram && end <= 0x100000000u64
+}
+
+data Entry [copy] {
+    start: u64;
+    bytes: u64;
+    flags: u32;
+}
+
+machine descriptor(
+    ram: @[u8],
+    at: u64
+) -> Entry
+    reaches none
+{
+    let value: Entry = match at <= 0xffff_ffff_ffff_ffefu64 && at + 16u64 <= ram.length {
+        true -> Entry {
+                start: |b|::load_u64_le(ram, at),
+                bytes: |b|::load_u32_le(ram, at + 8u64) as u64,
+                flags: |b|::load_u32_le(ram, at + 12u64)
+            },
+        false -> Entry { .. }
+    };
+    value
+}
+
+public machine store(
+    ram: @mutable [u8],
+    at: u64,
+    value: u64
+)
+    reaches none
+{
+    match at < ram.length && ram.length - at >= 8u64 {
+        true -> {
+            |b|::store_u64_le(ram, at, value);
+        },
+        false -> {}
+    };
+}
+
+machine buffer(
+    s: @Stream,
+    ram: @[u8],
+    position: u32,
+    index: u32
+) -> Buffer
+    reaches none
+{
+    let table: u64 = s.list as u64;
+    let size: u64 = ((s.last as u64) +% 1u64) <<% 4u64;
+    let at: u64 = table +% ((index as u64) <<% 4u64);
+    let pos: u64 = (position & 0xffffff80u32) as u64;
+    let publish: bool8 = (position & 1u32) != 0u32;
+    let ok: bool8 = index <= s.last && s.last > 0u32 && s.last <= 255u32 && range(table, size, ram.length) && (!publish || (range(pos, 8u64, ram.length)
+        && disjoint(table, size, pos, 8u64)));
+    let result: Buffer = match ok {
+        true -> {
+            let entry: Entry = descriptor(ram, at);
+            let start: u64 = entry.start;
+            let bytes: u64 = entry.bytes;
+            let flags: u32 = entry.flags;
+            // Linux ICH adjusts the first period interrupt by one
+            // stereo frame. Keep the BDL itself 128-byte aligned,
+            // but permit sample-aligned addresses inside that ring.
+            let valid: bool8 = (start & 1u64) == 0u64 && (bytes & 1u64) == 0u64 && flags <= 1u32 && range(start, bytes, ram.length) && disjoint(
+                start,
+                bytes,
+                table,
+                size
+            ) && (!publish || disjoint(start, bytes, pos, 8u64));
+            match valid {
+                true -> Buffer { start: start, bytes: bytes, ioc: flags == 1u32 },
+                false -> Buffer { .. }
+            }
+        },
+        false -> Buffer { .. }
+    };
+    result
+}
+
+public machine geometry(
+    s: @Stream
+) -> bool8
+    reaches none
+{
+    s.format == (|codec|::FORMAT as u32) && s.last > 0u32 && s.last <= 255u32 && s.index <= s.last && (s.list & 127u32) == 0u32 && s.length > 0u32
+        && (s.length & 3u32) == 0u32 && s.position < s.length && (s.position & 3u32) == 0u32 && (s.offset & 1u32) == 0u32 && s.offset <= s.position
+}
+
+public machine valid(
+    s: @Stream,
+    ram: @[u8],
+    position: u32
+) -> bool8
+    reaches none
+{
+    geometry(s) && walk(s, ram, position, 0u32, 0u64)
+
+    machine walk(
+        s: @Stream,
+        ram: @[u8],
+        position: u32,
+        index: u32,
+        before: u64
+    ) -> bool8
+        requires index <= 255u32
+        terminates by 255u32 - index
+        reaches none
+    {
+        let entry: Buffer = buffer(s, ram, position, index);
+        let end: u64 = before +% entry.bytes;
+        let cursor: bool8 = index != s.index || ((s.offset as u64) < entry.bytes && before +% (s.offset as u64) == (s.position as u64));
+        transition {
+            entry.bytes == 0u64 || !cursor || end >(s.length as u64) -> false,
+            index == s.last -> end == (s.length as u64),
+            index == 255u32 -> false,
+            _ -> walk(s, ram, position, index + 1u32, end)
+        }
+    }
+}
+
+machine word(
+    s: @mutable Stream,
+    ram: @[u8],
+    position: u32
+) -> u32
+    reaches none
+{
+    let current: Buffer = buffer(s, ram, position, s.index);
+    let address: u64 = current.start +% (s.offset as u64);
+    let count: u64 = (s.offset as u64) +% 2u64;
+    let next: u64 = (s.position as u64) +% 2u64;
+    let last: bool8 = count == current.bytes;
+    let wrap: bool8 = last && s.index == s.last;
+    let value: u32 = match count <= current.bytes && next <= (s.length as u64) && wrap == (next == (s.length as u64)) && address < ram.length
+            && address +% 1u64 < ram.length {
+        true -> {
+            s.position = match wrap {
+                true -> 0u32,
+                false -> s.position +% 2u32
+            };
+            match last {
+                true -> {
+                    s.offset = 0u32;
+                    s.index = match wrap {
+                        true -> 0u32,
+                        false -> s.index +% 1u32
+                    };
+                    match current.ioc {
+                        true -> {
+                            s.status = s.status | IOC;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {
+                    s.offset = s.offset +% 2u32;
+                }
+            };
+            (ram[address] as u32) | ((ram[address +% 1u64] as u32) <<% 8u32)
+        },
+        false -> 65536u32
+    };
+    value
+}
+
+// A frame can straddle two word-aligned buffers. Commit both channels
+// together and publish the position only after validating both spans.
+public machine fetch(
+    s: @mutable Stream,
+    ram: @mutable [u8],
+    position: u32
+) -> Frame
+    reaches none
+{
+    mutable next: Stream = $s;
+    let left: u32 = word(@mutable next, @ram[..], position);
+    let right: u32 = word(@mutable next, @ram[..], position);
+    let pos: u64 = (position & 0xffffff80u32) as u64;
+    let result: Frame = match left < 65536u32 && right < 65536u32 {
+        true -> {
+            $s = next;
+            match (position & 1u32) != 0u32 {
+                true -> store(ram, pos, next.position as u64),
+                false -> {}
+            };
+            Frame { valid: true, value: left | (right <<% 16u32) }
+        },
+        false -> Frame { .. }
+    };
+    result
+}

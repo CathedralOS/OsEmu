@@ -1,0 +1,32 @@
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {osemu_images}/input.omg;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use image.omg;
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardError + |process|::StandardOutput + |exit|::ProcessExit
+{
+    mutable disk: [u8; 65537];
+    let n: u64 = blocks? |input|::read_primary(@mutable disk[..], 65536u64);
+    let code: i32 = match n <= disk.length && |image|::valid(@disk[..n]) {
+        true ->
+            match |console|::Console::write_stdout_bytes(@disk[..65536]) {
+                |fs|::IoResult::Ok { count } ->
+                    match count == 65536u64 {
+                        true -> 0i32,
+                        false -> 1i32
+                    },
+                _ -> 1i32
+            },
+        false -> {
+            |stderr|::ErrorConsole::write_line("expected the x86_64 Linux probe on stdin (at most 64 KiB)");
+            2i32
+        }
+    };
+    |exit|::ProcessExit::exit_process(code);
+}

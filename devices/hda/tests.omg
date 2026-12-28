@@ -1,0 +1,252 @@
+use codec.omg;
+use hda.omg;
+use checkpoint.omg;
+use commands.omg;
+use stream.omg;
+use {omega}/language/core/collections/byte_observation.omg as b;
+
+public trait HdaTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    condition: bool8
+)
+    crashes? Trap
+{
+    transition condition {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine pci_and_immediate()
+    satisfies HdaTests::run
+{
+    mutable d: |hda|::Device = |hda|::attach();
+    mutable ram: [u8; 4096];
+    check(|hda|::config_read(@d, 0u8, 4u8) == 0x26688086u32 && |hda|::config_read(@d, 10u8, 2u8) == 0x403u32);
+    check(!|hda|::claims(@d, 0xfebe0000u64));
+    check(|hda|::config_write(@mutable d, @mutable ram[..], 16u8, 4u8, 0xffffffffu32) && |hda|::config_read(@d, 16u8, 4u8) == 0xffffc000u32);
+    check(|hda|::config_write(@mutable d, @mutable ram[..], 16u8, 4u8, 0xfebe0000u32) && |hda|::config_write(@mutable d, @mutable ram[..], 4u8, 2u8, 2u32));
+    check(|hda|::claims(@d, 0xfebe3fffu64) && !|hda|::claims(@d, 0xfebe4000u64));
+    check(|hda|::read(@d, 0u32, 2u8) == 0x1000u32 && |hda|::read(@d, 3u32, 1u8) == 1u32);
+    check(|hda|::write(@mutable d, @mutable ram[..], 8u32, 4u8, 1u32));
+    check(|hda|::read(@d, 14u32, 2u8) == 1u32);
+    _ = |hda|::write(@mutable d, @mutable ram[..], 12u32, 2u8, 1u32);
+    _ = |hda|::write(@mutable d, @mutable ram[..], 32u32, 4u8, 0xc0000000u32);
+    check(|hda|::interrupt(@d));
+    _ = |hda|::write(@mutable d, @mutable ram[..], 14u32, 2u8, 1u32);
+    check(!|hda|::interrupt(@d));
+    _ = |hda|::write(@mutable d, @mutable ram[..], 0x60u32, 4u8, 0x000f0000u32);
+    _ = |hda|::write(@mutable d, @mutable ram[..], 0x68u32, 2u8, 1u32);
+    check(|hda|::read(@d, 0x68u32, 2u8) == 2u32 && |hda|::read(@d, 0x64u32, 4u8) == |codec|::ID);
+    _ = |hda|::write(@mutable d, @mutable ram[..], 0x68u32, 2u8, 2u32);
+    check(|hda|::read(@d, 0x68u32, 2u8) == 0u32);
+    _ = |hda|::advance(@mutable d, @mutable ram[..], 1193182u64);
+    check(|hda|::read(@d, 0x2030u32, 4u8) == 24000000u32 && d.fraction == 0u64);
+    _ = |hda|::write(@mutable d, @mutable ram[..], 8u32, 4u8, 0u32);
+    check(d.wall == 0u32 && d.gctl == 0u32 && d.engine.verbs == 1u64);
+}
+
+machine start(
+    d: @mutable |hda|::Device,
+    ram: @mutable [u8]
+)
+    requires ram.length >= 4096u64
+    crashes? Trap
+{
+    _ = |hda|::config_write(d, ram, 4u8, 2u8, 2u32);
+    _ = |hda|::write(d, ram, 8u32, 4u8, 1u32);
+    _ = |hda|::write(d, ram, 32u32, 4u8, 0xc0000001u32);
+    _ = |hda|::write(d, ram, 64u32, 4u8, 1024u32);
+    _ = |hda|::write(d, ram, 80u32, 4u8, 2048u32);
+    _ = |hda|::write(d, ram, 74u32, 2u8, 0x8000u32);
+    check(|hda|::read(d, 74u32, 2u8) == 0x8000u32);
+    _ = |hda|::write(d, ram, 74u32, 2u8, 0u32);
+    _ = |hda|::write(d, ram, 88u32, 2u8, 0x8000u32);
+    check(|hda|::read(d, 88u32, 2u8) == 0u32);
+    _ = |hda|::write(d, ram, 76u32, 1u8, 2u32);
+    _ = |hda|::write(d, ram, 92u32, 1u8, 3u32);
+    |b|::store_u32_le(ram, 1028u64, 0x000f0000u32);
+    |b|::store_u32_le(ram, 1032u64, 0x00270610u32);
+    _ = |hda|::write(d, ram, 72u32, 2u8, 2u32);
+    check(d.engine.verbs == 0u64 && !|hda|::interrupt(d));
+    _ = |hda|::config_write(d, ram, 4u8, 2u8, 6u32);
+    check(|hda|::read(d, 88u32, 2u8) == 2u32 && |b|::load_u64_le(@ram[..], 2056u64) == (|codec|::ID as u64));
+    check(|hda|::interrupt(d) && |hda|::read(d, 36u32, 4u8) == 0xc0000000u32);
+    _ = |hda|::write(d, ram, 93u32, 1u8, 1u32);
+    check(!|hda|::interrupt(d));
+    |b|::store_u64_le(ram, 128u64, 512u64);
+    |b|::store_u32_le(ram, 136u64, 4u32);
+    |b|::store_u32_le(ram, 140u64, 1u32);
+    |b|::store_u64_le(ram, 144u64, 768u64);
+    |b|::store_u32_le(ram, 152u64, 4u32);
+    |b|::store_u32_le(ram, 512u64, 0xfffe0001u32);
+    _ = |hda|::write(d, ram, 0x70u32, 4u8, 257u32);
+    _ = |hda|::write(d, ram, 0x98u32, 4u8, 128u32);
+    _ = |hda|::write(d, ram, 0x88u32, 4u8, 8u32);
+    _ = |hda|::write(d, ram, 0x8cu32, 2u8, 1u32);
+    _ = |hda|::write(d, ram, 0x92u32, 2u8, 17u32);
+    _ = |hda|::write(d, ram, 0x80u32, 4u8, 0x10001eu32);
+    check(|hda|::deadline(d) == 25u64);
+}
+
+machine playback()
+    satisfies HdaTests::run
+{
+    mutable ram: [u8; 4096];
+    mutable d: |hda|::Device = |hda|::attach();
+    start(@mutable d, @mutable ram[..]);
+    check(!|hda|::advance(@mutable d, @mutable ram[..], 26u64).valid && d.wall == 0u32);
+    _ = |hda|::write(@mutable d, @mutable ram[..], 52u32, 4u8, 1u32);
+    check(|hda|::deadline(@d) == 0u64);
+    _ = |hda|::advance(@mutable d, @mutable ram[..], 1193182u64);
+    check(d.wall == 24000000u32 && d.frames == 0u64);
+    _ = |hda|::write(@mutable d, @mutable ram[..], 52u32, 4u8, 0u32);
+    check(!|hda|::advance(@mutable d, @mutable ram[..], 24u64).valid && |hda|::deadline(@d) == 1u64);
+    let a: |stream|::Frame = |hda|::advance(@mutable d, @mutable ram[..], 1u64);
+    check(a.valid && a.value == 0xfffe0001u32 && ram[256] == 4u8 && |hda|::interrupt(@d));
+    check(|hda|::read(@d, 0x2084u32, 4u8) == 4u32 && |hda|::read(@d, 36u32, 4u8) == 0x80000001u32);
+    _ = |hda|::config_write(@mutable d, @mutable ram[..], 4u8, 2u8, 0x402u32);
+    check(!|hda|::interrupt(@d) && |hda|::deadline(@d) == 0u64);
+    _ = |hda|::config_write(@mutable d, @mutable ram[..], 4u8, 2u8, 6u32);
+    check(|hda|::interrupt(@d));
+    _ = |hda|::write(@mutable d, @mutable ram[..], 0x83u32, 1u8, 4u32);
+    let b: |stream|::Frame = |hda|::advance(@mutable d, @mutable ram[..], 25u64);
+    check(b.valid && b.value == 0u32 && ram[256] == 0u8 && !|hda|::interrupt(@d));
+    check(d.frames == 2u64 && d.nonzero == 1u64 && d.digest != 0u64);
+    ram[135] = 1u8;
+    check(!|hda|::advance(@mutable d, @mutable ram[..], 25u64).valid && |hda|::deadline(@d) == 0u64);
+    check(d.failures == 1u64 && d.frames == 2u64 && |hda|::interrupt(@d));
+    _ = |hda|::write(@mutable d, @mutable ram[..], 0x80u32, 1u8, 1u32);
+    check(|hda|::read(@d, 0x80u32, 4u8) == 1u32 && d.stream.length == 0u32 && !|hda|::interrupt(@d));
+}
+
+machine continuation()
+    satisfies HdaTests::run
+{
+    mutable ram: [u8; 4096];
+    mutable record: [u8; 224];
+    mutable d: |hda|::Device = |hda|::attach();
+    mutable other: |hda|::Device = |hda|::cold(false);
+    check(|checkpoint|::save(@other, @mutable record[..0]) && !|checkpoint|::restore(@mutable other, @record[..]));
+    start(@mutable d, @mutable ram[..]);
+    _ = |hda|::advance(@mutable d, @mutable ram[..], 25u64);
+    _ = |hda|::advance(@mutable d, @mutable ram[..], 17u64);
+    check(|checkpoint|::save(@d, @mutable record[..]));
+    other = |hda|::attach();
+    check(|checkpoint|::restore(@mutable other, @record[..]) && |hda|::interrupt(@other));
+    check(|hda|::deadline(@other) == 8u64 && other.stream.index == 1u32 && other.engine.codec.stream == 16u8);
+    _ = |hda|::advance(@mutable d, @mutable ram[..], 8u64);
+    _ = |hda|::advance(@mutable other, @mutable ram[..], 8u64);
+    check(other.frames == 2u64 && d.wall == other.wall && d.digest == other.digest && d.stream.position == other.stream.position);
+    record[223] = 1u8;
+    check(!|checkpoint|::restore(@mutable other, @record[..]));
+    record[223] = 0u8;
+    record[120] = 2u8;
+    check(!|checkpoint|::restore(@mutable other, @record[..]));
+    record[120] = 1u8;
+    record[161] = 2u8;
+    check(!|checkpoint|::restore(@mutable other, @record[..]) && other.frames == 2u64);
+}
+
+machine ring_wrap()
+    satisfies HdaTests::run
+{
+    mutable ram: [u8; 4096];
+    mutable e: |commands|::Engine = |commands|::reset();
+    e.corb = 1024u32;
+    e.rirb = 2048u32;
+    e.rp = 254u8;
+    e.wp = 1u8;
+    e.written = 255u8;
+    e.threshold = 8u8;
+    e.control = 2u8;
+    e.response = 3u8;
+    |b|::store_u32_le(@mutable ram[..], 2044u64, 0x000f0000u32);
+    |b|::store_u32_le(@mutable ram[..], 1024u64, 0x100f0000u32);
+    |b|::store_u32_le(@mutable ram[..], 1028u64, 0x001f0004u32);
+    |commands|::service(@mutable e, @mutable ram[..]);
+    check(e.verbs == 2u64 && e.absent == 1u64 && e.wp == e.rp && e.written == 1u8);
+    check(|b|::load_u64_le(@ram[..], 2048u64) == (|codec|::ID as u64) && |b|::load_u64_le(@ram[..], 2056u64) == 0x20002u64);
+    check(|commands|::pending(@e));
+    |commands|::write(@mutable e, 0x5cu32, 0x103u32, 0x100u32);
+    check(!|commands|::pending(@e) && e.response == 3u8);
+    e.wp = 2u8;
+    |commands|::service(@mutable e, @mutable ram[..4095]);
+    check(e.status == 4u8 && e.faults == 1u64 && e.rp == 1u8 && e.verbs == 2u64);
+}
+
+machine descriptor_alignment()
+    satisfies HdaTests::run
+{
+    mutable ram: [u8; 1024];
+    mutable s: |stream|::Stream = |stream|::Stream { format: 17u32, length: 8u32, last: 1u32, list: 128u32, .. };
+    |b|::store_u64_le(@mutable ram[..], 128u64, 512u64);
+    |b|::store_u32_le(@mutable ram[..], 136u64, 2u32);
+    |b|::store_u64_le(@mutable ram[..], 144u64, 768u64);
+    |b|::store_u32_le(@mutable ram[..], 152u64, 6u32);
+    |b|::store_u32_le(@mutable ram[..], 156u64, 1u32);
+    ram[512] = 1u8;
+    ram[769] = 128u8;
+    check(|stream|::valid(@s, @ram[..], 257u32));
+    check(!|stream|::valid(@s, @ram[..], 129u32) && !|stream|::valid(@s, @ram[..], 513u32));
+    ram[144] = 4u8;
+    check(|stream|::valid(@s, @ram[..], 257u32));
+    ram[144] = 0u8;
+    let a: |stream|::Frame = |stream|::fetch(@mutable s, @mutable ram[..], 257u32);
+    check(a.valid && a.value == 0x80000001u32 && s.index == 1u32 && s.offset == 2u32 && ram[256] == 4u8);
+    check(|stream|::valid(@s, @ram[..], 257u32));
+    ram[144] = 1u8;
+    check(!|stream|::fetch(@mutable s, @mutable ram[..], 257u32).valid && s.position == 4u32 && ram[256] == 4u8);
+    ram[144] = 0u8;
+    let b: |stream|::Frame = |stream|::fetch(@mutable s, @mutable ram[..], 257u32);
+    check(b.valid && b.value == 0u32 && s.position == 0u32 && s.index == 0u32 && s.status == 4u32 && ram[256] == 0u8);
+    ram[148] = 1u8;
+    check(!|stream|::valid(@s, @ram[..], 257u32));
+    check(!|stream|::fetch(@mutable s, @mutable ram[..], 257u32).valid && s.position == 0u32);
+}
+
+machine codec_graph()
+    satisfies HdaTests::run
+{
+    mutable c: |codec|::Codec = |codec|::reset();
+    check(|codec|::command(@mutable c, 0x000f0000u32) == |codec|::ID);
+    check(|codec|::command(@mutable c, 0x000f0004u32) == 0x10001u32);
+    check(|codec|::command(@mutable c, 0x001f0004u32) == 0x20002u32);
+    check(|codec|::command(@mutable c, 0x001f0005u32) == 1u32);
+    check(|codec|::command(@mutable c, 0x001f000au32) == 0x20040u32);
+    check(|codec|::command(@mutable c, 0x002f0009u32) == 0x10005u32);
+    check(|codec|::command(@mutable c, 0x003f0200u32) == 2u32);
+    check(|codec|::command(@mutable c, 0x003f1c00u32) == 0x90170110u32);
+    check(|codec|::command(@mutable c, 0x004f0009u32) == 0u32);
+}
+
+machine codec_controls()
+    satisfies HdaTests::run
+{
+    mutable c: |codec|::Codec = |codec|::reset();
+    check(|codec|::render(@c, 1u8, 0xfffe0001u32) == 0u32);
+    _ = |codec|::command(@mutable c, 0x00270610u32);
+    _ = |codec|::command(@mutable c, 0x00220011u32);
+    check(|codec|::render(@c, 1u8, 0xfffe0001u32) == 0xfffe0001u32 && |codec|::render(@c, 2u8, 42u32) == 0u32);
+    _ = |codec|::command(@mutable c, 0x0023a080u32);
+    check(|codec|::render(@c, 1u8, 0xfffe0001u32) == 0xfffe0000u32);
+    check(|codec|::command(@mutable c, 0x002ba000u32) == 128u32 && |codec|::command(@mutable c, 0x002b8000u32) == 0u32);
+    _ = |codec|::command(@mutable c, 0x0023b000u32);
+    _ = |codec|::command(@mutable c, 0x00370700u32);
+    check(|codec|::render(@c, 1u8, 9u32) == 0u32);
+    _ = |codec|::command(@mutable c, 0x00370740u32);
+    _ = |codec|::command(@mutable c, 0x00170503u32);
+    check(|codec|::command(@mutable c, 0x001f0500u32) == 0x33u32 && |codec|::render(@c, 1u8, 9u32) == 0u32);
+    _ = |codec|::command(@mutable c, 0x0017ff00u32);
+    check(c.power == 0u8 && c.stream == 0u8 && c.pin == 64u8);
+}

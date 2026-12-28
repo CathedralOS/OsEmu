@@ -1,3 +1,5 @@
+use console_input.omg;
+use {osemu_replay}/wire.omg;
 use events.omg;
 use config.omg;
 use {window}/window.omg as api;
@@ -213,4 +215,63 @@ machine smooth_scroll()
     |events|::deliver(@mutable log, @mutable s, @mutable d, @e);
     check(pop(@mutable d) == 8u8 && pop(@mutable d) == 0u8 && pop(@mutable d) == 0u8 && pop(@mutable d) == 1u8);
     check(log.cursor == 1u64 && !log.failed);
+}
+
+machine serial_keyboard()
+    satisfies DesktopTests::run
+{
+    mutable cfg: |config|::Run;
+    check(|config|::accept(@mutable cfg, 1u64, "--serial") && cfg.serial);
+    check(!|config|::accept(@mutable cfg, 2u64, "--serial"));
+    check(|config|::accept(@mutable cfg, 2u64, "--schedule=256,100:serial:13"));
+    mutable e: |api|::Event;
+    mutable q: |console_input|::Queue;
+    q.head = 1023u64;
+    e.kind = |input|::TEXT;
+    e.input.scalar = 0xe9u32;
+    check(|console_input|::accept(@mutable q, @e));
+    check(q.count == 2u64 && q.bytes[1023] == 195u8 && q.bytes[0] == 169u8);
+    e.input.scalar = 13u32;
+    check(|console_input|::accept(@mutable q, @e) && q.count == 2u64);
+    e.kind = |input|::KEY;
+    e.input.physical = 40u32;
+    check(|console_input|::accept(@mutable q, @e) && q.count == 2u64);
+    e.input.pressed = true;
+    check(|console_input|::accept(@mutable q, @e) && q.bytes[1] == 13u8);
+    e.input.physical = 6u32;
+    e.input.modifiers = |input|::CONTROL;
+    check(|console_input|::accept(@mutable q, @e) && q.bytes[2] == 3u8);
+    e.input.physical = 82u32;
+    e.input.modifiers = 0u32;
+    check(|console_input|::accept(@mutable q, @e) && q.count == 7u64);
+    check(q.bytes[3] == 27u8 && q.bytes[4] == 91u8 && q.bytes[5] == 65u8);
+    q.count = 1022u64;
+    check(!|console_input|::accept(@mutable q, @e) && q.count == 1022u64);
+    check(q.bytes[1021] == 0u8);
+}
+
+machine serial_backpressure()
+    satisfies DesktopTests::run
+{
+    mutable buf: [u8; 120];
+    mutable log: |inputs|::Log = |inputs|::Log { recording: true, buffer: @mutable buf[..], step: 12u64, .. };
+    mutable d: |ports|::Devices = |ports|::reset();
+    mutable q: |console_input|::Queue;
+    q.bytes[0] = 97u8;
+    q.bytes[1] = 98u8;
+    q.count = 2u64;
+    d.com1.mcr = 16u8;
+    |console_input|::service(@mutable q, @mutable d, @mutable log);
+    check(q.count == 2u64 && log.cursor == 0u64);
+    d.com1.mcr = 0u8;
+    |console_input|::service(@mutable q, @mutable d, @mutable log);
+    |console_input|::service(@mutable q, @mutable d, @mutable log);
+    check(q.count == 1u64 && log.cursor == 1u64 && !d.com1.overrun);
+    check(|ports|::read(@mutable d, 0x3f8u16).value == 97u8);
+    log.step = 60u64;
+    |console_input|::service(@mutable q, @mutable d, @mutable log);
+    check(|ports|::read(@mutable d, 0x3f8u16).value == 98u8 && q.count == 0u64);
+    check(log.cursor == 2u64 && !log.failed);
+    let item: |wire|::Event = |wire|::get(@log.buffer[..], 1u64);
+    check(item.kind == |wire|::RECEIVE && item.step == 60u64 && item.tag == 98u8);
 }

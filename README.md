@@ -10,7 +10,8 @@ program](docs/bundle.md) also runs and returns zero. The full Cathedral
 desktop reaches its user picker through [OVMF](docs/bundle.md#cold-boot-the-desktop)
 and synthetic UEFI. Both 1024×768 frames matched QEMU byte for byte.
 The [native desktop app](apps/desktop/) boots firmware or resumes a checkpoint
-with live VGA, [PS/2 recording and replay](apps/desktop/#record-and-verify-input), save on close and
+with live VGA or an [interactive COM1 console](apps/desktop/#use-a-serial-console),
+[input recording and replay](apps/desktop/#record-and-verify-input), save on close and
 [disk and firmware export](apps/desktop/#keep-disks-and-firmware-after-shutdown).
 The [osfc tool](tools/osfc/) inspects checkpoints and extracts their disks.
 The [boot media checker](tools/boot-media/) inspects x64 and ARM64
@@ -44,7 +45,7 @@ an x86 Linux guest against an in-memory ARP and ICMP peer.
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `08ecb50` or newer for the processors and checkpoints.
+directories. Use Silicon `34cdab4` or newer for the processors and checkpoints.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```

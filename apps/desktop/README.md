@@ -131,9 +131,34 @@ from `00` to `11`, confirming the second guest read the new disk word
 and flash byte. Both comparisons passed. A headless first boot produced
 identical OSAD and VARS files.
 
+## Use a serial console
+
+Add `--serial` to a boot or resume command to open COM1 in an 80 by 24
+window. The guest must be configured for serial I/O. For example, boot
+the [installed Alpine disk](../../docs/alpine-disk.md) with
+
+```
+build/desktop/osemu_desktop --boot --serial --ram=1024 --cpu=x86-64-v2 \
+  --ahci-msi --rtc=2026-12-29 --sparse=256,512 --osad=build/system.osad \
+  "$CODE" "$VARS" 2> build/session.log
+```
+
+This view replaces VGA and routes typed text to the UART. It supports
+UTF-8, Ctrl-A through Ctrl-Z, Return, Escape, Backspace, Tab, arrows,
+Home, End, Insert, Delete and Page Up/Down. The mouse stays on the host.
+The [terminal renderer](../../tools/terminal/) draws guest output. The
+diagnostic stream on stderr still includes raw guest bytes. Redirect
+it to a file to keep control sequences out of your host terminal.
+
+The display starts blank on resume. OSFC preserves the UART, while the
+host terminal page and scroll history are outside the machine. Ask the
+guest to repaint if needed. The input queue holds 1,024 bytes and
+delivers one at a time when the receiver is empty and out of loopback.
+Overflow stops the run. A pending queue prevents checkpoint publication.
+
 ## Record and verify input
 
-Start from a trusted OSFC. `--record=NEW.osin` collects accepted PS/2
+Start from a trusted OSFC. `--record=NEW.osin` collects accepted COM1 and PS/2
 input, including retries and key releases on close. **Keep the file
 private. It can contain passwords.** Use a new filename. The input
 journal needs the original checkpoint and any attached ISO to play.
@@ -161,7 +186,7 @@ See the [journal format](../../machines/replay/#checkpoint-input-journals).
 ### Compare a scheduled run
 
 `--schedule=` accepts a single stop and up to 64
-[timed PS/2 events](../../docs/reset-frame.md#send-ps2-input) on boot or
+[timed PS/2 or serial events](../../docs/reset-frame.md#send-ps2-input) on boot or
 resume. It sets the step limit and disables live input. Recording and
 replay require a checkpoint. From the Cathedral user picker, run
 
@@ -180,6 +205,26 @@ On macOS arm64 this recorded six events in 248 bytes. Each runner
 produced the same 161,228,280-byte OSFC. Replaying with a different
 starting checkpoint, truncated journal or a 4,999,999-step ceiling
 failed before guest execution. Reusing the recording path failed too.
+
+For a shell already waiting on COM1, this schedule sends
+`echo $((6*7))` and Return. Choose an interval long enough for the
+guest to read each byte.
+
+```
+PLAN='25000000,0:serial:101,200000:serial:99,400000:serial:104,600000:serial:111,800000:serial:32,1000000:serial:36,1200000:serial:40,1400000:serial:40,1600000:serial:54,1800000:serial:42,2000000:serial:55,2200000:serial:41,2400000:serial:41,2600000:serial:13'
+build/desktop/osemu_desktop --serial --hidden --save --schedule="$PLAN" \
+  --record=build/shell.osin build/shell.osfc "$ISO" > build/serial.osfc 2> build/serial.log
+build/desktop/osemu_desktop --hidden --save --replay=build/shell.osin \
+  build/shell.osfc "$ISO" > build/replay.osfc 2> build/replay.log
+build/reset/osemu_reset --ram=512 --load --save-at="$PLAN" --cdrom "$ISO" \
+  < build/shell.osfc > build/reset.osfc 2> build/reset.log
+cmp build/serial.osfc build/replay.osfc
+cmp build/serial.osfc build/reset.osfc
+```
+
+On a 512 MiB Alpine shell checkpoint with the SATA CD still present,
+the guest printed `42` and returned to the prompt. The journal held
+14 events. All three checkpoints had the same SHA-256 digest.
 
 ## Display and input
 

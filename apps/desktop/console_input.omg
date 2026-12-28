@@ -1,0 +1,129 @@
+// Host-side typeahead. Commit complete UTF-8 scalars and key sequences
+// atomically. Only bytes accepted by COM1 are part of guest history.
+use {window}/input.omg;
+use {window}/window.omg as api;
+use {osemu_devices}/ports.omg;
+use {osemu_terminal}/plain.omg;
+use {osemu_replay}/inputs.omg;
+use {osemu_replay}/wire.omg;
+
+public data Queue {
+    bytes: [u8; 1024];
+    head: u64;
+    count: u64;
+}
+
+machine enqueue(
+    q: @mutable Queue,
+    bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    transition q.count <= 1024u64 && bytes.length <= 1024u64 -% q.count {
+        true -> copy(q, bytes, 0u64),
+        false -> false
+    }
+
+    machine copy(
+        q: @mutable Queue,
+        bytes: @[u8],
+        i: u64
+    ) -> bool8
+        requires i <= bytes.length
+        terminates by bytes.length - i
+        reaches none
+    {
+        let pos: u64 = (q.head +% q.count) & 1023u64;
+        match i < bytes.length && pos < 1024u64 {
+            true -> {
+                q.bytes[pos] = bytes[i];
+                q.count = q.count +% 1u64;
+            },
+            false -> {}
+        };
+        transition i < bytes.length {
+            true -> copy(q, bytes, i + 1u64),
+            false -> true
+        }
+    }
+}
+
+machine key(
+    q: @mutable Queue,
+    usage: u32,
+    ctrl: bool8
+) -> bool8
+    reaches none
+{
+    let control: u8 = match {
+        ctrl && usage >= 4u32 && usage <= 29u32 -> (usage - 3u32) as u8,
+        usage == 40u32 || usage == 88u32 -> 13u8,
+        usage == 41u32 -> 27u8,
+        usage == 42u32 -> 127u8,
+        usage == 43u32 -> 9u8,
+        _ -> 0u8
+    };
+    let final_byte: u8 = match usage {
+        79u32 -> 67u8,
+        80u32 -> 68u8,
+        81u32 -> 66u8,
+        82u32 -> 65u8,
+        74u32 -> 72u8,
+        77u32 -> 70u8,
+        73u32 -> 50u8,
+        76u32 -> 51u8,
+        75u32 -> 53u8,
+        78u32 -> 54u8,
+        _ -> 0u8
+    };
+    let one: [u8; 1] = [control];
+    let seq: [u8; 4] = [27u8, 91u8, final_byte, 126u8];
+    transition {
+        control != 0u8 -> enqueue(q, @one[..]),
+        final_byte >= 65u8 -> enqueue(q, @seq[..3u64]),
+        final_byte != 0u8 -> enqueue(q, @seq[..]),
+        _ -> true
+    }
+}
+
+public machine accept(
+    q: @mutable Queue,
+    event: @|api|::Event
+) -> bool8
+    reaches none
+{
+    let ctrl: bool8 = (event.input.modifiers & |input|::CONTROL) != 0u32;
+    let c: u32 = event.input.scalar;
+    let text: bool8 = event.kind == |input|::TEXT && !ctrl && |input|::printable(c) && (c < 0xf700u32 || c > 0xf8ffu32);
+    mutable bytes: [u8; 4];
+    let n: u64 = match text {
+        true -> |plain|::scalar(c, @mutable bytes[..]),
+        false -> 0u64
+    };
+    transition {
+        (event.input.modifiers & |input|::SUPER) != 0u32 -> true,
+        event.kind == |input|::KEY && event.input.pressed -> key(q, event.input.physical, ctrl),
+        n > 0u64 && n <= 4u64 -> enqueue(q, @bytes[..n]),
+        _ -> true
+    }
+}
+
+public machine service(
+    q: @mutable Queue,
+    devices: @mutable |ports|::Devices,
+    log: @mutable |inputs|::Log
+)
+    reaches none
+{
+    let i: u64 = q.head;
+    let ready: bool8 = q.count != 0u64 && devices.com1.count == 0u64 && (devices.com1.mcr & 16u8) == 0u8;
+    match ready && i < 1024u64 && |ports|::receive(devices, q.bytes[i]) {
+        true -> {
+            let e: |wire|::Event = |wire|::receive(0u64, q.bytes[i]);
+            |inputs|::append(log, e);
+            q.head = (i +% 1u64) & 1023u64;
+            q.count = q.count -% 1u64;
+        },
+        false -> {}
+    };
+}

@@ -16,6 +16,10 @@ use {osemu_pc_host}/checkpoint.omg;
 use {silicon_x86}/cpu.omg;
 use {silicon_x86}/code_cache.omg;
 use events.omg;
+use console_input.omg;
+use {osemu_terminal}/grid.omg;
+use {osemu_terminal}/terminal.omg;
+use {osemu_terminal}/raster.omg;
 use {window}/window.omg as api;
 use {osemu_bridge}/display.omg;
 use {osemu_vga}/dispi.omg;
@@ -30,6 +34,10 @@ data Session {
     boot: |reset|::State;
     reboot: bool8;
     input: |events|::Input;
+    serial: bool8;
+    parser: |terminal|::Parser;
+    inbox: |console_input|::Queue;
+    changed: bool8;
     step: u64;
     recent: u64;
     frames: u64;
@@ -59,9 +67,13 @@ machine poll(
     match next && !quit {
         true -> {
             state.redraw = state.redraw || event.kind == |api|::REDRAW || event.kind == |api|::RESIZED;
-            match !state.scripted {
-                true -> |events|::deliver(log, @mutable state.input, @mutable board.devices, @event),
-                false -> {}
+            match {
+                state.scripted -> {},
+                state.serial -> {
+                    let accepted: bool8 = |console_input|::accept(@mutable state.inbox, @event);
+                    log.failed = log.failed || !accepted;
+                },
+                _ -> |events|::deliver(log, @mutable state.input, @mutable board.devices, @event)
             };
         },
         false -> {}
@@ -74,6 +86,7 @@ machine poll(
 
 // Sample on a host deadline. Elapsed host time never advances the guest.
 machine paint<'m>(
+    screen: @|grid|::Screen,
     window: @mutable |api|::Window,
     state: @mutable Session,
     system: @|cold|::System<'m>,
@@ -82,7 +95,15 @@ machine paint<'m>(
     reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |streams|::ProcessArguments + |process|::ProcessExit + |vm|::OsPageMemory + |streams|::StandardError + |clock|::TimeHost
     terminates?
 {
-    let view: |dispi|::Mode = |vga|::mode(@system.video);
+    mutable view: |dispi|::Mode = |vga|::mode(@system.video);
+    match state.serial {
+        true -> {
+            view.enabled = true;
+            view.width = screen.columns *% |raster|::WIDTH;
+            view.height = screen.rows *% |raster|::HEIGHT;
+        },
+        false -> {}
+    };
     let size: u64 = match view.enabled {
         true -> view.width *% view.height,
         false -> 1u64
@@ -100,15 +121,16 @@ machine paint<'m>(
         _ -> {
             // Clear stale content when a guest disables DISPI between modes.
             pixels[0] = 0xff000000u32;
-            let valid: bool8 = (!view.enabled || |display|::draw(@system.video, @system.vram[..], @mutable pixels[..size])) && |api|::WindowHost::resize_surface(
-                window,
-                width,
-                height
-            );
+            let drawn: bool8 = match state.serial {
+                true -> |raster|::draw(screen, @mutable pixels[..size]),
+                false -> !view.enabled || |display|::draw(@system.video, @system.vram[..], @mutable pixels[..size])
+            };
+            let valid: bool8 = drawn && |api|::WindowHost::resize_surface(window, width, height);
             let sent: bool8 = valid && |api|::WindowHost::present(window, @pixels[..size]);
             match sent {
                 true -> {
                     state.missed = 0u64;
+                    state.changed = false;
                     state.frames = state.frames +% 1u64;
                 },
                 false -> {
@@ -126,6 +148,7 @@ machine paint<'m>(
 const MORE: i32 = -1i32;
 
 machine run_slice<'m>(
+    screen: @mutable |grid|::Screen,
     board: @mutable |pc|::Pc,
     system: @mutable |cold|::System<'m>,
     state: @mutable Session,
@@ -142,6 +165,13 @@ machine run_slice<'m>(
     match event {
         |pc|::Event::Transmit { byte } -> {
             state.recent = ((state.recent <<% 8u64) | (byte as u64)) & 0xffffffffffu64;
+            match state.serial {
+                true -> {
+                    |terminal|::byte(@mutable state.parser, screen, byte);
+                    state.changed = true;
+                },
+                false -> {}
+            };
             |stderr|::ErrorConsole::write_byte(byte as i32);
         },
         |pc|::Event::Debug { debug_byte } -> |stderr|::ErrorConsole::write_byte(debug_byte as i32),
@@ -175,7 +205,7 @@ machine run_slice<'m>(
     };
     transition {
         result != MORE || steps == left -> result,
-        steps > 0u64 && steps < left -> run_slice(board, system, state, extra, left - steps),
+        steps > 0u64 && steps < left -> run_slice(screen, board, system, state, extra, left - steps),
         _ -> 2i32
     }
 }
@@ -201,6 +231,7 @@ machine scheduled(
 }
 
 machine pump<'m>(
+    screen: @mutable |grid|::Screen,
     log: @mutable |inputs|::Log,
     window: @mutable |api|::Window,
     board: @mutable |pc|::Pc,
@@ -216,7 +247,11 @@ machine pump<'m>(
     let ready: bool8 = |inputs|::deliver(log, board, state.step -% state.base) && scheduled(log, @mutable state.script, board, left);
     |events|::flush(log, @mutable state.input, @mutable board.devices, false);
     let quit: bool8 = !window.hidden && poll(log, window, state, board, 64u64);
-    let due: bool8 = state.redraw || left == 0u64 || |clock|::TimeHost::monotonic_ticks() -% state.last >= state.interval;
+    match state.serial && !state.scripted && !quit {
+        true -> |console_input|::service(@mutable state.inbox, @mutable board.devices, log),
+        false -> {}
+    };
+    let due: bool8 = state.redraw || (!state.serial || state.changed || state.missed != 0u64) && (left == 0u64 || |clock|::TimeHost::monotonic_ticks() -% state.last >= state.interval);
     let remaining: u64 = |inputs|::budget(@$log, left);
     let available: u64 = left -% state.script.remaining;
     let budget: u64 = match {
@@ -236,16 +271,16 @@ machine pump<'m>(
             2i32
         },
         quit -> 0i32,
-        due && !paint(window, state, system, pixels) -> {
-            |stderr|::ErrorConsole::write_line("could not submit VGA surface");
+        due && !paint(@$screen, window, state, system, pixels) -> {
+            |stderr|::ErrorConsole::write_line("could not submit desktop surface");
             2i32
         },
-        budget > 0u64 -> run_slice(board, system, state, extra, budget),
+        budget > 0u64 -> run_slice(screen, board, system, state, extra, budget),
         _ -> 0i32
     };
     state.done = status != MORE && !quit && budget != 0u64;
     transition {
-        status == MORE && budget > 0u64 && budget <= left -> pump(log, window, board, system, state, pixels, extra, left - budget),
+        status == MORE && budget > 0u64 && budget <= left -> pump(screen, log, window, board, system, state, pixels, extra, left - budget),
         _ -> status
     }
 }
@@ -265,6 +300,9 @@ public machine start<'m>(
 {
     mutable window: |api|::Window;
     mutable state: Session;
+    mutable cells: [|grid|::Cell; 3840];
+    mutable screen: |grid|::Screen = |grid|::create(@mutable cells[..], 80u64, 24u64);
+    state.serial = run.serial;
     state.boot = |reset|::create();
     state.boot.long_mode = !run.boot;
     let lba: bool8 = (run.disk.index != 0u64 || run.sectors != 0u64) && !run.machine_profile.sata && !run.machine_profile.virtio;
@@ -283,11 +321,18 @@ public machine start<'m>(
         && |schedule|::cold(@command[run.script.offset..arg.length], @mutable state.script) && state.script.limit == run.limit && state.script.frame_count == 0u64);
     state.recent = recent;
     state.interval = |clock|::TimeHost::monotonic_ticks_per_second() / 30u64;
-    let bounds: |api|::WindowBounds = |api|::WindowBounds { left: 80, top: 80, width: 1024, height: 768 };
-    let opened: bool8 = configured && parsed && |api|::WindowHost::open_hidden(@mutable window, "OsEmu", bounds);
+    let bounds: |api|::WindowBounds = match run.serial {
+        true -> |api|::WindowBounds { left: 80, top: 80, width: 960, height: 480 },
+        false -> |api|::WindowBounds { left: 80, top: 80, width: 1024, height: 768 }
+    };
+    let title: @[u8] = match run.serial {
+        true -> "OsEmu - COM1",
+        false -> "OsEmu"
+    };
+    let opened: bool8 = configured && parsed && |api|::WindowHost::open_hidden(@mutable window, title, bounds);
     let ready: bool8 = opened && (run.hidden || |api|::WindowHost::show(@mutable window));
     let status: i32 = match ready {
-        true -> pump(log, @mutable window, board, system, @mutable state, pixels, extra, run.limit),
+        true -> pump(@mutable screen, log, @mutable window, board, system, @mutable state, pixels, extra, run.limit),
         false -> {
             |stderr|::ErrorConsole::write_line("cannot open native window");
             2i32
@@ -304,7 +349,7 @@ public machine start<'m>(
     |stderr|::ErrorConsole::write_line("");
     log.step = state.step -% step;
     |events|::flush(log, @mutable state.input, @mutable board.devices, true);
-    let blocked: bool8 = state.input.keys.pending || state.input.mouse.dirty;
+    let blocked: bool8 = state.input.keys.pending || state.input.mouse.dirty || state.inbox.count != 0u64;
     let complete: bool8 = !run.playback || (log.step == log.plan.limit && log.cursor == log.plan.count);
     let result: i32 = match {
         status != 0i32 -> status,
@@ -312,7 +357,7 @@ public machine start<'m>(
         !run.save && !log.plan.valid -> status,
         state.done -> rejected("guest exited before desktop save"),
         !state.boot.long_mode -> rejected("cannot save before long mode"),
-        blocked -> rejected("cannot save with pending host releases"),
+        blocked -> rejected("cannot save with pending host input"),
         _ -> {
             mutable check: |checkpoint|::Verification = |checkpoint|::Verification {
                 verify: run.playback && log.plan.verify,

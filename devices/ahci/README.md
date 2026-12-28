@@ -360,6 +360,34 @@ OsEmu reported 30 deliveries, zero refusals, 18 SATA commands and
 12 optical commands with no errors. Fifteen disk and eight optical
 transfers used high memory. No sparse disk pages were allocated.
 
+#### Repeat the migration from a two-core checkpoint
+
+Stop when Linux reports its processor inventory. This preserves both
+processors before the kernel configures the SATA driver.
+
+```
+build/reset/osemu_reset --ram=4096 --cpu=x86-64-v2 --ahci-cd-msi \
+  --smp=2 --progress --steps=14000000000 \
+  '--save-dialog=smp: Brought up 1 node, 2 CPUs' \
+  --sparse=64,8 --cdrom build/apic.iso "$VARS" < "$CODE" \
+  > build/irq.osfc 2> build/irqcap.log
+build/reset/osemu_reset --ram=4096 --load --progress --steps=14000000000 \
+  '--shell=b=/bin/busybox; $b mkdir -p /proc /sys /dev; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b mount -t devtmpfs devtmpfs /dev; $b modprobe sd_mod; $b ls /sys/bus/pci/devices/0000:00:03.0/msi_irqs; $b grep -E "CPU0|ahci" /proc/interrupts; echo 1 > /proc/irq/24/smp_affinity_list; $b dd if=/dev/sda of=/dev/null bs=1M count=4; $b cat /proc/irq/24/effective_affinity_list; $b grep ahci /proc/interrupts; echo 0 > /proc/irq/24/smp_affinity_list; $b dd if=/dev/sda of=/dev/null bs=1M count=4 skip=8; $b cat /proc/irq/24/effective_affinity_list; $b grep ahci /proc/interrupts; echo IRQ-$((7*6))' \
+  --cdrom build/apic.iso < build/irq.osfc > build/irqresume.serial 2> build/irqresume.log
+```
+
+The [OSFC inspector](../../tools/osfc/) reported two cores, x86-64-v2,
+AHCI optical MSI and an empty 64 GiB sparse primary in the 183,972,512-byte
+image at step 1,916,371,760. The runner restored these settings. Adding
+`--smp=2` after `--load` returned 2 with no serial output.
+
+On the build with two-core checkpoint support, the 12,881 bytes from
+the resume matched the end of a fresh control boot byte for byte.
+Both runs ended at step `0xa9122b99` with `0x227d31af` AP1 steps,
+IRQ24 counts of 23 and 5, 28 deliveries and zero refusals. Use the
+same build for the control and resume. Compare the serial suffix,
+since the earlier UART bytes already appeared during capture.
+
 ## Optical port
 
 Use `--ahci-cd` after any `--ram=MIB` and before `--vars-out`,

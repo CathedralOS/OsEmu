@@ -132,9 +132,11 @@ unchanged CPU returned status 1 on retry. A separate run with
 It restores the PIT ratio and clock phase. A programmed HPET adds 64
 bytes between VARS and the RAM pages. The 16-bit length at header offset
 100 is zero for reset state and for older images. The 16-bit length
-at offset 102 is 24 for a VirtIO block adapter, 304 for NVMe
-and zero for PIIX or AHCI. The NVMe record preserves BAR placement,
-MSI state, admin requests and queue cursors. Queue entries and PRP
+at offset 102 is 24 for a VirtIO block adapter, 304 for NVMe with INTx
+or MSI, 360 for NVMe with MSI-X and zero for PIIX or AHCI. The NVMe
+record preserves BAR placement, interrupt state, admin requests and
+queue cursors. The MSI-X extension retains all three table entries,
+their masks and pending bits. Queue entries and PRP
 lists travel with RAM. The disk stays in the first OSST media slot.
 The caller can choose a fresh
 `--shell`, `--dialog` or `--frame` plan. Host input schedules, partial
@@ -415,7 +417,7 @@ in this order.
 | 2048 | [OSST storage controllers](../../devices/storage_state/) |
 | Variable | Firmware CODE, then VARS |
 | 0 or 64 | [HPET](../../devices/hpet/checkpoint.omg) |
-| 0, 24 or 304 | [VirtIO PCI transport](../../devices/virtio_blk/state.omg) or [NVMe transport](../../devices/nvme/checkpoint.omg) |
+| 0, 24, 304 or 360 | [VirtIO PCI transport](../../devices/virtio_blk/state.omg) or [NVMe transport](../../devices/nvme/checkpoint.omg) |
 | 0 or 56 | [Isolated Ethernet](../pc/net_state.omg), PCI state, both queues and frame counters |
 | Variable | Sparse RAM and VRAM page streams |
 | Variable | Raw or OSAD primary followed by any raw secondary disk |

@@ -180,7 +180,7 @@ machine express_bar<'m>(
     let hole: bool8 = bar >= 0x100000u64 && bar >= |physical|::low_size(installed) && bar <= TOP - |flash|::MAX_SIZE - 16384u64;
     let upper: bool8 = bar >= TOP && bar >= |physical|::ram_end(installed);
     let width: bool8 = access.width == |bus|::BusWidth::Word32 || (access.width == |bus|::BusWidth::Doubleword64 && (access.address & 7u64) == 0u64
-        && access.address -% bar < 4096u64);
+        && (access.address -% bar < 4096u64 || (system.express.msix.present && access.address -% bar >= 8192u64)));
     (hole || upper) && width && system.memory.ram.base == 0u64 && |nvme|::claims(@system.express, access.address)
 }
 
@@ -750,16 +750,21 @@ machine legacy<'m>(
             match system.express.present {
                 true -> {
                     _ = |pic|::set_irq(@mutable board.devices.pic, |nvme|::IRQ, |nvme|::interrupt(@system.express));
-                    let pending: bool8 = |nvme|::pending(@system.express);
-                    interrupt_storage(
-                        @mutable system.express.msi,
-                        system.express.command,
-                        pending,
-                        @mutable system.express.messages,
-                        @mutable system.express.refused,
-                        @mutable system.local,
-                        @mutable system.cores
-                    );
+                    match system.express.msix.present {
+                        true -> interrupt_vectors(@mutable system.express, @mutable system.local, @mutable system.cores, 0u32),
+                        false -> {
+                            let pending: bool8 = |nvme|::pending(@system.express);
+                            interrupt_storage(
+                                @mutable system.express.msi,
+                                system.express.command,
+                                pending,
+                                @mutable system.express.messages,
+                                @mutable system.express.refused,
+                                @mutable system.local,
+                                @mutable system.cores
+                            );
+                        }
+                    };
                 },
                 false -> {
                     _ = |pic|::set_irq(@mutable board.devices.pic, |ahci|::IRQ, |ahci|::interrupt(@system.sata));
@@ -779,6 +784,28 @@ machine legacy<'m>(
         false -> {}
     };
     result
+}
+
+// MSI-X uses one independent edge per unmasked pending vector.
+machine interrupt_vectors(
+    d: @mutable |express|::Device,
+    local: @mutable |lapic|::Local,
+    cores: @mutable |cluster|::Pair,
+    index: u32
+)
+    requires index < 3u32
+    terminates by 3u32 - index
+    reaches none
+{
+    mutable edge: |msi|::Capability = |nvme|::take_msix(d, index);
+    match edge.present {
+        true -> interrupt_storage(@mutable edge, d.command, true, @mutable d.messages, @mutable d.refused, local, cores),
+        false -> {}
+    };
+    transition index < 2u32 && d.msix.pending != 0u32 {
+        true -> interrupt_vectors(d, local, cores, index + 1u32),
+        false -> {}
+    }
 }
 
 // Consume a single edge, regardless of the number of recipients. The

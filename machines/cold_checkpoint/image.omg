@@ -69,6 +69,7 @@ public data Header [copy] {
     virtio: bool8;
     nvme: bool8;
     nvme_msi: bool8;
+    nvme_msix: bool8;
     boot: u8;
     network: bool8;
     network_start: u64;
@@ -124,8 +125,8 @@ public machine header(
         let disks: u64 = |b|::load_u64_le(src, 112u64);
         let ok: bool8 = |b|::load_u64_le(src, 8u64) == MAGIC && |flash|::layout(code, vars).valid && |pages|::large_bank(ram) && |pages|::supported(vram)
             && |order|::valid(src[90]) && (src[91] & 0x71u8) == 0u8 && (!keyboard || tablet) && split >= start && split <= src.length && src.length <= MAX_IMAGE
-            && disks <= src.length -% split && (timers == 0u64 || timers == |hp|::SIZE) && (block == 0u64 || block == |virtio|::SIZE || block == |transport|::NVME)
-            && (network == 0u64 || network == |ethernet|::SIZE);
+            && disks <= src.length -% split && (timers == 0u64 || timers == |hp|::SIZE) && (block == 0u64 || block == |virtio|::SIZE || block == |transport|::NVME
+            || block == |transport|::MSIX) && (network == 0u64 || network == |ethernet|::SIZE);
         Header {
             valid: ok,
             dual: dual,
@@ -142,7 +143,8 @@ public machine header(
             code: code,
             vars: vars,
             virtio: block == |virtio|::SIZE,
-            nvme: block == |transport|::NVME,
+            nvme: block == |transport|::NVME || block == |transport|::MSIX,
+            nvme_msix: block == |transport|::MSIX,
             nvme_msi: block == |transport|::NVME && capability < src.length && (src[capability] & 1u8) != 0u8,
             transport_start: transport,
             ram: ram,
@@ -570,7 +572,8 @@ machine restore_candidate<'m>(
         !supported(@$system) || h.ram != system.memory.ram.data_bytes.length || h.vram != system.vram.length || h.vars != system.memory.rom.vars.length || h.code != system.memory.rom.code.length ->
             Status::Machine,
         |b|::load_u64_le(src, 0u64) != |codec|::fnv1a_hash_bytes(@src[8..]) -> Status::Checksum,
-        h.nvme != system.express.present || h.nvme_msi != system.express.msi.present || ((h.boot != 0u8 || h.nvme) && !topology(src).valid) -> Status::Storage,
+        h.nvme != system.express.present || h.nvme_msi != system.express.msi.present || h.nvme_msix != system.express.msix.present || ((h.boot != 0u8 || h.nvme) && !topology(src).valid) ->
+            Status::Storage,
         |b|::load_u64_le(src, 56u64) != system.disc.length || |b|::load_u64_le(src, 64u64) != |codec|::fnv1a_hash_bytes(system.disc) -> Status::Disc,
         FIXED <= end && end <= src.length && end <= timers && timers <= h.transport_start && h.transport_start <= src.length && h.transport_start <= h.network_start && h.network_start <= src.length && h.network_start <= h.tablet_start && h.tablet_start <= src.length && h.tablet_start <= h.partner_start && h.partner_start <= h.ram_start && h.ram_start <= src.length && h.ram_start <= h.vram_start && h.vram_start <= h.disk_start && h.disk_start <= src.length -> {
             let ready: bool8 = |slice|::bytes_equal(@src[FIXED..end], system.memory.rom.code) && |pages|::validate_bank(h.ram, @src[h.ram_start..h.vram_start])

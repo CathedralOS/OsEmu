@@ -1,0 +1,137 @@
+// Gregorian calendar with a four-digit year, wrapping after 9999.
+// Weekday is separately programmable as on a PC RTC (Sunday = 1).
+public data DateTime [copy] {
+    year: u64;
+    month: u64;
+    day: u64;
+    weekday: u64;
+    hour: u64;
+    minute: u64;
+    second: u64;
+}
+
+public machine epoch(
+) -> DateTime
+    reaches none
+{
+    DateTime { year: 2000u64, month: 1u64, day: 1u64, weekday: 7u64, .. }
+}
+
+machine month_length(
+    year: u64,
+    month: u64
+) -> u64
+    reaches none
+{
+    let leap: bool8 = year % 4u64 == 0u64 && (year % 100u64 != 0u64 || year % 400u64 == 0u64);
+    transition {
+        month == 2u64 && leap -> 29u64,
+        month == 2u64 -> 28u64,
+        month == 4u64 || month == 6u64 || month == 9u64 || month == 11u64 -> 30u64,
+        _ -> 31u64
+    }
+}
+
+public machine valid(
+    time: @DateTime
+) -> bool8
+    reaches none
+{
+    time.year < 10000u64 && time.month >= 1u64 && time.month <= 12u64 && time.day >= 1u64 && time.day <= month_length(time.year, time.month) && time.weekday >= 1u64
+        && time.weekday <= 7u64 && time.hour < 24u64 && time.minute < 60u64 && time.second < 60u64
+}
+
+public machine seconds(
+    time: @DateTime
+) -> u64
+    reaches none
+{
+    time.hour *% 3600u64 +% time.minute *% 60u64 +% time.second
+}
+
+// Day 0 is 0000-01-01. Count leap years in [0, year) including year 0.
+machine jan1(
+    year: u64
+) -> u64
+    reaches none
+{
+    year *% 365u64 +% ((year +% 3u64) / 4u64) -% ((year +% 99u64) / 100u64) +% ((year +% 399u64) / 400u64)
+}
+
+machine before_month(
+    year: u64,
+    month: u64
+) -> u64
+    reaches none
+{
+    let leap_adjustment: u64 = match month_length(year, 2u64) == 29u64 {
+        true -> 1u64,
+        false -> 2u64
+    };
+    transition {
+        month == 1u64 -> 0u64,
+        month == 2u64 -> 31u64,
+        _ -> (367u64 *% month -% 362u64) / 12u64 -% leap_adjustment
+    }
+}
+
+// Binary search has bounded cost even when advancing billions of days.
+machine year_at(
+    ordinal: u64,
+    low: u64,
+    high: u64,
+    left: u64
+) -> u64
+    terminates by left
+    reaches none
+{
+    let mid: u64 = (low +% high) / 2u64;
+    let first: u64 = jan1(mid);
+    transition {
+        left == 0u64 || high <= low +% 1u64 -> low,
+        ordinal < first -> year_at(ordinal, low, mid, left - 1u64),
+        _ -> year_at(ordinal, mid, high, left - 1u64)
+    }
+}
+
+machine month_at(
+    year: u64,
+    ordinal: u64,
+    month: u64
+) -> u64
+    terminates by month
+    reaches none
+{
+    let first: u64 = before_month(year, month);
+    transition {
+        month <= 1u64 || ordinal >= first -> month,
+        _ -> month_at(year, ordinal, month - 1u64)
+    }
+}
+
+public machine advance(
+    time: @mutable DateTime,
+    elapsed: u64
+)
+    reaches none
+{
+    let total: u64 = seconds(time) +% (elapsed % 86400u64);
+    let days: u64 = elapsed / 86400u64 +% total / 86400u64;
+    time.hour = (total / 3600u64) % 24u64;
+    time.minute = (total / 60u64) % 60u64;
+    time.second = total % 60u64;
+    match days != 0u64 {
+        true -> {
+            let today: u64 = jan1(time.year) +% before_month(time.year, time.month) +% time.day -% 1u64;
+            let ordinal: u64 = (today +% days) % 3652425u64;
+            let year: u64 = year_at(ordinal, 0u64, 10000u64, 14u64);
+            let in_year: u64 = ordinal -% jan1(year);
+            let month: u64 = month_at(year, in_year, 12u64);
+            time.year = year;
+            time.month = month;
+            time.day = in_year -% before_month(year, month) +% 1u64;
+            time.weekday = ((time.weekday -% 1u64 +% days) % 7u64) +% 1u64;
+        },
+        false -> {}
+    };
+}

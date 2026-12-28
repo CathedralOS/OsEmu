@@ -4,6 +4,7 @@ use uart.omg;
 use pic.omg;
 use pit.omg;
 use {osemu_ps2}/ps2.omg;
+use {osemu_rtc}/rtc.omg;
 
 public data Devices [copy] {
     com1: |uart|::Uart;
@@ -11,6 +12,7 @@ public data Devices [copy] {
     pit: |pit|::Timer;
     input: |ps2|::Controller;
     post: u8;
+    clock: |rtc|::Rtc;
 }
 
 public data Read [copy] {
@@ -33,8 +35,18 @@ public machine reset(
         pic: |pic|::reset(),
         input: |ps2|::reset(),
         post: 0u8,
+        clock: |rtc|::reset(256u64),
         pit: |pit|::reset()
     }
+}
+
+machine sync_rtc(
+    devices: @mutable Devices
+)
+    reaches none
+{
+    let active: bool8 = |rtc|::interrupt(@devices.clock);
+    _ = |pic|::set_irq(@mutable devices.pic, 8u8, active);
 }
 
 machine sync_input(
@@ -106,6 +118,11 @@ public machine read(
     reaches none
 {
     let result: Read = match {
+        port == |rtc|::INDEX || port == |rtc|::DATA -> {
+            let byte: |rtc|::Read = |rtc|::read(@mutable devices.clock, port);
+            sync_rtc(devices);
+            Read { handled: byte.handled, value: byte.value }
+        },
         port == |ps2|::DATA || port == |ps2|::COMMAND -> {
             // A data read drains one output byte. A queued successor must
             // produce its own edge even when it has the same source.
@@ -143,6 +160,11 @@ public machine write(
     reaches none
 {
     let result: Write = match {
+        port == |rtc|::INDEX || port == |rtc|::DATA -> {
+            let ok: bool8 = |rtc|::write(@mutable devices.clock, port, value);
+            sync_rtc(devices);
+            Write { handled: ok, transmitted: false, value: value }
+        },
         // POST codes and the conventional ISA I/O delay write. Time remains
         // under caller control and the last byte is visible to diagnostics.
         port == 0x80u16 -> {
@@ -199,6 +221,35 @@ public machine acknowledge(
     |pic|::acknowledge(@mutable devices.pic)
 }
 
+// A masked PIT must not prevent a later RTC interrupt from waking HLT.
+// Probe a copy of the PIC to respect both masks and in-service priority.
+public machine next_wake(
+    devices: @Devices
+) -> u64
+    reaches none
+{
+    let first: u64 = |pit|::until_irq0(@devices.pit);
+    let second: u64 = |rtc|::until_irq8_pit(@devices.clock);
+    let timer: bool8 = first > 0u64 && visible(devices.pic, 0u8);
+    let clock: bool8 = second > 0u64 && visible(devices.pic, 8u8);
+    transition {
+        timer && (!clock || first <= second) -> first,
+        clock -> second,
+        _ -> 0u64
+    }
+
+    machine visible(
+        pair: |pic|::Pair,
+        line: u8
+    ) -> bool8
+        reaches none
+    {
+        mutable probe: |pic|::Pair = pair;
+        _ = |pic|::set_irq(@mutable probe, line, true);
+        |pic|::interrupt(@probe)
+    }
+}
+
 // Advance a whole number of PIT input clocks. Multiple rising edges leave
 // exactly one request pending in the edge-triggered 8259A.
 public machine tick(
@@ -208,6 +259,8 @@ public machine tick(
     reaches none
 {
     let pulse: bool8 = |pit|::tick(@mutable devices.pit, pit_clocks);
+    |rtc|::tick_pit(@mutable devices.clock, pit_clocks);
+    sync_rtc(devices);
     match pulse {
         true -> {
             _ = |pic|::set_irq(@mutable devices.pic, 0u8, true);

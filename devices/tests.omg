@@ -330,3 +330,31 @@ machine test_ps2_input_irq_edges()
         send(pc, 0x20u16, 0x20u8);
     }
 }
+
+machine test_masked_pit_does_not_hide_rtc()
+    satisfies DeviceTests::run
+{
+    mutable pc: |ports|::Devices = |ports|::reset();
+    remap(@mutable pc);
+    send(@mutable pc, 0x21u16, 0xFBu8);
+    send(@mutable pc, 0xA1u16, 0xFEu8);
+    send(@mutable pc, 0x43u16, 0x34u8);
+    send(@mutable pc, 0x40u16, 0x9Cu8);
+    send(@mutable pc, 0x40u16, 0x2Eu8);
+    send(@mutable pc, 0x70u16, 11u8);
+    send(@mutable pc, 0x71u16, 0x12u8);
+    check(|ports|::next_wake(@pc) == 1193182u64);
+    send(@mutable pc, 0x21u16, 0xFAu8);
+    check(|ports|::next_wake(@pc) == 11933u64);
+    send(@mutable pc, 0x21u16, 0xFBu8);
+    |ports|::tick(@mutable pc, 1193181u64);
+    check(!|ports|::interrupt(@pc) && |ports|::next_wake(@pc) == 1u64);
+    |ports|::tick(@mutable pc, 1u64);
+    check(|ports|::interrupt(@pc) && |ports|::acknowledge(@mutable pc) == 0x28u8);
+    send(@mutable pc, 0x70u16, 12u8);
+    check(|ports|::read(@mutable pc, 0x71u16).value == 0xD0u8);
+    check(|ports|::next_wake(@pc) == 0u64);
+    send(@mutable pc, 0xA0u16, 0x20u8);
+    send(@mutable pc, 0x20u16, 0x20u8);
+    check(!|ports|::interrupt(@pc) && |ports|::next_wake(@pc) == 1193182u64);
+}

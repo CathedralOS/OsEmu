@@ -1,0 +1,245 @@
+use rtc.omg;
+use calendar.omg;
+
+public trait RtcTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine expect(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine read(
+    clock: @mutable |rtc|::Rtc,
+    index: u8
+) -> u8
+    crashes? Trap
+{
+    expect(|rtc|::write(clock, 0x70u16, index));
+    let result: |rtc|::Read = |rtc|::read(clock, 0x71u16);
+    expect(result.handled);
+    result.value
+}
+
+machine put(
+    clock: @mutable |rtc|::Rtc,
+    index: u8,
+    value: u8
+)
+    crashes? Trap
+{
+    expect(|rtc|::write(clock, 0x70u16, index));
+    expect(|rtc|::write(clock, 0x71u16, value));
+}
+
+machine test_update()
+    satisfies RtcTests::run
+{
+    mutable clock: |rtc|::Rtc = |rtc|::reset(256u64);
+    put(@mutable clock, 11u8, 0x12u8);
+    expect(|rtc|::until_irq8_pit(@clock) == 1193182u64);
+    |rtc|::tick_pit(@mutable clock, 1193182u64);
+    expect(|rtc|::interrupt(@clock));
+    expect(read(@mutable clock, 0u8) == 1u8);
+    expect(read(@mutable clock, 12u8) == 0xD0u8);
+    expect(!|rtc|::interrupt(@clock));
+}
+
+machine test_cmos_memory_battery_and_nmi()
+    satisfies RtcTests::run
+{
+    mutable clock: |rtc|::Rtc = |rtc|::reset(256u64);
+    expect(read(@mutable clock, 0x8Du8) == 128u8);
+    expect(|rtc|::nmi_masked(@clock));
+    |rtc|::set_battery(@mutable clock, false);
+    put(@mutable clock, 13u8, 128u8);
+    expect(read(@mutable clock, 13u8) == 0u8);
+    expect(!|rtc|::nmi_masked(@clock));
+    expect(read(@mutable clock, 0x15u8) == 0x80u8);
+    expect(read(@mutable clock, 0x16u8) == 2u8);
+    expect(read(@mutable clock, 0x17u8) == 0xFFu8);
+    expect(read(@mutable clock, 0x18u8) == 0xFFu8);
+    expect(read(@mutable clock, 0x30u8) == 0xFFu8);
+    expect(read(@mutable clock, 0x31u8) == 0xFFu8);
+    expect(read(@mutable clock, 0x34u8) == 0u8);
+    expect(read(@mutable clock, 0x35u8) == 0x0Fu8);
+    expect(read(@mutable clock, 0x2Eu8) == 2u8);
+    expect(read(@mutable clock, 0x2Fu8) == 0x86u8);
+    put(@mutable clock, 0xFFu8, 0xA5u8);
+    expect(read(@mutable clock, 0x7Fu8) == 0xA5u8);
+    let miss: |rtc|::Read = |rtc|::read(@mutable clock, 0x72u16);
+    expect(!miss.handled && !|rtc|::write(@mutable clock, 0x72u16, 0xFFu8));
+    mutable small: |rtc|::Rtc = |rtc|::reset(16u64);
+    expect(read(@mutable small, 0x31u8) == 0x3Cu8);
+    expect(read(@mutable small, 0x35u8) == 0u8);
+}
+
+machine test_uip_divider_and_set()
+    satisfies RtcTests::run
+{
+    mutable clock: |rtc|::Rtc = |rtc|::reset(64u64);
+    |rtc|::tick(@mutable clock, 32759u64);
+    expect(read(@mutable clock, 10u8) == 0x26u8);
+    |rtc|::tick(@mutable clock, 1u64);
+    expect(read(@mutable clock, 10u8) == 0xA6u8);
+    put(@mutable clock, 11u8, 0x92u8);
+    expect(read(@mutable clock, 11u8) == 0x82u8);
+    expect(read(@mutable clock, 10u8) == 0x26u8);
+    |rtc|::tick(@mutable clock, 8u64 + 32768u64);
+    expect(read(@mutable clock, 0u8) == 0u8);
+    expect(read(@mutable clock, 12u8) == 64u8);
+    put(@mutable clock, 10u8, 0x76u8);
+    put(@mutable clock, 11u8, 0x12u8);
+    |rtc|::tick(@mutable clock, 32768u64);
+    expect(|rtc|::until_irq8(@clock) == 0u64 && !|rtc|::interrupt(@clock));
+    put(@mutable clock, 10u8, 0x26u8);
+    expect(|rtc|::until_irq8(@clock) == 16384u64);
+    |rtc|::tick(@mutable clock, 16384u64);
+    expect(|rtc|::interrupt(@clock) && read(@mutable clock, 0u8) == 1u8);
+}
+
+machine test_bcd_binary_12h_noon_midnight_and_invalid_writes()
+    satisfies RtcTests::run
+{
+    mutable clock: |rtc|::Rtc = |rtc|::reset(256u64);
+    put(@mutable clock, 11u8, 0x80u8);
+    expect(read(@mutable clock, 4u8) == 0x12u8);
+    put(@mutable clock, 4u8, 0x11u8);
+    put(@mutable clock, 2u8, 0x59u8);
+    put(@mutable clock, 0u8, 0x59u8);
+    expect(!|rtc|::write(@mutable clock, 0x71u16, 0x5Au8));
+    expect(read(@mutable clock, 0u8) == 0x59u8);
+    put(@mutable clock, 11u8, 0u8);
+    |rtc|::tick(@mutable clock, 32768u64);
+    expect(read(@mutable clock, 4u8) == 0x92u8);
+    put(@mutable clock, 11u8, 4u8);
+    expect(read(@mutable clock, 4u8) == 0x8Cu8);
+    put(@mutable clock, 4u8, 0x8Bu8);
+    put(@mutable clock, 11u8, 6u8);
+    expect(read(@mutable clock, 4u8) == 23u8);
+    |rtc|::tick(@mutable clock, 3600u64 * 32768u64);
+    expect(read(@mutable clock, 4u8) == 0u8);
+    expect(read(@mutable clock, 7u8) == 2u8);
+    expect(read(@mutable clock, 6u8) == 1u8);
+    put(@mutable clock, 11u8, 0x82u8);
+    put(@mutable clock, 7u8, 0x31u8);
+    put(@mutable clock, 8u8, 2u8);
+    expect(|rtc|::write(@mutable clock, 0x70u16, 11u8));
+    expect(!|rtc|::write(@mutable clock, 0x71u16, 2u8));
+    expect(read(@mutable clock, 11u8) == 0x82u8);
+    put(@mutable clock, 7u8, 0x29u8);
+    put(@mutable clock, 11u8, 2u8);
+}
+
+machine test_leap_year_century_and_calendar_wrap()
+    satisfies RtcTests::run
+{
+    mutable clock: |rtc|::Rtc = |rtc|::reset(256u64);
+    put(@mutable clock, 8u8, 2u8);
+    put(@mutable clock, 7u8, 0x28u8);
+    |rtc|::tick(@mutable clock, 86400u64 * 32768u64);
+    expect(read(@mutable clock, 7u8) == 0x29u8 && read(@mutable clock, 8u8) == 2u8);
+    |rtc|::tick(@mutable clock, 86400u64 * 32768u64);
+    expect(read(@mutable clock, 7u8) == 1u8 && read(@mutable clock, 8u8) == 3u8);
+    put(@mutable clock, 0x32u8, 0x21u8);
+    put(@mutable clock, 8u8, 2u8);
+    put(@mutable clock, 7u8, 0x28u8);
+    |rtc|::tick(@mutable clock, 86400u64 * 32768u64);
+    expect(read(@mutable clock, 7u8) == 1u8 && read(@mutable clock, 8u8) == 3u8);
+    let eve: |calendar|::DateTime = |calendar|::DateTime {
+        year: 9999u64,
+        month: 12u64,
+        day: 31u64,
+        weekday: 6u64,
+        hour: 23u64,
+        minute: 59u64,
+        second: 59u64
+    };
+    expect(|rtc|::set_time(@mutable clock, eve));
+    |rtc|::tick(@mutable clock, 32768u64);
+    expect(read(@mutable clock, 0x32u8) == 0u8 && read(@mutable clock, 9u8) == 0u8);
+    expect(read(@mutable clock, 8u8) == 1u8 && read(@mutable clock, 7u8) == 1u8);
+    expect(clock.time.weekday == 7u64 && clock.time.hour == 0u64);
+}
+
+machine test_periodic_latch_mask_rate_and_exact_pit_deadline()
+    satisfies RtcTests::run
+{
+    mutable clock: |rtc|::Rtc = |rtc|::reset(256u64);
+    |rtc|::tick(@mutable clock, 32u64);
+    expect(!|rtc|::interrupt(@clock));
+    put(@mutable clock, 11u8, 0x42u8);
+    expect(|rtc|::interrupt(@clock));
+    expect(read(@mutable clock, 12u8) == 0xC0u8);
+    expect(read(@mutable clock, 12u8) == 0u8);
+    expect(|rtc|::until_irq8_pit(@clock) == 1166u64);
+    |rtc|::tick_pit(@mutable clock, 1165u64);
+    expect(!|rtc|::interrupt(@clock) && |rtc|::until_irq8_pit(@clock) == 1u64);
+    |rtc|::tick_pit(@mutable clock, 1u64);
+    expect(|rtc|::interrupt(@clock) && |rtc|::until_irq8_pit(@clock) == 0u64);
+    expect(read(@mutable clock, 12u8) == 0xC0u8);
+    put(@mutable clock, 10u8, 0x21u8);
+    expect(|rtc|::until_irq8(@clock) == 64u64);
+    put(@mutable clock, 10u8, 0x22u8);
+    expect(|rtc|::until_irq8(@clock) == 192u64);
+    put(@mutable clock, 10u8, 0x20u8);
+    expect(|rtc|::until_irq8(@clock) == 0u64);
+}
+
+machine test_alarm_wildcards_and_elapsed_intervals()
+    satisfies RtcTests::run
+{
+    mutable clock: |rtc|::Rtc = |rtc|::reset(256u64);
+    put(@mutable clock, 10u8, 0x20u8);
+    put(@mutable clock, 4u8, 0x12u8);
+    put(@mutable clock, 2u8, 0x30u8);
+    put(@mutable clock, 0u8, 0x59u8);
+    put(@mutable clock, 5u8, 0x13u8);
+    put(@mutable clock, 3u8, 0xC0u8);
+    put(@mutable clock, 1u8, 0x45u8);
+    put(@mutable clock, 11u8, 0x22u8);
+    expect(|rtc|::until_irq8(@clock) == 1786u64 * 32768u64);
+    |rtc|::tick(@mutable clock, 1786u64 * 32768u64 - 1u64);
+    expect(!|rtc|::interrupt(@clock) && |rtc|::until_irq8(@clock) == 1u64);
+    |rtc|::tick(@mutable clock, 3u64 * 32768u64 + 1u64);
+    expect(|rtc|::interrupt(@clock) && read(@mutable clock, 12u8) == 0xB0u8);
+    expect(|rtc|::until_irq8(@clock) == 57u64 * 32768u64);
+    put(@mutable clock, 5u8, 0xFFu8);
+    put(@mutable clock, 1u8, 0xFFu8);
+    expect(|rtc|::until_irq8(@clock) == 32768u64);
+    put(@mutable clock, 3u8, 0x60u8);
+    expect(|rtc|::until_irq8(@clock) == 0u64);
+    put(@mutable clock, 3u8, 0x30u8);
+    put(@mutable clock, 5u8, 0x81u8);
+    put(@mutable clock, 11u8, 0x20u8);
+    expect(|rtc|::until_irq8(@clock) == 1752u64 * 32768u64);
+}
+
+machine test_full_width_clock_advances_compose()
+    satisfies RtcTests::run
+{
+    mutable once: |rtc|::Rtc = |rtc|::reset(256u64);
+    mutable split: |rtc|::Rtc = |rtc|::reset(256u64);
+    |rtc|::tick_pit(@mutable once, 0xFFFF_FFFF_FFFF_FFFFu64);
+    |rtc|::tick_pit(@mutable split, 0x8000_0000_0000_0000u64);
+    |rtc|::tick_pit(@mutable split, 0x7FFF_FFFF_FFFF_FFFFu64);
+    expect(once.phase == split.phase && once.pit_remainder == split.pit_remainder);
+    expect(once.time.year == split.time.year && once.time.month == split.time.month && once.time.day == split.time.day);
+    expect(once.time.weekday == split.time.weekday && |calendar|::seconds(@once.time) == |calendar|::seconds(@split.time));
+    expect(|calendar|::valid(@once.time));
+    expect(read(@mutable once, 12u8) == 0x70u8 && read(@mutable split, 12u8) == 0x70u8);
+}

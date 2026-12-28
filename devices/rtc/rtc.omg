@@ -1,0 +1,336 @@
+// PC/AT RTC and 128-byte CMOS, modeled on the DS12C887. No host clock.
+// The board explicitly advances the crystal or supplies PIT input clocks.
+use calendar.omg;
+use format.omg;
+
+public const INDEX: u16 = 0x70u16;
+public const DATA: u16 = 0x71u16;
+public const CRYSTAL_HZ: u64 = 32768u64;
+public const PIT_HZ: u64 = 1193182u64;
+
+public data Rtc [copy] {
+    time: |calendar|::DateTime;
+    cmos: [u8; 128];
+    selector: u8;
+    phase: u64;
+    pit_remainder: u64;
+    battery: bool8;
+}
+
+public data Read [copy] {
+    handled: bool8;
+    value: u8;
+}
+
+machine checksum(
+    bytes: @[u8; 128],
+    index: u64,
+    sum: u64
+) -> u64
+    requires index <= 46u64
+    terminates by 46u64 - index
+    reaches none
+{
+    transition index < 46u64 {
+        true -> checksum(bytes, index + 1u64, sum +% (bytes[index] as u64)),
+        false -> sum
+    }
+}
+
+public machine reset(
+    memory_mib: u64
+) -> Rtc
+    reaches none
+{
+    let date: |calendar|::DateTime = |calendar|::epoch();
+    mutable rtc: Rtc = Rtc { time: date, battery: true, .. };
+    let size: u64 = match memory_mib <= 4096u64 {
+        true -> memory_mib,
+        false -> 4096u64
+    };
+    let extended: u64 = match {
+        size <= 1u64 -> 0u64,
+        size >= 65u64 -> 65535u64,
+        _ -> (size -% 1u64) <<% 10u64
+    };
+    let above16: u64 = match size > 16u64 {
+        true -> (size -% 16u64) <<% 4u64,
+        false -> 0u64
+    };
+    rtc.cmos[10] = 0x26u8;
+    rtc.cmos[11] = 2u8;
+    // FPU + pointing device, 640 KiB base, extended KiB and the SeaBIOS
+    // fallback count of 64 KiB units above 16 MiB.
+    rtc.cmos[0x14] = 6u8;
+    rtc.cmos[0x15] = 0x80u8;
+    rtc.cmos[0x16] = 2u8;
+    rtc.cmos[0x17] = (extended & 255u64) as u8;
+    rtc.cmos[0x18] = ((extended >> 8u64) & 255u64) as u8;
+    rtc.cmos[0x30] = rtc.cmos[0x17];
+    rtc.cmos[0x31] = rtc.cmos[0x18];
+    rtc.cmos[0x34] = (above16 & 255u64) as u8;
+    rtc.cmos[0x35] = ((above16 >> 8u64) & 255u64) as u8;
+    let sum: u64 = checksum(@rtc.cmos, 16u64, 0u64);
+    rtc.cmos[0x2E] = ((sum >> 8u64) & 255u64) as u8;
+    rtc.cmos[0x2F] = (sum & 255u64) as u8;
+    rtc
+}
+
+public machine set_time(
+    rtc: @mutable Rtc,
+    value: |calendar|::DateTime
+) -> bool8
+    reaches none
+{
+    let valid: bool8 = |calendar|::valid(@value);
+    match valid {
+        true -> {
+            rtc.time = value;
+            rtc.phase = 0u64;
+            rtc.pit_remainder = 0u64;
+        },
+        false -> {}
+    };
+    valid
+}
+
+public machine set_battery(
+    rtc: @mutable Rtc,
+    good: bool8
+)
+    reaches none
+{
+    rtc.battery = good;
+}
+
+public machine nmi_masked(
+    rtc: @Rtc
+) -> bool8
+    reaches none
+{
+    (rtc.selector & 128u8) != 0u8
+}
+
+public machine interrupt(
+    rtc: @Rtc
+) -> bool8
+    reaches none
+{
+    (rtc.cmos[12] & rtc.cmos[11] & 0x70u8) != 0u8
+}
+
+machine running(
+    rtc: @Rtc
+) -> bool8
+    reaches none
+{
+    (rtc.cmos[10] & 0x70u8) == 0x20u8
+}
+
+machine time_field(
+    index: u8
+) -> bool8
+    reaches none
+{
+    index == 0u8 || index == 2u8 || index == 4u8 || (index >= 6u8 && index <= 9u8) || index == 0x32u8
+}
+
+public machine read(
+    rtc: @mutable Rtc,
+    port: u16
+) -> Read
+    reaches none
+{
+    let index: u8 = rtc.selector & 127u8;
+    let mode: u8 = rtc.cmos[11];
+    // UIP rises eight 32768 Hz clocks before the one-second boundary.
+    let uip: bool8 = running(rtc) && (mode & 128u8) == 0u8 && rtc.phase >= 32760u64;
+    let irq: u8 = match interrupt(rtc) {
+        true -> 128u8,
+        false -> 0u8
+    };
+    let value: u8 = match {
+        port == INDEX -> rtc.selector,
+        port != DATA -> 0xFFu8,
+        time_field(index) -> |format|::read(@rtc.time, index, mode),
+        index == 10u8 && uip -> rtc.cmos[10] | 128u8,
+        index == 12u8 -> {
+            let status: u8 = rtc.cmos[12] | irq;
+            rtc.cmos[12] = 0u8;
+            status
+        },
+        index == 13u8 && rtc.battery -> 128u8,
+        index == 13u8 -> 0u8,
+        _ -> rtc.cmos[(index as u64) & 127u64]
+    };
+    Read { handled: port == INDEX || port == DATA, value: value }
+}
+
+machine change_time(
+    rtc: @mutable Rtc,
+    index: u8,
+    value: u8
+) -> bool8
+    reaches none
+{
+    mutable next: |calendar|::DateTime = rtc.time;
+    let mode: u8 = rtc.cmos[11];
+    let accepted: bool8 = |format|::write(@mutable next, index, mode, value) && ((mode & 128u8) != 0u8 || |calendar|::valid(@next));
+    match accepted {
+        true -> {
+            rtc.time = next;
+        },
+        false -> {}
+    };
+    accepted
+}
+
+public machine write(
+    rtc: @mutable Rtc,
+    port: u16,
+    value: u8
+) -> bool8
+    reaches none
+{
+    let index: u8 = rtc.selector & 127u8;
+    let accepted: bool8 = match {
+        port == INDEX -> {
+            rtc.selector = value;
+            true
+        },
+        port != DATA -> false,
+        time_field(index) -> change_time(rtc, index, value),
+        index == 10u8 -> {
+            // Releasing a reset divider yields a first update after 500 ms.
+            match (rtc.cmos[10] & 0x60u8) == 0x60u8 && (value & 0x70u8) == 0x20u8 {
+                true -> {
+                    rtc.phase = 16384u64;
+                },
+                false -> {}
+            };
+            rtc.cmos[10] = value & 127u8;
+            true
+        },
+        index == 11u8 && (value & 128u8) != 0u8 -> {
+            rtc.cmos[11] = value & 0xEFu8;
+            true
+        },
+        index == 11u8 && !|calendar|::valid(@rtc.time) -> false,
+        index == 12u8 || index == 13u8 -> true,
+        _ -> {
+            rtc.cmos[(index as u64) & 127u64] = value;
+            true
+        }
+    };
+    accepted
+}
+
+machine periodic_delay(
+    rtc: @Rtc
+) -> u64
+    reaches none
+{
+    let rate: u64 = (rtc.cmos[10] & 15u8) as u64;
+    let period: u64 = match rate {
+        1u64 -> 128u64,
+        2u64 -> 256u64,
+        _ -> 1u64 <<% ((rate -% 1u64) & 15u64)
+    };
+    transition {
+        rate == 0u64 -> 0u64,
+        period > 0u64 -> period -% (rtc.phase % period),
+        _ -> 0u64
+    }
+}
+
+machine alarm_delay(
+    rtc: @Rtc
+) -> u64
+    reaches none
+{
+    |format|::next_alarm(@rtc.time, rtc.cmos[11], rtc.cmos[5], rtc.cmos[3], rtc.cmos[1])
+}
+
+// Return zero if the line is already high or there is no future rising edge.
+public machine until_irq8(
+    rtc: @Rtc
+) -> u64
+    reaches none
+{
+    let mode: u8 = rtc.cmos[11];
+    let periodic: u64 = periodic_delay(rtc);
+    let alarm: u64 = alarm_delay(rtc);
+    let inactive: bool8 = !running(rtc) || interrupt(rtc);
+    let update: u64 = match {
+        (mode & 128u8) != 0u8 -> 0u64,
+        (mode & 16u8) != 0u8 -> CRYSTAL_HZ -% rtc.phase,
+        (mode & 32u8) != 0u8 && alarm != 0u64 -> alarm *% CRYSTAL_HZ -% rtc.phase,
+        _ -> 0u64
+    };
+    transition {
+        inactive -> 0u64,
+        (mode & 64u8) != 0u8 && periodic != 0u64 && (update == 0u64 || periodic < update) -> periodic,
+        _ -> update
+    }
+}
+
+public machine tick(
+    rtc: @mutable Rtc,
+    clocks: u64
+)
+    reaches none
+{
+    let periodic: u64 = periodic_delay(rtc);
+    let part: u64 = rtc.phase +% (clocks % CRYSTAL_HZ);
+    let seconds: u64 = clocks / CRYSTAL_HZ +% part / CRYSTAL_HZ;
+    match running(rtc) {
+        true -> {
+            rtc.phase = part % CRYSTAL_HZ;
+            match periodic != 0u64 && clocks >= periodic {
+                true -> {
+                    rtc.cmos[12] = rtc.cmos[12] | 64u8;
+                },
+                false -> {}
+            };
+            match seconds != 0u64 && (rtc.cmos[11] & 128u8) == 0u8 {
+                true -> {
+                    let alarm: u64 = alarm_delay(rtc);
+                    let flags: u8 = match alarm != 0u64 && seconds >= alarm {
+                        true -> 0x30u8,
+                        false -> 0x10u8
+                    };
+                    rtc.cmos[12] = rtc.cmos[12] | flags;
+                    |calendar|::advance(@mutable rtc.time, seconds);
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+// Carry the exact rational phase across scheduler calls. Split at whole
+// seconds so even a full-width PIT delta cannot overflow the conversion.
+public machine tick_pit(
+    rtc: @mutable Rtc,
+    clocks: u64
+)
+    reaches none
+{
+    let partial: u64 = (clocks % PIT_HZ) *% CRYSTAL_HZ +% rtc.pit_remainder;
+    let ticks: u64 = (clocks / PIT_HZ) *% CRYSTAL_HZ +% partial / PIT_HZ;
+    rtc.pit_remainder = partial % PIT_HZ;
+    tick(rtc, ticks)
+}
+
+public machine until_irq8_pit(
+    rtc: @Rtc
+) -> u64
+    reaches none
+{
+    let ticks: u64 = until_irq8(rtc);
+    transition ticks == 0u64 {
+        true -> 0u64,
+        false -> (ticks *% PIT_HZ -% rtc.pit_remainder +% CRYSTAL_HZ -% 1u64) / CRYSTAL_HZ
+    }
+}

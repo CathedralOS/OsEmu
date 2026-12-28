@@ -1,0 +1,183 @@
+// Register encodings shared by calendar reads, time setting and alarms.
+use calendar.omg;
+
+machine encode(
+    number: u64,
+    mode: u8
+) -> u8
+    reaches none
+{
+    let value: u64 = match (mode & 4u8) != 0u8 {
+        true -> number,
+        false -> ((number / 10u64) <<% 4u64) | (number % 10u64)
+    };
+    (value & 255u64) as u8
+}
+
+machine decode(
+    value: u8,
+    mode: u8
+) -> u64
+    reaches none
+{
+    let high: u64 = (value >> 4u8) as u64;
+    let low: u64 = (value & 15u8) as u64;
+    transition {
+        (mode & 4u8) != 0u8 -> value as u64,
+        high > 9u64 || low > 9u64 -> 255u64,
+        _ -> high *% 10u64 +% low
+    }
+}
+
+machine hour_byte(
+    hour: u64,
+    mode: u8
+) -> u8
+    reaches none
+{
+    let pm: u8 = match hour >= 12u64 {
+        true -> 128u8,
+        false -> 0u8
+    };
+    let half: u64 = match hour % 12u64 == 0u64 {
+        true -> 12u64,
+        false -> hour % 12u64
+    };
+    let raw: u8 = encode(half, mode);
+    transition (mode & 2u8) != 0u8 {
+        true -> encode(hour, mode),
+        false -> raw | pm
+    }
+}
+
+machine hour_number(
+    value: u8,
+    mode: u8
+) -> u64
+    reaches none
+{
+    let half: u64 = decode(value & 127u8, mode);
+    let base: u64 = match (value & 128u8) != 0u8 {
+        true -> 12u64,
+        false -> 0u64
+    };
+    transition {
+        (mode & 2u8) != 0u8 -> decode(value, mode),
+        half == 0u64 || half > 12u64 -> 255u64,
+        _ -> base +% (half % 12u64)
+    }
+}
+
+public machine read(
+    time: @|calendar|::DateTime,
+    index: u8,
+    mode: u8
+) -> u8
+    reaches none
+{
+    transition index {
+        0u8 -> encode(time.second, mode),
+        2u8 -> encode(time.minute, mode),
+        4u8 -> hour_byte(time.hour, mode),
+        6u8 -> encode(time.weekday, mode),
+        7u8 -> encode(time.day, mode),
+        8u8 -> encode(time.month, mode),
+        9u8 -> encode(time.year % 100u64, mode),
+        0x32u8 -> encode(time.year / 100u64, mode),
+        _ -> 0u8
+    }
+}
+
+public machine write(
+    time: @mutable |calendar|::DateTime,
+    index: u8,
+    mode: u8,
+    raw: u8
+) -> bool8
+    reaches none
+{
+    let value: u64 = decode(raw, mode);
+    let hour: u64 = hour_number(raw, mode);
+    let ok: bool8 = match {
+        index == 0u8 && value < 60u64 -> {
+            time.second = value;
+            true
+        },
+        index == 2u8 && value < 60u64 -> {
+            time.minute = value;
+            true
+        },
+        index == 4u8 && hour < 24u64 -> {
+            time.hour = hour;
+            true
+        },
+        index == 6u8 && value >= 1u64 && value <= 7u64 -> {
+            time.weekday = value;
+            true
+        },
+        index == 7u8 && value >= 1u64 && value <= 31u64 -> {
+            time.day = value;
+            true
+        },
+        index == 8u8 && value >= 1u64 && value <= 12u64 -> {
+            time.month = value;
+            true
+        },
+        index == 9u8 && value < 100u64 -> {
+            time.year = (time.year / 100u64) *% 100u64 +% value;
+            true
+        },
+        index == 0x32u8 && value < 100u64 -> {
+            time.year = value *% 100u64 +% (time.year % 100u64);
+            true
+        },
+        _ -> false
+    };
+    ok
+}
+
+// Earliest strictly future match. Select seconds first, carrying into
+// minutes and hours. Moving to a later minute or hour resets any lower
+// don't-care fields to zero. A malformed alarm never matches.
+public machine next_alarm(
+    time: @|calendar|::DateTime,
+    mode: u8,
+    hour: u8,
+    minute: u8,
+    second: u8
+) -> u64
+    reaches none
+{
+    let h: u64 = match hour >= 192u8 {
+        true -> 0u64,
+        false -> hour_number(hour, mode)
+    };
+    let m: u64 = match minute >= 192u8 {
+        true -> 0u64,
+        false -> decode(minute, mode)
+    };
+    let s: u64 = match second >= 192u8 {
+        true -> 0u64,
+        false -> decode(second, mode)
+    };
+    let now: u64 = |calendar|::seconds(time);
+    let start: u64 = now +% 1u64;
+    let first: u64 = match second >= 192u8 {
+        true -> start,
+        false -> start +% ((s +% 60u64 -% (start % 60u64)) % 60u64)
+    };
+    let min: u64 = (first / 60u64) % 60u64;
+    let middle: u64 = match minute >= 192u8 || min == m {
+        true -> first,
+        false -> first -% (first % 60u64) +% ((m +% 60u64 -% min) % 60u64) *% 60u64 +% s
+    };
+    let hr: u64 = (middle / 3600u64) % 24u64;
+    let last: u64 = match hour >= 192u8 || hr == h {
+        true -> middle,
+        false -> middle -% (middle % 3600u64) +% ((h +% 24u64 -% hr) % 24u64) *% 3600u64 +% m *% 60u64 +% s
+    };
+    transition h < 24u64 && m < 60u64 && s < 60u64 {
+        true -> last -% now,
+        false -> 0u64
+    }
+}

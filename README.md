@@ -35,6 +35,9 @@ omega build --compare-tests devices/build.omg
 The [8254](devices/pit.omg) runs on explicit 1,193,182 Hz input clocks.
 Its binary modes 0, 2 and 3 support counter latching and read-back. IRQ0
 feeds the primary PIC. Callers choose when to advance time with `ports.tick`.
+The [RTC](devices/rtc/) also advances on these ticks. It retains fractional
+crystal clocks and routes its interrupt through IRQ8. A halted CPU can wait
+for the earliest unmasked timer interrupt from either device.
 
 The [i8042](devices/ps2/) accepts scan set 2 key events and mouse movement
 through `ports.key` and `ports.mouse`. The board routes responses to IRQ1
@@ -126,7 +129,7 @@ input. It loads the image at 4 MiB in a 256 MiB PC, installs identity
 translations and enters the relocated image with the x64 EFI calling
 convention. [Synthetic firmware](firmware/uefi/) provides a console, loaded
 image, graphics output, pool, memory map and ExitBootServices. The runner
-advances the PIT to the next edge on interruptible HLT. Active instructions
+advances the clocks to the next eligible interrupt on HLT. Active instructions
 consume no PIT clocks. The CPU executes the guest's own page table code.
 This path skips reset, firmware initialization and disk discovery.
 

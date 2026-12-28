@@ -617,15 +617,15 @@ machine issue<'m>(
         // Only the contiguous low RAM window has a shared code/data
         // view. CODE flash, packed high RAM and PCI apertures stay
         // on the bus for every data transaction.
-        board.processor.code_cache.ram_start == 0x100000u64 && board.processor.code_cache.ram_end <= |physical|::LOW_END -> |cpu|::run_ram_window::<System<'m>,
-        SystemBus::<'m>, LowRam::<'m>, Clock::<'m>>(@mutable board.processor, system, budget - done), _ -> |cpu|::run_window::<System<'m>,
-        SystemBus::<'m>, HighCode::<'m>, Clock::<'m>>(@mutable board.processor, system, budget - done)
+        board.processor.code_cache.ram_start == 0x100000u64 && board.processor.code_cache.ram_end <= |physical|::LOW_END ->
+            |cpu|::run_clocked_window::<System<'m>,
+        SystemBus::<'m>, LowRam::<'m>, Clock::<'m>>(@mutable board.processor, system, budget - done, true), _ -> |cpu|::run_clocked_window::<System<'m>,
+        SystemBus::<'m>, HighCode::<'m>, Clock::<'m>>(@mutable board.processor, system, budget - done, false)
     };
     let reason: |cpu|::Exit = window.reason;
     let steps: u64 = done + window.steps;
-    // Every attempt takes one TSC tick. Only ordinary retiring instructions
-    // can continue inside a CPU window. Partial REP, exceptions and external
-    // interrupts end it, so the offset is correct before any later RDTSC.
+    // Match the clocked CPU window for single attempts and interrupts.
+    // The CPU already charged any partial REP inside its own window.
     let ticks: u64 = start +% window.steps;
     board.processor.tsc_offset = ticks -% board.processor.retired;
     // The first subclock is already included. A window cannot cross

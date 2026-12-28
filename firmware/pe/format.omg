@@ -1,0 +1,117 @@
+// PE32+ offsets are 32 bits. Decode into u64 before adding file positions,
+// RVAs, sizes and section counts. Each reader's caller first checks the
+// enclosing record so a short field can never stand in for a zero field.
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+
+public machine word(
+    file: @[u8],
+    at: u64
+) -> u64
+    reaches none
+{
+    transition file.length >= 2u64 && at <= file.length - 2u64 {
+        false -> 0u64,
+        true -> (file[at] as u64) | ((file[at + 1u64] as u64) << 8u64)
+    }
+}
+
+public machine dword(
+    file: @[u8],
+    at: u64
+) -> u64
+    reaches none
+{
+    let value: u64 = match file.length >= 4u64 && at <= file.length - 4u64 {
+        false -> 0u64,
+        true -> |bytes|::load_u32_le(file, at) as u64
+    };
+    value
+}
+
+public machine qword(
+    file: @[u8],
+    at: u64
+) -> u64
+    reaches none
+{
+    transition file.length >= 8u64 && at <= file.length - 8u64 {
+        false -> 0u64,
+        true -> |bytes|::load_u64_le(file, at)
+    }
+}
+
+public data Layout [copy] {
+    optional: u64;
+    table: u64;
+    count: u64;
+    entry: u64;
+    preferred: u64;
+    alignment: u64;
+    file_alignment: u64;
+    size: u64;
+    headers: u64;
+    stripped: bool8;
+    reloc_rva: u64;
+    reloc_size: u64;
+}
+
+public machine layout(
+    file: @[u8],
+    pe: u64,
+    directories: u64
+) -> Layout
+    reaches none
+{
+    let opt: u64 = pe +% 24u64;
+    let relocation: u64 = match directories > 5u64 {
+        true -> qword(file, opt +% 152u64),
+        false -> 0u64
+    };
+    Layout {
+        optional: opt,
+        table: opt +% word(file, pe +% 20u64),
+        count: word(file, pe +% 6u64),
+        entry: dword(file, opt +% 16u64),
+        preferred: qword(file, opt +% 24u64),
+        alignment: dword(file, opt +% 32u64),
+        file_alignment: dword(file, opt +% 36u64),
+        size: dword(file, opt +% 56u64),
+        headers: dword(file, opt +% 60u64),
+        stripped: (word(file, pe +% 22u64) & 1u64) != 0u64,
+        reloc_rva: relocation & 0xFFFF_FFFFu64,
+        reloc_size: relocation >> 32u64
+    }
+}
+
+public data Section [copy] {
+    rva: u64;
+    size: u64;
+    raw: u64;
+    raw_size: u64;
+    initialized: u64;
+    flags: u64;
+}
+
+public machine section(
+    file: @[u8],
+    layout: Layout,
+    index: u64
+) -> Section
+    reaches none
+{
+    let row: u64 = layout.table +% (40u64 *% index);
+    let size: u64 = dword(file, row +% 8u64);
+    let raw_size: u64 = dword(file, row +% 16u64);
+    let count: u64 = match size < raw_size {
+        true -> size,
+        false -> raw_size
+    };
+    Section {
+        rva: dword(file, row +% 12u64),
+        size: size,
+        raw: dword(file, row +% 20u64),
+        raw_size: raw_size,
+        initialized: count,
+        flags: dword(file, row +% 36u64)
+    }
+}

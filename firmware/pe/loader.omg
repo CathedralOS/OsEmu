@@ -1,0 +1,292 @@
+// Inspect an immutable EFI file, then materialize an identity-mapped image
+// in a caller-owned slice starting at 'base'. No host reads or allocations.
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+use format.omg as pe;
+use relocations.omg as reloc;
+
+public data Status [copy] {
+    case Ready;
+    case Truncated;
+    case BadSignature;
+    case WrongMachine;
+    case WrongSubsystem;
+    case BadHeaders;
+    case UnsupportedDirectory;
+    case BadSection;
+    case WritableCode;
+    case BadEntry;
+    case BadRelocations;
+    case FixedBase;
+    case BadBase;
+    case ShortBacking;
+}
+
+public data Image [copy] {
+    status: Status;
+    preferred_base: u64;
+    image_size: u64;
+    entry_rva: u64;
+    alignment: u64;
+    entry: u64;
+    sections: u64;
+}
+
+data Plan [copy] {
+    layout: |pe|::Layout;
+    relocation_file: u64;
+    status: Status;
+}
+
+machine refused(
+    status: Status
+) -> Plan
+    reaches none
+{
+    Plan { status: status, .. }
+}
+
+public machine inspect(
+    file: @[u8]
+) -> Image
+    reaches none
+{
+    let plan: Plan = examine(file);
+    describe(plan, plan.layout.preferred)
+}
+
+// Every rejection precedes the first write. The same immutable file drives
+// validation and commit. Bytes after SizeOfImage are never touched.
+public machine load(
+    file: @[u8],
+    base: u64,
+    backing: @mutable [u8]
+) -> Image
+    reaches none
+{
+    let plan: Plan = examine(file);
+    let layout: |pe|::Layout = plan.layout;
+    transition {
+        plan.status != Status::Ready -> Image { status: plan.status, .. },
+        layout.size > backing.length -> Image { status: Status::ShortBacking, .. },
+        (base & (layout.alignment -% 1u64)) != 0u64 || base > 0xFFFF_FFFF_FFFF_FFFFu64 - layout.size -> Image { status: Status::BadBase, .. },
+        layout.stripped && base != layout.preferred -> Image { status: Status::FixedBase, .. },
+        _ -> commit(file, base, @mutable backing[0u64..layout.size], plan)
+    }
+}
+
+machine describe(
+    plan: Plan,
+    base: u64
+) -> Image
+    reaches none
+{
+    let layout: |pe|::Layout = plan.layout;
+    Image {
+        status: plan.status,
+        preferred_base: layout.preferred,
+        image_size: layout.size,
+        entry_rva: layout.entry,
+        alignment: layout.alignment,
+        entry: base +% layout.entry,
+        sections: layout.count
+    }
+}
+
+machine examine(
+    file: @[u8]
+) -> Plan
+    reaches none
+{
+    let pe: u64 = |pe|::dword(file, 60u64);
+    let opt: u64 = pe +% 24u64;
+    let mz: u64 = |pe|::word(file, 0u64);
+    let signature: u64 = |pe|::dword(file, pe);
+    let machine_id: u64 = |pe|::word(file, pe +% 4u64);
+    let properties: u64 = |pe|::word(file, pe +% 22u64);
+    let length: u64 = |pe|::word(file, pe +% 20u64);
+    transition {
+        file.length < 64u64 || opt > file.length -> refused(Status::Truncated),
+        mz != 0x5A4Du64 || pe < 64u64 || signature != 0x4550u64 -> refused(Status::BadSignature),
+        machine_id != 0x8664u64 -> refused(Status::WrongMachine),
+        (properties & 2u64) == 0u64 || length < 112u64 -> refused(Status::BadHeaders),
+        opt +% length > file.length -> refused(Status::Truncated),
+        _ -> optional(file, pe, opt, length)
+    }
+
+    machine optional(
+        file: @[u8],
+        pe: u64,
+        opt: u64,
+        length: u64
+    ) -> Plan
+        reaches none
+    {
+        let magic: u64 = |pe|::word(file, opt);
+        let subsystem: u64 = |pe|::word(file, opt +% 68u64);
+        let count: u64 = |pe|::dword(file, opt +% 108u64);
+        let layout: |pe|::Layout = |pe|::layout(file, pe, count);
+        let imports: bool8 = count > 1u64 && |pe|::qword(file, opt +% 120u64) != 0u64;
+        let tls: bool8 = count > 9u64 && |pe|::qword(file, opt +% 184u64) != 0u64;
+        let delayed: bool8 = count > 13u64 && |pe|::qword(file, opt +% 216u64) != 0u64;
+        transition {
+            magic != 0x20Bu64 -> refused(Status::BadHeaders),
+            subsystem != 10u64 -> refused(Status::WrongSubsystem),
+            count > 16u64 || 112u64 +% (count *% 8u64) > length -> refused(Status::BadHeaders),
+            imports || tls || delayed -> refused(Status::UnsupportedDirectory),
+            _ -> geometry(file, layout)
+        }
+    }
+}
+
+machine geometry(
+    file: @[u8],
+    layout: |pe|::Layout
+) -> Plan
+    reaches none
+{
+    let a: u64 = layout.alignment;
+    let f: u64 = layout.file_alignment;
+    let file_mask: u64 = f -% 1u64;
+    let mask: u64 = a -% 1u64;
+    let end: u64 = layout.table +% (40u64 *% layout.count);
+    transition {
+        a < 4096u64 || (a & mask) != 0u64 || f < 512u64 || f > 65536u64 || f > a || (f & file_mask) != 0u64 -> refused(Status::BadHeaders),
+        layout.count == 0u64 || layout.count > 96u64 || end > layout.headers || layout.headers > layout.size -> refused(Status::BadHeaders),
+        (layout.headers & file_mask) != 0u64 || (layout.size & mask) != 0u64 -> refused(Status::BadHeaders),
+        layout.headers > file.length -> refused(Status::Truncated),
+        (layout.preferred & 0xFFFFu64) != 0u64 || layout.preferred > 0xFFFF_FFFF_FFFF_FFFFu64 - layout.size -> refused(Status::BadBase),
+        (layout.reloc_size == 0u64) != (layout.reloc_rva == 0u64) || (layout.stripped && layout.reloc_size != 0u64) -> refused(Status::BadRelocations),
+        _ -> scan(file, layout, 0u64, layout.headers, layout.headers, false, 0u64)
+    }
+}
+
+// This profile accepts sections in ascending virtual and file order.
+// Uninitialized sections have no raw bytes and consume no file range.
+machine scan(
+    file: @[u8],
+    layout: |pe|::Layout,
+    index: u64,
+    previous_end: u64,
+    raw_end: u64,
+    found_entry: bool8,
+    relocation_file: u64
+) -> Plan
+    terminates by layout.count - index
+    requires index <= layout.count
+    reaches none
+{
+    transition {
+        index < layout.count -> check_section(file, layout, index, previous_end, raw_end, found_entry, relocation_file),
+        !found_entry -> refused(Status::BadEntry),
+        layout.reloc_size > 0u64 && relocation_file == 0u64 -> refused(Status::BadRelocations),
+        _ -> validate_relocations(file, layout, relocation_file)
+    }
+
+    machine check_section(
+        file: @[u8],
+        layout: |pe|::Layout,
+        index: u64,
+        previous_end: u64,
+        raw_end: u64,
+        found_entry: bool8,
+        relocation_file: u64
+    ) -> Plan
+        requires index < layout.count
+        terminates by layout.count - index
+        reaches none
+    {
+        let s: |pe|::Section = |pe|::section(file, layout, index);
+        let end: u64 = s.rva +% s.size;
+        let file_end: u64 = s.raw +% s.raw_size;
+        let executable: bool8 = (s.flags & 0x2000_0000u64) != 0u64;
+        let entry: bool8 = executable && layout.entry >= s.rva && layout.entry < s.rva +% s.initialized;
+        let has_directory: bool8 = layout.reloc_rva >= s.rva && layout.reloc_rva +% layout.reloc_size <= s.rva +% s.initialized;
+        let directory: u64 = match has_directory {
+            true -> s.raw +% (layout.reloc_rva -% s.rva),
+            false -> relocation_file
+        };
+        let next_raw: u64 = match s.raw_size == 0u64 {
+            true -> raw_end,
+            false -> file_end
+        };
+        let misaligned: bool8 = ((s.raw | s.raw_size) & (layout.file_alignment -% 1u64)) != 0u64;
+        transition {
+            s.size == 0u64 || s.rva < previous_end || end > layout.size || (s.rva & (layout.alignment -% 1u64)) != 0u64 -> refused(Status::BadSection),
+            s.raw_size != 0u64 && (misaligned || s.raw < raw_end || file_end > file.length) -> refused(Status::BadSection),
+            executable && (s.flags & 0x8000_0000u64) != 0u64 -> refused(Status::WritableCode),
+            _ -> scan(file, layout, index + 1u64, end, next_raw, found_entry || entry, directory)
+        }
+    }
+}
+
+machine validate_relocations(
+    file: @[u8],
+    layout: |pe|::Layout,
+    relocation_file: u64
+) -> Plan
+    reaches none
+{
+    let valid: bool8 = |reloc|::validate(file, layout, relocation_file);
+    transition valid {
+        true -> Plan {
+                status: Status::Ready,
+                layout: layout,
+                relocation_file: relocation_file
+            },
+        false -> refused(Status::BadRelocations)
+    }
+}
+
+machine commit(
+    file: @[u8],
+    base: u64,
+    image: @mutable [u8],
+    plan: Plan
+) -> Image
+    reaches none
+{
+    let layout: |pe|::Layout = plan.layout;
+    |slice|::fill_bytes(image, 0u8);
+    _ = |slice|::copy_bytes_range(file, image, 0u64, 0u64, layout.headers);
+    copy_sections(file, image, layout, 0u64);
+    match image.length >= 32u64 && layout.optional <= image.length - 32u64 {
+        true -> {
+            |bytes|::store_u64_le(image, layout.optional + 24u64, base);
+        },
+        false -> {}
+    };
+    |reloc|::apply(file, image, layout, plan.relocation_file, base -% layout.preferred);
+    describe(plan, base)
+
+    machine copy_sections(
+        file: @[u8],
+        image: @mutable [u8],
+        layout: |pe|::Layout,
+        index: u64
+    )
+        reaches none
+        terminates by layout.count - index
+        requires index <= layout.count
+    {
+        transition index < layout.count {
+            true -> copy(file, image, layout, index),
+            false -> {}
+        }
+    }
+
+    machine copy(
+        file: @[u8],
+        image: @mutable [u8],
+        layout: |pe|::Layout,
+        index: u64
+    )
+        requires index < layout.count
+        terminates by layout.count - index
+        reaches none
+    {
+        let s: |pe|::Section = |pe|::section(file, layout, index);
+        _ = |slice|::copy_bytes_range(file, image, s.raw, s.rva, s.initialized);
+        copy_sections(file, image, layout, index + 1u64)
+    }
+}

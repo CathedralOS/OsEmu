@@ -1,0 +1,158 @@
+// EDK II permits position-independent images with an empty directory and
+// IMAGE_FILE_RELOCS_STRIPPED clear. Omega emits ordered DIR64 fixups grouped
+// by 4 KiB page, with ABSOLUTE entries as block padding.
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use format.omg as pe;
+
+public machine validate(
+    file: @[u8],
+    layout: |pe|::Layout,
+    start: u64
+) -> bool8
+    reaches none
+{
+    mutable scratch: [u8; 1] = [0u8];
+    let aligned: bool8 = (layout.reloc_rva & 3u64) == 0u64;
+    transition aligned && start <= file.length && layout.reloc_size <= file.length - start {
+        false -> false,
+        true -> walk(file, layout, @mutable scratch[..], start, layout.reloc_size, 0u64, 0u64)
+    }
+}
+
+public machine apply(
+    file: @[u8],
+    image: @mutable [u8],
+    layout: |pe|::Layout,
+    start: u64,
+    delta: u64
+)
+    reaches none
+{
+    match delta != 0u64 {
+        true -> {
+            _ = walk(file, layout, image, start, layout.reloc_size, delta, 0u64);
+        },
+        false -> {}
+    };
+}
+
+// Walk only the original directory, never the mutable image. A zero delta
+// makes the exact same pass read-only before the loader touches the backing.
+machine walk(
+    file: @[u8],
+    layout: |pe|::Layout,
+    image: @mutable [u8],
+    at: u64,
+    remaining: u64,
+    delta: u64,
+    last_end: u64
+) -> bool8
+    terminates by remaining
+    reaches none
+{
+    let page: u64 = |pe|::dword(file, at);
+    let length: u64 = |pe|::dword(file, at +% 4u64);
+    transition {
+        remaining == 0u64 -> true,
+        length < 8u64 || length > remaining || (length & 3u64) != 0u64 -> false,
+        (page & 0xFFFu64) != 0u64 || page >= layout.size -> false,
+        _ -> block(file, layout, image, at, remaining, delta, last_end, page, length)
+    }
+
+    machine block(
+        file: @[u8],
+        layout: |pe|::Layout,
+        image: @mutable [u8],
+        at: u64,
+        remaining: u64,
+        delta: u64,
+        last_end: u64,
+        page: u64,
+        length: u64
+    ) -> bool8
+        requires length >= 8u64 && length <= remaining
+        terminates by remaining
+        reaches none
+    {
+        let next: u64 = entries(file, layout, image, at +% 8u64, length - 8u64, delta, page, last_end);
+        transition next == 0xFFFF_FFFF_FFFF_FFFFu64 {
+            true -> false,
+            false -> walk(file, layout, image, at +% length, remaining - length, delta, next)
+        }
+    }
+}
+
+// The sentinel exceeds every representable image RVA.
+machine entries(
+    file: @[u8],
+    layout: |pe|::Layout,
+    image: @mutable [u8],
+    at: u64,
+    left: u64,
+    delta: u64,
+    page: u64,
+    last_end: u64
+) -> u64
+    terminates by left
+    reaches none
+{
+    let item: u64 = |pe|::word(file, at);
+    let kind: u64 = item >> 12u64;
+    let rva: u64 = page +% (item & 0xFFFu64);
+    let end: u64 = rva +% 8u64;
+    let overlaps: bool8 = rva < layout.reloc_rva +% layout.reloc_size && end > layout.reloc_rva;
+    transition {
+        left == 0u64 -> last_end,
+        left < 2u64 -> 0xFFFF_FFFF_FFFF_FFFFu64,
+        kind == 0u64 -> entries(file, layout, image, at +% 2u64, left - 2u64, delta, page, last_end),
+        kind != 10u64 || overlaps || rva < last_end || end > layout.size -> 0xFFFF_FFFF_FFFF_FFFFu64,
+        _ -> fixup(file, layout, image, at, left, delta, page, rva)
+    }
+
+    machine fixup(
+        file: @[u8],
+        layout: |pe|::Layout,
+        image: @mutable [u8],
+        at: u64,
+        left: u64,
+        delta: u64,
+        page: u64,
+        rva: u64
+    ) -> u64
+        requires left >= 2u64
+        terminates by left
+        reaches none
+    {
+        let mapped: bool8 = contains (file, layout, rva, 0u64);
+        match mapped && delta != 0u64 && image.length >= 8u64 && rva <= image.length - 8u64 {
+            true -> {
+                let value: u64 = |bytes|::load_u64_le(@image[..], rva);
+                |bytes|::store_u64_le(image, rva, value +% delta);
+            },
+            false -> {}
+        };
+        transition mapped {
+            true -> entries(file, layout, image, at +% 2u64, left - 2u64, delta, page, rva +% 8u64),
+            false -> 0xFFFF_FFFF_FFFF_FFFFu64
+        }
+    }
+}
+
+machine contains(
+    file: @[u8],
+    layout: |pe|::Layout,
+    rva: u64,
+    index: u64
+) -> bool8
+    requires index <= layout.count
+    terminates by layout.count - index
+    reaches none
+{
+    let section: |pe|::Section = |pe|::section(file, layout, index);
+    transition {
+        index == layout.count -> false,
+        rva < section.rva -> false,
+        rva +% 8u64 <= section.rva +% section.size -> true,
+        _ -> contains (file, layout, rva, index + 1u64)
+    }
+}

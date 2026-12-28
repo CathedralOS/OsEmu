@@ -1,0 +1,263 @@
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+use loader.omg as pe;
+
+public trait PeTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    condition: bool8
+)
+    crashes? Trap
+{
+    transition condition {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+data Fixture {
+    file: [u8; 1536];
+    image: [u8; 12289];
+}
+
+const PREFERRED: u64 = 0x0000_0001_4000_0000u64;
+const BASE: u64 = 0x0000_0000_0200_0000u64;
+
+// Two sections, 512-byte file alignment, 4 KiB section alignment. The
+// virtual text tail and the image gaps have no initialized backing bytes.
+machine setup(
+    f: @mutable Fixture
+)
+    reaches none
+{
+    |slice|::fill_bytes(@mutable f.image[..], 0xCCu8);
+    |bytes|::store_u32_le(@mutable f.file[..], 0u64, 0x5A4Du32);
+    |bytes|::store_u32_le(@mutable f.file[..], 0x3Cu64, 0x80u32);
+    |bytes|::store_u32_le(@mutable f.file[..], 0x80u64, 0x4550u32);
+    |bytes|::store_u32_le(@mutable f.file[..], 0x84u64, 0x0002_8664u32);
+    |bytes|::store_u32_le(@mutable f.file[..], 0x94u64, 0x0022_00F0u32);
+    |bytes|::store_u32_le(@mutable f.file[..], 0x98u64, 0x20Bu32);
+    |bytes|::store_u32_le(@mutable f.file[..], 0xA8u64, 0x1010u32);
+    |bytes|::store_u64_le(@mutable f.file[..], 0xB0u64, PREFERRED);
+    |bytes|::store_u32_le(@mutable f.file[..], 0xB8u64, 0x1000u32);
+    |bytes|::store_u32_le(@mutable f.file[..], 0xBCu64, 512u32);
+    |bytes|::store_u32_le(@mutable f.file[..], 0xD0u64, 0x3000u32);
+    |bytes|::store_u32_le(@mutable f.file[..], 0xD4u64, 512u32);
+    |bytes|::store_u32_le(@mutable f.file[..], 0xDCu64, 10u32);
+    |bytes|::store_u32_le(@mutable f.file[..], 0x104u64, 16u32);
+    |bytes|::store_u32_le(@mutable f.file[..], 0x130u64, 0x2000u32);
+    |bytes|::store_u32_le(@mutable f.file[..], 0x134u64, 12u32);
+    |bytes|::store_u32_le(@mutable f.file[..], 0x190u64, 768u32);
+    |bytes|::store_u32_le(@mutable f.file[..], 0x194u64, 0x1000u32);
+    |bytes|::store_u32_le(@mutable f.file[..], 0x198u64, 512u32);
+    |bytes|::store_u32_le(@mutable f.file[..], 0x19Cu64, 512u32);
+    |bytes|::store_u32_le(@mutable f.file[..], 0x1ACu64, 0x6000_0020u32);
+    |bytes|::store_u32_le(@mutable f.file[..], 0x1B8u64, 12u32);
+    |bytes|::store_u32_le(@mutable f.file[..], 0x1BCu64, 0x2000u32);
+    |bytes|::store_u32_le(@mutable f.file[..], 0x1C0u64, 512u32);
+    |bytes|::store_u32_le(@mutable f.file[..], 0x1C4u64, 1024u32);
+    |bytes|::store_u32_le(@mutable f.file[..], 0x1D4u64, 0x4200_0040u32);
+    f.file[0x210] = 0xC3u8;
+    |bytes|::store_u64_le(@mutable f.file[..], 0x221u64, PREFERRED + 0x1456u64);
+    |bytes|::store_u32_le(@mutable f.file[..], 0x400u64, 0x1000u32);
+    |bytes|::store_u32_le(@mutable f.file[..], 0x404u64, 12u32);
+    |bytes|::store_u32_le(@mutable f.file[..], 0x408u64, 0xA021u32);
+    f.file[0x40C] = 0xA5u8;
+}
+
+machine test_load_dir64()
+    satisfies PeTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    setup(@mutable f);
+    let info: |pe|::Image = |pe|::inspect(@f.file[..]);
+    check(info.status == |pe|::Status::Ready && info.image_size == 0x3000u64 && info.preferred_base == PREFERRED);
+    let result: |pe|::Image = |pe|::load(@f.file[..], BASE, @mutable f.image[..]);
+    check(result.status == |pe|::Status::Ready && result.entry == BASE + 0x1010u64);
+    check(f.image[0] == 0x4Du8 && f.image[0x1010] == 0xC3u8);
+    check(f.image[0x1200] == 0u8 && f.image[0x1FFF] == 0u8 && f.image[0x200C] == 0u8 && f.image[0x3000] == 0xCCu8);
+    check(|bytes|::load_u64_le(@f.image[..], 0xB0u64) == BASE);
+    check(|bytes|::load_u64_le(@f.image[..], 0x1021u64) == BASE + 0x1456u64);
+}
+
+// Compare the complete output, including a guard byte after SizeOfImage.
+machine rejected(
+    f: @mutable Fixture,
+    file_size: u64,
+    base: u64,
+    capacity: u64,
+    reason: |pe|::Status
+)
+    requires file_size <= 1536u64 && capacity <= 12289u64
+    crashes? Trap
+{
+    mutable expected: [u8; 12289];
+    |slice|::fill_bytes(@mutable expected[..], 0xCCu8);
+    let result: |pe|::Image = |pe|::load(@f.file[0u64..file_size], base, @mutable f.image[0u64..capacity]);
+    check(result.status == reason && result.entry == 0u64);
+    check(|slice|::bytes_equal(@expected[..], @f.image[..]));
+}
+
+machine refuse(
+    f: @mutable Fixture,
+    reason: |pe|::Status
+)
+    crashes? Trap
+{
+    rejected(f, 1536u64, BASE, 12289u64, reason);
+}
+
+machine test_headers()
+    satisfies PeTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    setup(@mutable f);
+    rejected(@mutable f, 0u64, BASE, 12289u64, |pe|::Status::Truncated);
+    rejected(@mutable f, 0x187u64, BASE, 12289u64, |pe|::Status::Truncated);
+    f.file[0x80] = 0u8;
+    refuse(@mutable f, |pe|::Status::BadSignature);
+    f.file[0x80] = 0x50u8;
+    f.file[0x85] = 0xAAu8;
+    refuse(@mutable f, |pe|::Status::WrongMachine);
+    f.file[0x85] = 0x86u8;
+    f.file[0xDC] = 3u8;
+    refuse(@mutable f, |pe|::Status::WrongSubsystem);
+    f.file[0xDC] = 10u8;
+    f.file[0x104] = 17u8;
+    refuse(@mutable f, |pe|::Status::BadHeaders);
+    f.file[0x104] = 16u8;
+    f.file[0x110] = 1u8;
+    refuse(@mutable f, |pe|::Status::UnsupportedDirectory);
+    f.file[0x110] = 0u8;
+    |bytes|::store_u32_le(@mutable f.file[..], 0x3Cu64, 0xFFFF_FFFFu32);
+    refuse(@mutable f, |pe|::Status::Truncated);
+}
+
+machine test_geometry()
+    satisfies PeTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    setup(@mutable f);
+    rejected(@mutable f, 1536u64, BASE, 12287u64, |pe|::Status::ShortBacking);
+    rejected(@mutable f, 1536u64, BASE + 1u64, 12289u64, |pe|::Status::BadBase);
+    rejected(@mutable f, 1536u64, 0xFFFF_FFFF_FFFF_F000u64, 12289u64, |pe|::Status::BadBase);
+    rejected(@mutable f, 1535u64, BASE, 12289u64, |pe|::Status::BadSection);
+    f.file[0xB9] = 0x18u8;
+    refuse(@mutable f, |pe|::Status::BadHeaders);
+    f.file[0xB9] = 0x10u8;
+    f.file[0x1BD] = 0x10u8;
+    refuse(@mutable f, |pe|::Status::BadSection);
+    f.file[0x1BD] = 0x20u8;
+    f.file[0x1C5] = 2u8;
+    refuse(@mutable f, |pe|::Status::BadSection);
+    f.file[0x1C5] = 4u8;
+    |bytes|::store_u32_le(@mutable f.file[..], 0x190u64, 0xFFFF_FFFFu32);
+    refuse(@mutable f, |pe|::Status::BadSection);
+}
+
+machine test_entry_and_permissions()
+    satisfies PeTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    setup(@mutable f);
+    f.file[0x1AF] = 0xE0u8;
+    refuse(@mutable f, |pe|::Status::WritableCode);
+    f.file[0x1AF] = 0x40u8;
+    refuse(@mutable f, |pe|::Status::BadEntry);
+    f.file[0x1AF] = 0x60u8;
+    |bytes|::store_u32_le(@mutable f.file[..], 0xA8u64, 0x1200u32);
+    refuse(@mutable f, |pe|::Status::BadEntry);
+    |bytes|::store_u32_le(@mutable f.file[..], 0x190u64, 0x100u32);
+    |bytes|::store_u32_le(@mutable f.file[..], 0xA8u64, 0x1100u32);
+    refuse(@mutable f, |pe|::Status::BadEntry);
+}
+
+machine test_bad_relocation_targets()
+    satisfies PeTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    setup(@mutable f);
+    // The first DIR64 entry is valid. Even a fault in the final entry
+    // must leave every destination byte unchanged.
+    f.file[0x40B] = 0x30u8;
+    refuse(@mutable f, |pe|::Status::BadRelocations);
+    |bytes|::store_u32_le(@mutable f.file[..], 0x408u64, 0xA028_A021u32);
+    refuse(@mutable f, |pe|::Status::BadRelocations);
+    |bytes|::store_u32_le(@mutable f.file[..], 0x408u64, 0xA2F9_A021u32);
+    refuse(@mutable f, |pe|::Status::BadRelocations);
+    |bytes|::store_u32_le(@mutable f.file[..], 0x408u64, 0x0000_A000u32);
+    |bytes|::store_u32_le(@mutable f.file[..], 0x400u64, 0x2000u32);
+    refuse(@mutable f, |pe|::Status::BadRelocations);
+    |bytes|::store_u32_le(@mutable f.file[..], 0x400u64, 0u32);
+    refuse(@mutable f, |pe|::Status::BadRelocations);
+}
+
+machine test_bad_relocation_directory()
+    satisfies PeTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    setup(@mutable f);
+    f.file[0x404] = 0u8;
+    refuse(@mutable f, |pe|::Status::BadRelocations);
+    f.file[0x404] = 10u8;
+    refuse(@mutable f, |pe|::Status::BadRelocations);
+    f.file[0x404] = 16u8;
+    refuse(@mutable f, |pe|::Status::BadRelocations);
+    f.file[0x404] = 12u8;
+    f.file[0x134] = 16u8;
+    refuse(@mutable f, |pe|::Status::BadRelocations);
+    f.file[0x134] = 12u8;
+    f.file[0x96] = 0x23u8;
+    refuse(@mutable f, |pe|::Status::BadRelocations);
+}
+
+machine test_cathedral_position_independent_and_fixed()
+    satisfies PeTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    setup(@mutable f);
+    // Match Omega's two-section EFI layout with .text and raw-less .bss.
+    |bytes|::store_u64_le(@mutable f.file[..], 0x130u64, 0u64);
+    |bytes|::store_u64_le(@mutable f.file[..], 0x1C0u64, 0u64);
+    |bytes|::store_u32_le(@mutable f.file[..], 0x1B8u64, 4096u32);
+    |bytes|::store_u32_le(@mutable f.file[..], 0x1D4u64, 0xC000_0080u32);
+    f.file[0x96] = 0x23u8;
+    rejected(@mutable f, 1024u64, BASE, 12288u64, |pe|::Status::FixedBase);
+    let fixed: |pe|::Image = |pe|::load(@f.file[0..1024], PREFERRED, @mutable f.image[..]);
+    check(fixed.status == |pe|::Status::Ready && fixed.entry == PREFERRED + 0x1010u64);
+    f.file[0x96] = 0x22u8;
+    f.image[0x2000] = 0xCCu8;
+    let moved: |pe|::Image = |pe|::load(@f.file[0..1024], BASE, @mutable f.image[..]);
+    check(moved.status == |pe|::Status::Ready && moved.entry == BASE + 0x1010u64);
+    check(f.image[0x2000] == 0u8 && f.image[0x2FFF] == 0u8 && f.image[0x3000] == 0xCCu8);
+}
+
+machine test_two_relocation_blocks_above_preferred()
+    satisfies PeTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    setup(@mutable f);
+    // Two pages. Each block carries one DIR64 and one ABSOLUTE padding
+    // entry. The second target follows the immutable relocation directory.
+    |bytes|::store_u32_le(@mutable f.file[..], 0x134u64, 24u32);
+    |bytes|::store_u32_le(@mutable f.file[..], 0x1B8u64, 64u32);
+    |bytes|::store_u32_le(@mutable f.file[..], 0x40Cu64, 0x2000u32);
+    |bytes|::store_u32_le(@mutable f.file[..], 0x410u64, 12u32);
+    |bytes|::store_u32_le(@mutable f.file[..], 0x414u64, 0xA038u32);
+    |bytes|::store_u64_le(@mutable f.file[..], 0x438u64, PREFERRED + 32u64);
+    let base: u64 = 0x0000_0004_0020_0000u64;
+    let loaded: |pe|::Image = |pe|::load(@f.file[..], base, @mutable f.image[..]);
+    check(loaded.status == |pe|::Status::Ready && loaded.entry == base + 0x1010u64);
+    check(|bytes|::load_u64_le(@f.image[..], 0x1021u64) == base + 0x1456u64);
+    check(|bytes|::load_u64_le(@f.image[..], 0x2038u64) == base + 32u64);
+    check(|bytes|::load_u64_le(@f.file[..], 0x438u64) == PREFERRED + 32u64);
+}

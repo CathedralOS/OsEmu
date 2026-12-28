@@ -113,6 +113,31 @@ public machine room(
 ) -> bool8
     reaches none
 {
+    mapped(backing, layout, first, count, true)
+}
+
+// VERIFY checks the same slot bounds as a read. Unallocated pages
+// already read as zero and never consume physical capacity.
+public machine readable(
+    backing: @[u8],
+    layout: Layout,
+    first: u64,
+    count: u64
+) -> bool8
+    reaches none
+{
+    mapped(backing, layout, first, count, false)
+}
+
+machine mapped(
+    backing: @[u8],
+    layout: Layout,
+    first: u64,
+    count: u64,
+    write: bool8
+) -> bool8
+    reaches none
+{
     let final: u64 = first +% count -% 1u64;
     let needed: u64 = (final >> 7u64) -% (first >> 7u64) +% 1u64;
     let end: u64 = required(layout.sectors, layout.capacity);
@@ -120,7 +145,8 @@ public machine room(
     transition {
         !(layout.mode in Mode::Sparse) || count == 0u64 || count > 65536u64 || final < first || final >= layout.sectors -> false,
         end == 0u64 || end > backing.length || layout.table != table || layout.allocated > layout.capacity || needed > 513u64 -> false,
-        _ -> available(backing, layout, first >> 7u64, needed, layout.capacity -% layout.allocated)
+        write -> available(backing, layout, first >> 7u64, needed, layout.capacity -% layout.allocated),
+        _ -> available(backing, layout, first >> 7u64, needed, needed)
     }
 
     machine available(

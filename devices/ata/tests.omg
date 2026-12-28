@@ -302,6 +302,35 @@ machine extended_sparse_carry()
     check(get(@mutable d, 0x171u16) == 0x10u32 && !d.layout.exhausted);
 }
 
+machine verify_ranges()
+    satisfies AtaTests::run
+{
+    mutable backing: [u8; 67588];
+    mutable d: |ata|::Drive = |ata|::attach(@mutable backing[..]);
+    check(|ata|::blank(@mutable d, 65537u64));
+    // 513 holes are readable even with a one-page arena. Check the last
+    // page as well as the first and reject an invalid slot there.
+    issue_ext(@mutable d, 0u32, 1u64, 0x42u32);
+    check(|ata|::interrupt(@d) && get(@mutable d, 0x177u16) == 0x50u32 && !|ata|::interrupt(@d));
+    check(d.controller.lba == 0x0d01_0001u64 && d.controller.count == 0u8 && d.controller.count_high == 0u8 && !d.controller.extended);
+    check(d.layout.allocated == 0u64 && !d.layout.exhausted);
+    issue(@mutable d, 0u32, 17u32, 0x40u32);
+    check(get(@mutable d, 0x177u16) == 0x50u32 && d.controller.lba == 273u64 && d.controller.phase == |ata|::Phase::Idle);
+    put(@mutable d, 0x177u16, 0xe0u32);
+    issue(@mutable d, 2u32, 65536u32, 0x41u32);
+    check(get(@mutable d, 0x171u16) == 16u32 && d.controller.standby);
+    issue(@mutable d, 1u32, 65536u32, 0x41u32);
+    check(get(@mutable d, 0x177u16) == 0x50u32 && !d.controller.standby && !d.controller.dma);
+    match d.media.length >= 2052u64 {
+        true -> {
+            d.media[2048] = 1u8;
+        },
+        false -> {}
+    };
+    issue_ext(@mutable d, 0u32, 1u64, 0x42u32);
+    check(get(@mutable d, 0x171u16) == 16u32 && d.layout.allocated == 0u64 && !d.layout.exhausted);
+}
+
 machine extended_counts()
     satisfies AtaTests::run
 {

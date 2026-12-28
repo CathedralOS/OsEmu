@@ -144,6 +144,28 @@ either raw or sparse backing. Extended requests still fit within the
 existing drive geometry. Sparse writes check the whole page budget
 before committing the first sector.
 
+### Verify and force unit access
+
+The [READ VERIFY commands](../ata/) require an empty descriptor
+list and a clear write bit. They check the entire range and complete
+with a register FIS and zero transferred bytes. WRITE DMA FUA EXT
+(3Dh) uses the same 48-bit DMA path and validation as WRITE DMA EXT.
+IDENTIFY words 84 and 87 set the
+[FUA bit](https://github.com/torvalds/linux/blob/master/include/linux/ata.h#L582-L587)
+in the supported and active [command sets](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ata/ns-ata-_identify_device_data).
+Successful writes reach the caller's backing before completion.
+FUA does not export a file or guarantee durability on the host.
+
+An Alpine 3.22.2 guest under OVMF ran an Omega probe with
+`--ram=512 --ahci-cd-msi` and a `--sparse=256,1` disk. It issued
+SCSI VERIFY(10) at LBA 0 and 536870911 and used ATA PASS-THROUGH(16)
+to write D3h and 7Bh at the ends of that final sector with 3Dh.
+The guest defaulted to `libata.fua=0`, so the explicit pass-through
+exercised the command even with ordinary SCSI FUA disabled.
+READ(10) returned both bytes. After OSFC restore and a guest cache
+drop, a fresh block read matched. S5 completed with 512 bytes written,
+two allocated pages including the probe and zero AHCI errors.
+
 ## Native command queuing
 
 The [queue model](ncq.omg) advertises 32 slots for READ and WRITE

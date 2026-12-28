@@ -24,6 +24,16 @@ and FLUSH CACHE. The count byte encodes 1–256 sectors, with zero selecting
 updates the image only after word 256. Reset or an interrupted command
 discards the unfinished sector and preserves earlier complete sectors.
 
+READ VERIFY SECTORS (40h and 41h) and READ VERIFY SECTORS EXT (42h)
+validate the same sector ranges without transferring a data word.
+An accepted command wakes a parked drive, advances the address,
+clears the count and signals completion with DRQ clear. A bad range
+or an invalid sparse slot returns IDNF. Unallocated pages read as
+zeros, so verifying them requires no free slots. This also covers
+an unaligned 65,536-sector verification that touches 513 pages.
+See the [Linux SCSI VERIFY translation](https://github.com/torvalds/linux/blob/master/drivers/ata/libata-scsi.c#L1369-L1448)
+and [QEMU command table](https://github.com/qemu/qemu/blob/master/hw/ide/core.c#L2015-L2017).
+
 STANDBY IMMEDIATE (E0h) parks a disk. IDLE IMMEDIATE (E1h, features
 zero) or an accepted media transfer wakes it. CHECK POWER MODE (E5h)
 reports 00h in the sector count while parked and FFh otherwise.

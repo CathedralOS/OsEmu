@@ -83,7 +83,8 @@ machine identify_irq()
     check(c.read_bytes == 0u64 && c.written_bytes == 0u64);
     check((|transfer|::get(@ram[..], 0x208au64) & 65535u32) == 0x4020u32);
     check(|transfer|::get(@ram[..], 0x2096u64) == 0x0106001fu32);
-    check((|transfer|::get(@ram[..], 0x20a8u64) & 65535u32) == 0x4020u32);
+    check((|transfer|::get(@ram[..], 0x20a8u64) & 65535u32) == 0x4060u32);
+    check((|transfer|::get(@ram[..], 0x20aeu64) & 65535u32) == 0x4060u32);
     check((|transfer|::get(@ram[..], 0x20d2u64) & 65535u32) == 1u32);
     check((|transfer|::get(@ram[..], 0x2152u64) & 65535u32) == 1u32);
     check(|ahci|::interrupt(@c));
@@ -190,6 +191,70 @@ machine dma_rejections()
     prepare(@mutable ram[..], 0x10000u32, 0xc8u32, 0x2000u32, 512u32);
     |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x138u32, 1u32);
     check(c.status == 0x20000000u32 && c.issued == 0u64 && ram[0x2000] == 255u8);
+}
+
+machine verify_without_dma()
+    satisfies AhciTests::run
+{
+    mutable ram: [u8; 16384];
+    mutable media: [u8; 4096];
+    media[512] = 0x70u8;
+    ram[0x2000] = 0x45u8;
+    mutable d: |ata|::Drive = |ata|::attach(@mutable media[..]);
+    mutable c: |ahci|::Controller = ready(@mutable ram[..], @mutable d);
+    c.standby = true;
+    prepare(@mutable ram[..], 0u32, 0x40u32, 0x2000u32, 512u32);
+    |transfer|::put(@mutable ram[..], 0x404u64, 512u32);
+    |transfer|::put(@mutable ram[..], 0x100cu64, 7u32);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x138u32, 1u32);
+    check(!c.standby && c.ci == 0u32 && c.status == 1u32 && c.tfd == 0x50u32 && |ahci|::interrupt(@c));
+    check(|transfer|::get(@ram[..], 0x404u64) == 0u32 && |transfer|::get(@ram[..], 0x840u64) == 0x00504034u32);
+    check(c.read_bytes == 0u64 && c.written_bytes == 0u64 && ram[0x2000] == 0x45u8);
+    c.standby = true;
+    prepare(@mutable ram[..], 0u32, 0x41u32, 0u32, 0u32);
+    |transfer|::put(@mutable ram[..], 0x100cu64, 8u32);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x138u32, 1u32);
+    check(c.standby && c.tfd == 0x1051u32 && c.errors == 1u64);
+    c = ready(@mutable ram[..], @mutable d);
+    prepare(@mutable ram[..], 0x10000u32, 0x42u32, 0x2000u32, 512u32);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x138u32, 1u32);
+    check(c.tfd == 0x451u32 && c.read_bytes == 0u64 && ram[0x2000] == 0x45u8);
+    c = ready(@mutable ram[..], @mutable d);
+    prepare(@mutable ram[..], 0x40u32, 0x40u32, 0u32, 0u32);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x138u32, 1u32);
+    check(c.tfd == 0x451u32 && d.media.length == 4096u64 && d.media[512] == 0x70u8);
+}
+
+machine synchronous_fua()
+    satisfies AhciTests::run
+{
+    mutable ram: [u8; 16384];
+    mutable media: [u8; 65544];
+    mutable d: |ata|::Drive = |ata|::attach(@mutable media[..]);
+    check(|ata|::blank(@mutable d, 256u64));
+    mutable c: |ahci|::Controller = ready(@mutable ram[..], @mutable d);
+    prepare(@mutable ram[..], 0x10040u32, 0x3du32, 0x2000u32, 1024u32);
+    |transfer|::put(@mutable ram[..], 0x1004u64, 0x400000feu32);
+    |transfer|::put(@mutable ram[..], 0x100cu64, 2u32);
+    ram[0x2000] = 0xd3u8;
+    ram[0x23ff] = 0x7bu8;
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x138u32, 1u32);
+    check(c.tfd == 0x50u32 && c.written_bytes == 1024u64 && d.layout.allocated == 1u64);
+    check(d.media.length == 65544u64 && d.media[64520] == 0xd3u8 && d.media[65543] == 0x7bu8);
+    // Both mapped and unmapped pages pass VERIFY even when full.
+    prepare(@mutable ram[..], 0u32, 0x42u32, 0u32, 0u32);
+    |transfer|::put(@mutable ram[..], 0x100cu64, 255u32);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x138u32, 1u32);
+    check(c.tfd == 0x50u32 && !d.layout.exhausted && c.read_bytes == 0u64);
+    // Wrong direction and out-of-budget writes leave the image intact.
+    prepare(@mutable ram[..], 0x10000u32, 0x3du32, 0x2000u32, 512u32);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x138u32, 1u32);
+    check(c.tfd == 0x451u32 && !d.layout.exhausted && ram[0x2000] == 0xd3u8);
+    c = ready(@mutable ram[..], @mutable d);
+    prepare(@mutable ram[..], 0x10040u32, 0x3du32, 0x2000u32, 512u32);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x138u32, 1u32);
+    check(c.tfd == 0x451u32 && d.layout.exhausted && c.written_bytes == 0u64);
+    check(d.media.length == 65544u64 && d.media[64520] == 0xd3u8 && d.media[65543] == 0x7bu8);
 }
 
 machine sparse_capacity()

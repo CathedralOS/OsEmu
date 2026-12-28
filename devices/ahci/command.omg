@@ -166,8 +166,12 @@ machine dispatch<'d, const Map: |dma|::Translate>(
     let tagged: bool8 = (active & (1u32 <<% slot)) != 0u32 && ((mode >> 3u32) as u64) == slot && (end & 0xff07u32) == 0u32 && (flags & 128u32) == 0u32;
     let amount: u32 = |ncq|::amount(first, high);
     let read: bool8 = cmd == 0xc8u8 || cmd == 0x25u8 || cmd == 0x20u8 || cmd == 0x24u8 || cmd == 0x60u8;
-    let write: bool8 = cmd == 0xcau8 || cmd == 0x35u8 || cmd == 0x30u8 || cmd == 0x34u8 || cmd == 0x61u8;
-    let ext: bool8 = queued || cmd == 0x25u8 || cmd == 0x35u8 || cmd == 0x24u8 || cmd == 0x34u8;
+    let verify: bool8 = |ata|::verify_opcode(cmd);
+    // WRITE DMA FUA EXT is synchronous in the same backing as WRITE
+    // DMA EXT. Neither leaves a volatile cache entry after completion.
+    let dma_ext_write: bool8 = cmd == 0x35u8 || cmd == 0x3du8;
+    let write: bool8 = cmd == 0xcau8 || dma_ext_write || cmd == 0x30u8 || cmd == 0x34u8 || cmd == 0x61u8;
+    let ext: bool8 = queued || cmd == 0x25u8 || dma_ext_write || cmd == 0x24u8 || cmd == 0x34u8 || cmd == 0x42u8;
     let upper: u64 = match ext {
         true -> (high & 0xffffffu32) as u64,
         false -> ((low >> 24u32) & 15u32) as u64
@@ -247,8 +251,10 @@ machine dispatch<'d, const Map: |dma|::Translate>(
                     }
             }
         },
-        !(id || read || write) || write_flag != write -> failure(cmd, 4u32, TFES),
+        !(id || read || write || verify) || write_flag != write || (verify && list.count != 0u64) -> failure(cmd, 4u32, TFES),
         !id && ((low & 0x4000_0000u32) == 0u32 || !|ata|::in_range(total, lba, n, ext)) -> failure(cmd, 16u32, TFES),
+        verify && !|ata|::mapped(@disk.media[..], disk.layout, lba, n) -> failure(cmd, 16u32, TFES),
+        verify -> Result { tfd: 0x50u32, cause: DHRS, opcode: cmd, .. },
         !io.valid -> failure(cmd, 4u32, HBFS),
         write && !|dma|::writable(disk, lba, n) -> failure(cmd, 4u32, TFES),
         !|dma|::execute::<Map>(disk, ram, list, lba, n, write, id) -> failure(cmd, 4u32, HBFS),

@@ -199,18 +199,42 @@ public machine mode(
     value <= 1u8 || (value >= 8u8 && value <= 12u8) || (dma && ((value >= 0x20u8 && value <= 0x22u8) || (value >= 0x40u8 && value <= 0x42u8)))
 }
 
+public machine verify_opcode(
+    command: u8
+) -> bool8
+    reaches none
+{
+    command == 0x40u8 || command == 0x41u8 || command == 0x42u8
+}
+
+// The caller has already checked the full LBA span. Raw media is
+// contiguous. Sparse media can have a missing or invalid page slot.
+public machine mapped(
+    media: @[u8],
+    layout: |sparse|::Layout,
+    first: u64,
+    count: u64
+) -> bool8
+    reaches none
+{
+    layout.mode in |sparse|::Mode::Raw || |sparse|::readable(media, layout, first, count)
+}
+
 machine begin(
     task: @mutable Controller,
     command: u8,
     sectors: u64,
-    bus_master: bool8
+    bus_master: bool8,
+    media: @[u8],
+    layout: |sparse|::Layout
 )
     reaches none
 {
     let dma_read: bool8 = bus_master && (command == 0xc8u8 || command == 0x25u8);
     let dma_write: bool8 = bus_master && (command == 0xcau8 || command == 0x35u8);
     task.dma = dma_read || dma_write;
-    task.extended = command == 0x24u8 || command == 0x34u8 || command == 0x25u8 || command == 0x35u8;
+    task.extended = command == 0x24u8 || command == 0x34u8 || command == 0x25u8 || command == 0x35u8 || command == 0x42u8;
+    let verify: bool8 = verify_opcode(command);
     let read: bool8 = dma_read || command == 0x20u8 || command == 0x24u8;
     let write: bool8 = dma_write || command == 0x30u8 || command == 0x34u8;
     let valid: bool8 = in_range(sectors, address(task), remaining(task), task.extended);
@@ -244,8 +268,13 @@ machine begin(
             task.phase = Phase::Idle;
             task.status = READY;
         },
-        !(read || write) || (task.head & 0x40u8) == 0u8 -> abort(task, ABORT),
+        !(read || write || verify) || (task.head & 0x40u8) == 0u8 -> abort(task, ABORT),
         !valid -> abort(task, NO_SECTOR),
+        verify && !mapped(media, layout, address(task), remaining(task)) -> abort(task, NO_SECTOR),
+        verify -> {
+            task.standby = false;
+            complete_range(task);
+        },
         read -> {
             task.phase = Phase::ReadSectors;
             task.status = DATA_READY;
@@ -276,6 +305,27 @@ machine move_address(
     };
 }
 
+machine complete_range(
+    task: @mutable Controller
+)
+    reaches none
+{
+    let next: u64 = address(task) +% remaining(task);
+    move_address(task, next);
+    task.count = 0u8;
+    match task.extended {
+        true -> {
+            task.count_high = 0u8;
+        },
+        false -> {}
+    };
+    task.extended = false;
+    task.dma = false;
+    task.irq = true;
+    task.phase = Phase::Idle;
+    task.status = READY;
+}
+
 // Only the owning bus master can complete a pending DMA task. The PRD
 // engine transfers the full request synchronously after validation.
 public machine complete_dma(
@@ -287,22 +337,7 @@ public machine complete_dma(
     match {
         !task.dma -> {},
         !success -> abort(task, ABORT),
-        _ -> {
-            let next: u64 = address(task) +% remaining(task);
-            move_address(task, next);
-            task.count = 0u8;
-            match task.extended {
-                true -> {
-                    task.count_high = 0u8;
-                },
-                false -> {}
-            };
-            task.extended = false;
-            task.dma = false;
-            task.irq = true;
-            task.phase = Phase::Idle;
-            task.status = READY;
-        }
+        _ -> complete_range(task)
     };
 }
 
@@ -472,7 +507,9 @@ machine register_write(
     port: u16,
     value: u8,
     sectors: u64,
-    bus_master: bool8
+    bus_master: bool8,
+    media: @[u8],
+    layout: |sparse|::Layout
 )
     reaches none
 {
@@ -522,7 +559,7 @@ machine register_write(
             task.lba_high = (task.lba_high & 0x00ffffu32) | ((task.lba & 0xff0000u64) as u32);
             task.lba = (task.lba & 0x0F00_FFFFu64) | (byte <<% 16u64);
         },
-        port == STATUS -> begin(task, value, sectors, bus_master),
+        port == STATUS -> begin(task, value, sectors, bus_master, media, layout),
         _ -> {}
     };
 }
@@ -566,7 +603,7 @@ public machine write<'disk>(
             send_word(@mutable drive.controller, drive.media, @mutable drive.layout, total, value),
         task_byte -> {
             let dma: bool8 = drive.bus_master;
-            register_write(@mutable drive.controller, port, (value & 255u32) as u8, total, dma);
+            register_write(@mutable drive.controller, port, (value & 255u32) as u8, total, dma, @drive.media[..], drive.layout);
             match port == STATUS && drive.controller.phase == Phase::WriteSectors && drive.layout.mode in |sparse|::Mode::Sparse {
                 true -> {
                     let amount: u64 = remaining(@drive.controller);

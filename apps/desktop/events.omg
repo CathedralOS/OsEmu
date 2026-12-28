@@ -2,12 +2,16 @@ use {window}/input.omg;
 use {window}/window.omg as api;
 use {osemu_bridge}/keyboard.omg;
 use {osemu_bridge}/pointer.omg;
+use {osemu_bridge}/tablet.omg;
+use {osemu_uhci}/uhci.omg;
 use {osemu_devices}/ports.omg;
 use {osemu_replay}/inputs.omg;
 use {omega}/language/core/float/float_operations.omg;
 use {omega}/language/core/numeric/numeric_policy.omg;
 
 public data Input {
+    width: u32;
+    height: u32;
     keys: |keyboard|::Keys;
     mouse: |pointer|::Pointer;
     scroll: f64;
@@ -65,21 +69,41 @@ machine mask(
     l | r | m | s | t
 }
 
+machine cancel(
+    log: @mutable |inputs|::Log,
+    state: @mutable Input,
+    devices: @mutable |ports|::Devices,
+    usb: @mutable |uhci|::Device
+)
+    reaches none
+{
+    state.scroll = 0.0;
+    match {
+        usb.bar == 0u32 -> |pointer|::cancel(log, @mutable state.mouse, devices),
+        state.mouse.buttons != 0u8 -> {
+            let x: u16 = usb.host.tablet.x;
+            let y: u16 = usb.host.tablet.y;
+            |tablet|::sample(log, usb, x, y, 0u8, 0i32);
+            state.mouse.buttons = 0u8;
+        },
+        _ -> {}
+    };
+}
+
 public machine flush(
     log: @mutable |inputs|::Log,
     state: @mutable Input,
     devices: @mutable |ports|::Devices,
+    usb: @mutable |uhci|::Device,
     reset: bool8
 )
     reaches none
 {
     |keyboard|::release(log, @mutable state.keys, devices, reset);
-    match reset {
-        true -> {
-            state.scroll = 0.0;
-            |pointer|::cancel(log, @mutable state.mouse, devices);
-        },
-        false -> |pointer|::flush(log, @mutable state.mouse, devices)
+    match {
+        reset -> cancel(log, state, devices, usb),
+        usb.bar == 0u32 -> |pointer|::flush(log, @mutable state.mouse, devices),
+        _ -> {}
     };
 }
 
@@ -87,6 +111,7 @@ public machine deliver(
     log: @mutable |inputs|::Log,
     state: @mutable Input,
     devices: @mutable |ports|::Devices,
+    usb: @mutable |uhci|::Device,
     event: @|api|::Event
 )
     reaches none
@@ -96,8 +121,8 @@ public machine deliver(
         kind == |input|::KEY -> {
             _ = |keyboard|::key(log, @mutable state.keys, devices, event.input.physical as u64, event.input.pressed);
         },
-        kind == |input|::FOCUS && !event.input.focused -> flush(log, state, devices, true),
-        kind == |input|::CANCEL || kind == |input|::CAPTURE_LOST -> |pointer|::cancel(log, @mutable state.mouse, devices),
+        kind == |input|::FOCUS && !event.input.focused -> flush(log, state, devices, usb, true),
+        kind == |input|::CANCEL || kind == |input|::CAPTURE_LOST -> cancel(log, state, devices, usb),
         kind == |input|::BUTTON || kind == |input|::MOTION -> {
             let button: u8 = bit(event.input.button);
             let buttons: u8 = match {
@@ -105,7 +130,17 @@ public machine deliver(
                 event.input.pressed -> state.mouse.buttons | button,
                 _ -> state.mouse.buttons & (255u8 ^ button)
             };
-            _ = |pointer|::motion(log, @mutable state.mouse, devices, coord(event.input.horizontal), coord(event.input.vertical), buttons);
+            let x: i32 = coord(event.input.horizontal);
+            let y: i32 = coord(event.input.vertical);
+            match usb.bar != 0u32 {
+                true -> {
+                    state.mouse.buttons = buttons & 7u8;
+                    |tablet|::sample(log, usb, |tablet|::axis(x, state.width), |tablet|::axis(y, state.height), buttons, 0i32);
+                },
+                false -> {
+                    _ = |pointer|::motion(log, @mutable state.mouse, devices, x, y, buttons);
+                }
+            };
         },
         kind == |input|::SCROLL -> {
             let scale: f64 = match event.input.unit {
@@ -116,7 +151,16 @@ public machine deliver(
             state.scroll = state.scroll + event.input.vertical / scale;
             let up: i32 = coord(state.scroll);
             state.scroll = state.scroll - (up as f64);
-            _ = |pointer|::scroll(log, @state.mouse, devices, up);
+            match usb.bar != 0u32 {
+                true -> {
+                    let x: u16 = usb.host.tablet.x;
+                    let y: u16 = usb.host.tablet.y;
+                    |tablet|::sample(log, usb, x, y, state.mouse.buttons, up);
+                },
+                false -> {
+                    _ = |pointer|::scroll(log, @state.mouse, devices, up);
+                }
+            };
         },
         _ -> {}
     };

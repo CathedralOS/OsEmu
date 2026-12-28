@@ -200,7 +200,7 @@ Overflow stops the run. A pending queue prevents checkpoint publication.
 
 ## Record and verify input
 
-Start from a trusted OSFC. `--record=NEW.osin` collects accepted COM1 and PS/2
+Start from a trusted OSFC. `--record=NEW.osin` collects accepted COM1, USB tablet and PS/2
 input, including retries and key releases on close. **Keep the file
 private. It can contain passwords.** Use a new filename. The input
 journal needs the original checkpoint and any attached ISO to play.
@@ -228,7 +228,7 @@ See the [journal format](../../machines/replay/#checkpoint-input-journals).
 ### Compare a scheduled run
 
 `--schedule=` accepts a single stop and up to 64
-[timed PS/2 or serial events](../../docs/reset-frame.md#send-ps2-input) on boot or
+[timed input events](../../docs/reset-frame.md#send-ps2-input) on boot or
 resume. It sets the step limit and disables live input. Recording and
 replay require a checkpoint. From the Cathedral user picker, run
 
@@ -278,11 +278,42 @@ memory limit. Disabled VBE displays black. Legacy text and planar modes
 are outside this path.
 
 Physical keys feed PS/2 scan set 2. The guest can select translation.
-Mouse movement is relative to the last client position, with no pointer
+Default mouse movement is relative to the last client position, with no pointer
 lock. Wheel and side buttons follow guest negotiation. Losing focus releases
 held input, with retries for a full i8042 FIFO. New key presses and motion
 can be dropped under pressure. Pause, Print Screen and text composition
 are unsupported. Native desktop shortcuts may stay with the host.
+
+### Absolute USB pointer
+
+Use `--boot --tablet` to attach the [USB HID tablet](../../devices/uhci/).
+A checkpoint restores this setting automatically. The live pointer then
+maps the top left and bottom right of the client to (0, 0) and
+(32767, 32767), including after resizing. Left, right and middle
+buttons and the vertical wheel go to USB. Keyboard events still use
+PS/2. Focus loss releases the buttons held by live input. The guest
+needs working UHCI and HID drivers. Until then use keyboard navigation.
+
+To exercise the same path with a schedule, use a checkpoint from the
+[two-core smoke ROM](../../docs/smp.md) with `--tablet` enabled. Input
+steps are relative to that checkpoint. Provide a new journal filename.
+
+```
+build/reset/osemu_reset --smp=2 --tablet --save-at=30000 \
+  <build/tick.rom >build/start.osfc
+PLAN='17001,0:point:8000:16000:1,407:point:32767:1024:5:-5,16999:point:0:0:0:2'
+build/reset/osemu_reset --load --save-at="$PLAN" <build/start.osfc >build/after.osfc
+build/desktop/osemu_desktop --hidden --save --schedule="$PLAN" \
+  --record=build/p.osin build/start.osfc >build/live.osfc
+build/desktop/osemu_desktop --hidden --save --replay=build/p.osin \
+  build/start.osfc >build/replay.osfc
+cmp build/after.osfc build/live.osfc
+cmp build/live.osfc build/replay.osfc
+```
+
+With the `--ipi-tick` ROM all three runs matched at step 47,001. This
+checks pending device state. The Linux test in the controller guide
+also checks the actual bytes read by the guest driver.
 
 ## Check determinism
 

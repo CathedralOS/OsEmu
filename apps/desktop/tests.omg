@@ -6,6 +6,7 @@ use {window}/window.omg as api;
 use {window}/input.omg;
 use {osemu_devices}/ports.omg;
 use {osemu_replay}/inputs.omg;
+use {osemu_uhci}/uhci.omg;
 
 public trait DesktopTests {
     machine run()
@@ -45,11 +46,14 @@ machine dual_boot_options()
 {
     mutable r: |config|::Run;
     check(!|config|::accept(@mutable r, 1u64, "--smp=2"));
+    check(!|config|::accept(@mutable r, 1u64, "--tablet"));
     check(|config|::accept(@mutable r, 1u64, "--boot"));
     check(!|config|::accept(@mutable r, 2u64, "--smp=3"));
     check(|config|::accept(@mutable r, 2u64, "--smp=2") && r.dual);
     check(!|config|::accept(@mutable r, 3u64, "--smp=2"));
     check(|config|::accept(@mutable r, 3u64, "--reboot") && r.dual && r.reboot);
+    check(|config|::accept(@mutable r, 4u64, "--tablet") && r.machine_profile.tablet);
+    check(!|config|::accept(@mutable r, 5u64, "--tablet"));
     mutable other: |config|::Run;
     check(|config|::accept(@mutable other, 1u64, "--reboot"));
     check(|config|::accept(@mutable other, 2u64, "--boot"));
@@ -195,9 +199,38 @@ machine pop(
     |ports|::read(devices, 0x60u16).value
 }
 
+machine tablet_focus()
+    satisfies DesktopTests::run
+{
+    mutable buf: [u8; 120];
+    mutable log: |inputs|::Log = |inputs|::Log { recording: true, buffer: @mutable buf[..], .. };
+    mutable e: |api|::Event;
+    mutable s: |events|::Input = |events|::Input { width: 641u32, height: 481u32, .. };
+    mutable d: |ports|::Devices = |ports|::reset();
+    mutable usb: |uhci|::Device = |uhci|::cold(true);
+    e.kind = |input|::BUTTON;
+    e.input.button = 1u32;
+    e.input.pressed = true;
+    e.input.horizontal = 320.0;
+    e.input.vertical = 480.0;
+    |events|::deliver(@mutable log, @mutable s, @mutable d, @mutable usb, @e);
+    check(usb.host.tablet.x == 16384u16 && usb.host.tablet.y == 32767u16 && usb.host.tablet.buttons == 1u8);
+    e.kind = |input|::SCROLL;
+    e.input.unit = |input|::PIXELS;
+    e.input.vertical = 40.0;
+    |events|::deliver(@mutable log, @mutable s, @mutable d, @mutable usb, @e);
+    check(usb.host.tablet.wheel == 1i32 && usb.host.tablet.buttons == 1u8);
+    e.kind = |input|::FOCUS;
+    e.input.focused = false;
+    |events|::deliver(@mutable log, @mutable s, @mutable d, @mutable usb, @e);
+    check(usb.host.tablet.buttons == 0u8 && usb.host.tablet.y == 32767u16 && d.input.queue.count == 0u64);
+    check(log.cursor == 3u64 && !log.failed);
+}
+
 machine focus_loss()
     satisfies DesktopTests::run
 {
+    mutable usb: |uhci|::Device;
     mutable buf: [u8; 184];
     mutable log: |inputs|::Log = |inputs|::Log { recording: true, buffer: @mutable buf[..], .. };
     mutable e: |api|::Event;
@@ -208,26 +241,26 @@ machine focus_loss()
     e.kind = |input|::KEY;
     e.input.physical = 225u32;
     e.input.pressed = true;
-    |events|::deliver(@mutable log, @mutable s, @mutable d, @e);
+    |events|::deliver(@mutable log, @mutable s, @mutable d, @mutable usb, @e);
     e.kind = |input|::TEXT;
     e.input.scalar = 65u32;
-    |events|::deliver(@mutable log, @mutable s, @mutable d, @e);
+    |events|::deliver(@mutable log, @mutable s, @mutable d, @mutable usb, @e);
     check(pop(@mutable d) == 0x12u8 && d.input.queue.count == 0u64);
     e.kind = |input|::BUTTON;
     e.input.button = 2u32;
     e.input.horizontal = 12.5;
     e.input.vertical = 8.75;
-    |events|::deliver(@mutable log, @mutable s, @mutable d, @e);
+    |events|::deliver(@mutable log, @mutable s, @mutable d, @mutable usb, @e);
     check(pop(@mutable d) == 10u8 && pop(@mutable d) == 0u8 && pop(@mutable d) == 0u8);
     e.kind = |input|::MOTION;
     e.input.motion_buttons.right = true;
     e.input.horizontal = 13.25;
     e.input.vertical = 4.5;
-    |events|::deliver(@mutable log, @mutable s, @mutable d, @e);
+    |events|::deliver(@mutable log, @mutable s, @mutable d, @mutable usb, @e);
     check(pop(@mutable d) == 10u8 && pop(@mutable d) == 1u8 && pop(@mutable d) == 4u8);
     e.kind = |input|::FOCUS;
     e.input.focused = false;
-    |events|::deliver(@mutable log, @mutable s, @mutable d, @e);
+    |events|::deliver(@mutable log, @mutable s, @mutable d, @mutable usb, @e);
     check(pop(@mutable d) == 0xf0u8 && pop(@mutable d) == 0x12u8);
     check(pop(@mutable d) == 8u8 && pop(@mutable d) == 0u8 && pop(@mutable d) == 0u8 && d.input.queue.count == 0u64);
     check(log.cursor == 5u64 && !log.failed);
@@ -236,6 +269,7 @@ machine focus_loss()
 machine smooth_scroll()
     satisfies DesktopTests::run
 {
+    mutable usb: |uhci|::Device;
     mutable buf: [u8; 56];
     mutable log: |inputs|::Log = |inputs|::Log { recording: true, buffer: @mutable buf[..], .. };
     mutable e: |api|::Event;
@@ -247,9 +281,9 @@ machine smooth_scroll()
     e.kind = |input|::SCROLL;
     e.input.vertical = -20.0;
     e.input.unit = |input|::PIXELS;
-    |events|::deliver(@mutable log, @mutable s, @mutable d, @e);
+    |events|::deliver(@mutable log, @mutable s, @mutable d, @mutable usb, @e);
     check(d.input.queue.count == 0u64);
-    |events|::deliver(@mutable log, @mutable s, @mutable d, @e);
+    |events|::deliver(@mutable log, @mutable s, @mutable d, @mutable usb, @e);
     check(pop(@mutable d) == 8u8 && pop(@mutable d) == 0u8 && pop(@mutable d) == 0u8 && pop(@mutable d) == 1u8);
     check(log.cursor == 1u64 && !log.failed);
 }

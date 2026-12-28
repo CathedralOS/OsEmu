@@ -10,6 +10,7 @@ use {system}/virtual_memory/virtual_memory.omg as vm;
 use {system}/console/stderr.omg;
 use {osemu_pc}/pc.omg;
 use {osemu_pc}/platform.omg as cold;
+use {osemu_uhci}/uhci.omg;
 use {osemu_vga}/vga.omg;
 use {osemu_diagnostics}/stop.omg as diag;
 use {osemu_pc_host}/checkpoint.omg;
@@ -59,6 +60,7 @@ machine poll(
     window: @mutable |api|::Window,
     state: @mutable Session,
     board: @mutable |pc|::Pc,
+    usb: @mutable |uhci|::Device,
     count: u64
 ) -> bool8
     reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |streams|::ProcessArguments + |process|::ProcessExit
@@ -76,14 +78,18 @@ machine poll(
                     let accepted: bool8 = |console_input|::accept(@mutable state.inbox, @event);
                     log.failed = log.failed || !accepted;
                 },
-                _ -> |events|::deliver(log, @mutable state.input, @mutable board.devices, @event)
+                _ -> {
+                    state.input.width = window.client_width;
+                    state.input.height = window.client_height;
+                    |events|::deliver(log, @mutable state.input, @mutable board.devices, usb, @event);
+                }
             };
         },
         false -> {}
     };
     transition {
         !next || quit || count <= 1u64 -> quit,
-        _ -> poll(log, window, state, board, count - 1u64)
+        _ -> poll(log, window, state, board, usb, count - 1u64)
     }
 }
 
@@ -223,6 +229,7 @@ machine scheduled(
     log: @mutable |inputs|::Log,
     plan: @mutable |schedule|::Plan,
     board: @mutable |pc|::Pc,
+    usb: @mutable |uhci|::Device,
     left: u64
 ) -> bool8
     reaches none
@@ -230,7 +237,7 @@ machine scheduled(
     let i: u64 = plan.cursor;
     let ok: bool8 = match {
         i == plan.count || plan.remaining < left -> true,
-        i < 64u64 && plan.remaining == left && |schedule|::deliver(plan, board) -> {
+        i < 64u64 && plan.remaining == left && |schedule|::deliver_cold(plan, board, usb) -> {
             |inputs|::append(log, plan.items[i]);
             true
         },
@@ -253,9 +260,15 @@ machine pump<'m>(
     reaches |native_exec|::NativeImageLoad + |unsafe|::ForeignCodeExecution + |presentation|::WindowManagement + |presentation|::SurfacePresentation + |presentation|::WindowEventObservation + |presentation|::WindowEventDispatch + |presentation|::GlobalInputObservation + |time|::ClockObservation + |time|::ExecutionDelay + |fs|::FilesystemContentRead + |fs|::FilesystemContentWrite + |fs|::FilesystemMetadataQuery + |fs|::FilesystemMetadataMutation + |fs|::DirectoryEnumeration + |fs|::FilesystemNamespaceMutation + |streams|::StandardInput + |streams|::StandardOutput + |streams|::ProcessArguments + |process|::ProcessExit + |vm|::OsPageMemory + |streams|::StandardError + |clock|::TimeHost
     terminates?
 {
-    let ready: bool8 = |inputs|::deliver(log, board, state.step -% state.base) && scheduled(log, @mutable state.script, board, left);
-    |events|::flush(log, @mutable state.input, @mutable board.devices, false);
-    let quit: bool8 = !window.hidden && poll(log, window, state, board, 64u64);
+    let ready: bool8 = |inputs|::deliver_cold(log, board, @mutable system.usb, state.step -% state.base) && scheduled(
+        log,
+        @mutable state.script,
+        board,
+        @mutable system.usb,
+        left
+    );
+    |events|::flush(log, @mutable state.input, @mutable board.devices, @mutable system.usb, false);
+    let quit: bool8 = !window.hidden && poll(log, window, state, board, @mutable system.usb, 64u64);
     match state.serial && !state.scripted && !quit {
         true -> |console_input|::service(@mutable state.inbox, @mutable board.devices, log),
         false -> {}
@@ -370,7 +383,7 @@ public machine start<'m>(
     |diag|::number(state.frames);
     |stderr|::ErrorConsole::write_line("");
     log.step = state.step -% step;
-    |events|::flush(log, @mutable state.input, @mutable board.devices, true);
+    |events|::flush(log, @mutable state.input, @mutable board.devices, @mutable system.usb, true);
     let blocked: bool8 = state.input.keys.pending || state.input.mouse.dirty || state.inbox.count != 0u64;
     let complete: bool8 = !run.playback || (log.step == log.plan.limit && log.cursor == log.plan.count);
     let result: i32 = match {

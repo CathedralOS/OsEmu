@@ -161,9 +161,16 @@ public machine main()
         "--smp="
     );
     let dual: bool8 = smp && processors in |args|::ArgumentRead::Ok && processors.length == 7u64 && |slice|::bytes_equal(@topology[..7], "--smp=2");
-    let observation: u64 = match dual {
+    let pointer: u64 = match dual {
         true -> cores +% 1u64,
         false -> cores
+    };
+    mutable device: [u8; 8];
+    let hid: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(pointer, @mutable device[..]);
+    let tablet: bool8 = hid in |args|::ArgumentRead::Ok && hid.length == 8u64 && |slice|::bytes_equal(@device[..], "--tablet");
+    let observation: u64 = match tablet {
+        true -> pointer +% 1u64,
+        false -> pointer
     };
     mutable cadence: [u8; 4096];
     let option: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(observation, @mutable cadence[..]);
@@ -197,7 +204,11 @@ public machine main()
         true -> 128u8,
         false -> 0u8
     };
-    flag[8] = priority | (progress <<% 2u8) | pair;
+    let usb: u8 = match tablet {
+        true -> 64u8,
+        false -> 0u8
+    };
+    flag[8] = priority | (progress <<% 2u8) | usb | pair;
     let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(first, @mutable flag[9..]);
     let frame: bool8 = arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && |slice|::bytes_starts_with(@flag[9..9u64 + arg.length], "--frame=");
     let action: |choice|::Action = match arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 {
@@ -236,6 +247,10 @@ public machine main()
         },
         smp && (!dual || load) -> {
             |stderr|::ErrorConsole::write_line("expected --smp=2 on a fresh boot. --load restores the CPU count");
+            2i32
+        },
+        tablet && load -> {
+            |stderr|::ErrorConsole::write_line("use --tablet on a fresh boot. --load restores the USB profile");
             2i32
         },
         progress == 255u8 -> {
@@ -680,8 +695,9 @@ machine boot_media(
     };
     action.reboot = run.reboot;
     action.dual = payload.length >= 9u64 && (payload[8] & 128u8) != 0u8;
+    action.tablet = (payload.length >= 9u64 && (payload[8] & 64u8) != 0u8) || |snapshot|::header(image).tablet;
     action.progress = match payload.length >= 9u64 {
-        true -> |choice|::interval((payload[8] >> 2u8) & 31u8),
+        true -> |choice|::interval((payload[8] >> 2u8) & 15u8),
         false -> 0u64
     };
     action.boot = match payload.length >= 9u64 {
@@ -937,6 +953,7 @@ machine start_system<'s>(
     let attached: bool8 = media.length != 0u64;
     let config: |assembly|::Profile = |assembly|::Profile {
         network: action.network,
+        tablet: action.tablet,
         sata: profile.sata,
         optical: profile.optical,
         msi: profile.msi,
@@ -1337,7 +1354,7 @@ machine execute<'m, 's>(
         },
         false -> false
     };
-    let missed: bool8 = !failed && left > 0u64 && left == plan.remaining && !|schedule|::deliver(plan, board);
+    let missed: bool8 = !failed && left > 0u64 && left == plan.remaining && !|schedule|::deliver_cold(plan, board, @mutable memory.usb);
     let next: u64 = |schedule|::frame_remaining(@$plan);
     let boundary: u64 = match next > plan.remaining {
         true -> next,

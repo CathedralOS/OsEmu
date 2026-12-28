@@ -102,6 +102,15 @@ The stock disc also showed the same menu at `--frame=1000000000`.
 
 ## Send PS/2 input
 
+For absolute input add `--tablet` after any `--smp=2` and before
+`--progress`, `--steps` or the frame option on a fresh boot. On restore
+the saved configuration applies. The [USB tablet](../devices/uhci/)
+accepts `STEP:point:X:Y:BUTTONS[:WHEEL]` in frame and save schedules.
+X and Y range from 0 to 32767, increasing right and down. Button bits
+0, 1 and 2 select left, right and middle. Wheel deltas range from −127
+to 127, positive up. Leave at least one guest poll between press and
+release. A point event without a tablet stops with status 2.
+
 The limit counts runner steps from reset, including firmware execution
 and interrupt handling. Set a limit of 1 to 1,000,000,000,000 and append
 up to 64 comma-separated events. The step indices start at zero, must

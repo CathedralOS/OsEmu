@@ -107,24 +107,59 @@ public machine observe(
     s.count = s.count +% 1u64;
     let length: u64 = s.end -% s.start;
     transition length != 0u64 && length <= 128u64 && length <= s.count && s.end <= plan.length {
-        true -> same(s, plan, length),
+        true -> same(s, plan, s.end, length),
         false -> false
     }
+}
 
-    machine same(
+machine same(
+    s: @State,
+    plan: @[u8],
+    end: u64,
+    left: u64
+) -> bool8
+    terminates by left
+    reaches none
+{
+    let index: u64 = s.start +% left -% 1u64;
+    let slot: u64 = (s.count -% (end -% index)) & 127u64;
+    transition {
+        left == 0u64 -> true,
+        index < plan.length && s.window[slot] == plan[index] -> same(s, plan, end, left - 1u64),
+        _ -> false
+    }
+}
+
+// Return the longest suffix of observed bytes that is also a prefix
+// of the pending wait. This is only needed at a host checkpoint.
+public machine matched_prefix(
+    s: @State,
+    plan: @[u8]
+) -> u64
+    reaches none
+{
+    let length: u64 = s.end -% s.start;
+    let limit: u64 = match s.count < length {
+        true -> s.count,
+        false -> length
+    };
+    transition s.enabled && s.start <= s.end && s.end <= plan.length && length <= 128u64 {
+        true -> find(s, plan, limit),
+        false -> 0u64
+    }
+
+    machine find(
         s: @State,
         plan: @[u8],
-        left: u64
-    ) -> bool8
-        terminates by left
+        length: u64
+    ) -> u64
+        terminates by length
         reaches none
     {
-        let index: u64 = s.start +% left -% 1u64;
-        let slot: u64 = (s.count -% (s.end -% index)) & 127u64;
+        let matched: bool8 = same(s, plan, s.start +% length, length);
         transition {
-            left == 0u64 -> true,
-            index < plan.length && s.window[slot] == plan[index] -> same(s, plan, left - 1u64),
-            _ -> false
+            matched || length == 0u64 -> length,
+            _ -> find(s, plan, length - 1u64)
         }
     }
 }

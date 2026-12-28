@@ -1,4 +1,5 @@
 use ioapic.omg;
+use checkpoint.omg;
 use {osemu_lapic}/lapic.omg;
 
 public trait IoapicTests {
@@ -57,6 +58,72 @@ machine test_smoke()
     check(|ioapic|::set_irq(@mutable io, 2u8, true));
     check(|ioapic|::service(@mutable io, @mutable local));
     check(|lapic|::acknowledge(@mutable local) == 0x31u8);
+}
+
+machine checkpoint_delivery()
+    satisfies IoapicTests::run
+{
+    mutable io: |ioapic|::Controller = |ioapic|::reset();
+    mutable local: |lapic|::Local = |lapic|::reset();
+    check(|lapic|::write(@mutable local, 0xF0u16, 0x1FFu32));
+    set(@mutable io, 0x22u32, 0x8041u32);
+    set(@mutable io, 0x3Eu32, 0x72u32);
+    check(|ioapic|::set_irq(@mutable io, 9u8, true));
+    check(|ioapic|::service(@mutable io, @mutable local));
+    check(|lapic|::acknowledge(@mutable local) == 0x41u8);
+    check(|lapic|::receive(@mutable local, 0x31u8, false));
+    check(|ioapic|::set_irq(@mutable io, 23u8, true));
+    check(|ioapic|::set_irq(@mutable io, 23u8, false));
+    check(|lapic|::write(@mutable local, 0x320u16, 0x200E1u32));
+    check(|lapic|::write(@mutable local, 0x380u16, 2u32));
+    |lapic|::tick(@mutable local, 3u64);
+    mutable image: [u8; 304];
+    check(|checkpoint|::save(@local, @io, @mutable image[..]));
+    local = |lapic|::reset();
+    io = |ioapic|::reset();
+    check(|checkpoint|::restore(@mutable local, @mutable io, @image[..]));
+    check(local.servicing == 0x41u8 && local.requested == 0x31u8 && local.phase == 1u64);
+    check(io.route[9] == 0xC041u32 && io.ready == 0x800000u32);
+    check(|ioapic|::service(@mutable io, @mutable local));
+    |lapic|::tick(@mutable local, 1u64);
+    check(|lapic|::acknowledge(@mutable local) == 0xE1u8);
+    finish(@mutable io, @mutable local);
+    check(|lapic|::acknowledge(@mutable local) == 0x72u8);
+    finish(@mutable io, @mutable local);
+    check(!|lapic|::pending(@local));
+    finish(@mutable io, @mutable local);
+    check(|ioapic|::service(@mutable io, @mutable local));
+    check(|ioapic|::set_irq(@mutable io, 9u8, false));
+    check(|lapic|::acknowledge(@mutable local) == 0x41u8);
+    finish(@mutable io, @mutable local);
+    check(|lapic|::acknowledge(@mutable local) == 0x31u8);
+}
+
+machine checkpoint_refusal()
+    satisfies IoapicTests::run
+{
+    mutable io: |ioapic|::Controller = |ioapic|::reset();
+    mutable local: |lapic|::Local = |lapic|::reset();
+    mutable image: [u8; 304];
+    check(|checkpoint|::save(@local, @io, @mutable image[..]));
+    set(@mutable io, 0x10u32, 0x41u32);
+    local.tpr = 0x80u8;
+    check(!|checkpoint|::restore(@mutable local, @mutable io, @image[..303]));
+    image[1] = 0x30u8;
+    check(!|checkpoint|::restore(@mutable local, @mutable io, @image[..]));
+    image[1] = 0u8;
+    image[3] = 1u8;
+    check(!|checkpoint|::restore(@mutable local, @mutable io, @image[..]));
+    image[3] = 0u8;
+    image[176] = 1u8;
+    check(!|checkpoint|::restore(@mutable local, @mutable io, @image[..]));
+    image[176] = 0u8;
+    image[185] = 0x40u8;
+    check(!|checkpoint|::restore(@mutable local, @mutable io, @image[..]));
+    check(local.tpr == 0x80u8 && io.route[0] == 0x41u32);
+    local.servicing = 0x20u8;
+    check(!|checkpoint|::save(@local, @io, @mutable image[..]));
+    check(image[185] == 0x40u8 && image[0] == 0u8);
 }
 
 machine finish(

@@ -1,0 +1,181 @@
+// Fixed-width payload for a cold PC checkpoint. The containing record
+// owns the format version, integrity check and the PIT edge detector.
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {osemu_lapic}/lapic.omg;
+use ioapic.omg;
+
+public const SIZE: u64 = 304u64;
+
+public machine save(
+    local: @|lapic|::Local,
+    io: @|ioapic|::Controller,
+    out: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = out.length == SIZE && |lapic|::valid(local) && |ioapic|::valid(io);
+    transition ok {
+        true -> encode(local, io, out),
+        false -> false
+    }
+
+    machine encode(
+        local: @|lapic|::Local,
+        io: @|ioapic|::Controller,
+        out: @mutable [u8]
+    ) -> bool8
+        requires out.length == SIZE
+        reaches none
+    {
+        out[0] = local.tpr;
+        out[1] = local.requested;
+        out[2] = local.servicing;
+        out[3] = (local.phase & 127u64) as u8;
+        |b|::store_u32_le(out, 4u64, local.svr);
+        |b|::store_u32_le(out, 8u64, local.ldr);
+        |b|::store_u32_le(out, 12u64, local.dfr);
+        |b|::store_u32_le(out, 16u64, local.esr);
+        |b|::store_u32_le(out, 20u64, local.icr_hi);
+        |b|::store_u32_le(out, 24u64, local.icr_lo);
+        |b|::store_u32_le(out, 28u64, local.initial);
+        |b|::store_u32_le(out, 32u64, local.current);
+        |b|::store_u32_le(out, 36u64, local.divide);
+        write_words(@local.lvt[..], @mutable out[40..64], 0u64);
+        write_words(@local.irr[..], @mutable out[64..96], 0u64);
+        write_words(@local.isr[..], @mutable out[96..128], 0u64);
+        write_words(@local.tmr[..], @mutable out[128..160], 0u64);
+        |b|::store_u32_le(out, 160u64, io.id);
+        |b|::store_u32_le(out, 164u64, io.select as u32);
+        |b|::store_u32_le(out, 168u64, io.asserted);
+        |b|::store_u32_le(out, 172u64, io.electrical);
+        |b|::store_u32_le(out, 176u64, io.ready);
+        |b|::store_u32_le(out, 180u64, 0u32);
+        write_words(@io.route[..], @mutable out[184..280], 0u64);
+        copy_pins(@io.destination[..], @mutable out[280..304], 0u64);
+        true
+    }
+}
+
+machine copy_pins(
+    src: @[u8],
+    out: @mutable [u8],
+    at: u64
+)
+    requires src.length == 24u64 && out.length == 24u64 && at < 24u64
+    terminates by 24u64 - at
+    reaches none
+{
+    out[at] = src[at];
+    transition at < 23u64 {
+        true -> copy_pins(src, out, at + 1u64),
+        false -> {}
+    }
+}
+
+machine write_words(
+    values: @[u32],
+    out: @mutable [u8],
+    at: u64
+)
+    requires values.length <= 24u64 && at < values.length
+    requires embed(out.length) == embed(values.length) * 4
+    terminates by values.length - at
+    reaches none
+{
+    let offset: u64 = at * 4u64;
+    match offset + 4u64 <= out.length {
+        true -> |b|::store_u32_le(out, offset, values[at]),
+        false -> {}
+    };
+    transition at + 1u64 < values.length {
+        true -> write_words(values, out, at + 1u64),
+        false -> {}
+    }
+}
+
+machine read_words(
+    values: @mutable [u32],
+    src: @[u8],
+    at: u64
+)
+    requires values.length <= 24u64 && at < values.length
+    requires embed(src.length) == embed(values.length) * 4
+    terminates by values.length - at
+    reaches none
+{
+    let offset: u64 = at * 4u64;
+    match offset + 4u64 <= src.length {
+        true -> {
+            values[at] = |b|::load_u32_le(src, offset);
+        },
+        false -> {}
+    };
+    transition at + 1u64 < values.length {
+        true -> read_words(values, src, at + 1u64),
+        false -> {}
+    }
+}
+
+// Load the two halves together. Replaying the register writes here
+// would deliver interrupts, reset timer phase or lose remote IRR.
+public machine restore(
+    local: @mutable |lapic|::Local,
+    io: @mutable |ioapic|::Controller,
+    src: @[u8]
+) -> bool8
+    reaches none
+{
+    transition src.length == SIZE {
+        true -> decode(local, io, src),
+        false -> false
+    }
+
+    machine decode(
+        local: @mutable |lapic|::Local,
+        io: @mutable |ioapic|::Controller,
+        src: @[u8]
+    ) -> bool8
+        requires src.length == SIZE
+        reaches none
+    {
+        mutable a: |lapic|::Local = |lapic|::Local {
+            tpr: src[0],
+            requested: src[1],
+            servicing: src[2],
+            phase: src[3] as u64,
+            svr: |b|::load_u32_le(src, 4u64),
+            ldr: |b|::load_u32_le(src, 8u64),
+            dfr: |b|::load_u32_le(src, 12u64),
+            esr: |b|::load_u32_le(src, 16u64),
+            icr_hi: |b|::load_u32_le(src, 20u64),
+            icr_lo: |b|::load_u32_le(src, 24u64),
+            initial: |b|::load_u32_le(src, 28u64),
+            current: |b|::load_u32_le(src, 32u64),
+            divide: |b|::load_u32_le(src, 36u64),
+            ..
+        };
+        read_words(@mutable a.lvt[..], @src[40..64], 0u64);
+        read_words(@mutable a.irr[..], @src[64..96], 0u64);
+        read_words(@mutable a.isr[..], @src[96..128], 0u64);
+        read_words(@mutable a.tmr[..], @src[128..160], 0u64);
+        mutable c: |ioapic|::Controller = |ioapic|::Controller {
+            id: |b|::load_u32_le(src, 160u64),
+            select: src[164],
+            asserted: |b|::load_u32_le(src, 168u64),
+            electrical: |b|::load_u32_le(src, 172u64),
+            ready: |b|::load_u32_le(src, 176u64),
+            ..
+        };
+        read_words(@mutable c.route[..], @src[184..280], 0u64);
+        copy_pins(@src[280..304], @mutable c.destination[..], 0u64);
+        let ok: bool8 = |b|::load_u32_le(src, 164u64) <= 255u32 && |b|::load_u32_le(src, 180u64) == 0u32 && |lapic|::valid(@a) && |ioapic|::valid(@c);
+        match ok {
+            true -> {
+                $local = a;
+                $io = c;
+            },
+            false -> {}
+        };
+        ok
+    }
+}

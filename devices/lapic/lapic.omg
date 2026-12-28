@@ -1,5 +1,5 @@
 // Single bootstrap processor in xAPIC mode. The board supplies aligned
-// 32-bit MMIO cycles relative to BASE and 64 APIC clocks per PIT clock.
+// 32-bit MMIO cycles relative to BASE and, by default, 64 clocks per PIT tick.
 public const BASE: u64 = 0xFEE0_0000u64;
 public const CLOCKS_PER_PIT: u64 = 64u64;
 const MASKED: u32 = 0x1_0000u32;
@@ -348,6 +348,23 @@ machine shift(
 {
     let code: u32 = (local.divide & 3u32) | ((local.divide >> 1u32) & 4u32);
     ((code +% 1u32) & 7u32) as u64
+}
+
+// Check register masks, divider residue and both cached priority scans.
+// A restore must preserve simultaneous ISR and IRR bits for the same vector.
+public machine valid(
+    local: @Local
+) -> bool8
+    reaches none
+{
+    let all: u32 = local.lvt[0] & local.lvt[1] & local.lvt[2] & local.lvt[3] & local.lvt[4] & local.lvt[5];
+    local.svr <= 0x3FFu32 && (local.ldr & 0x00FFFFFFu32) == 0u32 && (local.dfr & 0x0FFFFFFFu32) == 0x0FFFFFFFu32 && (local.esr & 0x60u32) == local.esr
+        && (local.icr_hi & 0x00FFFFFFu32) == 0u32 && (local.icr_lo & 0x000CCFFFu32) == local.icr_lo && (local.lvt[0] & 0x300FFu32) == local.lvt[0]
+        && (local.lvt[1] & 0x107FFu32) == local.lvt[1] && (local.lvt[2] & 0x107FFu32) == local.lvt[2] && (local.lvt[3] & 0x1A7FFu32) == local.lvt[3]
+        && (local.lvt[4] & 0x1A7FFu32) == local.lvt[4] && (local.lvt[5] & 0x100FFu32) == local.lvt[5] && (enabled(local) || (all & MASKED) != 0u32)
+        && ((local.irr[0] | local.isr[0] | local.tmr[0]) & 65535u32) == 0u32 && highest(@local.irr, 7u64) == local.requested && highest(@local.isr, 7u64) == local.servicing
+        && local.current <= local.initial && (local.divide & 11u32) == local.divide && local.phase < (1u64 <<% shift(local)) && (local.current != 0u32
+        || local.phase == 0u64)
 }
 
 // Zero means the timer cannot currently cause a new, deliverable request.

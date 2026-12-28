@@ -62,6 +62,37 @@ public machine reset(
     }
 }
 
+public machine valid(
+    io: @Controller
+) -> bool8
+    reaches none
+{
+    (io.id & 0x0F000000u32) == io.id && (io.asserted | io.electrical | io.ready) < 0x1000000u32 && routes(io, 0u64)
+
+    machine routes(
+        io: @Controller,
+        slot: u64
+    ) -> bool8
+        requires slot < 24u64
+        terminates by 24u64 - slot
+        reaches none
+    {
+        let route: u32 = io.route[slot];
+        let bit: u32 = 1u32 <<% (slot as u32);
+        let blocked: bool8 = (route & (MASK | REMOTE)) != 0u32;
+        let level: bool8 = (route & LEVEL) != 0u32;
+        let ready: bool8 = (io.ready & bit) != 0u32;
+        transition {
+            (route & (WRITABLE | REMOTE)) != route || (!level && (route & REMOTE) != 0u32) -> false,
+            (route & MASK) == 0u32 && ((route & 0x600u32) != 0u32 || (route & 255u32) < 16u32) -> false,
+            blocked && ready -> false,
+            !blocked && level && ready != ((io.asserted & bit) != 0u32) -> false,
+            slot < 23u64 -> routes(io, slot + 1u64),
+            _ -> true
+        }
+    }
+}
+
 public machine read(
     io: @Controller,
     offset: u16

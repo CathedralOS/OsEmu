@@ -164,6 +164,42 @@ point. The checkpoint precedes partitioning. From here five Tabs
 focus **Done**. Both the page text and cursor coordinates depend on
 the specific installer version and terminal size.
 
+### Review storage and start the offline install
+
+Use the blank emulated disk from the preceding commands. Check the
+proposed layout before confirming. The following first run selected
+**Done** twice and stopped at **Confirm destructive action** with
+**No** selected at step 0x2ce5ea5ec8.
+
+```
+gzip -dc build/guided.osfc.gz | build/reset/osemu_reset --ram=4096 --load \
+  --steps=10000000000 $'--save-send=\t\t\t\t\t\n\x1b[21;36H\x1b[?25h\n\n\x1b[?25h' \
+  --cdrom system.iso 2>build/confirm.log | gzip -1 >build/confirm.osfc.gz
+build/terminal/terminal_grid $'--until=\x1b[21;36H\x1b[?25h' <build/confirm.log
+```
+
+The proposed EFI partition was 1.049G FAT32. The installer assigned
+2.000G ext4 to `/boot` and 30.472G ext4 to `/` in `ubuntu-vg`.
+The next command selects **Continue** and authorizes the installer to
+partition the guest disk. The named ISO stays read-only.
+
+```
+gzip -dc build/confirm.osfc.gz | build/reset/osemu_reset --ram=4096 --load \
+  --steps=10000000000 $'--save-send=\t\n\x1b[8;27H\x1b[?25h' \
+  --map-iso system.iso 2>build/profile.log | gzip -1 >build/profile.osfc.gz
+```
+
+The profile form opened at step 0x2d410ea452. To fill it privately,
+open the decompressed checkpoint in the [serial desktop](../apps/desktop/#use-a-serial-console)
+with its matching transcript and ISO. Use disposable guest credentials.
+Typed secrets can remain in checkpoints, recorded inputs and process
+arguments. Keep those files private.
+
+The tested choices were **Skip Ubuntu Pro setup for now**, then Tab
+and Enter from the unchecked **Install OpenSSH server** box. The
+installer advanced directly to **Installing system** and began
+configuring APT. These steps use a PC without a network adapter.
+
 ## Direct Linux with the unmodified disc
 
 Use the matching netboot `amd64/linux` and `amd64/initrd`. Both files

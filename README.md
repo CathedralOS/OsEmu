@@ -20,3 +20,12 @@ The first command interprets the tests. The second also compiles and executes
 them natively and checks agreement. [Physical memory](core/memory.omg) borrows
 caller-provided RAM, validates full physical transactions before writing, and
 exposes little-endian 8/16/32/64-bit accesses through Silicon's HardwareBus64.
+
+The [PC I/O port router](devices/ports.omg) connects the COM1 UART to IRQ4
+on a cascaded 8259A pair. It exposes serial input, output and interrupt
+acknowledgement without touching host resources. Unknown ports return an
+explicit unhandled result.
+
+```
+omega build --compare-tests devices/build.omg
+```

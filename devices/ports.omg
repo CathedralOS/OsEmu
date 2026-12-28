@@ -1,0 +1,111 @@
+// Byte-wide PC port space. Unhandled traffic is distinguished from real
+// 0xff responses. The board owns host output, elapsed time and IRQ delivery.
+use uart.omg;
+use pic.omg;
+
+public data Devices [copy] {
+    com1: |uart|::Uart;
+    pic: |pic|::Pair;
+}
+
+public data Read [copy] {
+    handled: bool8;
+    value: u8;
+}
+
+public data Write [copy] {
+    handled: bool8;
+    transmitted: bool8;
+    value: u8;
+}
+
+public machine reset(
+) -> Devices
+    reaches none
+{
+    Devices { com1: |uart|::reset(), pic: |pic|::reset() }
+}
+
+machine sync_com1(
+    devices: @mutable Devices
+)
+    reaches none
+{
+    let active: bool8 = |uart|::interrupt(@devices.com1);
+    _ = |pic|::set_irq(@mutable devices.pic, 4u8, active);
+}
+
+machine pic_port(
+    port: u16
+) -> bool8
+    reaches none
+{
+    (port & 0xFF7Eu16) == 0x20u16
+}
+
+public machine read(
+    devices: @mutable Devices,
+    port: u16
+) -> Read
+    reaches none
+{
+    let result: Read = match {
+        port >= 0x3F8u16 && port <= 0x3FFu16 -> {
+            let value: u8 = |uart|::read(@mutable devices.com1, port & 7u16);
+            sync_com1(devices);
+            Read { handled: true, value: value }
+        },
+        pic_port(port) -> Read { handled: true, value: |pic|::read(@devices.pic, port) },
+        _ -> Read { handled: false, value: 0xFFu8 }
+    };
+    result
+}
+
+public machine write(
+    devices: @mutable Devices,
+    port: u16,
+    value: u8
+) -> Write
+    reaches none
+{
+    let result: Write = match {
+        port >= 0x3F8u16 && port <= 0x3FFu16 -> {
+            let sent: bool8 = |uart|::write(@mutable devices.com1, port & 7u16, value);
+            sync_com1(devices);
+            Write { handled: true, transmitted: sent, value: value }
+        },
+        pic_port(port) -> {
+            let ok: bool8 = |pic|::write(@mutable devices.pic, port, value);
+            Write { handled: ok, transmitted: false, value: value }
+        },
+        _ -> Write { handled: false, transmitted: false, value: value }
+    };
+    result
+}
+
+public machine receive(
+    devices: @mutable Devices,
+    value: u8
+) -> bool8
+    reaches none
+{
+    let accepted: bool8 = |uart|::receive(@mutable devices.com1, value);
+    sync_com1(devices);
+    accepted
+}
+
+public machine interrupt(
+    devices: @Devices
+) -> bool8
+    reaches none
+{
+    |pic|::interrupt(@devices.pic)
+}
+
+public machine acknowledge(
+    devices: @mutable Devices
+) -> u8
+    reaches none
+{
+    |pic|::acknowledge(@mutable devices.pic)
+}

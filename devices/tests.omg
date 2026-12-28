@@ -1,0 +1,174 @@
+use ports.omg;
+use pic.omg;
+
+public trait DeviceTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    condition: bool8
+)
+    crashes? Trap
+{
+    transition condition {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine test_uart_boot()
+    satisfies DeviceTests::run
+{
+    mutable pc: |ports|::Devices = |ports|::reset();
+    let status: |ports|::Read = |ports|::read(@mutable pc, 0x3FDu16);
+    check(status.handled && status.value == 0x60u8);
+    _ = |ports|::write(@mutable pc, 0x3FBu16, 0x80u8);
+    let low: |ports|::Write = |ports|::write(@mutable pc, 0x3F8u16, 3u8);
+    check(low.handled && !low.transmitted);
+    _ = |ports|::write(@mutable pc, 0x3F9u16, 0u8);
+    check(|ports|::read(@mutable pc, 0x3F8u16).value == 3u8);
+    _ = |ports|::write(@mutable pc, 0x3FBu16, 3u8);
+    _ = |ports|::write(@mutable pc, 0x3FAu16, 0xC7u8);
+    _ = |ports|::write(@mutable pc, 0x3FCu16, 0x0Bu8);
+    let serial: |ports|::Write = |ports|::write(@mutable pc, 0x3F8u16, 0x41u8);
+    check(serial.handled && serial.transmitted && serial.value == 0x41u8);
+    check(!|ports|::write(@mutable pc, 0x2F8u16, 0x41u8).handled);
+    check(!|ports|::read(@mutable pc, 0x400u16).handled);
+}
+
+machine send(
+    pc: @mutable |ports|::Devices,
+    port: u16,
+    value: u8
+)
+    crashes? Trap
+{
+    let result: |ports|::Write = |ports|::write(pc, port, value);
+    check(result.handled && !result.transmitted)
+}
+
+machine remap(
+    pc: @mutable |ports|::Devices
+)
+    crashes? Trap
+{
+    send(pc, 0x20u16, 0x11u8);
+    send(pc, 0xA0u16, 0x11u8);
+    send(pc, 0x21u16, 0x20u8);
+    send(pc, 0xA1u16, 0x28u8);
+    send(pc, 0x21u16, 4u8);
+    send(pc, 0xA1u16, 2u8);
+    send(pc, 0x21u16, 1u8);
+    send(pc, 0xA1u16, 1u8);
+}
+
+machine test_uart_fifo_loopback()
+    satisfies DeviceTests::run
+{
+    mutable pc: |ports|::Devices = |ports|::reset();
+    send(@mutable pc, 0x3FCu16, 0x1Fu8);
+    check(|ports|::read(@mutable pc, 0x3FEu16).value == 0xF0u8);
+    check(!|ports|::receive(@mutable pc, 0xFFu8));
+    send(@mutable pc, 0x3FAu16, 0x41u8);
+    send(@mutable pc, 0x3F9u16, 1u8);
+    send(@mutable pc, 0x3F8u16, 0x41u8);
+    send(@mutable pc, 0x3F8u16, 0x42u8);
+    send(@mutable pc, 0x3F8u16, 0x43u8);
+    check(|ports|::read(@mutable pc, 0x3FAu16).value == 0xC1u8);
+    send(@mutable pc, 0x3F8u16, 0x44u8);
+    check(|ports|::read(@mutable pc, 0x3FAu16).value == 0xC4u8);
+    check(|ports|::read(@mutable pc, 0x3F8u16).value == 0x41u8);
+    check(|ports|::read(@mutable pc, 0x3FAu16).value == 0xC1u8);
+    check(|ports|::read(@mutable pc, 0x3F8u16).value == 0x42u8);
+    send(@mutable pc, 0x3FAu16, 3u8);
+    check(|ports|::read(@mutable pc, 0x3FDu16).value == 0x60u8);
+    send(@mutable pc, 0x3FCu16, 0x0Bu8);
+    check(|ports|::read(@mutable pc, 0x3FEu16).value == 0xB4u8);
+    check(|ports|::read(@mutable pc, 0x3FEu16).value == 0xB0u8);
+}
+
+machine test_uart_irq_and_overrun()
+    satisfies DeviceTests::run
+{
+    mutable pc: |ports|::Devices = |ports|::reset();
+    remap(@mutable pc);
+    send(@mutable pc, 0x3F9u16, 7u8);
+    check(!|ports|::interrupt(@pc));
+    send(@mutable pc, 0x3FCu16, 8u8);
+    check(|ports|::interrupt(@pc));
+    check(|ports|::acknowledge(@mutable pc) == 0x24u8);
+    check(|ports|::read(@mutable pc, 0x3FAu16).value == 2u8);
+    check(|ports|::read(@mutable pc, 0x3FAu16).value == 1u8);
+    check(|ports|::receive(@mutable pc, 0x61u8));
+    check(!|ports|::receive(@mutable pc, 0x62u8));
+    check(!|ports|::interrupt(@pc));
+    send(@mutable pc, 0x20u16, 0x20u8);
+    check(|ports|::interrupt(@pc));
+    check(|ports|::acknowledge(@mutable pc) == 0x24u8);
+    check(|ports|::read(@mutable pc, 0x3FAu16).value == 6u8);
+    check(|ports|::read(@mutable pc, 0x3FDu16).value == 0x63u8);
+    check(|ports|::read(@mutable pc, 0x3FDu16).value == 0x61u8);
+    check(|ports|::read(@mutable pc, 0x3FAu16).value == 4u8);
+    check(|ports|::read(@mutable pc, 0x3F8u16).value == 0x61u8);
+    send(@mutable pc, 0x20u16, 0x20u8);
+    check(!|ports|::interrupt(@pc));
+}
+
+machine test_pic_mask_and_nested_priority()
+    satisfies DeviceTests::run
+{
+    mutable pc: |ports|::Devices = |ports|::reset();
+    remap(@mutable pc);
+    send(@mutable pc, 0x21u16, 0xFFu8);
+    check(|pic|::set_irq(@mutable pc.pic, 4u8, true));
+    check(!|ports|::interrupt(@pc));
+    check(|ports|::read(@mutable pc, 0x20u16).value == 16u8);
+    send(@mutable pc, 0x21u16, 0u8);
+    check(|ports|::acknowledge(@mutable pc) == 0x24u8);
+    check(|pic|::set_irq(@mutable pc.pic, 6u8, true));
+    check(!|ports|::interrupt(@pc));
+    check(|pic|::set_irq(@mutable pc.pic, 1u8, true));
+    check(|ports|::interrupt(@pc));
+    check(|ports|::acknowledge(@mutable pc) == 0x21u8);
+    send(@mutable pc, 0x20u16, 0x0Bu8);
+    check(|ports|::read(@mutable pc, 0x20u16).value == 0x12u8);
+    send(@mutable pc, 0x20u16, 0x20u8);
+    check(|ports|::read(@mutable pc, 0x20u16).value == 0x10u8);
+    check(!|ports|::interrupt(@pc));
+    send(@mutable pc, 0x20u16, 0x64u8);
+    check(|ports|::acknowledge(@mutable pc) == 0x26u8);
+    send(@mutable pc, 0x20u16, 0x20u8);
+    check(!|ports|::interrupt(@pc));
+    check(|ports|::acknowledge(@mutable pc) == 0x27u8);
+    check(|ports|::read(@mutable pc, 0x20u16).value == 0u8);
+}
+
+machine test_pic_secondary_requires_both_eoi()
+    satisfies DeviceTests::run
+{
+    mutable pc: |ports|::Devices = |ports|::reset();
+    remap(@mutable pc);
+    check(!|pic|::set_irq(@mutable pc.pic, 2u8, true));
+    check(!|pic|::set_irq(@mutable pc.pic, 16u8, true));
+    check(|pic|::set_irq(@mutable pc.pic, 15u8, true));
+    check(|ports|::interrupt(@pc));
+    check(|ports|::acknowledge(@mutable pc) == 0x2Fu8);
+    send(@mutable pc, 0x20u16, 0x0Bu8);
+    send(@mutable pc, 0xA0u16, 0x0Bu8);
+    check(|ports|::read(@mutable pc, 0x20u16).value == 4u8);
+    check(|ports|::read(@mutable pc, 0xA0u16).value == 0x80u8);
+    check(|pic|::set_irq(@mutable pc.pic, 15u8, false));
+    check(|pic|::set_irq(@mutable pc.pic, 15u8, true));
+    send(@mutable pc, 0xA0u16, 0x20u8);
+    check(!|ports|::interrupt(@pc));
+    send(@mutable pc, 0x20u16, 0x20u8);
+    check(|ports|::interrupt(@pc));
+    check(|ports|::acknowledge(@mutable pc) == 0x2Fu8);
+}

@@ -1,0 +1,242 @@
+// 16550A register interface. Each THR write completes synchronously. The
+// caller owns the wire and records any byte sent outside internal loopback.
+public data Uart [copy] {
+    dll: u8;
+    dlm: u8;
+    ier: u8;
+    fcr: u8;
+    lcr: u8;
+    mcr: u8;
+    scratch: u8;
+    msr: u8;
+    thre_pending: bool8;
+    overrun: bool8;
+    head: u64;
+    count: u64;
+    fifo: [u8; 16];
+}
+
+public machine reset(
+) -> Uart
+    reaches none
+{
+    Uart {
+        dll: 0u8,
+        dlm: 0u8,
+        ier: 0u8,
+        fcr: 0u8,
+        lcr: 0u8,
+        mcr: 0u8,
+        scratch: 0u8,
+        msr: 0xB0u8,
+        thre_pending: false,
+        overrun: false,
+        head: 0u64,
+        count: 0u64,
+        fifo: [
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8
+        ]
+    }
+}
+
+machine enqueue(
+    uart: @mutable Uart,
+    value: u8
+) -> bool8
+    reaches none
+{
+    let capacity: u64 = match (uart.fcr & 1u8) != 0u8 {
+        true -> 16u64,
+        false -> 1u64
+    };
+    let ok: bool8 = match uart.count < capacity {
+        true -> {
+            uart.fifo[(uart.head +% uart.count) & 15u64] = value;
+            uart.count = uart.count +% 1u64;
+            true
+        },
+        false -> {
+            uart.overrun = true;
+            false
+        }
+    };
+    ok
+}
+
+public machine receive(
+    uart: @mutable Uart,
+    value: u8
+) -> bool8
+    reaches none
+{
+    transition (uart.mcr & 0x10u8) == 0u8 {
+        true -> enqueue(uart, value),
+        false -> false
+    }
+}
+
+machine cause(
+    uart: @Uart
+) -> u8
+    reaches none
+{
+    let trigger: u64 = match uart.fcr & 0xC0u8 {
+        0x40u8 -> 4u64,
+        0x80u8 -> 8u64,
+        0xC0u8 -> 14u64,
+        _ -> 1u64
+    };
+    transition {
+        (uart.ier & 4u8) != 0u8 && uart.overrun -> 6u8,
+        (uart.ier & 1u8) != 0u8 && uart.count >= trigger -> 4u8,
+        (uart.ier & 2u8) != 0u8 && uart.thre_pending -> 2u8,
+        (uart.ier & 8u8) != 0u8 && (uart.msr & 15u8) != 0u8 -> 0u8,
+        _ -> 1u8
+    }
+}
+
+// The PC's OUT2 bit gates the physical IRQ, independently of IIR.
+public machine interrupt(
+    uart: @Uart
+) -> bool8
+    reaches none
+{
+    (uart.mcr & 8u8) != 0u8 && cause(uart) != 1u8
+}
+
+public machine read(
+    uart: @mutable Uart,
+    offset: u16
+) -> u8
+    reaches none
+{
+    let divisor: bool8 = (uart.lcr & 0x80u8) != 0u8;
+    let result: u8 = match {
+        offset == 0u16 && divisor -> uart.dll,
+        offset == 1u16 && divisor -> uart.dlm,
+        offset == 0u16 && uart.count > 0u64 -> {
+            let value: u8 = uart.fifo[uart.head & 15u64];
+            uart.head = (uart.head +% 1u64) & 15u64;
+            uart.count = uart.count -% 1u64;
+            value
+        },
+        offset == 1u16 -> uart.ier,
+        offset == 2u16 -> {
+            let active: u8 = cause(uart);
+            let flags: u8 = match (uart.fcr & 1u8) != 0u8 {
+                true -> 0xC0u8,
+                false -> 0u8
+            };
+            uart.thre_pending = uart.thre_pending && active != 2u8;
+            flags | active
+        },
+        offset == 3u16 -> uart.lcr,
+        offset == 4u16 -> uart.mcr,
+        offset == 5u16 -> {
+            let ready: u8 = match uart.count != 0u64 {
+                true -> 1u8,
+                false -> 0u8
+            };
+            let error: u8 = match uart.overrun {
+                true -> 2u8,
+                false -> 0u8
+            };
+            uart.overrun = false;
+            0x60u8 | ready | error
+        },
+        offset == 6u16 -> {
+            let status: u8 = uart.msr;
+            uart.msr = status & 0xF0u8;
+            status
+        },
+        offset == 7u16 -> uart.scratch,
+        _ -> 0u8
+    };
+    result
+}
+
+machine modem(
+    uart: @mutable Uart,
+    value: u8
+)
+    reaches none
+{
+    // In loopback, RTS drives CTS, DTR drives DSR, OUT1 drives RI, OUT2 drives DCD.
+    uart.mcr = value & 0x1Fu8;
+    let status: u8 = match (value & 0x10u8) != 0u8 {
+        true -> ((value & 2u8) <<% 3u8) | ((value & 1u8) <<% 5u8) | ((value & 12u8) <<% 4u8),
+        false -> 0xB0u8
+    };
+    let changes: u8 = ((status ^ uart.msr) >> 4u8) & 0x0Bu8;
+    let trailing_ri: u8 = match (uart.msr & 0x40u8) != 0u8 && (status & 0x40u8) == 0u8 {
+        true -> 4u8,
+        false -> 0u8
+    };
+    uart.msr = status | (uart.msr & 15u8) | changes | trailing_ri;
+}
+
+// True only for an external transmission.
+public machine write(
+    uart: @mutable Uart,
+    offset: u16,
+    value: u8
+) -> bool8
+    reaches none
+{
+    let divisor: bool8 = (uart.lcr & 0x80u8) != 0u8;
+    let transmitted: bool8 = match {
+        offset == 0u16 && divisor -> {
+            uart.dll = value;
+            false
+        },
+        offset == 1u16 && divisor -> {
+            uart.dlm = value;
+            false
+        },
+        offset == 0u16 -> {
+            uart.thre_pending = true;
+            match (uart.mcr & 0x10u8) != 0u8 {
+                true -> {
+                    _ = enqueue(uart, value);
+                    false
+                },
+                false -> true
+            }
+        },
+        offset == 1u16 -> {
+            let enable_thre: bool8 = (value & 2u8) != 0u8 && (uart.ier & 2u8) == 0u8;
+            uart.ier = value & 15u8;
+            uart.thre_pending = uart.thre_pending || enable_thre;
+            false
+        },
+        offset == 2u16 -> {
+            let changed: bool8 = ((value ^ uart.fcr) & 1u8) != 0u8;
+            match changed || (value & 3u8) == 3u8 {
+                true -> {
+                    uart.head = 0u64;
+                    uart.count = 0u64;
+                },
+                false -> {}
+            };
+            uart.fcr = match (value & 1u8) != 0u8 {
+                true -> value & 0xC9u8,
+                false -> 0u8
+            };
+            false
+        },
+        offset == 3u16 -> {
+            uart.lcr = value;
+            false
+        },
+        offset == 4u16 -> {
+            modem(uart, value);
+            false
+        },
+        offset == 7u16 -> {
+            uart.scratch = value;
+            false
+        },
+        _ -> false
+    };
+    transmitted
+}

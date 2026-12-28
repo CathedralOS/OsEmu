@@ -1,0 +1,317 @@
+// Two 8259A interrupt controllers wired like an AT. Only edge-triggered
+// 8086 operation is accepted. IRQ2 is reserved for the secondary controller.
+data Controller [copy] {
+    base: u8;
+    mask: u8;
+    pending: u8;
+    service: u8;
+    pins: u8;
+    first: u8;
+    init: u8;
+    read_service: bool8;
+    auto_eoi: bool8;
+    auto_rotate: bool8;
+}
+
+public data Pair [copy] {
+    primary: Controller;
+    secondary: Controller;
+}
+
+machine idle(
+    base: u8
+) -> Controller
+    reaches none
+{
+    Controller {
+        base: base,
+        mask: 0xFFu8,
+        pending: 0u8,
+        service: 0u8,
+        pins: 0u8,
+        first: 0u8,
+        init: 0u8,
+        read_service: false,
+        auto_eoi: false,
+        auto_rotate: false
+    }
+}
+
+public machine reset(
+) -> Pair
+    reaches none
+{
+    Pair { primary: idle(8u8), secondary: idle(0x70u8) }
+}
+
+// Rotate to priority order. A zero means the highest priority, eight means none.
+machine rank(
+    bits: u8,
+    first: u8
+) -> u8
+    reaches none
+{
+    let ordered: u8 = (bits >>(first & 7u8)) | (bits <<% ((0u8 -% first) & 7u8));
+    transition {
+        (ordered & 1u8) != 0u8 -> 0u8,
+        (ordered & 2u8) != 0u8 -> 1u8,
+        (ordered & 4u8) != 0u8 -> 2u8,
+        (ordered & 8u8) != 0u8 -> 3u8,
+        (ordered & 16u8) != 0u8 -> 4u8,
+        (ordered & 32u8) != 0u8 -> 5u8,
+        (ordered & 64u8) != 0u8 -> 6u8,
+        (ordered & 128u8) != 0u8 -> 7u8,
+        _ -> 8u8
+    }
+}
+
+machine active(
+    chip: @Controller
+) -> u8
+    reaches none
+{
+    let pending: u8 = rank(chip.pending & (chip.mask ^ 0xFFu8), chip.first);
+    let service: u8 = rank(chip.service, chip.first);
+    transition chip.init == 0u8 && pending < service {
+        true -> (pending +% chip.first) & 7u8,
+        false -> 8u8
+    }
+}
+
+machine drive(
+    chip: @mutable Controller,
+    bit: u8,
+    asserted: bool8
+)
+    reaches none
+{
+    let edge: u8 = match asserted {
+        true -> bit & (chip.pins ^ 0xFFu8),
+        false -> 0u8
+    };
+    chip.pending = chip.pending | edge;
+    chip.pins = match asserted {
+        true -> chip.pins | bit,
+        false -> chip.pins & (bit ^ 0xFFu8)
+    };
+}
+
+machine cascade(
+    pic: @mutable Pair
+)
+    reaches none
+{
+    let asserted: bool8 = active(@pic.secondary) < 8u8;
+    drive(@mutable pic.primary, 4u8, asserted)
+}
+
+public machine set_irq(
+    pic: @mutable Pair,
+    irq: u8,
+    asserted: bool8
+) -> bool8
+    reaches none
+{
+    let bit: u8 = 1u8 <<% (irq & 7u8);
+    match {
+        irq >= 8u8 && irq < 16u8 -> {
+            drive(@mutable pic.secondary, bit, asserted);
+            cascade(pic);
+        },
+        irq < 8u8 && irq != 2u8 -> drive(@mutable pic.primary, bit, asserted),
+        _ -> {}
+    };
+    irq < 16u8 && irq != 2u8
+}
+
+public machine interrupt(
+    pic: @Pair
+) -> bool8
+    reaches none
+{
+    active(@pic.primary) < 8u8
+}
+
+// No active line during INTA yields a spurious IRQ7, with no ISR bit.
+machine accept(
+    chip: @mutable Controller
+) -> u8
+    reaches none
+{
+    let line: u8 = active(chip);
+    let bit: u8 = 1u8 <<% (line & 7u8);
+    match line < 8u8 {
+        true -> {
+            chip.pending = chip.pending & (bit ^ 0xFFu8);
+            match {
+                !chip.auto_eoi -> {
+                    chip.service = chip.service | bit;
+                },
+                chip.auto_rotate -> {
+                    chip.first = (line +% 1u8) & 7u8;
+                },
+                _ -> {}
+            };
+        },
+        false -> {}
+    };
+    transition line < 8u8 {
+        true -> chip.base | line,
+        false -> chip.base | 7u8
+    }
+}
+
+public machine acknowledge(
+    pic: @mutable Pair
+) -> u8
+    reaches none
+{
+    let vector: u8 = accept(@mutable pic.primary);
+    let result: u8 = match (vector & 7u8) == 2u8 {
+        true -> {
+            drive(@mutable pic.primary, 4u8, false);
+            let secondary: u8 = accept(@mutable pic.secondary);
+            cascade(pic);
+            secondary
+        },
+        false -> vector
+    };
+    result
+}
+
+machine command(
+    chip: @mutable Controller,
+    value: u8
+) -> bool8
+    reaches none
+{
+    let which: u8 = value & 7u8;
+    let handled: bool8 = match {
+        // ICW1: expect a cascaded, edge-triggered system with ICW4.
+        (value & 0x10u8) != 0u8 -> {
+            let valid: bool8 = (value & 0x0Bu8) == 1u8;
+            match valid {
+                true -> {
+                    chip.pending = 0u8;
+                    chip.service = 0u8;
+                    chip.mask = 0u8;
+                    chip.first = 0u8;
+                    chip.init = 2u8;
+                    chip.read_service = false;
+                    chip.auto_eoi = false;
+                    chip.auto_rotate = false;
+                },
+                false -> {}
+            };
+            valid
+        },
+        // OCW3: register selection only. Poll and special masking are unsupported.
+        (value & 8u8) != 0u8 -> {
+            let valid: bool8 = (value & 0x44u8) == 0u8;
+            match valid && (value & 2u8) != 0u8 {
+                true -> {
+                    chip.read_service = (value & 1u8) != 0u8;
+                },
+                false -> {}
+            };
+            valid
+        },
+        // OCW2: non-specific/specific EOI, with optional priority rotation.
+        (value & 0x20u8) != 0u8 -> {
+            let top: u8 = rank(chip.service, chip.first);
+            let line: u8 = match {
+                (value & 0x40u8) != 0u8 -> which,
+                top < 8u8 -> (top +% chip.first) & 7u8,
+                _ -> 8u8
+            };
+            match line < 8u8 {
+                true -> {
+                    chip.service = chip.service & ((1u8 <<% (line & 7u8)) ^ 0xFFu8);
+                    match (value & 0x80u8) != 0u8 {
+                        true -> {
+                            chip.first = (line +% 1u8) & 7u8;
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+            true
+        },
+        (value & 0xC0u8) == 0xC0u8 -> {
+            chip.first = (which +% 1u8) & 7u8;
+            true
+        },
+        (value & 0x40u8) == 0u8 -> {
+            chip.auto_rotate = (value & 0x80u8) != 0u8;
+            true
+        },
+        _ -> true
+    };
+    handled
+}
+
+machine data_write(
+    chip: @mutable Controller,
+    cascade_id: u8,
+    value: u8
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match {
+        chip.init == 0u8 -> {
+            chip.mask = value;
+            true
+        },
+        chip.init == 2u8 -> {
+            chip.base = value & 0xF8u8;
+            chip.init = 3u8;
+            true
+        },
+        chip.init == 3u8 && value == cascade_id -> {
+            chip.init = 4u8;
+            true
+        },
+        chip.init == 4u8 && (value & 0x11u8) == 1u8 -> {
+            chip.auto_eoi = (value & 2u8) != 0u8;
+            chip.init = 0u8;
+            true
+        },
+        _ -> false
+    };
+    ok
+}
+
+public machine write(
+    pic: @mutable Pair,
+    port: u16,
+    value: u8
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match port {
+        0x20u16 -> command(@mutable pic.primary, value),
+        0x21u16 -> data_write(@mutable pic.primary, 4u8, value),
+        0xA0u16 -> command(@mutable pic.secondary, value),
+        0xA1u16 -> data_write(@mutable pic.secondary, 2u8, value),
+        _ -> false
+    };
+    cascade(pic);
+    ok
+}
+
+public machine read(
+    pic: @Pair,
+    port: u16
+) -> u8
+    reaches none
+{
+    transition {
+        port == 0x21u16 -> pic.primary.mask,
+        port == 0xA1u16 -> pic.secondary.mask,
+        port == 0x20u16 && pic.primary.read_service -> pic.primary.service,
+        port == 0x20u16 -> pic.primary.pending,
+        port == 0xA0u16 && pic.secondary.read_service -> pic.secondary.service,
+        _ -> pic.secondary.pending
+    }
+}

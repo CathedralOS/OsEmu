@@ -10,6 +10,7 @@ use {system}/filesystem/filesystem.omg as fs;
 use {system}/filesystem/filesystem_host.omg as paths;
 use {system}/arguments/arguments.omg as args;
 use {osemu_images}/input.omg;
+use {osemu_reset_scanout}/options.omg;
 
 const LIMIT: u64 = 0x2_0000_0000u64;
 
@@ -23,21 +24,25 @@ machine fail(
 }
 
 public machine run<const Engine: |input|::Guest>(
+    file_index: u64,
+    flag: @[u8]
 ) -> i32
     blocks?
     terminates?
     reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
 {
     mutable name: [u8; 4096];
-    let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2u64, @mutable name[..]);
+    let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(file_index, @mutable name[..]);
     transition arg in |args|::ArgumentRead::Ok && arg.length != 0u64 && arg.length <= 4096u64 {
-        true -> blocks? open::<Engine>(@name[0..arg.length]),
+        true -> blocks? open::<Engine>(@name[0..arg.length], flag, file_index +% 1u64),
         false -> fail("expected --cdrom IMAGE.iso [VARS.fd [DISK.raw]]")
     }
 }
 
 machine open<const Engine: |input|::Guest>(
-    path: @[u8]
+    path: @[u8],
+    flag: @[u8],
+    first: u64
 ) -> i32
     blocks?
     terminates?
@@ -57,13 +62,15 @@ machine open<const Engine: |input|::Guest>(
         false -> 0u64
     };
     transition size >= 2048u64 && size <= LIMIT && size % 2048u64 == 0u64 {
-        true -> blocks? load::<Engine>(path, size, size + 4096u64),
+        true -> blocks? load::<Engine>(path, flag, first, size, size + 8192u64),
         false -> fail("expected a regular optical image of whole 2048-byte sectors up to 8 GiB")
     }
 }
 
 machine load<const Engine: |input|::Guest>(
     path: @[u8],
+    flag: @[u8],
+    first: u64,
     size: u64,
     capacity: u64
 ) -> i32
@@ -77,16 +84,18 @@ machine load<const Engine: |input|::Guest>(
             mutable buffer: |pages|::PageBuffer<u8> = move storage;
             let out: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buffer);
             let valid: bool8 = |bytes|::no_nul(path);
-            let count: u64 = match valid && capacity <= out.length {
+            let offset: u64 = |options|::pack(out, flag, |options|::CD);
+            let count: u64 = match valid && offset > 0u64 && offset < capacity && capacity <= out.length {
                 true ->
-                    match blocks? |fs|::Filesystem::read_all(path as + |paths|::Path, out, capacity) {
+                    match blocks? |fs|::Filesystem::read_all(path as + |paths|::Path, @mutable out[offset..capacity], capacity - offset) {
                         |fs|::IoResult::Ok { count } -> count,
                         _ -> 0u64
                     },
                 false -> 0u64
             };
-            let status: i32 = match count == size && size <= out.length {
-                true -> blocks? |input|::configured::<Engine>(true, 3u64, @out[0..size]),
+            let end: u64 = offset +% count;
+            let status: i32 = match count == size && end > offset && end <= out.length {
+                true -> blocks? |input|::configured::<Engine>(true, first, @out[0..end]),
                 false -> fail("could not read entire optical image")
             };
             |pages|::release_plain::<u8>(move buffer);

@@ -1,0 +1,104 @@
+// Render the visible VBE viewport, independent of the CPU's current VGA
+// bank, the PCI BAR assignment and any guest virtual address mapping.
+use {osemu_vga}/vga.omg;
+use {osemu_vga}/dispi.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public machine valid(
+    view: |dispi|::Mode
+) -> bool8
+    reaches none
+{
+    view.enabled && view.width > 0u64 && view.width <= 16000u64 && view.height > 0u64 && view.height <= 16000u64 && (view.bits == 8u64 || view.bits == 15u64
+        || view.bits == 16u64 || view.bits == 24u64 || view.bits == 32u64)
+}
+
+// Build the header backwards, so each decimal can use successive remainders.
+public machine header(
+    view: |dispi|::Mode,
+    out: @mutable [u8; 32]
+) -> u64
+    reaches none
+{
+    _ = |slice|::copy_bytes_range("\n255\n", @mutable out[..], 0u64, 27u64, 5u64);
+    let h: u64 = digits(out, 27u64, view.height);
+    let break_at: u64 = h -| 1u64;
+    match break_at < 32u64 {
+        true -> {
+            out[break_at] = 32u8;
+        },
+        false -> {}
+    };
+    let w: u64 = digits(out, break_at, view.width);
+    let start: u64 = w -| 3u64;
+    _ = |slice|::copy_bytes_range("P6\n", @mutable out[..], 0u64, start, 3u64);
+    start
+}
+
+machine digits(
+    out: @mutable [u8; 32],
+    end: u64,
+    n: u64
+) -> u64
+    terminates by end
+    reaches none
+{
+    match end > 0u64 && end <= 32u64 {
+        true -> {
+            out[end - 1u64] = 48u8 + ((n % 10u64) as u8);
+        },
+        false -> {}
+    };
+    transition {
+        end == 0u64 -> 0u64,
+        n < 10u64 -> end - 1u64,
+        _ -> digits(out, end - 1u64, n / 10u64)
+    }
+}
+
+public machine row(
+    ctl: @|vga|::Controller,
+    vram: @[u8],
+    y: u64,
+    out: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let view: |dispi|::Mode = |vga|::mode(ctl);
+    let ok: bool8 = valid(view) && y < view.height && out.length == view.width *% 3u64 && vram.length >= ctl.capacity;
+    transition ok {
+        true -> pixel(ctl, vram, y, out, 0u64, view.width),
+        false -> false
+    }
+
+    machine pixel(
+        ctl: @|vga|::Controller,
+        vram: @[u8],
+        y: u64,
+        out: @mutable [u8],
+        x: u64,
+        remaining: u64
+    ) -> bool8
+        terminates by remaining
+        reaches none
+    {
+        let rgb: |vga|::Read = |vga|::pixel(ctl, vram, x, y);
+        let pos: u64 = x *% 3u64;
+        let green: u64 = pos +% 1u64;
+        let blue: u64 = pos +% 2u64;
+        let ready: bool8 = match rgb.handled && pos < out.length && green < out.length && blue < out.length && pos < blue {
+            true -> {
+                out[pos] = ((rgb.value >> 16u32) & 255u32) as u8;
+                out[green] = ((rgb.value >> 8u32) & 255u32) as u8;
+                out[blue] = (rgb.value & 255u32) as u8;
+                true
+            },
+            false -> false
+        };
+        transition {
+            !ready -> false,
+            remaining <= 1u64 -> true,
+            _ -> pixel(ctl, vram, y, out, x +% 1u64, remaining - 1u64)
+        }
+    }
+}

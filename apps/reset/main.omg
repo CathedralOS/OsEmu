@@ -23,19 +23,39 @@ use {system}/console/console.omg;
 use {system}/console/stderr.omg;
 use {system}/arguments/arguments.omg as args;
 use optical.omg;
+use frame.omg;
+use {osemu_timeline}/schedule.omg;
+use {osemu_reset_scanout}/options.omg as choice;
 
 public machine main()
     blocks?
     terminates?
     reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |exit|::ProcessExit
 {
-    mutable flag: [u8; 16];
+    mutable flag: [u8; 4096];
     let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable flag[..]);
-    let code: i32 = match arg in |args|::ArgumentRead::Ok && arg.length == 7u64 && |slice|::bytes_equal(@flag[0..7], "--cdrom") {
-        true -> blocks? |optical|::run::<Cold>(),
-        false -> blocks? |input|::images::<Cold>(true)
+    let code: i32 = match arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && |slice|::bytes_starts_with(@flag[0..arg.length], "--frame=") {
+        true -> blocks? select_media(2u64, @flag[0..arg.length]),
+        false -> blocks? select_media(1u64, "")
     };
     |exit|::ProcessExit::exit_process(code);
+}
+
+machine select_media(
+    first: u64,
+    flag: @[u8]
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    mutable option: [u8; 16];
+    let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(first, @mutable option[..]);
+    let code: i32 = match arg in |args|::ArgumentRead::Ok && arg.length == 7u64 && |slice|::bytes_equal(@option[0..7], "--cdrom") {
+        true -> blocks? |optical|::run::<Cold>(first +% 1u64, flag),
+        false -> blocks? |input|::configured::<Cold>(true, first, flag)
+    };
+    code
 }
 
 Cold satisfies |input|::Guest {
@@ -84,7 +104,36 @@ machine boot(
     ram: @mutable [u8],
     vram: @mutable [u8],
     media: @mutable [u8],
-    disc: @[u8]
+    options: @[u8]
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError
+{
+    let layout: |choice|::Layout = |choice|::split(options);
+    let capture: bool8 = layout.flag_size != 0u64;
+    mutable plan: |schedule|::Plan = |schedule|::Plan { limit: 10000000000u64, .. };
+    let valid: bool8 = !capture || (layout.flag_size > 8u64 && layout.flag_size <= options.length && |schedule|::parse(
+        @options[8u64..layout.flag_size],
+        @mutable plan
+    ));
+    let code_status: i32 = match valid && layout.valid && layout.offset <= options.length && (layout.media == 0u8 || layout.media == |choice|::CD) {
+        true -> start_system(code, vars, ram, vram, media, @options[layout.offset..options.length], @mutable plan, capture),
+        false -> {
+            |stderr|::ErrorConsole::write_line("expected --frame=STEPS with an optional ordered PS/2 event list before media options");
+            2i32
+        }
+    };
+    code_status
+}
+
+machine start_system(
+    code: @[u8],
+    vars: @mutable [u8],
+    ram: @mutable [u8],
+    vram: @mutable [u8],
+    media: @mutable [u8],
+    disc: @[u8],
+    plan: @mutable |schedule|::Plan,
+    capture: bool8
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError
 {
@@ -135,7 +184,15 @@ machine boot(
             |stderr|::ErrorConsole::write(" vars=");
             |diag|::number(map.vars_base);
             |stderr|::ErrorConsole::write_line("");
-            execute(@mutable state, @mutable board, @mutable memory, 10000000000u64)
+            let limit: u64 = plan.limit;
+            let status: i32 = execute(@mutable state, @mutable board, @mutable memory, plan, capture, limit);
+            match capture && !|frame|::emit(@memory.video, @memory.vram[..]) {
+                true -> {
+                    |stderr|::ErrorConsole::write_line("cannot capture VGA frame: no active VBE viewport or incomplete output");
+                    2i32
+                },
+                false -> status
+            }
         },
         false -> {
             |stderr|::ErrorConsole::write_line("expected 4 KiB aligned CODE and VARS images totaling at most 8 MiB");
@@ -149,31 +206,50 @@ machine execute<'m>(
     state: @mutable |reset|::State,
     board: @mutable |pc|::Pc,
     memory: @mutable |cold|::System<'m>,
+    plan: @mutable |schedule|::Plan,
+    capture: bool8,
     left: u64
 ) -> i32
     terminates by left
     reaches |process|::StandardOutput + |process|::StandardError
 {
-    match left > 0u64 {
+    let missed: bool8 = left > 0u64 && left == plan.remaining && !|schedule|::deliver(plan, board);
+    match left > 0u64 && !missed {
         true -> |cold|::advance(board, memory),
         false -> {}
     };
     let event: |pc|::Event = match {
-        left == 0u64 -> |pc|::Event::Stop { reason: |cpu|::Exit::Budget },
+        left == 0u64 || missed -> |pc|::Event::Stop { reason: |cpu|::Exit::Budget },
         state.long_mode -> |cold|::step(board, memory),
         _ -> bootstrap(state, board, memory)
     };
     match event {
-        |pc|::Event::Transmit { byte } -> |console|::Console::write_byte(byte as i32),
+        |pc|::Event::Transmit { byte } ->
+            match capture {
+                true -> |stderr|::ErrorConsole::write_byte(byte as i32),
+                false -> |console|::Console::write_byte(byte as i32)
+            },
         |pc|::Event::Debug { debug_byte } -> |stderr|::ErrorConsole::write_byte(debug_byte as i32),
         _ -> {}
     };
     let wake: bool8 = state.long_mode && event in |pc|::Event::Stop && event.reason in |cpu|::Exit::Halted && |cold|::wake(board, memory);
     transition {
+        missed -> refused(plan.limit -% left),
         event in |pc|::Event::Reset -> |diag|::reset(),
         event in |pc|::Event::Stop && !wake -> stopped(state, board, event.reason, @memory.memory.ram.data_bytes[..]),
-        left > 0u64 -> execute(state, board, memory, left - 1u64),
+        left > 0u64 -> execute(state, board, memory, plan, capture, left - 1u64),
         _ -> 1i32
+    }
+
+    machine refused(
+        step: u64
+    ) -> i32
+        reaches |process|::StandardError
+    {
+        |stderr|::ErrorConsole::write("guest input refused at step ");
+        |diag|::number(step);
+        |stderr|::ErrorConsole::write_line("");
+        1i32
     }
 }
 

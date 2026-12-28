@@ -1,0 +1,55 @@
+// Guest.options holds a plain frame argument or a frame argument followed
+// by NUL, one media tag, and the exact contents of the optional image.
+// Only the command line prefix is scanned. Image bytes are opaque.
+use {omega}/language/core/collections/slice.omg;
+
+public const CD: u8 = 1u8;
+
+public data Layout [copy] {
+    valid: bool8;
+    flag_size: u64;
+    media: u8;
+    offset: u64;
+}
+
+public machine pack(
+    out: @mutable [u8],
+    flag: @[u8],
+    tag: u8
+) -> u64
+    reaches none
+{
+    let end: u64 = flag.length;
+    let ok: bool8 = |slice|::copy_bytes_range(flag, out, 0u64, 0u64, end);
+    let at: u64 = end +% 1u64;
+    let offset: u64 = match ok && end < out.length && at > end && at < out.length {
+        true -> {
+            out[end] = 0u8;
+            out[at] = tag;
+            at +% 1u64
+        },
+        false -> 0u64
+    };
+    offset
+}
+
+public machine split(
+    data_bytes: @[u8]
+) -> Layout
+    reaches none
+{
+    let end: u64 = |slice|::find_byte(data_bytes, 0u8, 0u64);
+    let at: u64 = end +% 1u64;
+    let result: Layout = match {
+        end == data_bytes.length -> Layout { valid: true, flag_size: end, offset: end, .. },
+        at > end && at < data_bytes.length && at +% 1u64 < data_bytes.length ->
+            Layout {
+                valid: true,
+                flag_size: end,
+                offset: at +% 1u64,
+                media: data_bytes[at]
+            },
+        _ -> Layout { .. }
+    };
+    result
+}

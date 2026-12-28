@@ -1,0 +1,51 @@
+use {osemu_vga}/vga.omg;
+use {osemu_vga}/dispi.omg;
+use {osemu_reset_scanout}/ppm.omg;
+use {system}/console/console.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {omega}/language/core/authority/process_authority.omg as process;
+
+machine send(
+    data_bytes: @[u8]
+) -> bool8
+    reaches |process|::StandardOutput
+{
+    let result: |fs|::IoResult = |console|::Console::write_stdout_bytes(data_bytes);
+    result in |fs|::IoResult::Ok && result.count == data_bytes.length
+}
+
+public machine emit(
+    ctl: @|vga|::Controller,
+    vram: @[u8]
+) -> bool8
+    reaches |process|::StandardOutput
+{
+    let view: |dispi|::Mode = |vga|::mode(ctl);
+    mutable header: [u8; 32];
+    mutable row: [u8; 48000];
+    let start: u64 = |ppm|::header(view, @mutable header);
+    let width: u64 = view.width *% 3u64;
+    let ready: bool8 = |ppm|::valid(view) && vram.length >= ctl.capacity && start < 32u64 && send(@header[start..32]);
+    transition ready && width <= 48000u64 {
+        true -> rows(ctl, vram, @mutable row[0..width], 0u64, view.height),
+        false -> false
+    }
+
+    machine rows(
+        ctl: @|vga|::Controller,
+        vram: @[u8],
+        row: @mutable [u8],
+        y: u64,
+        left: u64
+    ) -> bool8
+        terminates by left
+        reaches |process|::StandardOutput
+    {
+        let ok: bool8 = |ppm|::row(ctl, vram, y, row) && send(@$row);
+        transition {
+            !ok -> false,
+            left <= 1u64 -> true,
+            _ -> rows(ctl, vram, row, y +% 1u64, left - 1u64)
+        }
+    }
+}

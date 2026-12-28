@@ -1,0 +1,87 @@
+use ppm.omg;
+use options.omg;
+use {osemu_vga}/vga.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public trait ScanoutTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine test_header()
+    satisfies ScanoutTests::run
+{
+    mutable video: |vga|::Controller = |vga|::reset(|vga|::DEFAULT_BYTES);
+    mutable header: [u8; 32];
+    check(!|ppm|::valid(|vga|::mode(@video)));
+    video.display.width = 1024u16;
+    video.display.height = 768u16;
+    video.display.flags = 1u16;
+    let offset: u64 = |ppm|::header(|vga|::mode(@video), @mutable header);
+    check(offset == 16u64 && |slice|::bytes_equal(@header[16..32], "P6\n1024 768\n255\n"));
+    video.display.width = 16000u16;
+    video.display.height = 1u16;
+    check(|ppm|::header(|vga|::mode(@video), @mutable header) == 17u64);
+    check(|slice|::bytes_equal(@header[17..32], "P6\n16000 1\n255\n"));
+}
+
+machine test_viewport()
+    satisfies ScanoutTests::run
+{
+    mutable video: |vga|::Controller = |vga|::reset(|vga|::DEFAULT_BYTES);
+    video.capacity = 64u64;
+    video.display.width = 2u16;
+    video.display.height = 2u16;
+    video.display.bits = 32u16;
+    video.display.flags = 1u16;
+    video.display.x = 1u16;
+    video.display.y = 1u16;
+    video.display.virtual_width = 4u16;
+    mutable vram: [u8; 64];
+    |slice|::fill_bytes(@mutable vram[..], 0x99u8);
+    let bgrx: [u8; 8] = [3, 2, 1, 255, 6, 5, 4, 0];
+    let rgb: [u8; 6] = [1, 2, 3, 4, 5, 6];
+    mutable out: [u8; 6];
+    check(|slice|::copy_bytes_range(@bgrx[..], @mutable vram[..], 0u64, 36u64, 8u64));
+    check(|ppm|::row(@video, @vram[..], 1u64, @mutable out[..]));
+    check(|slice|::bytes_equal(@out[..], @rgb[..]));
+    check(!|ppm|::row(@video, @vram[..], 2u64, @mutable out[..]));
+    check(!|ppm|::row(@video, @vram[0..63], 1u64, @mutable out[..]));
+    check(!|ppm|::row(@video, @vram[..], 1u64, @mutable out[0..5]));
+    video.display.flags = 0u16;
+    check(!|ppm|::row(@video, @vram[..], 1u64, @mutable out[..]));
+}
+
+machine test_media()
+    satisfies ScanoutTests::run
+{
+    mutable buf: [u8; 16];
+    |slice|::fill_bytes(@mutable buf[..], 0u8);
+    check(|options|::pack(@mutable buf[..], "--frame=100", |options|::CD) == 13u64);
+    buf[14] = 0xffu8;
+    let opt: |options|::Layout = |options|::split(@buf[..]);
+    check(opt.valid && opt.media == |options|::CD && opt.flag_size == 11u64 && opt.offset == 13u64);
+    check(!|options|::split(@buf[0..13]).valid);
+    check(|options|::pack(@mutable buf[0..12], "--frame=100", |options|::CD) == 0u64);
+    let empty: |options|::Layout = |options|::split("");
+    check(empty.valid && empty.flag_size == 0u64 && empty.offset == 0u64 && empty.media == 0u8);
+    let only: |options|::Layout = |options|::split("--frame=1");
+    check(only.valid && only.flag_size == 9u64 && only.offset == 9u64 && only.media == 0u8);
+}

@@ -122,6 +122,20 @@ saved the unmounted guest at step 0xb9901996. A new `--shell` reused
 the guest variable `b`, mounted the filesystem and read `DISK-42` from
 `/mnt/resume` without the original disk file.
 
+## Select the CPU before boot
+
+Use the same CPU profile on both sides of a checkpoint.
+
+```
+build/reset/osemu_reset --ram=512 --cpu=x86-64-v2 --ahci-cd-msi --tsc-per-pit=1024 '--save-shell=b=/bin/busybox; $b mount -t proc proc /proc; $b grep flags /proc/cpuinfo; echo V2-$((7*6))' --sparse=64,256 --cdrom build/apic.iso /opt/homebrew/share/qemu/edk2-i386-vars.fd build/ext4.osad </opt/homebrew/share/qemu/edk2-x86_64-code.fd >build/v2.osfc 2>build/v2.log
+build/reset/osemu_reset --ram=512 --cpu=x86-64-v2 --load '--shell=$b uname -mr; echo NEXT-$((8*9))' --cdrom build/apic.iso <build/v2.osfc
+```
+
+Alpine reported `pni ssse3 cx16 sse4_1 sse4_2 popcnt lahf_lm` and
+`V2-42`. It resumed at step 0xae6e39ad, printed `6.12.51-0-virt x86_64`
+and `NEXT-72`. Requesting v2 for the default-profile SATA image was
+rejected with status 2 before any disk commands.
+
 ## Record layout
 
 Integers are little endian. The 128-byte header contains the checksum

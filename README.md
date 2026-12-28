@@ -219,6 +219,11 @@ the legacy PIC, with IRQ0 on GSI2. The local APIC shares its priority
 with CR8 and accepts level and edge events. HLT compares the local
 deadline with enabled PIT, RTC and ACPI timer interrupts.
 Cold boots also expose CMPXCHG16B, LAHF/SAHF and PREFETCHW.
+To advertise SSE3, SSSE3, SSE4.1, SSE4.2 and POPCNT, put
+`--cpu=x86-64-v2` after optional RAM sizing and before the controller
+or `--load`. Repeat the same CPU selection on resume. OSFC refuses a
+different processor profile. This opt-in changes CPUID from reset and
+can lead guest libraries to choose different instructions.
 The bus checks each aligned 16-byte operation against both RAM banks,
 the A20 gate and current VGA and SATA apertures before accessing memory.
 It refuses pairs below 1 MiB, in the PCI hole or outside installed RAM.

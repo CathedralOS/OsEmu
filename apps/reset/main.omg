@@ -69,9 +69,17 @@ public machine main()
         true -> |choice|::ram_mib(@arg1[..memarg.length]),
         false -> 256u64
     };
-    let storage: u64 = match sized {
+    let cpu_option: u64 = match sized {
         true -> 2u64,
         false -> 1u64
+    };
+    mutable model: [u8; 4096];
+    let cpu_arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(cpu_option, @mutable model[..]);
+    let explicit_cpu: bool8 = cpu_arg in |args|::ArgumentRead::Ok && cpu_arg.length <= 4096u64 && |slice|::bytes_starts_with(@model[..cpu_arg.length], "--cpu=");
+    let v2: bool8 = cpu_arg in |args|::ArgumentRead::Ok && cpu_arg.length <= 4096u64 && |slice|::bytes_equal(@model[..cpu_arg.length], "--cpu=x86-64-v2");
+    let storage: u64 = match v2 {
+        true -> cpu_option +% 1u64,
+        false -> cpu_option
     };
     mutable bus: [u8; 16];
     let mode: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(storage, @mutable bus[..]);
@@ -126,7 +134,7 @@ public machine main()
     };
     // Keep the full 4096-byte argument space for serial and frame input.
     mutable flag: [u8; 4104];
-    |bytes|::store_u64_le(@mutable flag[..], 0u64, |choice|::control(|choice|::Run { limit: budget, vars_out: vars_out, pit_shift: shift }));
+    |bytes|::store_u64_le(@mutable flag[..], 0u64, |choice|::control(|choice|::Run { limit: budget, vars_out: vars_out, pit_shift: shift, v2: v2 }));
     let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(first, @mutable flag[8..]);
     let frame: bool8 = arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && |slice|::bytes_starts_with(@flag[8..8u64 + arg.length], "--frame=");
     let action: |choice|::Action = match arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 {
@@ -137,6 +145,10 @@ public machine main()
     let code: i32 = match {
         mib == 0u64 -> {
             |stderr|::ErrorConsole::write_line("expected --ram=MIB from 64 to 16384 before other options");
+            2i32
+        },
+        explicit_cpu && !v2 -> {
+            |stderr|::ErrorConsole::write_line("expected --cpu=x86-64-v2 or omit --cpu for the default profile");
             2i32
         },
         shift > 4u8 -> {
@@ -449,8 +461,8 @@ machine boot(
                 sectors: (request.gib as u64) <<% 21u64,
                 capacity: |bytes|::load_u32_le(@media[..], 0u64) as u64,
                 allocated: |bytes|::load_u32_le(@media[..], 4u64) as u64,
-                pit_shift: 0u8,
-                output: request.output
+                output: request.output,
+                ..
             };
             let result: i32 = boot_media(code, vars, ram, vram, @mutable media[8..], @options[|choice|::PROFILE..], @mutable sparse, "", "");
             // Return the final page count through the private arena prefix.
@@ -477,6 +489,7 @@ machine boot_media(
 {
     let run: |choice|::Run = |choice|::settings(payload);
     profile.pit_shift = run.pit_shift;
+    profile.v2 = run.v2;
     let options: @[u8] = match payload.length >= 8u64 {
         true -> @payload[8..],
         false -> ""
@@ -514,7 +527,7 @@ machine boot_media(
             2i32
         },
         image.length != 0u64 && valid && layout.media == 0u8 && layout.valid ->
-            resume_disks(code, vars, ram, vram, attached_disc, @mutable plan, capture, @mutable session, image, saving),
+            resume_disks(code, vars, ram, vram, attached_disc, @mutable plan, capture, @mutable session, image, saving, run.v2),
         profile.output && plan.frame_count != 0u64 -> {
             |stderr|::ErrorConsole::write_line("multiple frames and --sparse-out both require stdout");
             2i32
@@ -595,7 +608,8 @@ machine resume_disks<'s>(
     capture: bool8,
     session: @mutable |shell|::Session<'s>,
     image: @[u8],
-    saving: bool8
+    saving: bool8,
+    v2: bool8
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
@@ -624,7 +638,7 @@ machine resume_disks<'s>(
                     mutable buffer: |pages|::PageBuffer<u8> = move storage;
                     let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buffer);
                     let value: i32 = match size <= data.length {
-                        true -> resume_pair(code, vars, ram, vram, @mutable data[..size], disc, plan, capture, session, image, saving, layout),
+                        true -> resume_pair(code, vars, ram, vram, @mutable data[..size], disc, plan, capture, session, image, saving, layout, v2),
                         false -> 2i32
                     };
                     |pages|::release_plain::<u8>(move buffer);
@@ -647,7 +661,8 @@ machine resume_pair<'s>(
     session: @mutable |shell|::Session<'s>,
     image: @[u8],
     saving: bool8,
-    layout: |drives|::Layout
+    layout: |drives|::Layout,
+    v2: bool8
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
@@ -655,6 +670,7 @@ machine resume_pair<'s>(
         sata: layout.sata,
         optical: layout.sata_cd,
         msi: layout.msi,
+        v2: v2,
         ..
     };
     mutable empty: [u8; 1];
@@ -752,6 +768,7 @@ machine start_system<'s>(
         true -> |pc|::power_on_with_ram(mib),
         false -> |pc|::power_on()
     };
+    let accepted: bool8 = |cpu|::set_x86_64_v2(@mutable state.cpu, profile.v2) && |cpu|::set_x86_64_v2(@mutable board.processor, profile.v2);
     match profile.msi {
         true -> |ahci|::offer_msi(@mutable memory.sata),
         false -> {}
@@ -763,6 +780,10 @@ machine start_system<'s>(
         false -> {}
     };
     let result: i32 = match {
+        !accepted -> {
+            |stderr|::ErrorConsole::write_line("CPU profile requires 16-byte atomic RAM");
+            2i32
+        },
         !(primary in |stream|::Status::Ok) -> {
             |stderr|::ErrorConsole::write_line(|stream|::message(primary));
             2i32

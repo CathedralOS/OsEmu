@@ -14,6 +14,7 @@ public data Run [copy] {
     limit: u64;
     vars_out: bool8;
     pit_shift: u8;
+    v2: bool8;
 }
 
 public machine rate(
@@ -42,8 +43,12 @@ public machine control(
         true -> 86u64,
         false -> 84u64
     };
+    let cpu: u64 = match request.v2 {
+        true -> 1u64 <<% 55u64,
+        false -> 0u64
+    };
     transition request.limit > 0u64 && request.limit <= MAX_STEPS && request.pit_shift <= 4u8 {
-        true -> (request.limit <<% 8u64) | tag | ((request.pit_shift as u64) <<% 56u64),
+        true -> (request.limit <<% 8u64) | tag | cpu | ((request.pit_shift as u64) <<% 56u64),
         false -> 0u64
     }
 }
@@ -54,11 +59,16 @@ public machine settings(
     reaches none
 {
     let limit: u64 = match src.length >= 8u64 {
-        true -> (|b|::load_u64_le(src, 0u64) >> 8u64) & 0xFFFF_FFFF_FFFFu64,
+        true -> (|b|::load_u64_le(src, 0u64) >> 8u64) & 0x7FFF_FFFF_FFFFu64,
         false -> 0u64
     };
     transition src.length >= 8u64 && (src[0] == 84u8 || src[0] == 86u8) && limit > 0u64 && limit <= MAX_STEPS && src[7] <= 4u8 {
-        true -> Run { limit: limit, vars_out: src[0] == 86u8, pit_shift: src[7] },
+        true -> Run {
+                limit: limit,
+                vars_out: src[0] == 86u8,
+                pit_shift: src[7],
+                v2: (src[6] & 128u8) != 0u8
+            },
         false -> Run { .. }
     }
 }

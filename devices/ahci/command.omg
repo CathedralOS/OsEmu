@@ -1,6 +1,7 @@
-// One non-queued command at a time. Every address originates in the
+// One command-list slot at a time. Every address originates in the
 // guest. Only checked ranges in its contiguous RAM participate in DMA.
 use transfer.omg as dma;
+use ncq.omg;
 use {osemu_ata}/ata.omg;
 use {osemu_ata}/trim.omg;
 
@@ -97,11 +98,33 @@ public machine execute<'d, const Map: |dma|::Translate>(
 ) -> Result
     reaches none
 {
+    mutable error: |ncq|::Error = |ncq|::Error { .. };
+    execute_slot::<Map>(disk, ram, list_address, fis_address, slot, wide, 0u32, @mutable error)
+}
+
+public machine execute_slot<'d, const Map: |dma|::Translate>(
+    disk: @mutable |ata|::Drive<'d>,
+    ram: @mutable [u8],
+    list_address: u64,
+    fis_address: u64,
+    slot: u64,
+    wide: bool8,
+    active: u32,
+    error: @mutable |ncq|::Error
+) -> Result
+    reaches none
+{
     let h: Header = inspect::<Map>(@ram[..], list_address, fis_address, slot, wide);
     let result: Result = match h.valid {
         true -> {
             |dma|::put(ram, h.counter, 0u32);
-            let reply: Result = dispatch::<Map>(disk, ram, h.list, h.flags);
+            let reply: Result = dispatch::<Map>(disk, ram, h.list, h.flags, slot, active, error);
+            match |ncq|::queued(reply.opcode) && (active & (1u32 <<% slot)) != 0u32 && reply.cause == TFES {
+                true -> {
+                    $error = |ncq|::failure(@ram[..], h.list.table, slot, reply.tfd);
+                },
+                false -> {}
+            };
             |dma|::put(ram, h.counter, (reply.bytes & 0xffff_ffffu64) as u32);
             reply
         },
@@ -114,7 +137,10 @@ machine dispatch<'d, const Map: |dma|::Translate>(
     disk: @mutable |ata|::Drive<'d>,
     ram: @mutable [u8],
     list: |dma|::List,
-    flags: u32
+    flags: u32,
+    slot: u64,
+    active: u32,
+    error: @mutable |ncq|::Error
 ) -> Result
     reaches none
 {
@@ -132,16 +158,24 @@ machine dispatch<'d, const Map: |dma|::Translate>(
     let flush: bool8 = cmd == 0xe7u8 || cmd == 0xeau8;
     let discard: bool8 = cmd == 6u8 && features == 1u32 && (end & 65535u32) == 1u32 && (low & 0x00ffffffu32) == 0u32 && high == 0u32 && (flags & 64u32) != 0u32;
     let id: bool8 = cmd == 0xecu8;
-    let read: bool8 = cmd == 0xc8u8 || cmd == 0x25u8 || cmd == 0x20u8 || cmd == 0x24u8;
-    let write: bool8 = cmd == 0xcau8 || cmd == 0x35u8 || cmd == 0x30u8 || cmd == 0x34u8;
-    let ext: bool8 = cmd == 0x25u8 || cmd == 0x35u8 || cmd == 0x24u8 || cmd == 0x34u8;
+    let log_page: u32 = low & 0xffffffu32;
+    let log: bool8 = cmd == 0x2fu8 && features == 0u32 && (end & 65535u32) == 1u32 && (log_page == 0u32 || log_page == 16u32) && high == 0u32
+        && (flags & 64u32) == 0u32;
+    let queued: bool8 = |ncq|::queued(cmd);
+    let tagged: bool8 = (active & (1u32 <<% slot)) != 0u32 && ((mode >> 3u32) as u64) == slot && (end & 0xff07u32) == 0u32 && (flags & 128u32) == 0u32;
+    let amount: u32 = |ncq|::amount(first, high);
+    let read: bool8 = cmd == 0xc8u8 || cmd == 0x25u8 || cmd == 0x20u8 || cmd == 0x24u8 || cmd == 0x60u8;
+    let write: bool8 = cmd == 0xcau8 || cmd == 0x35u8 || cmd == 0x30u8 || cmd == 0x34u8 || cmd == 0x61u8;
+    let ext: bool8 = queued || cmd == 0x25u8 || cmd == 0x35u8 || cmd == 0x24u8 || cmd == 0x34u8;
     let upper: u64 = match ext {
         true -> (high & 0xffffffu32) as u64,
         false -> ((low >> 24u32) & 15u32) as u64
     };
     let lba: u64 = ((low & 0xffffffu32) as u64) | (upper <<% 24u64);
     let n: u64 = match {
-        id -> 1u64,
+        id || log -> 1u64,
+        queued && amount == 0u32 -> 65536u64,
+        queued -> amount as u64,
         ext && (end & 65535u32) != 0u32 -> (end & 65535u32) as u64,
         ext -> 65536u64,
         mode == 0u32 -> 256u64,
@@ -156,9 +190,10 @@ machine dispatch<'d, const Map: |dma|::Translate>(
         true -> DHRS | DPS,
         false -> DHRS
     };
-    let cause: u32 = match id || cmd == 0x20u8 || cmd == 0x24u8 {
-        true -> interrupt | PSS,
-        false -> interrupt
+    let cause: u32 = match {
+        queued -> (interrupt & DPS) | |ncq|::SDBS,
+        id || cmd == 0x20u8 || cmd == 0x24u8 -> interrupt | PSS,
+        _ -> interrupt
     };
     let result: Result = match {
         !valid || total == 0u64 -> failure(cmd, 4u32, TFES),
@@ -170,7 +205,31 @@ machine dispatch<'d, const Map: |dma|::Translate>(
             Result { tfd: state, reset: true, .. }
         },
         (first & 0x8000u32) == 0u32 -> failure(cmd, 4u32, TFES),
+        (queued && !tagged) || (!queued && active != 0u32) -> failure(cmd, 4u32, TFES),
         (set || power || flush) && !write_flag && list.count == 0u64 -> Result { tfd: 0x50u32, cause: DHRS, opcode: cmd, power: power, .. },
+        log -> {
+            mutable block: [u8; 512];
+            let directory: bool8 = log_page == 0u32;
+            |ncq|::report($error, directory, @mutable block);
+            let copied: bool8 = io.valid && |dma|::packet_input::<Map>(ram, list, @block[..], 0u64, 512u64).valid;
+            match copied && !directory {
+                true -> {
+                    $error = |ncq|::Error { .. };
+                },
+                false -> {}
+            };
+            match copied {
+                true -> Result {
+                        tfd: 0x50u32,
+                        cause: interrupt | PSS,
+                        opcode: cmd,
+                        bytes: 512u64,
+                        high: io.high,
+                        ..
+                    },
+                false -> failure(cmd, 4u32, HBFS)
+            }
+        },
         discard -> {
             mutable block: [u8; 512];
             match {

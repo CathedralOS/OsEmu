@@ -24,10 +24,12 @@ build/linux-ahci/osemu_linux \
 
 Here the 64 KiB smoke ROM supplies disposable disk contents. Linux
 6.12.51-0-virt entered directly, identified `OsEmu SATA Disk`, set
-UDMA/133 and attached a 128-sector disk. After writing sector 23,
+UDMA/133 and attached a 128-sector disk with `NCQ (depth 32)`.
+After writing sector 23,
 syncing and dropping the guest page cache, the read returned
 `41 48 43 49 34 32 0a`. The run completed seven commands with zero
-errors, 12,288 storage bytes read and 4,096 written. The first two
+errors, 12,288 storage bytes read and 4,096 written. The last
+command was READ FPDMA QUEUED (60h). The first two
 IDENTIFY replies are excluded from the storage byte count. Verify the
 hex dump and the counters since a shell prompt alone proves neither
 disk discovery nor DMA. The original host image stayed unchanged.
@@ -99,7 +101,7 @@ and reported the `64bit` flag. The guest read back `SATA-COLD` from
 sector 134,217,727. The log showed two successful disk commands with
 payloads above 4 GiB, 8,192 bytes read and zero errors. The
 `high transfers` counter excludes IDENTIFY and counts each successful
-read, write or discard once if any of its payload descriptors used a
+read, write, discard or log transfer once if any payload descriptor used a
 nonzero upper address. A second 4 GiB boot wrote 512 KiB starting at sector
 8192, replaced the first nine bytes with `HIGH-DMA` and LF, dropped
 the page cache and read the marker back. It recorded five high
@@ -115,7 +117,7 @@ The [Linux bus](../../machines/pc/sata.omg) exposes PCI function
 bus mastering and INTx masking follow the PCI command register.
 Only aligned 32-bit register accesses are supported.
 
-The [command engine](command.omg) executes non-queued requests
+The [command engine](command.omg) executes requests
 synchronously, in ascending slot order. It supports all 32 slots,
 soft reset, COMRESET, IDENTIFY, transfer mode selection, CHECK POWER
 MODE, FLUSH CACHE, TRIM and ordinary or extended READ/WRITE SECTORS and
@@ -139,6 +141,44 @@ controller uses borrowed guest RAM and an [ATA drive](../ata/) with
 either raw or sparse backing. Extended requests still fit within the
 existing drive geometry. Sparse writes check the whole page budget
 before committing the first sector.
+
+## Native command queuing
+
+The [queue model](ncq.omg) advertises 32 slots for READ and WRITE
+FPDMA QUEUED (60h and 61h). Set the tag in PxSACT before writing
+PxCI. The tag in the request must match the command slot. The
+[sector count comes from the feature bytes](https://github.com/torvalds/linux/blob/master/drivers/ata/libata-core.c#L711-L736)
+and zero means 65,536 sectors. Each command is bounded to 32 MiB and
+uses the same DMA and disk preflight checks as an ordinary transfer.
+Writes with FUA complete directly in the caller's image.
+
+Multiple issue bits execute in ascending slot order. Each success
+writes a DMA Setup FIS and a Set Device Bits FIS, clears its active
+tag and sets PxIS.SDBS. The received FIS area retains the last
+completion. Read PxSACT to track every outstanding tag. There is no
+asynchronous media work, priority scheduling or queued TRIM.
+
+A task file error halts execution and leaves failed and unprocessed
+tags active. Stop the command engine to clear PxCI and PxSACT, clear
+the error status and restart the engine. READ LOG EXT (2Fh) provides
+the directory at address 00h and a [checksummed NCQ error record](https://github.com/torvalds/linux/blob/master/drivers/ata/libata-sata.c#L1380-L1432)
+at address 10h. A successful read consumes the record. Controller and
+device resets forget it. A host bus error leaves the record alone.
+See AHCI 1.3.1 sections 3.3.13, 5.3.13 and 6.2.2.2 for the register
+and recovery rules.
+
+Alpine 6.12.51 reported `NCQ (depth 32)` on both direct and cold
+boots. A 512 MiB cold boot mounted the [ext4 volume](#exercise-trim-in-linux)
+written through PIIX. It read `FILE-72`, wrote a 3 MiB file and a
+second file containing `QUEUE-32`, synced, dropped caches and read
+the marker and 3,145,728-byte file back. The guest unmounted cleanly
+after 88 disk and 12 optical commands with zero errors.
+
+In the [capacity test](#exercise-trim-in-linux) Linux
+identified four rejected WRITE FPDMA QUEUED commands by tag, then
+disabled queuing and retried twice using WRITE DMA. The guest
+reported an I/O error at sector 4224. The controller recorded zero
+written bytes on that boot.
 
 ## Discard and flush
 
@@ -303,7 +343,7 @@ count in the command header. A failed DMA cannot consume saved sense or
 change the tray. See the [OVMF command table setup](https://github.com/tianocore/edk2/blob/master/MdeModulePkg/Bus/Ata/AtaAtapiPassThru/AhciMode.c#L498-L525)
 and [QEMU optical identification](https://github.com/qemu/qemu/blob/master/hw/ide/core.c#L237-L279).
 
-The profile omits NCQ, MSI, power transitions,
+The profile omits MSI, power transitions,
 hotplug and port multipliers. Linux can log a link power management
 warning and keep the port at full power. Windows remains unverified.
 

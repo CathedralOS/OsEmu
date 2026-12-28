@@ -82,6 +82,8 @@ machine identify_irq()
     check(|transfer|::get(@ram[..], 0x820u64) == 0x0058605fu32 && |transfer|::get(@ram[..], 0x830u64) == 512u32);
     check(c.read_bytes == 0u64 && c.written_bytes == 0u64);
     check((|transfer|::get(@ram[..], 0x208au64) & 65535u32) == 0x4020u32);
+    check(|transfer|::get(@ram[..], 0x2096u64) == 0x0106001fu32);
+    check((|transfer|::get(@ram[..], 0x20a8u64) & 65535u32) == 0x4020u32);
     check((|transfer|::get(@ram[..], 0x20d2u64) & 65535u32) == 1u32);
     check((|transfer|::get(@ram[..], 0x2152u64) & 65535u32) == 1u32);
     check(|ahci|::interrupt(@c));
@@ -303,6 +305,136 @@ machine trim_reuse_then_exhaust()
     check(c.written_bytes == 1024u64 && |transfer|::get(@ram[..], 0x404u64) == 0u32);
 }
 
+machine queue(
+    ram: @mutable [u8],
+    slot: u32,
+    opcode: u32,
+    sector: u32,
+    count: u32,
+    address: u32
+)
+    reaches none
+{
+    let header: u64 = 0x400u64 +% ((slot as u64) <<% 5u64);
+    let table: u32 = 0x1000u32 +% (slot <<% 8u32);
+    let at: u64 = table as u64;
+    let flags: u32 = match opcode == 0x61u32 {
+        true -> 0x10045u32,
+        false -> 0x10005u32
+    };
+    |transfer|::put(ram, header, flags);
+    |transfer|::put(ram, header +% 8u64, table);
+    |transfer|::put(ram, at, 0x8027u32 | (opcode <<% 16u32) | (count <<% 24u32));
+    |transfer|::put(ram, at +% 4u64, sector | 0x40000000u32);
+    |transfer|::put(ram, at +% 8u64, (count & 0xff00u32) <<% 16u32);
+    |transfer|::put(ram, at +% 12u64, slot <<% 3u32);
+    |transfer|::put(ram, at +% 128u64, address);
+    |transfer|::put(ram, at +% 140u64, (count <<% 9u32) -% 1u32);
+}
+
+machine queued_slots()
+    satisfies AhciTests::run
+{
+    mutable ram: [u8; 16384];
+    mutable media: [u8; 4096];
+    mutable d: |ata|::Drive = |ata|::attach(@mutable media[..]);
+    mutable c: |ahci|::Controller = ready(@mutable ram[..], @mutable d);
+    check(|ahci|::read(@c, 0u32) == 0x40201f00u32);
+    queue(@mutable ram[..], 0u32, 0x61u32, 5u32, 2u32, 0x3000u32);
+    // FUA writes still complete directly in the caller-owned image.
+    |transfer|::put(@mutable ram[..], 0x1004u64, 0xc0000005u32);
+    queue(@mutable ram[..], 31u32, 0x60u32, 5u32, 2u32, 0x3400u32);
+    ram[0x3000] = 0xfau8;
+    ram[0x33ff] = 0x42u8;
+    // Only SDBS enabled. Tags accumulate independently of issue bits.
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x114u32, 8u32);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x134u32, 0x80000000u32);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x134u32, 1u32);
+    check(|ahci|::read(@c, 0x134u32) == 0x80000001u32 && c.issued == 0u64);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x138u32, 0x80000001u32);
+    check(!c.failed && c.active == 0u32 && c.ci == 0u32 && c.issued == 2u64 && c.status == 8u32 && |ahci|::interrupt(@c));
+    check(ram[0x3400] == 0xfau8 && ram[0x37ff] == 0x42u8 && c.read_bytes == 1024u64 && c.written_bytes == 1024u64);
+    check(|transfer|::get(@ram[..], 0x404u64) == 1024u32 && |transfer|::get(@ram[..], 0x7e4u64) == 1024u32);
+    check(|transfer|::get(@ram[..], 0x800u64) == 0x2041u32 && |transfer|::get(@ram[..], 0x804u64) == 31u32);
+    check(|transfer|::get(@ram[..], 0x814u64) == 1024u32 && |transfer|::get(@ram[..], 0x858u64) == 0x005040a1u32);
+    check(|transfer|::get(@ram[..], 0x85cu64) == 0x80000000u32);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x110u32, 8u32);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 8u32, 1u32);
+    check(!|ahci|::interrupt(@c));
+}
+
+machine queued_recovery()
+    satisfies AhciTests::run
+{
+    mutable ram: [u8; 16384];
+    mutable media: [u8; 4096];
+    mutable d: |ata|::Drive = |ata|::attach(@mutable media[..]);
+    mutable c: |ahci|::Controller = ready(@mutable ram[..], @mutable d);
+    queue(@mutable ram[..], 31u32, 0x61u32, 8u32, 1u32, 0x3000u32);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x134u32, 0x80000000u32);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x138u32, 0x80000000u32);
+    check(c.failed && c.active == 0x80000000u32 && c.ci == 0u32 && c.status == 0x40000000u32);
+    check(c.tfd == 0x1051u32 && c.written_bytes == 0u64 && c.error.valid);
+    check(|transfer|::get(@ram[..], 0x858u64) == 0x105140a1u32 && |transfer|::get(@ram[..], 0x85cu64) == 0u32);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x118u32, 0x10u32);
+    check(c.active == 0u32 && c.error.valid);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x110u32, 0xffffffffu32);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x118u32, 0x11u32);
+    prepare(@mutable ram[..], 0x10000u32, 0x2fu32, 0x3000u32, 512u32);
+    |transfer|::put(@mutable ram[..], 0x1004u64, 0u32);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x138u32, 1u32);
+    check(!c.failed && c.error.valid && ram[0x3000] == 1u8 && ram[0x3020] == 1u8);
+    |transfer|::put(@mutable ram[..], 0x1004u64, 0x10u32);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x138u32, 1u32);
+    check(!c.failed && !c.error.valid && c.errors == 1u64 && c.read_bytes == 0u64);
+    check(|transfer|::get(@ram[..], 0x3000u64) == 0x1051001fu32 && |transfer|::get(@ram[..], 0x3004u64) == 0x40000008u32);
+    check(ram[0x300c] == 1u8 && ram[0x31ff] == 0x37u8);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x138u32, 1u32);
+    check(ram[0x3000] == 0x80u8 && ram[0x31ff] == 0x80u8);
+}
+
+machine queued_validation()
+    satisfies AhciTests::run
+{
+    mutable ram: [u8; 16384];
+    mutable media: [u8; 4096];
+    mutable d: |ata|::Drive = |ata|::attach(@mutable media[..]);
+    mutable c: |ahci|::Controller = ready(@mutable ram[..], @mutable d);
+    queue(@mutable ram[..], 0u32, 0x61u32, 0u32, 1u32, 0x3000u32);
+    ram[0x3000] = 0x42u8;
+    // Missing PxSACT bit.
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x138u32, 1u32);
+    check(c.failed && c.tfd == 0x451u32 && !c.error.valid);
+    // Tag 1 in slot 0. COMRESET clears the log but leaves PxSACT alone.
+    c = ready(@mutable ram[..], @mutable d);
+    |transfer|::put(@mutable ram[..], 0x100cu64, 8u32);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x134u32, 1u32);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x138u32, 1u32);
+    check(c.failed && c.tfd == 0x451u32 && c.error.valid && c.error.tag == 0u32);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x12cu32, 1u32);
+    check(!c.error.valid && c.active == 1u32);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 4u32, 1u32);
+    check(c.active == 0u32);
+    // High count byte requests 257 sectors. Zero means 65536.
+    c = ready(@mutable ram[..], @mutable d);
+    queue(@mutable ram[..], 0u32, 0x61u32, 0u32, 257u32, 0x3000u32);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x134u32, 1u32);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x138u32, 1u32);
+    check(c.failed && c.tfd == 0x1051u32 && c.error.count == 257u32);
+    c = ready(@mutable ram[..], @mutable d);
+    queue(@mutable ram[..], 0u32, 0x61u32, 0u32, 0u32, 0x3000u32);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x134u32, 1u32);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x138u32, 1u32);
+    check(c.failed && c.tfd == 0x1051u32 && c.error.count == 0u32);
+    // A PRD past RAM stops the port without inventing an ATA error log.
+    c = ready(@mutable ram[..], @mutable d);
+    queue(@mutable ram[..], 0u32, 0x61u32, 0u32, 1u32, 0x3ff0u32);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x134u32, 1u32);
+    |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x138u32, 1u32);
+    check(c.failed && c.status == 0x20000000u32 && !c.error.valid && c.active == 1u32);
+    check(d.media.length == 4096u64 && d.media[0] == 0u8 && |transfer|::get(@ram[..], 0x404u64) == 0u32);
+}
+
 machine high_slot_and_control()
     satisfies AhciTests::run
 {
@@ -425,11 +557,20 @@ machine high_dma()
     ram[0x30ff] = 0u8;
     |ahci|::write_mapped::<bank>(@mutable c, @mutable ram[..], @mutable d, 0x138u32, 1u32);
     check(c.read_bytes == 512u64 && c.high_transfers == 2u64 && ram[0x600] == 0x35u8 && ram[0x30ff] == 0x88u8);
+    |transfer|::put(@mutable ram[..], 0x2000u64, 0x01608027u32);
+    |transfer|::put(@mutable ram[..], 0x200cu64, 0u32);
+    ram[0x600] = 0u8;
+    ram[0x30ff] = 0u8;
+    |ahci|::write_mapped::<bank>(@mutable c, @mutable ram[..], @mutable d, 0x134u32, 1u32);
+    |ahci|::write_mapped::<bank>(@mutable c, @mutable ram[..], @mutable d, 0x138u32, 1u32);
+    check(c.read_bytes == 1024u64 && c.high_transfers == 3u64 && ram[0x600] == 0x35u8 && ram[0x30ff] == 0x88u8);
+    check(|transfer|::get(@ram[..], 0x1858u64) == 0x005040a1u32 && ram[0x85c] == 0u8 && ram[0x185c] == 1u8);
     // An address in the hole must not alias the packed high bank.
     |transfer|::put(@mutable ram[..], 0x2094u64, 0u32);
     ram[0x600] = 0x11u8;
+    |ahci|::write_mapped::<bank>(@mutable c, @mutable ram[..], @mutable d, 0x134u32, 1u32);
     |ahci|::write_mapped::<bank>(@mutable c, @mutable ram[..], @mutable d, 0x138u32, 1u32);
-    check(c.failed && c.errors == 1u64 && ram[0x600] == 0x11u8 && c.high_transfers == 2u64);
+    check(c.failed && c.errors == 1u64 && ram[0x600] == 0x11u8 && c.high_transfers == 3u64);
     |ahci|::write_mapped::<bank>(@mutable c, @mutable ram[..], @mutable d, 4u32, 1u32);
     check(c.wide && c.fbu == 0u32 && c.clbu == 0u32 && !c.failed);
 }

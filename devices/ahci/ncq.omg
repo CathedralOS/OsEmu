@@ -1,0 +1,141 @@
+// A command's queue tag must equal its command-list slot. This disk
+// processes one transfer and emits one Set Device Bits FIS per tag.
+use transfer.omg as dma;
+use {omega}/language/core/collections/slice.omg;
+
+public const SDBS: u32 = 8u32;
+
+public data Error [copy] {
+    valid: bool8;
+    tag: u32;
+    task: u32;
+    low: u32;
+    high: u32;
+    count: u32;
+}
+
+public machine queued(
+    cmd: u8
+) -> bool8
+    reaches none
+{
+    cmd == 0x60u8 || cmd == 0x61u8
+}
+
+public machine amount(
+    first: u32,
+    high: u32
+) -> u32
+    reaches none
+{
+    (first >> 24u32) | ((high >> 16u32) & 0xff00u32)
+}
+
+public machine failure(
+    ram: @[u8],
+    table: u64,
+    slot: u64,
+    task: u32
+) -> Error
+    reaches none
+{
+    let first: u32 = |dma|::get(ram, table);
+    let low: u32 = |dma|::get(ram, table +% 4u64);
+    let high: u32 = |dma|::get(ram, table +% 8u64);
+    Error {
+        valid: true,
+        tag: (slot & 31u64) as u32,
+        task: task,
+        low: low,
+        high: high & 0xffffffu32,
+        count: amount(first, high)
+    }
+}
+
+public machine report(
+    error: Error,
+    directory: bool8,
+    data: @mutable [u8; 512]
+)
+    reaches none
+{
+    |slice|::fill_bytes(@mutable data[..], 0u8);
+    match directory {
+        true -> {
+            data[0] = 1u8;
+            data[32] = 1u8; // One page at log address 10h
+        },
+        false -> {
+            match error.valid {
+                true -> {
+                    |dma|::put(@mutable data[..], 0u64, error.tag | (error.task <<% 16u32));
+                    |dma|::put(@mutable data[..], 4u64, error.low);
+                    |dma|::put(@mutable data[..], 8u64, error.high);
+                    |dma|::put(@mutable data[..], 12u64, error.count);
+                },
+                false -> {
+                    data[0] = 0x80u8; // No queued command in error
+                }
+            };
+            data[511] = checksum(@data[..], 0u64, 0u8);
+        }
+    };
+
+    machine checksum(
+        data: @[u8],
+        at: u64,
+        sum: u8
+    ) -> u8
+        requires data.length == 512u64 && at <= 16u64
+        terminates by 16u64 - at
+        reaches none
+    {
+        transition at < 16u64 {
+            true -> checksum(data, at + 1u64, sum -% data[at]),
+            false -> sum
+        }
+    }
+}
+
+// The command engine has already validated the complete 256-byte FIS
+// area. A failed tag is left active for error handling (SActive = 0).
+public machine receive<const Map: |dma|::Translate>(
+    ram: @mutable [u8],
+    address: u64,
+    wide: bool8,
+    slot: u64,
+    task: u32,
+    bytes: u64,
+    write: bool8
+)
+    reaches none
+{
+    let base: u64 = |dma|::location::<Map>(@ram[..], address, 256u64, wide);
+    let active: u32 = match bytes == 0u64 {
+        true -> 0u32,
+        false -> 1u32 <<% slot
+    };
+    match base != |dma|::INVALID {
+        true -> {
+            match bytes != 0u64 {
+                true -> {
+                    let setup: u32 = match write {
+                        true -> 0x41u32,
+                        false -> 0x2041u32
+                    };
+                    |dma|::put(ram, base, setup);
+                    |dma|::put(ram, base +% 4u64, (slot & 31u64) as u32);
+                    |dma|::put(ram, base +% 8u64, 0u32);
+                    |dma|::put(ram, base +% 12u64, 0u32);
+                    |dma|::put(ram, base +% 16u64, 0u32);
+                    |dma|::put(ram, base +% 20u64, (bytes & 0xffffffffu64) as u32);
+                    |dma|::put(ram, base +% 24u64, 0u32);
+                },
+                false -> {}
+            };
+            |dma|::put(ram, base +% 88u64, 0x40a1u32 | (task <<% 16u32));
+            |dma|::put(ram, base +% 92u64, active);
+        },
+        false -> {}
+    };
+}

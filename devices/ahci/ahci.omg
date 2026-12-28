@@ -5,12 +5,13 @@
 use {osemu_ata}/ata.omg;
 use transfer.omg as dma;
 use command.omg;
+use ncq.omg;
 use packet.omg;
 
 public const CONFIG_ADDRESS: u32 = 0x8000_1800u32;
 public const BASE: u32 = 0xfebf_0000u32;
 public const IRQ: u8 = 11u8;
-const INT_MASK: u32 = 0x6000_0023u32;
+const INT_MASK: u32 = 0x6000_002bu32;
 
 public data Controller [copy] {
     command: u32;
@@ -28,6 +29,8 @@ public data Controller [copy] {
     tfd: u32;
     control: u32;
     ci: u32;
+    active: u32;
+    error: |ncq|::Error;
     present: bool8;
     initial: bool8;
     failed: bool8;
@@ -179,8 +182,8 @@ public machine read(
 {
     let up: bool8 = linked(c);
     transition {
-        offset == 0u32 && c.wide -> 0x8020_1f00u32,
-        offset == 0u32 -> 0x0020_1f00u32,
+        offset == 0u32 && c.wide -> 0xc020_1f00u32,
+        offset == 0u32 -> 0x4020_1f00u32,
         offset == 4u32 -> c.ghc,
         offset == 8u32 -> c.pending,
         offset == 12u32 -> 1u32,
@@ -198,6 +201,7 @@ public machine read(
         offset == 0x124u32 -> 0xffff_ffffu32,
         offset == 0x128u32 && up -> 0x123u32,
         offset == 0x12cu32 -> c.control,
+        offset == 0x134u32 -> c.active,
         offset == 0x138u32 -> c.ci,
         _ -> 0u32
     }
@@ -278,15 +282,31 @@ machine issue<'d, const Map: |dma|::Translate>(
             let fis: u64 = (c.fb as u64) | ((c.fbu as u64) <<% 32u64);
             let result: |command|::Result = match c.optical.enabled {
                 true -> |packet|::execute::<Map>(@mutable c.optical, disc, ram, list, fis, slot, c.wide),
-                false -> |command|::execute::<Map>(disk, ram, list, fis, slot, c.wide)
+                false -> |command|::execute_slot::<Map>(disk, ram, list, fis, slot, c.wide, c.active, @mutable c.error)
             };
             c.issued = c.issued +% 1u64;
             c.last = result.opcode;
             c.tfd = result.tfd;
             c.status = c.status | result.cause;
-            match (result.cause & |command|::HBFS) == 0u32 {
-                true -> receive::<Map>(c, ram, result.reset, (result.cause & |command|::PSS) != 0u32, result.power),
+            match result.reset {
+                true -> {
+                    c.error = |ncq|::Error { .. };
+                },
                 false -> {}
+            };
+            match {
+                (result.cause & |command|::HBFS) != 0u32 -> {},
+                |ncq|::queued(result.opcode) && (c.active & bit) != 0u32 -> {
+                    |ncq|::receive::<Map>(ram, fis, c.wide, slot, result.tfd, result.bytes, result.write);
+                    c.ci = c.ci & (bit ^ 0xffffffffu32);
+                    match (result.cause & |ncq|::SDBS) != 0u32 {
+                        true -> {
+                            c.active = c.active & (bit ^ 0xffffffffu32);
+                        },
+                        false -> {}
+                    };
+                },
+                _ -> receive::<Map>(c, ram, result.reset, (result.cause & |command|::PSS) != 0u32, result.power)
             };
             match (result.cause & (|command|::HBFS | |command|::TFES)) != 0u32 {
                 true -> {
@@ -302,8 +322,8 @@ machine issue<'d, const Map: |dma|::Translate>(
                         false -> {}
                     };
                     match {
-                        // DSM descriptors count toward PRDBC, not disk bytes.
-                        result.opcode == 6u8 -> {},
+                        // DSM descriptors and error logs only count toward PRDBC.
+                        result.opcode == 6u8 || result.opcode == 0x2fu8 -> {},
                         result.write -> {
                             c.written_bytes = c.written_bytes +% result.bytes;
                         },
@@ -423,6 +443,7 @@ public machine write_port<'d, const Map: |dma|::Translate>(
             match running == 0u32 {
                 true -> {
                     c.ci = 0u32;
+                    c.active = 0u32;
                     c.failed = false;
                 },
                 false -> {}
@@ -435,6 +456,8 @@ public machine write_port<'d, const Map: |dma|::Translate>(
                 (value & 15u32) != 0u32 -> {
                     c.tfd = 0x80u32;
                     c.ci = 0u32;
+                    // Only stopping the engine or SDB completion clears PxSACT.
+                    c.error = |ncq|::Error { .. };
                     c.failed = false;
                 },
                 (old & 15u32) != 0u32 && c.present -> {
@@ -442,6 +465,14 @@ public machine write_port<'d, const Map: |dma|::Translate>(
                     c.initial = true;
                 },
                 _ -> {}
+            };
+        },
+        0x134u32 -> {
+            match !c.optical.enabled && (c.cmd & 1u32) != 0u32 {
+                true -> {
+                    c.active = c.active | value;
+                },
+                false -> {}
             };
         },
         0x138u32 -> {

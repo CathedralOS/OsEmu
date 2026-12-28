@@ -4,6 +4,7 @@ use checkpoint_fields.omg as f;
 use dma.omg;
 use pci.omg;
 use chipset.omg;
+use smbus.omg;
 
 machine valid_chip(
     chip: @|dma|::Chip
@@ -121,7 +122,7 @@ public machine valid_bus(
     };
     (bus.address & 0x7F00_0003u32) == 0u32 && command && (c.pam_low & 0xCCCC_CFFFu32) == 0u32 && (c.pam_high & 0xCCCC_CCCCu32) == 0u32 && (c.irq_routes & 0x7070_7070u32) == 0u32
         && c.pm_command <= 1u32 && (c.pm_base & 0xFFFF_003Fu32) == 0u32 && (c.pm_control & 0xFFFF_E3FEu32) == 0u32 && (c.pm_events & (0xFFFFFFFFu32 ^ (|chipset|::EVENTS | (|chipset|::EVENTS << 16u32)))) == 0u32
-        && c.timer <= 0x00FF_FFFFu32 && c.remainder < 1193182u64
+        && c.timer <= 0x00FF_FFFFu32 && c.remainder < 1193182u64 && |smbus|::valid(@c.smb)
 }
 
 public machine save_bus(
@@ -145,7 +146,18 @@ public machine save_bus(
     |b|::store_u32_le(out, 32u64, c.pm_control);
     |b|::store_u32_le(out, 36u64, c.pm_events);
     |b|::store_u32_le(out, 40u64, c.timer);
+    out[44] = (c.smb.base & 255u16) as u8;
+    out[45] = (c.smb.base >> 8u16) as u8;
+    out[46] = c.smb.config;
+    out[47] = c.smb.status;
     |b|::store_u64_le(out, 48u64, c.remainder);
+    out[56] = c.smb.control;
+    out[57] = c.smb.command;
+    out[58] = c.smb.address;
+    out[59] = c.smb.low;
+    out[60] = c.smb.high;
+    out[61] = c.smb.block;
+    out[62] = c.smb.remaining;
 }
 
 public machine load_bus(
@@ -162,6 +174,18 @@ public machine load_bus(
         pam_low: |b|::load_u32_le(src, 12u64),
         pam_high: |b|::load_u32_le(src, 16u64),
         irq_routes: |b|::load_u32_le(src, 20u64),
+        smb: |smbus|::Host {
+            base: |f|::word(src[44], src[45]),
+            config: src[46],
+            status: src[47],
+            control: src[56],
+            command: src[57],
+            address: src[58],
+            low: src[59],
+            high: src[60],
+            block: src[61],
+            remaining: src[62]
+        },
         pm_command: |b|::load_u32_le(src, 24u64),
         pm_base: |b|::load_u32_le(src, 28u64),
         pm_control: |b|::load_u32_le(src, 32u64),

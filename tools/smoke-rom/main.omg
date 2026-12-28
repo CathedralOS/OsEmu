@@ -189,6 +189,7 @@ data Mode {
     case Ata;
     case High;
     case Loop;
+    case Smbus;
 }
 
 public machine main()
@@ -206,8 +207,10 @@ public machine main()
             emit(Mode::High),
         kind in |args|::ArgumentRead::Ok && kind.length == 10u64 && |slice|::bytes_equal(@flag[..], "--high-cpu") && end in |args|::ArgumentRead::End ->
             emit(Mode::Loop),
+        kind in |args|::ArgumentRead::Ok && kind.length == 7u64 && |slice|::bytes_equal(@flag[..7], "--smbus") && end in |args|::ArgumentRead::End ->
+            emit(Mode::Smbus),
         _ -> {
-            |stderr|::ErrorConsole::write_line("usage: smoke_rom [--ata-bulk|--high-ram|--high-cpu]");
+            |stderr|::ErrorConsole::write_line("usage: smoke_rom [--ata-bulk|--high-ram|--high-cpu|--smbus]");
             2i32
         }
     };
@@ -483,6 +486,98 @@ machine high_cpu(
     _ = |slice|::copy_bytes_range(@body[..], rom, 0u64, 0xd240u64, body.length);
 }
 
+// Read PIIX4 SMBBA through configuration mechanism 1 and address
+// unoccupied slave 30h. Report the final and cleared status on COM1.
+machine smbus(
+    rom: @mutable [u8]
+)
+    requires rom.length == 65536u64
+    reaches none
+{
+    let test: [u8; 75] = [
+        // EDX = SMBBA & ~63
+        0xba,
+        0xf8,
+        0x0c,
+        0,
+        0,
+        0xb8,
+        0x90,
+        0x0b,
+        0,
+        0x80,
+        0xef,
+        0xba,
+        0xfc,
+        0x0c,
+        0,
+        0,
+        0xed,
+        0x83,
+        0xe0,
+        0xc0,
+        0x89,
+        0xc2,
+        // ADD = 61h, CNT = START | BYTE_DATA
+        0x83,
+        0xc2,
+        4,
+        0xb0,
+        0x61,
+        0xee,
+        0x83,
+        0xea,
+        2,
+        0xb0,
+        0x48,
+        0xee,
+        // Bounded busy poll. Save status, acknowledge and reread.
+        0x83,
+        0xea,
+        2,
+        0xb9,
+        0,
+        0,
+        2,
+        0,
+        0xec,
+        0xa8,
+        1,
+        0xe0,
+        0xfb,
+        0x88,
+        0xc3,
+        0xb0,
+        0xff,
+        0xee,
+        0xec,
+        0x88,
+        0xc7,
+        // Send both digits, then stop at the debug port.
+        0xba,
+        0xf8,
+        3,
+        0,
+        0,
+        0x88,
+        0xd8,
+        0x04,
+        0x30,
+        0xee,
+        0x88,
+        0xf8,
+        0x04,
+        0x30,
+        0xee,
+        0xb0,
+        0x10,
+        0xe6,
+        0xf4,
+        0xf4
+    ];
+    _ = |slice|::copy_bytes_range(@test[..], rom, 0u64, 0xd200u64, test.length);
+}
+
 machine emit(
     mode: Mode
 ) -> i32
@@ -495,6 +590,7 @@ machine emit(
         Mode::Ata -> ata_bulk(@mutable rom.image[..]),
         Mode::High -> high_ram(@mutable rom.image[..]),
         Mode::Loop -> high_cpu(@mutable rom.image[..]),
+        Mode::Smbus -> smbus(@mutable rom.image[..]),
         Mode::Default -> {}
     };
     let result: |fs|::IoResult = |console|::Console::write_stdout_bytes(@rom.image[..]);

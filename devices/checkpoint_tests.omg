@@ -28,6 +28,24 @@ machine expect(
     }
 }
 
+machine smbus_mid_address()
+    satisfies CheckpointTests::run
+{
+    mutable d: |ports|::Devices = |ports|::reset();
+    mutable p: |pci|::Bus = |pci|::i440fx();
+    mutable copy: |ports|::Devices = |ports|::reset();
+    mutable bus: |pci|::Bus = |pci|::Bus { .. };
+    |pci|::write_width(@mutable p, 0xb104u16, 1u8, 0x61u32);
+    |pci|::write_width(@mutable p, 0xb105u16, 1u8, 0x89u32);
+    |pci|::write_width(@mutable p, 0xb102u16, 1u8, 0x48u32);
+    |pci|::tick_pit(@mutable p, 61u64);
+    round_trip(@d, @p, @mutable copy, @mutable bus);
+    |pci|::tick_pit(@mutable bus, 46u64);
+    expect(|pci|::read(@bus, 0xb100u16, 1u8) == 1u32 && |pci|::read(@bus, 0xb105u16, 1u8) == 0x89u32);
+    |pci|::tick_pit(@mutable bus, 1u64);
+    expect(|pci|::read(@bus, 0xb100u16, 1u8) == 4u32 && |pci|::read(@bus, 0xb104u16, 1u8) == 0x61u32);
+}
+
 machine level_control_round_trip()
     satisfies CheckpointTests::run
 {
@@ -322,7 +340,10 @@ machine reject_malformed_state_even_with_valid_hash()
     reject_field(481u64, 128u8); // RTC phase at crystal frequency
     reject_field(652u64, 1u8); // Misaligned PIIX4 PMBA
     reject_field(667u64, 1u8); // 25th timer bit
-    reject_field(680u64, 1u8); // Reserved trailer
+    reject_field(668u64, 1u8); // Misaligned SMBBA
+    reject_field(671u64, 1u8); // SMBus busy without a deadline
+    reject_field(686u64, 109u8); // Out of range SMBus transfer time
+    reject_field(687u64, 1u8); // Reserved trailer
 }
 
 machine reject_header_lengths_and_invalid_save_without_writes()

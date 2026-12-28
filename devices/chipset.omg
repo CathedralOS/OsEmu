@@ -2,6 +2,8 @@
 // Each field below represents writable register bits. Unimplemented BARs
 // stay zero even when the firmware sizes them with an all-ones write.
 // PM1 timer, global lock, fixed power button and RTC alarm.
+use smbus.omg;
+
 public const EVENTS: u32 = 0x0521u32;
 
 public data State [copy] {
@@ -10,6 +12,7 @@ public data State [copy] {
     pam_low: u32;
     pam_high: u32;
     irq_routes: u32;
+    smb: |smbus|::Host;
     pm_command: u32;
     pm_base: u32;
     pm_enabled: bool8;
@@ -28,6 +31,7 @@ public machine create(
         present: true,
         host_command: 6u32,
         irq_routes: 0x80808080u32,
+        smb: |smbus|::reset(),
         ..
     }
 }
@@ -63,6 +67,8 @@ public machine configuration(
         address == 0x8000_0B3Cu32 -> 0x0109u32,
         address == 0x8000_0B40u32 -> chip.pm_base | 1u32,
         address == 0x8000_0B80u32 -> enabled,
+        address == 0x8000_0B90u32 -> (chip.smb.base as u32) | 1u32,
+        address == 0x8000_0BD0u32 -> (chip.smb.config as u32) <<% 16u32,
         function == 0x8000_0000u32 || function == 0x8000_0800u32 || function == 0x8000_0B00u32 -> 0u32,
         _ -> 0xFFFF_FFFFu32
     }
@@ -96,6 +102,12 @@ public machine configure(
         },
         0x8000_0B80u32 -> {
             chip.pm_enabled = (value & 1u32) != 0u32;
+        },
+        0x8000_0B90u32 -> {
+            chip.smb.base = (value & 0xffc0u32) as u16;
+        },
+        0x8000_0BD0u32 -> {
+            chip.smb.config = ((value >> 16u32) & 15u32) as u8;
         },
         _ -> {}
     };
@@ -196,6 +208,10 @@ public machine tick_pit(
     let partial: u64 = (clocks % 1193182u64) *% 3579545u64 +% chip.remainder;
     let ticks: u64 = whole *% 3579545u64 +% partial / 1193182u64;
     let first_toggle: u64 = 0x800000u64 -% ((chip.timer as u64) & 0x7FFFFFu64);
+    match chip.smb.remaining != 0u8 {
+        true -> |smbus|::tick(@mutable chip.smb, clocks),
+        false -> {}
+    };
     match chip.present {
         true -> {
             match whole >= 3u64 || ticks >= first_toggle {

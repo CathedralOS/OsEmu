@@ -1,0 +1,122 @@
+// PIIX4 polling host. The default board has an empty two-wire bus.
+// Guest writes stay in the virtual host registers. No host I2C access.
+public data Host [copy] {
+    base: u16;
+    config: u8;
+    status: u8;
+    control: u8;
+    command: u8;
+    address: u8;
+    low: u8;
+    high: u8;
+    block: u8;
+    remaining: u8;
+}
+
+public machine reset(
+) -> Host
+    reaches none
+{
+    Host { base: 0xb100u16, config: 9u8, .. }
+}
+
+public machine claims(
+    h: @Host,
+    port: u16
+) -> bool8
+    reaches none
+{
+    (h.config & 1u8) != 0u8 && h.base != 0u16 && (port & 0xffc0u16) == h.base
+}
+
+public machine valid(
+    h: @Host
+) -> bool8
+    reaches none
+{
+    let busy: bool8 = (h.status & 1u8) != 0u8;
+    (h.base & 63u16) == 0u16 && h.config <= 15u8 && (h.status & 0xeau8) == 0u8 && h.control <= 31u8 && h.remaining <= 108u8 && busy == (h.remaining != 0u8)
+}
+
+public machine read(
+    h: @Host,
+    port: u16
+) -> u8
+    reaches none
+{
+    transition port & 63u16 {
+        0u16 -> h.status,
+        2u16 -> h.control,
+        3u16 -> h.command,
+        4u16 -> h.address,
+        5u16 -> h.low,
+        6u16 -> h.high,
+        7u16 -> h.block,
+        _ -> 0u8
+    }
+}
+
+public machine write(
+    h: @mutable Host,
+    port: u16,
+    value: u8
+)
+    reaches none
+{
+    match port & 63u16 {
+        0u16 -> {
+            h.status = h.status & (0xffu8 ^ (value & 0x1eu8));
+        },
+        2u16 -> {
+            h.control = value & 31u8;
+            match {
+                (value & 2u8) != 0u8 -> {
+                    h.remaining = 0u8;
+                    h.status = (h.status & 0xfeu8) | 16u8;
+                },
+                (value & 64u8) != 0u8 && h.remaining == 0u8 -> {
+                    // Eight address/direction bits and the ACK slot at
+                    // 100 kHz, rounded up to whole 1,193,182 Hz clocks.
+                    h.remaining = 108u8;
+                    h.status = h.status | 1u8;
+                },
+                _ -> {}
+            };
+        },
+        3u16 -> {
+            h.command = value;
+        },
+        4u16 -> {
+            h.address = value;
+        },
+        5u16 -> {
+            h.low = value;
+        },
+        6u16 -> {
+            h.high = value;
+        },
+        7u16 -> {
+            h.block = value;
+        },
+        _ -> {}
+    };
+}
+
+public machine tick(
+    h: @mutable Host,
+    clocks: u64
+)
+    reaches none
+{
+    match {
+        h.remaining == 0u8 -> {},
+        clocks < (h.remaining as u64) -> {
+            h.remaining = h.remaining -% ((clocks & 255u64) as u8);
+        },
+        _ -> {
+            h.remaining = 0u8;
+            // No slave acknowledged. The guest clears DEV_ERR with W1C.
+            h.status = (h.status & 0xfeu8) | 4u8;
+        }
+    };
+}

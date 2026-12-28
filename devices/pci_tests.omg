@@ -72,6 +72,38 @@ machine test_configuration_scan_and_disabled_cycles()
     expect(!|pci|::claims(@bus, 0xCFEu16, 4u8));
 }
 
+machine test_smbus_polling()
+    satisfies PciTests::run
+{
+    mutable bus: |pci|::Bus = |pci|::i440fx();
+    select_register(@mutable bus, 0x80000B90u32);
+    expect(|pci|::read(@bus, 0xcfcu16, 4u8) == 0xb101u32);
+    select_register(@mutable bus, 0x80000BD0u32);
+    expect(|pci|::read(@bus, 0xcfeu16, 1u8) == 9u32);
+    put(@mutable bus, 0xcfeu16, 1u8, 8u32);
+    expect(!|pci|::claims(@bus, 0xb100u16, 1u8));
+    put(@mutable bus, 0xcfeu16, 1u8, 9u32);
+    select_register(@mutable bus, 0x80000B90u32);
+    put(@mutable bus, 0xcfcu16, 2u8, 0xb23fu32);
+    expect(!|pci|::claims(@bus, 0xb100u16, 1u8) && |pci|::claims(@bus, 0xb200u16, 1u8));
+    expect(!|pci|::claims(@bus, 0xb200u16, 2u8) && !|pci|::claims(@bus, 0xb240u16, 1u8));
+    put(@mutable bus, 0xb204u16, 1u8, 0x61u32);
+    put(@mutable bus, 0xb203u16, 1u8, 0x13u32);
+    put(@mutable bus, 0xb202u16, 1u8, 0x48u32);
+    expect(|pci|::read(@bus, 0xb200u16, 1u8) == 1u32 && |pci|::read(@bus, 0xb202u16, 1u8) == 8u32);
+    put(@mutable bus, 0xb200u16, 1u8, 255u32);
+    |pci|::tick_pit(@mutable bus, 107u64);
+    expect(|pci|::read(@bus, 0xb200u16, 1u8) == 1u32);
+    |pci|::tick_pit(@mutable bus, 1u64);
+    expect(|pci|::read(@bus, 0xb200u16, 1u8) == 4u32 && |pci|::read(@bus, 0xb203u16, 1u8) == 0x13u32);
+    put(@mutable bus, 0xb200u16, 1u8, 4u32);
+    expect(|pci|::read(@bus, 0xb200u16, 1u8) == 0u32);
+    put(@mutable bus, 0xb202u16, 1u8, 0x40u32);
+    put(@mutable bus, 0xb202u16, 1u8, 2u32);
+    |pci|::tick_pit(@mutable bus, 1000u64);
+    expect(|pci|::read(@bus, 0xb200u16, 1u8) == 16u32);
+}
+
 machine test_pam_shadow_independent_lanes()
     satisfies PciTests::run
 {

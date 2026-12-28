@@ -1,6 +1,7 @@
 // PCI configuration mechanism 1. A default Bus has no PCI functions.
 // The ISA devices on this board are independent of configuration cycles.
 use chipset.omg;
+use smbus.omg;
 
 public data Bus [copy] {
     address: u32;
@@ -127,10 +128,8 @@ public machine claims(
 {
     let aligned: bool8 = width == 1u8 || (width == 2u8 && (port & 1u16) == 0u16) || (width == 4u8 && (port & 3u16) == 0u16);
     let probe: bool8 = width == 1u8 && (port == 0xCFBu16 || port == 0xCFAu16 || port == 0xCF8u16);
-    probe || (bus.chipset.present && width == 1u8 && port == 0xCF9u16) || handles(port, width) || (aligned && (bitmap(bus, port) || |chipset|::pm_port(
-        @bus.chipset,
-        port
-    )))
+    probe || (bus.chipset.present && width == 1u8 && (port == 0xCF9u16 || |smbus|::claims(@bus.chipset.smb, port))) || handles(port, width) || (aligned
+        && (bitmap(bus, port) || |chipset|::pm_port(@bus.chipset, port)))
 }
 
 // Inspect the just-completed transaction, including its byte enables.
@@ -192,6 +191,7 @@ public machine write_width(
             |chipset|::configure(@mutable bus.chipset, bus.address, merged);
         },
         !bitmap(bus, port) && |chipset|::pm_port(@bus.chipset, port) -> |chipset|::pm_write(@mutable bus.chipset, port, bits, mask),
+        !bitmap(bus, port) && width == 1u8 && |smbus|::claims(@bus.chipset.smb, port) -> |smbus|::write(@mutable bus.chipset.smb, port, (value & 255u32) as u8),
         _ -> {}
     };
 }
@@ -228,7 +228,8 @@ public machine read(
         // Legacy read-only CPU-present bitmap, only the bootstrap CPU.
         bitmap(bus, port) && port < 0xAF04u16 -> 1u32,
         bitmap(bus, port) -> 0u32,
-        _ -> |chipset|::pm_read(@bus.chipset, port)
+        |chipset|::pm_port(@bus.chipset, port) -> |chipset|::pm_read(@bus.chipset, port),
+        _ -> (|smbus|::read(@bus.chipset.smb, port) as u32) <<% (((port as u32) & 3u32) <<% 3u32)
     };
     let shift: u32 = ((port as u32) & 3u32) <<% 3u32;
     (word >>(shift & 31u32)) & byte_mask(width)

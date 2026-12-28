@@ -9,7 +9,7 @@ select the correct lanes of the addressed configuration dword.
 | --- | --- | --- |
 | 00:00.0 | 8086:1237 | Host bridge ID, class and programmable attributes |
 | 00:01.0 | 8086:7110 | Multifunction ISA bridge and PIRQ routing bytes |
-| 00:01.3 | 8086:7113 | Power management base, decode enable and timer |
+| 00:01.3 | 8086:7113 | Power management, timer and polling SMBus host |
 
 Unused functions and disabled configuration cycles read as all ones.
 Unused fields of present functions read as zero. The cold machine adds
@@ -45,8 +45,43 @@ at PMBA + 0 is write-one-to-clear. PM1 enable at +2 and SCI_EN at +4 gate
 The board routes RTC alarms to PM1 independently of IRQ8. Callers can
 also signal a global lock release or a power button press explicitly.
 `pc.sci_deadline` compares timer and alarm deadlines in PIT input clocks.
-Sleep transitions, SMBus,
-SMM, PCI interrupt routing and USB functions are outside this profile.
+The cold board handles S5 power-off. SMM and USB functions are outside
+this profile.
+
+## PIIX4 SMBus host
+
+The [PIIX4 PM function](https://github.com/qemu/qemu/blob/master/hw/acpi/piix4.c)
+starts with SMBBA B101h at PCI offset 90h and SMBHSTCFG 09h at D2h.
+Moving the 64-byte I/O window or clearing host-enable bit 0 updates
+byte-port decode independently of PMBA. The
+[Linux piix4 driver](https://github.com/torvalds/linux/blob/master/drivers/i2c/busses/i2c-piix4.c)
+uses these settings to discover the host.
+
+The virtual bus has no attached slaves. START sets HOST_BUSY for
+108 PIT clocks, one address and acknowledge phase at 100 kHz rounded
+up. The unacknowledged address sets DEV_ERR. KILL cancels an active
+transaction and sets FAILED. Completion flags clear on a one write.
+Guest reads leave the clock unchanged. Only polling is supported.
+There is no host I²C access, EEPROM data or block transfer engine.
+
+Run this probe from the OsEmu root.
+
+```
+omega build --build-dir build/smbr tools/smoke-rom/build.omg
+omega build --build-dir build/reset apps/reset/build.omg
+build/smbr/smoke_rom --smbus >build/smb.rom
+build/reset/osemu_reset --save-at=15000 <build/smb.rom >build/smb.osfc
+build/reset/osemu_reset --load <build/smb.osfc >build/smb.serial
+qemu-system-x86_64 -machine pc -accel tcg -cpu max -smp 1 -m 256M -nodefaults -monitor none -display none -serial stdio -no-reboot -bios build/smb.rom -device isa-debug-exit,iobase=0xf4,iosize=4 >build/qemu-smb.serial
+cmp build/smb.serial build/qemu-smb.serial
+```
+
+The ROM reads SMBBA through CF8h and CFCh, addresses absent slave
+30h and polls until idle. At step 15,000 the host was busy with 98
+clocks left. The resumed and uninterrupted runs both retired 0x1b13
+instructions and sent `40` on COM1, error bit 2 then zero after
+acknowledgement. QEMU 11.0.2 sent the same two bytes and exited 33
+for guest debug value 10h.
 
 Run `omega build --compare-tests devices/build.omg` from OsEmu. The
 [Intel 440FX data sheet](https://www.bitsavers.org/components/intel/_dataSheets/290549-001_440FX_PCIset_82441FX_82442FX_Prelim_199605.pdf#page=31)

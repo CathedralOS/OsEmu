@@ -22,7 +22,8 @@ Keep output only on exit status zero.
 
 `--info` reports decimal counts including the cumulative step, retired
 instructions, RIP, memory and firmware sizes. The storage section identifies
-the controller and reports each disk as absent, raw or OSAD. Sectors are
+the controller, current firmware boot preference and disk format.
+`boot=firmware` leaves boot order to the guest firmware. Sectors are
 512 bytes. Sparse pages are 64 KiB. `stored_bytes` gives the exact length
 of an extraction. For an OSAD primary, use a matching filename.
 

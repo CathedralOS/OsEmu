@@ -42,18 +42,28 @@ machine convert_file(
                 sectors: work.cursor.layout.sectors,
                 records: work.cursor.records
             };
-            let result: |probe|::Status = blocks? |probe|::check(d, options.alpine);
+            let result: |probe|::Status = blocks? |probe|::check(d, options.alpine, options.arm64);
             match result {
                 |probe|::Status::Gpt -> fail("unsupported or invalid protective MBR, GPT headers or partition arrays"),
                 |probe|::Status::Fat -> fail("missing EFI System Partition or unsupported FAT32 geometry"),
-                |probe|::Status::Loader -> fail("missing or invalid FAT chain or x86-64 EFI fallback loader"),
-                |probe|::Status::Root -> fail("expected the 256 GiB Alpine installation with a clean OSEMU ext4 root"),
+                |probe|::Status::Loader ->
+                    match options.arm64 {
+                        true -> fail("missing or invalid FAT chain or ARM64 EFI fallback loader"),
+                        false -> fail("missing or invalid FAT chain or x86-64 EFI fallback loader")
+                    },
+                |probe|::Status::Root ->
+                    match options.arm64 {
+                        true -> fail("expected a clean OSEMU ext4 root on partition 2"),
+                        false -> fail("expected the 256 GiB Alpine installation with a clean OSEMU ext4 root")
+                    },
                 |probe|::Status::Ok ->
                     match blocks? |files|::size(source) == size {
                         true -> {
-                            let message: @[u8] = match options.alpine {
-                                true -> "GPT, FAT32, BOOTX64.EFI and Alpine ext4 metadata verified",
-                                false -> "GPT, FAT32 and BOOTX64.EFI metadata verified"
+                            let message: @[u8] = match {
+                                options.arm64 && options.alpine -> "GPT, FAT32, BOOTAA64.EFI and Alpine ext4 metadata verified",
+                                options.arm64 -> "GPT, FAT32 and BOOTAA64.EFI metadata verified",
+                                options.alpine -> "GPT, FAT32, BOOTX64.EFI and Alpine ext4 metadata verified",
+                                _ -> "GPT, FAT32 and BOOTX64.EFI metadata verified"
                             };
                             |stderr|::ErrorConsole::write_line(message);
                             0i32
@@ -135,7 +145,8 @@ public machine main()
         valid && b.length <= 4096u64 && options.probe && c in |args|::ArgumentRead::End -> blocks? run(@source[..b.length], "", options),
         valid && b.length <= 4096u64 && !options.probe && c in |args|::ArgumentRead::Ok && c.length > 0u64 && c.length <= 4096u64 ->
             blocks? run(@source[..b.length], @target [..c.length], options),
-        _ -> fail("usage: osad_raw --to-raw SOURCE.osad NEW.raw | --from-raw[=MIB] SOURCE.raw NEW.osad | --check-uefi SOURCE.osad | --check-alpine SOURCE.osad")
+        _ ->
+            fail("usage: osad_raw --to-raw SOURCE.osad NEW.raw | --from-raw[=MIB] SOURCE.raw NEW.osad | --check-uefi[-arm64] SOURCE.osad | --check-alpine[-arm64] SOURCE.osad")
     };
     |exit|::ProcessExit::exit_process(code);
 }

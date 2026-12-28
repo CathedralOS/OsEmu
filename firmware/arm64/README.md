@@ -374,6 +374,10 @@ disk from [the ESP generator](../../tools/esp/) with
 Converting the updated OSAD to raw and extracting the file with 7-Zip
 independently confirmed the UTF-16LE contents.
 
+The [offline installation lab](../../docs/arm64-disk.md) uses the
+stock Alpine live system to partition a blank target and install an
+EFI loader, Linux and an ext4 root.
+
 ### Ubuntu Server installer through systemd
 
 Use the same ISO, firmware and working directory as above. The 2 GiB

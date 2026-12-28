@@ -41,6 +41,11 @@ machine modes()
     check(|raw|::parse("--check-uefi").probe && !|raw|::parse("--check-uefi").alpine);
     check(|raw|::parse("--check-alpine").probe && |raw|::parse("--check-alpine").alpine);
     check(!|raw|::parse("--check").valid && !|raw|::parse("--check-alpine=1").valid);
+    let a: |raw|::Options = |raw|::parse("--check-uefi-arm64");
+    let b: |raw|::Options = |raw|::parse("--check-alpine-arm64");
+    check(a.valid && a.probe && a.to_raw && a.arm64 && !a.alpine);
+    check(b.valid && b.probe && b.to_raw && b.arm64 && b.alpine);
+    check(!|raw|::parse("--check-alpine").arm64 && !|raw|::parse("--check-uefi-arm").valid);
 }
 
 machine table_header()
@@ -112,6 +117,38 @@ machine table_entries()
     check(!|gpt|::alpine(@header[..], layout));
 }
 
+machine ext4_geometry()
+    satisfies RawTests::run
+{
+    mutable header: [u8; 512];
+    |slice|::fill_bytes(@mutable header[..], 0u8);
+    mutable layout: |gpt|::Layout = |gpt|::Layout {
+        valid: true,
+        esp: 2048u64,
+        length: 262144u64,
+        root: 264192u64,
+        root_length: 1048576u64
+    };
+    |b|::store_u32_le(@mutable header[..], 4u64, 131072u32);
+    |b|::store_u32_le(@mutable header[..], 56u64, 0x0001_EF53u32);
+    header[24] = 2u8;
+    header[96] = 0xC2u8;
+    _ = |slice|::copy_bytes_range("OSEMU", @mutable header[..], 0u64, 120u64, 5u64);
+    check(|gpt|::ext4(@header[..], layout) && !|gpt|::alpine(@header[..], layout));
+    header[336] = 1u8;
+    check(!|gpt|::ext4(@header[..], layout));
+    header[336] = 0u8;
+    header[24] = 1u8;
+    check(!|gpt|::ext4(@header[..], layout));
+    layout.root_length = 524288u64;
+    check(|gpt|::ext4(@header[..], layout));
+    header[58] = 0u8;
+    check(!|gpt|::ext4(@header[..], layout));
+    header[58] = 1u8;
+    header[24] = 65u8;
+    check(!|gpt|::ext4(@header[..], layout));
+}
+
 machine fat_geometry()
     satisfies RawTests::run
 {
@@ -162,10 +199,16 @@ machine short_name_and_image()
     bytes[152] = 0x0Bu8;
     bytes[153] = 2u8;
     bytes[220] = 10u8;
-    check(|fat|::application(@bytes[..], entry.size));
-    check(!|fat|::application(@bytes[..], 221u64));
+    check(|fat|::application(@bytes[..], entry.size, false));
+    check(!|fat|::application(@bytes[..], entry.size, true));
+    check(!|fat|::application(@bytes[..], 221u64, false));
     bytes[133] = 0u8;
-    check(!|fat|::application(@bytes[..], entry.size));
+    check(!|fat|::application(@bytes[..], entry.size, false));
+    bytes[133] = 0xAAu8;
+    check(|fat|::application(@bytes[..], entry.size, true));
+    check(!|fat|::application(@bytes[..], entry.size, false));
+    bytes[220] = 11u8;
+    check(!|fat|::application(@bytes[..], entry.size, true));
 }
 
 machine geometry()

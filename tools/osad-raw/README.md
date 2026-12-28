@@ -49,7 +49,7 @@ not open device nodes or replace existing images.
 ## Check an installation
 
 Check a trusted OSAD in place without creating a raw image. Keep the
-source unchanged while the command runs. Both modes stream and validate
+source unchanged while the command runs. All four modes stream and validate
 the entire OSAD, then search the sorted page records for the required
 sectors. The memory footprint is independent of disk size. Each command
 takes one source path, emits a diagnostic to stderr and returns zero on
@@ -58,6 +58,8 @@ success or 2 on failure.
 ```
 build/osad/osad_raw --check-uefi build/system.osad
 build/osad/osad_raw --check-alpine build/system.osad
+build/osad/osad_raw --check-uefi-arm64 build/arm64/edk/installed8.osad
+build/osad/osad_raw --check-alpine-arm64 build/arm64/edk/installed8.osad
 ```
 
 `--check-uefi` checks the protective MBR entry and the primary and
@@ -78,7 +80,16 @@ including block count, block size, clean unmount state, extents and
 the `OSEMU` label. These are structural checks. They do not verify
 signatures, file contents, filesystem integrity or boot success.
 
-Both checks passed on the Alpine OSAD. A converted
+The ARM64 checks use the same GPT and FAT32 validation. They look for
+`EFI/BOOT/BOOTAA64.EFI` and require the AArch64 machine type `0xaa64`
+in the PE32+ EFI application. The ARM64 Alpine profile expects the
+Linux filesystem partition in GPT slot 2. Its clean ext4 filesystem
+must have extents enabled, the label `OSEMU` and enough 1, 2 or 4 KiB
+blocks to cover that partition exactly. Disk size and partition offsets
+come from the image. The [ARM64 installation](../../docs/arm64-disk.md)
+uses an 8 GiB disk.
+
+Both x86-64 checks passed on the Alpine OSAD. A converted
 [Cathedral ESP](../esp/) passed the UEFI check and failed the Alpine
 check. A valid OSAD without GPT failed both profiles. Supplying an
 output path to a check returned 2 without creating it.

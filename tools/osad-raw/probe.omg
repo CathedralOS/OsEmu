@@ -193,7 +193,8 @@ machine chain(
 
 machine loader(
     d: Disk,
-    v: |fat|::Volume
+    v: |fat|::Volume,
+    arm64: bool8
 ) -> bool8
     blocks?
     reaches |access|::FilesystemContentRead
@@ -201,20 +202,26 @@ machine loader(
     mutable c: Cache = Cache { .. };
     let efi: |fat|::Entry = blocks? directory(d, v, @mutable c, v.root, 0u64, "EFI        ", true, 128u64);
     let boot: |fat|::Entry = blocks? directory(d, v, @mutable c, efi.cluster, 0u64, "BOOT       ", true, 128u64);
-    let app: |fat|::Entry = blocks? directory(d, v, @mutable c, boot.cluster, 0u64, "BOOTX64 EFI", false, 128u64);
+    let name: @[u8] = match arm64 {
+        true -> "BOOTAA64EFI",
+        false -> "BOOTX64 EFI"
+    };
+    let app: |fat|::Entry = blocks? directory(d, v, @mutable c, boot.cluster, 0u64, name, false, 128u64);
     let at: u64 = |fat|::sector(v, app.cluster);
     let unit: u64 = v.unit <<% 9u64;
     mutable bytes: [u8; 512];
     let ok: bool8 = at != 0u64 && unit > 0u64 && app.size > 0u64 && app.size <= 67108864u64 && blocks? read(d, at, @mutable bytes[..]) && |fat|::application(
         @bytes[..],
-        app.size
+        app.size,
+        arm64
     ) && blocks? chain(d, v, @mutable c, app.cluster, ((app.size - 1u64) / unit) +% 1u64);
     ok
 }
 
 public machine check(
     d: Disk,
-    alpine: bool8
+    alpine: bool8,
+    arm64: bool8
 ) -> Status
     blocks?
     reaches |access|::FilesystemContentRead
@@ -226,9 +233,10 @@ public machine check(
     let outcome: Status = match {
         !layout.valid -> Status::Gpt,
         !boot || v.unit == 0u64 -> Status::Fat,
-        !blocks? loader(d, v) -> Status::Loader,
-        alpine && (d.sectors != 536870912u64 || layout.root_length < 3u64 || !blocks? read(d, layout.root +% 2u64, @mutable bytes[..]) || !|gpt|::alpine(@bytes[..], layout)) ->
-            Status::Root,
+        !blocks? loader(d, v, arm64) -> Status::Loader,
+        alpine && (layout.root_length < 3u64 || !blocks? read(d, layout.root +% 2u64, @mutable bytes[..])) -> Status::Root,
+        alpine && arm64 && !|gpt|::ext4(@bytes[..], layout) -> Status::Root,
+        alpine && !arm64 && (d.sectors != 536870912u64 || !|gpt|::alpine(@bytes[..], layout)) -> Status::Root,
         _ -> Status::Ok
     };
     outcome

@@ -215,6 +215,19 @@ public machine read(
 ) -> u32
     reaches none
 {
+    read_topology(bus, port, width, false)
+}
+
+// The fixed board topology lives in fw_cfg. Do not store a second CPU
+// count in the chipset or infer it from the guest-writable CMOS byte.
+public machine read_topology(
+    bus: @Bus,
+    port: u16,
+    width: u8,
+    dual: bool8
+) -> u32
+    reaches none
+{
     let word: u32 = match {
         !claims(bus, port, width) -> 0xFFFF_FFFFu32,
         port == 0xCF9u16 && width == 1u8 ->
@@ -225,7 +238,8 @@ public machine read(
         width == 1u8 && port >= 0xCF8u16 && port <= 0xCFBu16 -> 0xFFFF_FFFFu32,
         port == 0xCF8u16 -> bus.address,
         handles(port, width) -> |chipset|::configuration(@bus.chipset, bus.address),
-        // Legacy read-only CPU-present bitmap, only the bootstrap CPU.
+        // Read-only bitmap indexed by local APIC ID.
+        bitmap(bus, port) && port < 0xAF04u16 && dual -> 3u32,
         bitmap(bus, port) && port < 0xAF04u16 -> 1u32,
         bitmap(bus, port) -> 0u32,
         |chipset|::pm_port(@bus.chipset, port) -> |chipset|::pm_read(@bus.chipset, port),

@@ -15,7 +15,13 @@ Unused functions and disabled configuration cycles read as all ones.
 Unused fields of present functions read as zero. The cold machine adds
 [PIIX4 IDE](ide/) at 00:01.1 and [standard VGA](vga/) at 00:02.0, with
 framebuffer and register BARs on the display adapter.
-The legacy CPU-presence bitmap at AF00h reports only the bootstrap CPU.
+The legacy CPU-presence bitmap at AF00h reports one bit per local APIC
+ID. Reads through `pci.read_topology` return 1 for the single-core
+profile or 3 for [two cores](../docs/smp.md). The board passes the
+immutable firmware topology independently of guest CMOS writes.
+`pci.read` retains the single-core default. This fixed bitmap ignores
+writes and does not implement the [modern CPU hotplug registers](https://www.qemu.org/docs/master/specs/acpi_cpu_hotplug.html)
+that QEMU 11 exposes at the same ports.
 
 ## Shadow memory
 

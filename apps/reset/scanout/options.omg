@@ -123,8 +123,26 @@ public machine ram_header(
     board_header(out, flag, mib, false)
 }
 
-// RM is the original PIIX profile. RS requests a SATA primary. Both
-// headers carry the same 16-bit RAM size and preserve the SP prefix.
+public data Bus [copy] {
+    case Piix;
+    case Sata;
+    case SataCd;
+}
+
+public machine bus(
+    flag: @[u8]
+) -> Bus
+    reaches none
+{
+    let disk: bool8 = |slice|::bytes_equal(flag, "--ahci");
+    let optical: bool8 = |slice|::bytes_equal(flag, "--ahci-cd");
+    transition {
+        disk -> Bus::Sata,
+        optical -> Bus::SataCd,
+        _ -> Bus::Piix
+    }
+}
+
 public machine board_header(
     out: @mutable [u8],
     flag: @[u8],
@@ -133,13 +151,31 @@ public machine board_header(
 ) -> u64
     reaches none
 {
+    let mode: Bus = match sata {
+        true -> Bus::Sata,
+        false -> Bus::Piix
+    };
+    storage_header(out, flag, mib, mode)
+}
+
+// RM keeps PIIX, RS moves the primary to SATA, RC moves the disc
+// and optional primary to SATA. Each preserves the following SP prefix.
+public machine storage_header(
+    out: @mutable [u8],
+    flag: @[u8],
+    mib: u64,
+    mode: Bus
+) -> u64
+    reaches none
+{
     let ok: bool8 = out.length >= 4u64 && mib >= 64u64 && mib <= MAX_MIB && |slice|::copy_bytes_range(flag, out, 0u64, 4u64, flag.length);
     match ok && out.length >= 4u64 {
         true -> {
             out[0] = 82u8;
-            out[1] = match sata {
-                true -> 83u8,
-                false -> 77u8
+            out[1] = match mode {
+                Bus::SataCd -> 67u8,
+                Bus::Sata -> 83u8,
+                Bus::Piix -> 77u8
             };
             out[2] = (mib & 255u64) as u8;
             out[3] = ((mib >> 8u64) & 255u64) as u8;
@@ -157,7 +193,7 @@ public machine installed(
 ) -> u64
     reaches none
 {
-    let mib: u64 = match data_bytes.length >= 4u64 && data_bytes[0] == 82u8 && (data_bytes[1] == 77u8 || data_bytes[1] == 83u8) {
+    let mib: u64 = match data_bytes.length >= 4u64 && data_bytes[0] == 82u8 && (data_bytes[1] == 77u8 || data_bytes[1] == 83u8 || data_bytes[1] == 67u8) {
         true -> (data_bytes[2] as u64) | ((data_bytes[3] as u64) <<% 8u64),
         false -> 0u64
     };
@@ -172,7 +208,15 @@ public machine sata(
 ) -> bool8
     reaches none
 {
-    data_bytes.length >= 4u64 && data_bytes[1] == 83u8 && installed(data_bytes) != 0u64
+    data_bytes.length >= 4u64 && (data_bytes[1] == 83u8 || data_bytes[1] == 67u8) && installed(data_bytes) != 0u64
+}
+
+public machine sata_cd(
+    data_bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    data_bytes.length >= 4u64 && data_bytes[1] == 67u8 && installed(data_bytes) != 0u64
 }
 
 // Decode the SP prefix before scanning the following frame or shell

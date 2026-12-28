@@ -10,6 +10,7 @@ use {osemu_devices}/pit.omg;
 use {osemu_vga}/vga.omg;
 use {osemu_ide}/ide.omg;
 use {osemu_ahci}/ahci.omg;
+use {osemu_ahci}/pair.omg;
 use {osemu_devices}/pic.omg;
 use pc.omg;
 use piix.omg;
@@ -20,6 +21,8 @@ use {osemu_flash}/flash.omg;
 public data System<'mem> {
     disk: |ide|::Controller<'mem>;
     sata: |ahci|::Controller;
+    optical: |ahci|::Controller;
+    disc: @'mem [u8];
     sata_dirty: bool8;
     memory: |physical|::Map<'mem>;
     video: |vga|::Controller;
@@ -128,7 +131,7 @@ machine abar<'m>(
 ) -> bool8
     reaches none
 {
-    system.sata.present && access.address >= 0x100000u64 && access.address < TOP - |flash|::MAX_SIZE && (system.sata.bar as u64) >= |physical|::low_size(system.memory.ram.data_bytes.length)
+    (system.sata.present || system.optical.present) && access.address >= 0x100000u64 && access.address < TOP - |flash|::MAX_SIZE && (system.sata.bar as u64) >= |physical|::low_size(system.memory.ram.data_bytes.length)
         && access.width == |bus|::BusWidth::Word32 && |ahci|::claims(@system.sata, access.address)
 }
 
@@ -207,7 +210,7 @@ public machine read<'m>(
             }
         },
         access.kind == |bus|::BusAccessKind::DataRead && abar(system, access) -> {
-            let value: u32 = |ahci|::read(@system.sata, (address & 4095u64) as u32);
+            let value: u32 = |pair|::read(@system.sata, @system.optical, (address & 4095u64) as u32);
             |bus|::ok_read64(value as u64, 0u32)
         },
         _ -> |physical|::read(@system.memory, access)
@@ -269,10 +272,12 @@ public machine write<'m>(
             };
             match system.memory.ram.base == 0u64 && limit > 0u64 && limit <= system.memory.ram.data_bytes.length {
                 true -> {
-                    |ahci|::write_mapped::<|physical|::packed>(
+                    |pair|::write::<|physical|::packed>(
                         @mutable system.sata,
+                        @mutable system.optical,
                         @mutable system.memory.ram.data_bytes[..limit],
                         @mutable system.disk.drive,
+                        system.disc,
                         (address & 4095u64) as u32,
                         (value & 0xffffffffu64) as u32
                     );
@@ -413,7 +418,7 @@ public machine dispatch<'m>(
     let result: |pc|::Event = match reason {
         |cpu|::Exit::In { port, width } -> {
             let reply: |vga|::Read = match {
-                system.sata.present && |piix|::selected(address, |ahci|::CONFIG_ADDRESS, port, width) ->
+                (system.sata.present || system.optical.present) && |piix|::selected(address, |ahci|::CONFIG_ADDRESS, port, width) ->
                     |vga|::Read {
                         handled: true,
                         value: |ahci|::config_read(@system.sata, |piix|::offset(address, port), width)
@@ -436,7 +441,7 @@ public machine dispatch<'m>(
         },
         |cpu|::Exit::Out { port, width, value } -> {
             let handled: bool8 = match {
-                system.sata.present && |piix|::selected(address, |ahci|::CONFIG_ADDRESS, port, width) -> {
+                (system.sata.present || system.optical.present) && |piix|::selected(address, |ahci|::CONFIG_ADDRESS, port, width) -> {
                     system.sata_dirty = true;
                     |ahci|::config_write(@mutable system.sata, |piix|::offset(address, port), width, value)
                 },

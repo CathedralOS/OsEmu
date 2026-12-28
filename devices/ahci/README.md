@@ -39,7 +39,8 @@ after the optional `--ram=MIB` and before any frame, shell, dialog or
 disk options. Supply a primary raw disk after VARS or select a
 [sparse primary](../ata_stream/). The primary moves exclusively to
 SATA. The PIIX secondary remains available for `--cdrom` or
-`--secondary`. Omitting `--ahci` leaves the original PIIX wiring.
+`--secondary`. To put the disc and optional disk on SATA together,
+select [`--ahci-cd`](#optical-port). Omitting both flags keeps PIIX.
 
 To check a [Cathedral kernel](../../docs/cathedral.md), set `$CODE`
 and `$VARS` to the OVMF firmware pair and `$EFI` to the guest EFI
@@ -139,6 +140,31 @@ existing drive geometry. Sparse writes check the whole page budget
 before committing the first sector.
 
 ## Optical port
+
+Use `--ahci-cd` after any `--ram=MIB` and before `--vars-out`,
+`--steps`, shell or disk options. It requires `--cdrom IMAGE.iso`.
+Supply a primary raw or sparse disk to model an installer with a
+target disk. Without a primary, the controller still exposes the
+optical port. The PIIX ports have no attached drives in either case.
+
+Use [the APIC-enabled Alpine ISO](../fw_cfg/#check-the-pci-interrupt-route-under-linux)
+and the [disk exported above](#boot-through-ovmf).
+
+```
+build/reset/osemu_reset --ram=4096 --ahci-cd \
+  '--shell=b=/bin/busybox; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b mount -t devtmpfs devtmpfs /dev; $b modprobe sd_mod; $b modprobe sr_mod; $b cat /proc/partitions; $b dd if=/dev/sda bs=512 skip=134217727 count=1 | $b hexdump -C; $b dd if=/dev/sr0 bs=2048 skip=16 count=1 | $b hexdump -C | $b head -3; $b cat /proc/interrupts' \
+  --sparse=64,256 --cdrom build/apic.iso "$VARS" build/sata.osad \
+  < "$CODE" > build/optical.serial 2> build/optical.log
+```
+
+With fresh writable VARS, OVMF chose `Pci(0x3,0x0)/Sata(0x1,0xFFFF,0x0)`.
+Linux reported two implemented ports and UDMA/100 on the optical link.
+The reads returned `SATA-COLD` on `sda` and the ISO volume descriptor
+`CD001` on `sr0`. After Linux reset the controller, it completed five
+disk and 45 optical commands with zero errors, including two disk
+and 32 optical transfers above 4 GiB. Linux counted 50 interrupts
+through IO-APIC 11 and none on IRQ14 or IRQ15. A 512 MiB boot without
+the sparse disk also read the descriptor and counted 45 AHCI interrupts.
 
 The optional [port pair](pair.omg) exposes one PCI function with two
 implemented ports. Port 0 is the existing disk and can have an empty

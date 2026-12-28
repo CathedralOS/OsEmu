@@ -1,0 +1,59 @@
+// Reset machines overlay the end of low memory with a read-only ISA alias.
+// Route the whole transaction once. Crossings cannot update backing RAM
+// hidden behind a flash window, even for an unaligned guest store.
+use {silicon_core}/bus.omg;
+use {osemu_core}/memory.omg as mem;
+use {osemu_flash}/flash.omg;
+
+public data Map<'mem> {
+    ram: |mem|::Ram<'mem>;
+    rom: |flash|::Flash<'mem>;
+}
+
+public machine read<'mem>(
+    board: @Map<'mem>,
+    access: |bus|::BusAccess64
+) -> |bus|::BusReadResult64
+    reaches none
+{
+    let rom: bool8 = |flash|::claims(@board.rom, access);
+    transition rom {
+        true -> |flash|::read(@board.rom, access),
+        false -> |mem|::read(@board.ram, access)
+    }
+}
+
+public machine write<'mem>(
+    board: @mutable Map<'mem>,
+    access: |bus|::BusAccess64,
+    value: u64
+) -> |bus|::BusWriteResult
+    reaches none
+{
+    let rom: bool8 = |flash|::claims(@board.rom, access);
+    transition rom {
+        true -> |flash|::write(@mutable board.rom, access, value),
+        false -> |mem|::write(@mutable board.ram, access, value)
+    }
+}
+
+public PcBus<'mem> satisfies |bus|::HardwareBus64<Map<'mem>> {
+    machine read64(
+        board: @mutable Map<'mem>,
+        access: |bus|::BusAccess64
+    ) -> |bus|::BusReadResult64
+        reaches none
+    {
+        read(board, access)
+    }
+
+    machine write64(
+        board: @mutable Map<'mem>,
+        access: |bus|::BusAccess64,
+        value: u64
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        write(board, access, value)
+    }
+}

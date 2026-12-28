@@ -7,6 +7,8 @@ use {omega}/language/core/collections/slice.omg;
 use parameters.omg;
 
 public const RAM_SIZE: u64 = |parameters|::RAM_SIZE;
+public const RAM_ALIGNMENT: u64 = |parameters|::RAM_ALIGNMENT;
+public const MAX_RAM_SIZE: u64 = |parameters|::MAX_RAM_SIZE;
 public const KERNEL_BASE: u64 = |parameters|::KERNEL_BASE;
 public const ZERO_PAGE: u64 = |parameters|::ZERO_PAGE;
 public const COMMAND_LINE: u64 = |parameters|::COMMAND_LINE;
@@ -30,6 +32,7 @@ public data Status [copy] {
     case BadCommandLine;
     case ShortRam;
     case InitrdTooLarge;
+    case BadRamSize;
 }
 
 public machine message(
@@ -46,9 +49,18 @@ public machine message(
         Status::NotRelocatable -> "expected a relocatable kernel",
         Status::BadLayout -> "invalid kernel layout or decompression window",
         Status::BadCommandLine -> "embedded NUL or excessive command line",
-        Status::ShortRam -> "requires 256 MiB of guest RAM",
+        Status::BadRamSize -> "guest RAM must be 256 through 1024 MiB in 2 MiB steps",
+        Status::ShortRam -> "backing storage is smaller than guest RAM",
         Status::InitrdTooLarge -> "initrd does not fit above decompression window"
     }
+}
+
+public machine valid_ram_size(
+    ram_bytes: u64
+) -> bool8
+    reaches none
+{
+    ram_bytes >= RAM_SIZE && ram_bytes <= MAX_RAM_SIZE && (ram_bytes & (RAM_ALIGNMENT - 1u64)) == 0u64
 }
 
 public data Image [copy] {
@@ -68,15 +80,29 @@ public machine inspect(
 ) -> Image
     reaches none
 {
-    transition kernel.length >= 0x264u64 {
-        false -> Image { status: Status::Truncated, .. },
-        true -> header(kernel, command_line, initrd_size)
+    inspect_with_ram(kernel, command_line, initrd_size, RAM_SIZE)
+}
+
+public machine inspect_with_ram(
+    kernel: @[u8],
+    command_line: @[u8],
+    initrd_size: u64,
+    ram_bytes: u64
+) -> Image
+    reaches none
+{
+    let valid: bool8 = valid_ram_size(ram_bytes);
+    transition {
+        !valid -> Image { status: Status::BadRamSize, .. },
+        kernel.length < 0x264u64 -> Image { status: Status::Truncated, .. },
+        _ -> header(kernel, command_line, initrd_size, ram_bytes)
     }
 
     machine header(
         kernel: @[u8],
         command_line: @[u8],
-        initrd_size: u64
+        initrd_size: u64,
+        ram_bytes: u64
     ) -> Image
         requires kernel.length >= 0x264u64
         reaches none
@@ -99,7 +125,7 @@ public machine inspect(
             kernel[0x234u64] == 0u8 -> Image { status: Status::NotRelocatable, .. },
             setup_size > kernel.length -> Image { status: Status::Truncated, .. },
             !clean || command_line.length >= 4096u64 || command_line.length > cmd_limit -> Image { status: Status::BadCommandLine, .. },
-            _ -> geometry(kernel, setup_size, header_end, initrd_size)
+            _ -> geometry(kernel, setup_size, header_end, initrd_size, ram_bytes)
         }
     }
 
@@ -107,7 +133,8 @@ public machine inspect(
         kernel: @[u8],
         setup_size: u64,
         header_end: u64,
-        initrd_size: u64
+        initrd_size: u64,
+        ram_bytes: u64
     ) -> Image
         requires kernel.length >= 0x264u64 && setup_size <= kernel.length
         reaches none
@@ -121,20 +148,21 @@ public machine inspect(
         let payload: u64 = |bytes|::load_u32_le(kernel, 0x248u64) as u64;
         let payload_size: u64 = |bytes|::load_u32_le(kernel, 0x24Cu64) as u64;
         let highest: u64 = |bytes|::load_u32_le(kernel, 0x22Cu64) as u64;
-        let ceiling: u64 = match highest < RAM_SIZE {
+        // initrd_addr_max denotes the last usable byte, inclusive.
+        let ceiling: u64 = match highest < ram_bytes {
             true -> highest + 1u64,
-            false -> RAM_SIZE
+            false -> ram_bytes
         };
-        let initrd_base: u64 = match initrd_size == 0u64 {
+        let initrd_base: u64 = match initrd_size == 0u64 || initrd_size > ceiling {
             true -> 0u64,
-            false -> (ceiling -% initrd_size) & 0xFFFF_FFFF_FFFF_F000u64
+            false -> (ceiling - initrd_size) & 0xFFFF_FFFF_FFFF_F000u64
         };
         transition {
             size > kernel.length - setup_size -> Image { status: Status::Truncated, .. },
-            size <= 0x200u64 || init_size < size || init_size > RAM_SIZE - KERNEL_BASE -> Image { status: Status::BadLayout, .. },
+            size <= 0x200u64 || init_size < size || KERNEL_BASE + init_size > ram_bytes -> Image { status: Status::BadLayout, .. },
             alignment == 0u64 || (alignment & mask) != 0u64 || (KERNEL_BASE & mask) != 0u64 -> Image { status: Status::BadLayout, .. },
             payload +% payload_size > size -> Image { status: Status::BadLayout, .. },
-            initrd_size > ceiling || (initrd_size > 0u64 && initrd_base < KERNEL_BASE +% init_size) -> Image { status: Status::InitrdTooLarge, .. },
+            initrd_size > ceiling || (initrd_size > 0u64 && initrd_base < KERNEL_BASE + init_size) -> Image { status: Status::InitrdTooLarge, .. },
             _ ->
                 Image {
                     status: Status::Ready,
@@ -149,8 +177,7 @@ public machine inspect(
     }
 }
 
-// All writable ranges are checked against one fixed physical layout before
-// any guest byte is touched. Image and initrd stay opaque to the loader.
+// Existing callers retain the 256 MiB layout even with a larger backing.
 public machine load(
     kernel: @[u8],
     command_line: @[u8],
@@ -159,13 +186,28 @@ public machine load(
 ) -> Image
     reaches none
 {
-    let plan: Image = inspect(kernel, command_line, initrd.length);
+    load_with_ram(kernel, command_line, initrd, ram, RAM_SIZE)
+}
+
+// Validate the entire guest layout before committing any writes. A backing
+// beyond ram_bytes must not affect the advertised memory or initrd address.
+public machine load_with_ram(
+    kernel: @[u8],
+    command_line: @[u8],
+    initrd: @[u8],
+    ram: @mutable [u8],
+    ram_bytes: u64
+) -> Image
+    reaches none
+{
+    let plan: Image = inspect_with_ram(kernel, command_line, initrd.length, ram_bytes);
     transition {
         plan.status != Status::Ready -> plan,
-        ram.length < RAM_SIZE -> Image { status: Status::ShortRam, .. },
+        ram.length < ram_bytes -> Image { status: Status::ShortRam, .. },
+        ram_bytes < RAM_SIZE || ram_bytes > MAX_RAM_SIZE || (ram_bytes & (RAM_ALIGNMENT - 1u64)) != 0u64 -> Image { status: Status::BadRamSize, .. },
         plan.header_end < 0x264u64 || plan.header_end > MAX_HEADER_END || plan.header_end > kernel.length -> Image { status: Status::BadLayout, .. },
-        command_line.length >= 4096u64 || initrd.length > RAM_SIZE || plan.initrd_base > RAM_SIZE -> Image { status: Status::BadLayout, .. },
-        _ -> commit(kernel, command_line, initrd, ram, plan)
+        command_line.length >= 4096u64 || initrd.length > ram_bytes || plan.initrd_base > ram_bytes -> Image { status: Status::BadLayout, .. },
+        _ -> commit(kernel, command_line, initrd, ram, plan, ram_bytes)
     }
 
     machine commit(
@@ -173,20 +215,31 @@ public machine load(
         command_line: @[u8],
         initrd: @[u8],
         ram: @mutable [u8],
-        plan: Image
+        plan: Image,
+        ram_bytes: u64
     ) -> Image
-        requires ram.length >= RAM_SIZE
+        requires ram.length >= ram_bytes
+            && ram_bytes >= RAM_SIZE
+            && ram_bytes <= MAX_RAM_SIZE
+            && (ram_bytes & (RAM_ALIGNMENT - 1u64)) == 0u64
             && plan.header_end >= 0x264u64
             && plan.header_end <= MAX_HEADER_END
             && plan.header_end <= kernel.length
             && command_line.length < 4096u64
-            && initrd.length <= RAM_SIZE
-            && plan.initrd_base <= RAM_SIZE
+            && initrd.length <= ram_bytes
+            && plan.initrd_base <= ram_bytes
         reaches none
     {
-        |parameters|::write(@kernel[0x1F1u64..plan.header_end], command_line, plan.initrd_base, initrd.length, @mutable ram[ZERO_PAGE..0xD000u64]);
-        _ = |slice|::copy_bytes_range(kernel, ram, plan.setup_size, KERNEL_BASE, plan.kernel_size);
-        _ = |slice|::copy_bytes_range(initrd, ram, 0u64, plan.initrd_base, initrd.length);
+        |parameters|::write_with_ram(
+            @kernel[0x1F1u64..plan.header_end],
+            command_line,
+            plan.initrd_base,
+            initrd.length,
+            @mutable ram[ZERO_PAGE..0xD000u64],
+            ram_bytes
+        );
+        _ = |slice|::copy_bytes_range(kernel, @mutable ram[0u64..ram_bytes], plan.setup_size, KERNEL_BASE, plan.kernel_size);
+        _ = |slice|::copy_bytes_range(initrd, @mutable ram[0u64..ram_bytes], 0u64, plan.initrd_base, initrd.length);
         plan
     }
 }

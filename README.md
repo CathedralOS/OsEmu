@@ -200,6 +200,7 @@ omega build --compare-tests firmware/linux/build.omg
 omega build --build-dir build/linux-app apps/linux/build.omg
 build/linux-app/osemu_linux < vmlinuz-virt
 build/linux-app/osemu_linux initramfs-virt < vmlinuz-virt
+build/linux-app/osemu_linux amd64/initrd < amd64/linux
 ```
 
 The [direct loader](firmware/linux/) accepts a relocatable 64-bit bzImage
@@ -208,11 +209,17 @@ It prepares the zero page, E820 map, serial command line, GDT, identity
 translations and an optional initrd. The kernel input limit is 64 MiB
 and the initrd limit is 128 MiB. The PC starts in long mode at the
 decompressor with interrupts disabled. No EFI callbacks are available here.
-Linux and the reset runner advance the PIT once per 64 active steps.
+The CLI allocates 1 GiB and allows ten billion execution attempts. The
+loader also supports 256 MiB through 1 GiB in 2 MiB increments. Linux
+and the reset runner advance the PIT once per 64 active steps.
 This is a deterministic rate for polling and clock calibration.
 
 The [Alpine 3.22.2 netboot pair](https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/x86_64/netboot-3.22.2/)
 entered at `0x1000200`, decompressed Linux `6.12.51-0-virt`, enabled its
 `ttyS0` console and calibrated the TSC at 76.361 MHz via the PIT. Linux
 reports the custom CPU vendor as unknown and uses generic initialization.
-Reaching userspace remains open.
+The [Ubuntu 24.04.4 netboot archive](https://releases.ubuntu.com/noble/ubuntu-24.04.4-netboot-amd64.tar.gz)
+provides the amd64 pair in the last command. With 256 MiB and the
+original two-billion-step limit, its `6.17.0-14-generic` kernel reached
+PCI discovery, AppArmor and IPv4 initialization. Reaching userspace
+remains open for both images.

@@ -122,22 +122,26 @@ machine test_long_mode_tables()
     check(|bytes|::load_u64_le(@f.low[..], 0x2018u64) == 0x00CF_9300_0000_FFFFu64);
     check(|bytes|::load_u64_le(@f.low[..], 0x3000u64) == 0xB003u64);
     check(|bytes|::load_u64_le(@f.low[..], 0x4000u64) == 0xC003u64);
-    check(|bytes|::load_u64_le(@f.low[..], 0x5400u64) == 0u64);
-    verify_slot(@f.low[..], 127u64)
+    verify_map(@f.low[..], 511u64, 128u64)
+}
 
-    machine verify_slot(
-        low: @[u8],
-        slot: u64
-    )
-        requires low.length == 0x6000u64 && slot <= 127u64
-        terminates by slot
-        crashes? Trap
-    {
-        check(|bytes|::load_u64_le(low, 0x5000u64 + slot * 8u64) == slot * 0x20_0000u64 + 0x83u64);
-        transition slot == 0u64 {
-            true -> {},
-            false -> verify_slot(low, slot - 1u64)
-        }
+machine verify_map(
+    low: @[u8],
+    slot: u64,
+    count: u64
+)
+    requires low.length == 0x6000u64 && slot <= 511u64
+    terminates by slot
+    crashes? Trap
+{
+    let want: u64 = match slot < count {
+        true -> slot * 0x20_0000u64 + 0x83u64,
+        false -> 0u64
+    };
+    check(|bytes|::load_u64_le(low, 0x5000u64 + slot * 8u64) == want);
+    transition slot == 0u64 {
+        true -> {},
+        false -> verify_map(low, slot - 1u64, count)
     }
 }
 
@@ -237,4 +241,66 @@ machine test_initrd_limits()
     check(|loader|::inspect(@f.bz[..], "", 4097u64).status == |loader|::Status::InitrdTooLarge);
     check(|loader|::inspect(@f.bz[..], "", 0xFFFF_FFFF_FFFF_FFFFu64).status == |loader|::Status::InitrdTooLarge);
     check(|loader|::inspect(@f.bz[..], "", 0u64).initrd_base == 0u64);
+}
+
+machine test_guest_ram_sizes()
+    satisfies LinuxBootTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    setup(@mutable f);
+    check(|loader|::valid_ram_size(0x1000_0000u64));
+    check(|loader|::valid_ram_size(0x1020_0000u64));
+    check(|loader|::valid_ram_size(0x4000_0000u64));
+    check(!|loader|::valid_ram_size(0x0FE0_0000u64));
+    check(!|loader|::valid_ram_size(0x1010_0000u64));
+    check(!|loader|::valid_ram_size(0x4020_0000u64));
+    |slice|::fill_bytes(@mutable f.low[..], 0xCCu8);
+    mutable saved: [u8; 24576];
+    |slice|::fill_bytes(@mutable saved[..], 0xCCu8);
+    check(|loader|::load_with_ram(@f.bz[..], "", "", @mutable f.low[..], 0u64).status == |loader|::Status::BadRamSize);
+    check(|loader|::load_with_ram(@f.bz[..], "", "", @mutable f.low[..], 0x1000_1000u64).status == |loader|::Status::BadRamSize);
+    check(|loader|::load_with_ram(@f.bz[..], "", "", @mutable f.low[..], 0x4020_0000u64).status == |loader|::Status::BadRamSize);
+    check(|loader|::load_with_ram(@f.bz[..], "", "", @mutable f.low[..], 0x4000_0000u64).status == |loader|::Status::ShortRam);
+    check(|slice|::bytes_equal(@saved[..], @f.low[..]));
+}
+
+machine test_guest_ram_maps()
+    satisfies LinuxBootTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    setup(@mutable f);
+    |parameters|::write_with_ram(@f.bz[0x1F1u64..0x26Cu64], "", 0x3FFF_D000u64, 8193u64, @mutable f.low[..], 0x4000_0000u64);
+    check(|bytes|::load_u32_le(@f.low[..], 0x218u64) == 0x3FFF_D000u32);
+    check(|bytes|::load_u32_le(@f.low[..], 0x21Cu64) == 8193u32);
+    check(|bytes|::load_u64_le(@f.low[..], 0x300u64) == 0x3FF0_0000u64);
+    check(|bytes|::load_u64_le(@f.low[..], 0x4008u64) == 0u64);
+    verify_map(@f.low[..], 511u64, 512u64);
+    // Reuse the same physical backing with 258 MiB. Any stale large-page
+    // mappings beyond the 129th slot would expose unadvertised memory.
+    |parameters|::write_with_ram(@f.bz[0x1F1u64..0x26Cu64], "", 0u64, 0u64, @mutable f.low[..], 0x1020_0000u64);
+    check(|bytes|::load_u64_le(@f.low[..], 0x300u64) == 0x1010_0000u64);
+    verify_map(@f.low[..], 511u64, 129u64)
+}
+
+machine test_guest_ram_decompression_window()
+    satisfies LinuxBootTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    setup(@mutable f);
+    // A large kernel leaves precisely one page for the initrd on 512 MiB.
+    |bytes|::store_u32_le(@mutable f.bz[..], 0x260u64, 0x1EFF_F000u32);
+    check(|loader|::inspect(@f.bz[..], "", 0u64).status == |loader|::Status::BadLayout);
+    let fit: |loader|::Image = |loader|::inspect_with_ram(@f.bz[..], "", 4096u64, 0x2000_0000u64);
+    check(fit.status == |loader|::Status::Ready && fit.initrd_base == 0x1FFF_F000u64);
+    check(|loader|::inspect_with_ram(@f.bz[..], "", 4097u64, 0x2000_0000u64).status == |loader|::Status::InitrdTooLarge);
+    let large: |loader|::Image = |loader|::inspect_with_ram(@f.bz[..], "", 8193u64, 0x4000_0000u64);
+    check(large.status == |loader|::Status::Ready && large.initrd_base == 0x3FFF_D000u64);
+    // A lower kernel-provided ceiling still constrains larger machines.
+    |bytes|::store_u32_le(@mutable f.bz[..], 0x22Cu64, 0x37FF_FFFFu32);
+    let capped: |loader|::Image = |loader|::inspect_with_ram(@f.bz[..], "", 0x20000u64, 0x4000_0000u64);
+    check(capped.status == |loader|::Status::Ready && capped.initrd_base == 0x37FE_0000u64);
+    |bytes|::store_u32_le(@mutable f.bz[..], 0x260u64, 0x3F00_0000u32);
+    check(|loader|::inspect_with_ram(@f.bz[..], "", 0u64, 0x4000_0000u64).status == |loader|::Status::Ready);
+    |bytes|::store_u32_le(@mutable f.bz[..], 0x260u64, 0x3F00_0001u32);
+    check(|loader|::inspect_with_ram(@f.bz[..], "", 0u64, 0x4000_0000u64).status == |loader|::Status::BadLayout);
 }

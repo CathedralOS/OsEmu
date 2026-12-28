@@ -133,6 +133,33 @@ SeaBIOS ran the ROM at `c000:0003`. SeaVGABIOS found the 16 MiB
 framebuffer at `0xfd000000`, installed INT 10h and set text mode 3.
 The first serial prompt matched the 257-byte capture above.
 
+## Capture the legacy screen
+
+```
+build/reset/osemu_reset --ram=128 --frame=23000000 --map-iso "$ISO" \
+  <build/display.rom >build/boot.ppm 2>build/frame.log
+```
+
+The step limit returns status 1. At this point the serial log includes
+both prompts and the newline after the timeout. The screen shows
+SeaBIOS, ISOLINUX and `boot:` with the cursor at the start of the next
+line. Use the QEMU command above with `-vga std` and the original system
+BIOS. Stop the guest with the monitor's `stop` command at the same point,
+then use `screendump build/qemu.ppm`. Compare with
+`cmp build/boot.ppm build/qemu.ppm`. With the cursor visible the 720×400
+images matched across all 864,015 bytes. SHA-256 was
+`f35f235c77b01ace84a1c7b158977e232c084cb86816b3b0c6ee3a24ac9305a9`.
+Before the timeout the cursor sits beside the prompt.
+
+The [desktop runner](../apps/desktop/) also reached the same step and
+presented the boot screen in a hidden macOS window. It expects a VARS
+file even for SeaBIOS. A 4 KiB zero-filled file was sufficient here.
+
+```
+build/desktop/osemu_desktop --boot --hidden --steps=23000000 --ram=128 \
+  --cdrom="$ISO" build/display.rom build/blank.fd
+```
+
 ## Scope
 
 The PIC can interrupt the bootstrap processor in real mode and through

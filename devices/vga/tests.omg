@@ -1,4 +1,5 @@
 use vga.omg;
+use dispi.omg;
 use checkpoint.omg;
 
 public trait VgaTests {
@@ -316,6 +317,45 @@ machine test_dac_rgb_component_wrap_and_precision()
     expect(input(@mutable f, 0x3C9u16, 1u8) == 200u32);
 }
 
+machine test_color_text_scanout()
+    satisfies VgaTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    attach(@mutable f);
+    expect(!|vga|::mode(@f.ctl).enabled);
+    f.ctl.legacy.crtc[1] = 79u8;
+    f.ctl.legacy.crtc[7] = 2u8;
+    f.ctl.legacy.crtc[9] = 15u8;
+    f.ctl.legacy.crtc[10] = 32u8;
+    f.ctl.legacy.crtc[13] = 1u8;
+    f.ctl.legacy.crtc[18] = 143u8;
+    f.ctl.legacy.crtc[19] = 40u8;
+    f.ctl.legacy.attribute[7] = 7u8;
+    f.ctl.legacy.attribute[16] = 12u8;
+    f.ctl.legacy.palette[21] = 42u8;
+    // Second row, first character after display start. Two edge dots
+    // in the plane-2 bitmap of a line-drawing character.
+    f.memory[324] = 0xC4u8;
+    f.memory[325] = 7u8;
+    f.memory[0x6202] = 0x81u8;
+    let mode: |dispi|::Mode = |vga|::mode(@f.ctl);
+    expect(mode.enabled && mode.width == 720u64 && mode.height == 400u64 && mode.stride == 320u64 && mode.start == 4u64);
+    expect(|vga|::pixel(@f.ctl, @f.memory[..], 0u64, 16u64).value == 0xA80000u32);
+    expect(|vga|::pixel(@f.ctl, @f.memory[..], 1u64, 16u64).value == 0u32);
+    expect(|vga|::pixel(@f.ctl, @f.memory[..], 8u64, 16u64).value == 0xA80000u32);
+    f.ctl.legacy.attribute[16] = 8u8;
+    expect(|vga|::pixel(@f.ctl, @f.memory[..], 8u64, 16u64).value == 0u32);
+    f.ctl.legacy.crtc[15] = 81u8;
+    f.ctl.legacy.crtc[10] = 14u8;
+    f.ctl.legacy.crtc[11] = 15u8;
+    expect(|vga|::pixel(@f.ctl, @f.memory[..], 4u64, 30u64).value == 0xA80000u32);
+    expect(!|vga|::pixel(@f.ctl, @f.memory[..], 720u64, 16u64).handled);
+    f.ctl.legacy.seq[1] = 1u8;
+    expect(|vga|::mode(@f.ctl).width == 640u64);
+    f.ctl.legacy.graphics[6] = 1u8;
+    expect(!|vga|::mode(@f.ctl).enabled);
+}
+
 machine test_pixel_index_mask_and_packed_formats()
     satisfies VgaTests::run
 {
@@ -330,7 +370,7 @@ machine test_pixel_index_mask_and_packed_formats()
     dispi(@mutable f, 2u32, 200u32);
     dispi(@mutable f, 4u32, 0xC1u32);
     store(@mutable f, FB + 1u64, 1u8, 0xF3u64);
-    expect(|vga|::pixel(@f.ctl, @f.memory[..], 1u64, 0u64).value == 0xFF8204u32);
+    expect(|vga|::pixel(@f.ctl, @f.memory[..], 1u64, 0u64).value == 0xFF8007u32);
     dispi(@mutable f, 3u32, 15u32);
     store(@mutable f, FB + 2u64, 2u8, 0x7C1Fu64);
     expect(|vga|::pixel(@f.ctl, @f.memory[..], 1u64, 0u64).value == 0xFF00FFu32);

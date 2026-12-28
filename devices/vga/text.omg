@@ -1,0 +1,95 @@
+// Color text scanout from interleaved VGA planes. Planes 0 and 1 hold
+// the character and attribute, plane 2 holds guest-programmed glyphs.
+use legacy.omg;
+use dispi.omg;
+
+machine dots(
+    reg: @|legacy|::Registers
+) -> u64
+    ensures result > 0u64
+    reaches none
+{
+    transition {
+        (reg.seq[1] & 8u8) != 0u8 -> 16u64,
+        (reg.seq[1] & 1u8) != 0u8 -> 8u64,
+        _ -> 9u64
+    }
+}
+
+public machine mode(
+    reg: @|legacy|::Registers
+) -> |dispi|::Mode
+    reaches none
+{
+    let overflow: u64 = reg.crtc[7] as u64;
+    let lines: u64 = (reg.crtc[18] as u64) | ((overflow & 2u64) <<% 7u64) | ((overflow & 64u64) <<% 3u64);
+    let columns: u64 = (reg.crtc[1] as u64) +% 1u64;
+    let pitch: u64 = (reg.crtc[19] as u64) <<% 3u64;
+    let start: u64 = ((reg.crtc[12] as u64) <<% 8u64) | (reg.crtc[13] as u64);
+    let active: bool8 = (reg.graphics[6] & 1u8) == 0u8 && (reg.attribute[16] & 1u8) == 0u8 && (reg.seq[1] & 32u8) == 0u8 && (reg.attribute_index & 32u8) != 0u8
+        && columns > 1u64 && pitch >= columns *% 4u64 && lines > 0u64;
+    |dispi|::Mode {
+        enabled: active,
+        width: columns *% dots(reg),
+        height: lines +% 1u64,
+        bits: 4u64,
+        stride: pitch,
+        start: start <<% 2u64
+    }
+}
+
+machine font(
+    select: u8,
+    attr: u8
+) -> u64
+    reaches none
+{
+    let map: u64 = select as u64;
+    let bank: u64 = match attr & 8u8 {
+        0u8 -> ((map & 3u64) <<% 1u64) | ((map >> 4u64) & 1u64),
+        _ -> ((map >> 1u64) & 6u64) | ((map >> 5u64) & 1u64)
+    };
+    (bank <<% 15u64) +% 2u64
+}
+
+// Use the visible phase for both the cursor and blinking attributes.
+public machine index(
+    reg: @|legacy|::Registers,
+    ram: @[u8],
+    view: |dispi|::Mode,
+    x: u64,
+    y: u64
+) -> u8
+    requires ram.length >= 262144u64
+    reaches none
+{
+    let cw: u64 = dots(reg);
+    let ch: u64 = ((reg.crtc[9] as u64) & 31u64) + 1u64;
+    let row: u64 = y % ch;
+    let cell: u64 = (view.start +% (y / ch) *% view.stride +% (x / cw) *% 4u64) & 0x3FFFCu64;
+    let character: u8 = ram[cell];
+    let attr: u8 = ram[cell + 1u64];
+    let offset: u64 = font(reg.seq[3], attr) +% ((character as u64) <<% 7u64) +% (row <<% 2u64);
+    let pattern: u8 = ram[offset & 0x3FFFFu64];
+    let position: u64 = match cw == 16u64 {
+        true -> (x % cw) >> 1u64,
+        false -> x % cw
+    };
+    let ink: bool8 = match position < 8u64 {
+        true -> (pattern & (128u8 >>(position as u8))) != 0u8,
+        false -> (reg.attribute[16] & 4u8) != 0u8 && character >= 0xC0u8 && character <= 0xDFu8 && (pattern & 1u8) != 0u8
+    };
+    let cursor: u64 = ((reg.crtc[14] as u64) <<% 8u64) | (reg.crtc[15] as u64);
+    let solid: bool8 = (reg.crtc[10] & 32u8) == 0u8 && cursor == (cell >> 2u64) && row >= ((reg.crtc[10] as u64) & 31u64) && row <= ((reg.crtc[11] as u64) & 31u64);
+    let slot: u8 = match {
+        ink || solid -> attr & 15u8,
+        (reg.attribute[16] & 8u8) != 0u8 -> (attr >> 4u8) & 7u8,
+        _ -> attr >> 4u8
+    };
+    let entry: u8 = reg.attribute[(slot as u64) & 15u64];
+    let page: u8 = reg.attribute[20] <<% 4u8;
+    transition (reg.attribute[16] & 128u8) != 0u8 {
+        true -> page | (entry & 15u8),
+        false -> (page & 192u8) | (entry & 63u8)
+    }
+}

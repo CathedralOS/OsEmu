@@ -346,11 +346,12 @@ the guest printed `42` and returned to the prompt. The journal held
 ## Display and input
 
 The frontend polls between batches of at most 32,768 steps and samples the
-VBE viewport at roughly 30 Hz. Host time only schedules presentation. The
+VGA viewport at roughly 30 Hz. Host time only schedules presentation. The
 guest clock advances through the PC runner. The native surface accepts
 8, 15, 16, 24 and 32 bpp modes up to 8192 pixels per axis within the VGA
-memory limit. Disabled VBE displays black. Legacy text and planar modes
-are outside this path.
+memory limit. With DISPI off it can render [VGA text](../../docs/seabios.md#capture-the-legacy-screen)
+from the guest's own font and character memory. The window is black when
+no supported display mode is active.
 
 Physical keys feed PS/2 scan set 2. The guest can select translation.
 Default mouse movement is relative to the last client position, with no pointer

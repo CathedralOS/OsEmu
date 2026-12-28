@@ -37,8 +37,15 @@ a mode clears VRAM unless the guest requests preservation. Oversized
 viewports and banks are rejected before any backing changes.
 
 For legacy boot, [supply a VGA option ROM](../../docs/seabios.md#add-a-vga-bios)
-through fw_cfg. Revision 2 extended registers, legacy raster timing, font
-rendering and CRTC-driven scanout are outside this device. The VGA tests
+through fw_cfg. With DISPI disabled, the text renderer uses the CRTC
+dimensions, row pitch, start address and cursor, interleaved character
+and attribute planes, and the two font selections in plane 2. It
+supports 8, 9 and doubled 8-dot cells including the ninth column of
+line-drawing glyphs. Four-bit colors select attribute entries before
+the DAC lookup. Six-bit DAC values use [QEMU's expansion](https://github.com/qemu/qemu/blob/master/hw/display/vga_int.h).
+The text cursor and blinking characters use their visible phase.
+Split-screen addressing, fine scrolling, planar graphics scanout and
+cycle-accurate raster timing are outside this profile. The VGA tests
 exercise a reduced-resolution OVMF-style setup sequence and independent
 guest port and memory operations.
 

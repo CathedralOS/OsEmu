@@ -11,13 +11,14 @@ The runner reads the visible VBE viewport from private VGA memory. It
 uses the current resolution, stride, pan offsets, color depth and DAC
 state. There is no assumption about where the firmware assigned the PCI
 framebuffer BAR. This capture path supports 8, 15, 16, 24 and 32 bits per
-pixel. It does not render legacy text or planar modes.
+pixel. With DISPI off, [legacy VGA text](seabios.md#capture-the-legacy-screen)
+uses the CRTC geometry and guest font. Planar graphics are unsupported.
 
 | Status | What to check |
 | --- | --- |
 | 0 | The guest halted normally or wrote the success value to the debug port. |
 | 1 | Read the stop reason. A step limit is expected for a running menu. An earlier guest fault can also leave a frame. |
-| 2 | Check the arguments, media, display mode and output stream. If no VBE viewport is active there is no PPM. Discard incomplete output. |
+| 2 | Check the arguments, media, display mode and output stream. If no supported viewport is active there is no PPM. Discard incomplete output. |
 
 The commands below use a matching Homebrew QEMU 11.0.2 firmware pair
 and the Alpine 3.22.2 x86-64 virt ISO. The runner copies the VARS

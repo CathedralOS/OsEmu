@@ -3,6 +3,7 @@ use edid.omg;
 use dispi.omg;
 use legacy.omg;
 use planes.omg;
+use text.omg;
 
 public const DEFAULT_BYTES: u64 = 0x0100_0000u64;
 public const MMIO_BYTES: u64 = 4096u64;
@@ -58,7 +59,10 @@ public machine mode(
 ) -> |dispi|::Mode
     reaches none
 {
-    |dispi|::mode(@ctl.display, ctl.capacity)
+    transition (ctl.display.flags & 1u16) == 0u16 && ctl.capacity >= 262144u64 {
+        true -> |text|::mode(@ctl.legacy),
+        false -> |dispi|::mode(@ctl.display, ctl.capacity)
+    }
 }
 
 machine six(
@@ -77,6 +81,16 @@ machine five(
     ((value & 31u32) <<% 3u32) | ((value & 31u32) >> 2u32)
 }
 
+// Match the standard VGA DAC expansion used by QEMU. RGB565 uses
+// ordinary high-bit replication independently of the indexed DAC.
+machine dac(
+    value: u32
+) -> u32
+    reaches none
+{
+    ((value & 63u32) <<% 2u32) | ((value & 1u32) *% 3u32)
+}
+
 machine indexed(
     ctl: @Controller,
     index: u8
@@ -90,7 +104,7 @@ machine indexed(
     let wide: bool8 = (ctl.display.flags & 32u16) != 0u16;
     let result: u32 = match wide {
         true -> (r <<% 16u32) | (g <<% 8u32) | b,
-        false -> (six(r) <<% 16u32) | (six(g) <<% 8u32) | six(b)
+        false -> (dac(r) <<% 16u32) | (dac(g) <<% 8u32) | dac(b)
     };
     result
 }
@@ -107,7 +121,7 @@ machine sample(
     }
 }
 
-// Read one visible VBE pixel as 00RRGGBB without changing latches or
+// Read one visible pixel as 00RRGGBB without changing latches or
 // disturbing the CPU's current DAC index or framebuffer bank.
 public machine pixel(
     ctl: @Controller,
@@ -121,6 +135,10 @@ public machine pixel(
     let at: u64 = view.start +% y *% view.stride +% x *% ((view.bits +% 7u64) >> 3u64);
     let result: Read = match {
         !view.enabled || x >= view.width || y >= view.height || vram.length < ctl.capacity -> Read { .. },
+        view.bits == 4u64 && vram.length >= 262144u64 -> Read {
+                handled: true,
+                value: indexed(ctl, |text|::index(@ctl.legacy, vram, view, x, y))
+            },
         view.bits == 8u64 && at < vram.length -> Read { handled: true, value: indexed(ctl, vram[at]) },
         (view.bits == 15u64 || view.bits == 16u64) && at <= vram.length && 2u64 <= vram.length -% at -> {
             let word: u32 = sample(vram, at) | (sample(vram, at +% 1u64) <<% 8u32);

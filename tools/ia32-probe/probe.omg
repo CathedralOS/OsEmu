@@ -12,9 +12,9 @@ public machine append(
 {
     let padding: u64 = (0u64 -% previous) & 3u64;
     mutable member: [u8; 512];
-    header(@mutable member[0..124], false);
+    header(@mutable member[0..124], "ia32-probe", 224u64);
     executable(@mutable member[124..348]);
-    header(@mutable member[348..472], true);
+    header(@mutable member[348..472], "TRAILER!!!", 0u64);
     output[0] = 0u8;
     output[1] = 0u8;
     output[2] = 0u8;
@@ -22,39 +22,131 @@ public machine append(
     padding + 512u64
 }
 
+// Check the architecture and require an executable entry in a file-backed
+// PT_LOAD. Only self-contained executables without PT_INTERP are suitable.
+public machine is_static_i386(
+    image: @[u8]
+) -> bool8
+    reaches none
+{
+    let valid: bool8 = match image.length >= 52u64 && image.length <= 134217728u64 {
+        false -> false,
+        true -> {
+            let magic: bool8 = |bytes|::load_u32_le(image, 0u64) == 0x464c457fu32 && image[4] == 1u8 && image[5] == 1u8 && image[6] == 1u8;
+            let kind: u32 = |bytes|::load_u32_le(image, 16u64);
+            let format: bool8 = magic && (kind == 0x00030002u32 || kind == 0x00030003u32) && |bytes|::load_u32_le(image, 20u64) == 1u32 && |bytes|::load_u32_le(
+                image,
+                40u64
+            ) == 0x00200034u32;
+            let table: u64 = |bytes|::load_u32_le(image, 28u64) as u64;
+            let count: u64 = (|bytes|::load_u32_le(image, 44u64) & 0xffffu32) as u64;
+            let entry: u64 = |bytes|::load_u32_le(image, 24u64) as u64;
+            match format && count > 0u64 && count <= 128u64 && table >= 52u64 && table <= image.length - 32u64 {
+                true -> segments(image, table, count, entry, false),
+                false -> false
+            }
+        }
+    };
+    valid
+
+    machine segments(
+        image: @[u8],
+        offset: u64,
+        count: u64,
+        entry: u64,
+        found: bool8
+    ) -> bool8
+        requires count > 0u64 && image.length >= 32u64 && offset <= image.length - 32u64
+        terminates by count
+        reaches none
+    {
+        let kind: u32 = |bytes|::load_u32_le(image, offset);
+        let start: u64 = |bytes|::load_u32_le(image, offset + 4u64) as u64;
+        let base: u64 = |bytes|::load_u32_le(image, offset + 8u64) as u64;
+        let length: u64 = |bytes|::load_u32_le(image, offset + 16u64) as u64;
+        let size: u64 = |bytes|::load_u32_le(image, offset + 20u64) as u64;
+        let flags: u32 = |bytes|::load_u32_le(image, offset + 24u64);
+        let matches: bool8 = kind == 1u32 && (flags & 1u32) != 0u32 && entry >= base && entry < base +% length;
+        transition {
+            kind == 3u32 || (kind == 1u32 && (length > size || start +% length > image.length || base +% size > 0x100000000u64)) -> false,
+            count == 1u64 -> found || matches,
+            offset + 32u64 <= image.length - 32u64 -> segments(image, offset + 32u64, count - 1u64, entry, found || matches),
+            _ -> false
+        }
+    }
+}
+
+public machine busybox_headers(
+    prefix: @mutable [u8; 124],
+    suffix: @mutable [u8; 124],
+    length: u64
+) -> u64
+    ensures result <= 3u64
+    reaches none
+{
+    header(@mutable prefix[..], "busybox", length);
+    header(@mutable suffix[..], "TRAILER!!!", 0u64);
+    (0u64 -% length) & 3u64
+}
+
 machine header(
     block: @mutable [u8],
-    trailer: bool8
+    name: @[u8],
+    length: u64
 )
-    requires block.length == 124u64
+    requires block.length == 124u64 && (name.length == 7u64 || name.length == 10u64)
     reaches none
 {
     _ = |slice|::copy_bytes_range("070701", block, 0u64, 0u64, 6u64);
     zeros(block, 6u64);
     block[45] = 49u8; // nlink = 1
-    block[101] = 98u8; // namesize = 11, including the terminator
-    match trailer {
+    block[101] = match name.length == 7u64 {
+        true -> 56u8, // namesize = 8, including the terminator
+        false -> 98u8 // namesize = 11
+    };
+    _ = |slice|::copy_bytes_range(name, block, 0u64, 110u64, name.length);
+    match length > 0u64 {
         true -> {
-            _ = |slice|::copy_bytes_range("TRAILER!!!", block, 0u64, 110u64, 10u64);
-        },
-        false -> {
             block[13] = 49u8;
             _ = |slice|::copy_bytes_range("81ed", block, 0u64, 18u64, 4u64);
-            _ = |slice|::copy_bytes_range("e0", block, 0u64, 60u64, 2u64);
-            _ = |slice|::copy_bytes_range("ia32-probe", block, 0u64, 110u64, 10u64);
-        }
+            digits(block, 61u64, length);
+        },
+        false -> {}
     };
+
+    machine digits(
+        prefix: @mutable [u8],
+        index: u64,
+        value: u64
+    )
+        requires prefix.length == 124u64 && index >= 54u64 && index <= 61u64
+        terminates by index
+        reaches none
+    {
+        let digit: u8 = (value & 15u64) as u8;
+        prefix[index] = match digit < 10u8 {
+            true -> 48u8 +% digit,
+            false -> 87u8 +% digit
+        };
+        transition index > 54u64 {
+            true -> digits(prefix, index - 1u64, value >> 4u64),
+            false -> {}
+        }
+    }
 
     machine zeros(
         block: @mutable [u8],
         i: u64
     )
-        requires block.length == 124u64 && i < 110u64
-        terminates by 110u64 - i
+        requires block.length == 124u64 && i < 124u64
+        terminates by 124u64 - i
         reaches none
     {
-        block[i] = 48u8;
-        transition i < 109u64 {
+        block[i] = match i < 110u64 {
+            true -> 48u8,
+            false -> 0u8
+        };
+        transition i < 123u64 {
             true -> zeros(block, i + 1u64),
             false -> {}
         }
@@ -175,6 +267,44 @@ machine executable(
 public trait ProbeTests {
     machine run()
         crashes? Trap;
+}
+
+machine test_external()
+    satisfies ProbeTests::run
+{
+    mutable image: [u8; 224];
+    executable(@mutable image[..]);
+    let valid: bool8 = is_static_i386(@image[..]);
+    let truncated: bool8 = !is_static_i386(@image[0..223]) && !is_static_i386(@image[0..51]);
+    image[18] = 62u8;
+    let arch: bool8 = !is_static_i386(@image[..]);
+    image[18] = 3u8;
+    image[76] = 4u8;
+    let nonexec: bool8 = !is_static_i386(@image[..]);
+    image[76] = 5u8;
+    |bytes|::store_u32_le(@mutable image[..], 84u64, 3u32);
+    let interp: bool8 = !is_static_i386(@image[..]);
+    |bytes|::store_u32_le(@mutable image[..], 84u64, 0u32);
+    image[44] = 7u8;
+    let missing: bool8 = !is_static_i386(@image[..]);
+    mutable first: [u8; 124];
+    mutable end: [u8; 124];
+    let pad: u64 = busybox_headers(@mutable first, @mutable end, 0x12ab35u64);
+    let data: bool8 = pad == 3u64 && |slice|::bytes_equal(@first[54..62], "0012ab35") && |slice|::bytes_equal(@first[94..102], "00000008");
+    let names: bool8 = |slice|::bytes_equal(@first[110..117], "busybox") && first[117] == 0u8 && first[118] == 0u8 && first[119] == 0u8 && |slice|::bytes_equal(
+        @end[110..120],
+        "TRAILER!!!"
+    );
+    transition valid && truncated && arch && nonexec && interp && missing && data && names {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
 }
 
 machine test_probe()

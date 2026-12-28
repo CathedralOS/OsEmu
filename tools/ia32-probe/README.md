@@ -31,3 +31,26 @@ build/linux-app/osemu_linux --load-shell=/ia32-probe < build/ia32.oscp
 
 This exercises direct kernel entry and a 32-bit userspace process.
 The kernel and shell remain 64-bit.
+
+## Run a distribution binary
+
+Pass an extracted static i386 BusyBox executable to add `/busybox`
+alongside `/ia32-probe`. The tool checks the ELF32 architecture, the
+load segments, the entry point and the absence of an interpreter.
+The optional mode accepts an initramfs and executable of up to 128 MiB
+each. Use an input without an existing `/busybox` or `/ia32-probe`.
+
+```
+build/ia32-probe/osemu_ia32_probe --busybox build/busybox.i386 < build/linux/initramfs-virt > build/busybox.initramfs
+build/linux-app/osemu_linux --save-shell build/busybox.initramfs < build/linux/vmlinuz-virt > build/busybox.oscp
+build/linux-app/osemu_linux '--load-shell=/busybox uname -a' < build/busybox.oscp
+build/linux-app/osemu_linux '--load-shell=/busybox wc -c /ia32-probe' < build/busybox.oscp
+```
+
+Verified with the `bin/busybox` executable from
+[Debian Bookworm's i386 busybox-static package](https://packages.debian.org/bookworm/i386/busybox-static/download)
+version `1.35.0-4+deb12u1+b1` on Alpine's x86-64 `6.12.51-0-virt`
+kernel. The i386 C library used the kernel's SYSENTER entry point and
+GS-relative thread-local storage. The first command reported the
+x86-64 kernel and the second reported `224 /ia32-probe`. Both returned
+to the prompt.

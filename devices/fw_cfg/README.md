@@ -3,8 +3,9 @@
 `fw_cfg.reset(memory_mib)` creates a read-only, single-CPU device for a
 headless PC. The caller supplies the same RAM size used by the board.
 The device refuses accesses for zero memory or a size above 4075 MiB
-to leave a PCI MMIO window below the I/O APIC. The cold machine caps
-low RAM at 3072 MiB.
+to leave a PCI MMIO window below the I/O APIC. The cold machine uses
+`split_ram(memory_mib)` to cap low RAM at 3072 MiB and to describe
+any remaining RAM above the PCI hole.
 
 Write a 16-bit selector to port 510h and read successive bytes from 511h.
 Reselecting restarts the stream. Absent items and reads beyond the end
@@ -20,17 +21,48 @@ programmed I/O.
 | 0004h | Headless flag |
 | 0005h, 000Fh | Boot CPU count and APIC ID limit, both 1 |
 | 0019h | Big-endian count and four 64-byte file records |
-| 0020h | `etc/e820`, two packed little-endian address ranges |
+| 0020h | `etc/e820`, two or three packed little-endian address ranges |
 | 0021h | `etc/acpi/tables`, 693 bytes of relocatable ACPI data |
 | 0022h | `etc/table-loader`, twelve 128-byte linker commands |
 | 0023h | `etc/acpi/rsdp`, 20-byte revision 0 root pointer |
 
-The first E820 range describes all installed RAM starting at address zero.
-The second reserves the top 8 MiB below 4 GiB for flash. This is the
+The first E820 range describes low RAM starting at address zero.
+The second reserves the top 8 MiB below 4 GiB for flash. The optional
+third describes RAM starting at 4 GiB. This is the
 firmware input map. OVMF derives low memory from the contiguous run at
 zero and makes its own reservations for the legacy window and loaded
 images. See the [fw_cfg specification](https://www.qemu.org/docs/master/specs/fw_cfg.html)
 and [OVMF low-memory detection](https://github.com/tianocore/edk2/blob/master/OvmfPkg/Library/PlatformInitLib/MemDetect.c#L163-L186).
+
+## High memory
+
+The reset runner accepts 64 to 16384 MiB. Above 3072 MiB the E820
+file grows from 40 to 60 bytes. Selector 3 gives total RAM. CMOS
+34h and 35h describe low memory above 16 MiB. Bytes 5Bh through
+5Dh give the size of the high bank in 64 KiB units. Only the low
+bank bounds the 32-bit PCI resource window in ACPI.
+
+The [physical bus](../../machines/pc/physical.omg) packs both banks
+into one allocation. It validates the full access before translating
+high guest addresses into backing offsets. The PCI hole never aliases
+the high bank. The following Omega ROM maps the first and last words
+of the 1 GiB high bank and checks both against a low-memory control.
+
+```
+omega run --target windows_x86_64 tools/smoke-rom/build.omg -- --high-ram > build/high.rom
+omega build --build-dir build/reset apps/reset/build.omg
+build/reset/osemu_reset --ram=4096 < build/high.rom
+qemu-system-x86_64 -machine pc,max-ram-below-4g=3G -accel tcg -cpu max \
+  -smp 1 -m 4096M -nodefaults -monitor none -display none -serial stdio \
+  -no-reboot -bios build/high.rom -device isa-debug-exit,iobase=0xf4,iosize=4
+```
+
+Both emitted `H` and wrote 10h to the debug-exit port. OsEmu exited
+0 and QEMU exited 33. At 4095 MiB OsEmu stopped with a bus fault
+at 0x13FFFFFFC. The [Alpine serial ISO](../../docs/reset-frame.md#boot-the-alpine-initramfs-on-the-serial-console)
+with `--ram=4096` booted through OVMF and GRUB. Linux reported
+`MemTotal: 4017724 kB` and `100000000-13fffffff : System RAM`
+in /proc/iomem.
 
 ## Cold firmware ACPI
 

@@ -51,7 +51,7 @@ public machine main()
     let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(first, @mutable flag[..]);
     let code: i32 = match {
         mib == 0u64 -> {
-            |stderr|::ErrorConsole::write_line("expected --ram=MIB from 64 to 3072 before other options");
+            |stderr|::ErrorConsole::write_line("expected --ram=MIB from 64 to 16384 before other options");
             2i32
         },
         arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && (|slice|::bytes_starts_with(@flag[0..arg.length], "--frame=") || |slice|::bytes_starts_with(@flag[0..arg.length], "--shell=") || |slice|::bytes_starts_with(@flag[0..arg.length], "--dialog=")) ->
@@ -339,10 +339,10 @@ machine start_system<'s>(
     memory.disk.fixed_ports = true;
     let primary: |stream|::Status = |disk|::prepare(@mutable memory.disk, profile);
     mutable state: |reset|::State = |reset|::create();
-    // This PC fits in four GiB. A 40-bit bus leaves ample expansion
-    // room without asking firmware for a 64 TiB identity map.
+    // A 40-bit bus leaves room for the high RAM bank without asking
+    // firmware for a 64 TiB identity map.
     state.cpu.physical_40 = true;
-    mutable board: |pc|::Pc = match mib >= 64u64 && mib <= 3072u64 {
+    mutable board: |pc|::Pc = match mib >= 64u64 && mib <= |choice|::MAX_MIB {
         true -> |pc|::power_on_with_ram(mib),
         false -> |pc|::power_on()
     };
@@ -357,7 +357,7 @@ machine start_system<'s>(
             |stderr|::ErrorConsole::write_line(|stream|::message(primary));
             2i32
         },
-        map.valid && mib >= 64u64 && mib <= 3072u64 -> {
+        map.valid && mib >= 64u64 && mib <= |choice|::MAX_MIB -> {
             |stderr|::ErrorConsole::write("reset code=");
             |diag|::number(map.code_base);
             |stderr|::ErrorConsole::write(" vars=");
@@ -524,10 +524,11 @@ machine stopped(
     };
     // Diagnostic only. RAM may not be identity mapped. Avoid reading
     // through the guest bus and inadvertently consuming MMIO state.
-    match reason in |cpu|::Exit::Unsupported && rip <= ram.length && ram.length - rip >= 16u64 {
+    let at: u64 = |physical|::packed(rip, 16u64);
+    match reason in |cpu|::Exit::Unsupported && at <= ram.length && ram.length - at >= 16u64 {
         true -> {
             |stderr|::ErrorConsole::write("physical RAM at RIP (little-endian words) ");
-            window(@ram[rip..rip + 16u64]);
+            window(@ram[at..at + 16u64]);
         },
         false -> {}
     };

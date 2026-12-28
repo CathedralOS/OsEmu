@@ -168,8 +168,9 @@ build/reset/osemu_reset --frame=6000000000 --secondary guest.raw OVMF_VARS.fd bu
 
 The [reset runner](apps/reset/main.omg) starts at physical `0xfffffff0`.
 It defaults to 256 MiB of guest RAM. Use `--ram=MIB` as the first
-argument for a contiguous bank from 64 to 3072 MiB. The allocated
-size determines both CMOS and the firmware memory map.
+argument for 64 to 16384 MiB. Up to 3072 MiB sits below the PCI
+window. More RAM starts at 4 GiB. The installed size determines
+both CMOS and the [firmware memory map](devices/fw_cfg/#high-memory).
 It uses the [i440FX profile](devices/PCI.md). Debug port 402h writes go
 to stderr so the serial stream on stdout contains only guest UART data.
 The 64 KiB smoke ROM enters long mode at `0xfe100`, sends `SP` and writes
@@ -429,6 +430,9 @@ build/linux-app/osemu_linux '--shell=echo OSEMU-$((11*11)); uname -a' amd64/init
 ```
 
 ### Attach media during direct Linux boot
+
+An optional [AHCI controller](devices/ahci/) presents a writable private
+SATA disk to the stock Linux driver with `--ahci-shell=COMMAND`.
 
 The direct loader can enable the same PIIX4 IDE function used for
 cold firmware boots or a [legacy VirtIO block device](devices/virtio_blk/)

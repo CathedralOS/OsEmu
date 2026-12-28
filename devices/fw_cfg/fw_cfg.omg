@@ -18,6 +18,7 @@ const E820_BYTES: u64 = 40u64;
 public data Device [copy] {
     valid: bool8;
     ram_bytes: u64;
+    high_bytes: u64;
     selector: u16;
     cursor: u64;
 }
@@ -36,6 +37,25 @@ public machine reset(
     transition memory_mib != 0u64 && memory_mib < 0xFECu64 {
         true -> Device { valid: true, ram_bytes: memory_mib <<% 20u64, .. },
         false -> Device { .. }
+    }
+}
+
+// The cold PC reserves the fourth GiB for PCI, APICs and flash. Keep
+// the contiguous reset() profile available to other machine types.
+public machine split_ram(
+    memory_mib: u64
+) -> Device
+    reaches none
+{
+    transition {
+        memory_mib <= 3072u64 -> reset(memory_mib),
+        memory_mib > 16384u64 -> Device { .. },
+        _ -> Device {
+                valid: true,
+                ram_bytes: memory_mib <<% 20u64,
+                high_bytes: (memory_mib -% 3072u64) <<% 20u64,
+                ..
+            }
     }
 }
 
@@ -63,7 +83,8 @@ public machine write(
 }
 
 machine size(
-    key: u16
+    key: u16,
+    high: u64
 ) -> u64
     reaches none
 {
@@ -72,6 +93,7 @@ machine size(
         key == 3u16 -> 8u64,
         key == 4u16 || key == 5u16 || key == 15u16 -> 2u64,
         key == DIRECTORY -> DIRECTORY_BYTES,
+        key == E820 && high != 0u64 -> E820_BYTES + 20u64,
         key == E820 -> E820_BYTES,
         key == TABLES -> |acpi|::TABLES_SIZE,
         key == LOADER -> |linker|::SIZE,
@@ -83,14 +105,15 @@ machine size(
 // Big-endian count followed by 64-byte records. The last 56 bytes
 // are an ASCII name padded with zeroes, including its NUL terminator.
 machine directory(
-    at: u64
+    at: u64,
+    high: u64
 ) -> u8
     reaches none
 {
     let index: u64 = at -% 4u64;
     let key: u16 = E820 +% (((index >> 6u64) & 3u64) as u16);
     let field: u64 = index & 63u64;
-    let length: u64 = size(key);
+    let length: u64 = size(key, high);
     let name: u64 = field -% 8u64;
     transition {
         at == 3u64 -> 4u8,
@@ -108,6 +131,7 @@ machine directory(
 // computes its low-memory size from the continuous run beginning at zero.
 machine e820(
     ram_bytes: u64,
+    high: u64,
     at: u64
 ) -> u8
     reaches none
@@ -119,6 +143,10 @@ machine e820(
         at < 28u64 -> |acpi|::little(ROM_BASE, at -% 20u64),
         at < 36u64 -> |acpi|::little(ROM_SIZE, at -% 28u64),
         at < E820_BYTES -> |acpi|::little(2u64, at -% 36u64),
+        high == 0u64 -> 0u8,
+        at < 48u64 -> |acpi|::little(0x100000000u64, at -% 40u64),
+        at < 56u64 -> |acpi|::little(high, at -% 48u64),
+        at < 60u64 -> |acpi|::little(1u64, at -% 56u64),
         _ -> 0u8
     }
 }
@@ -130,15 +158,16 @@ machine item(
 {
     let key: u16 = device.selector;
     let at: u64 = device.cursor;
+    let low: u64 = device.ram_bytes -% device.high_bytes;
     transition {
         key == 0u16 -> |acpi|::little(0x554D_4551u64, at),
         // Revision 1 advertises traditional programmed I/O only.
         key == 1u16 -> |acpi|::little(1u64, at),
         key == 3u16 -> |acpi|::little(device.ram_bytes, at),
         key == 4u16 || key == 5u16 || key == 15u16 -> |acpi|::little(1u64, at),
-        key == DIRECTORY -> directory(at),
-        key == E820 -> e820(device.ram_bytes, at),
-        key == TABLES -> |acpi|::tables(device.ram_bytes, at),
+        key == DIRECTORY -> directory(at, device.high_bytes),
+        key == E820 -> e820(low, device.high_bytes, at),
+        key == TABLES -> |acpi|::tables(low, at),
         key == LOADER -> |linker|::byte(at),
         key == RSDP -> |acpi|::rsdp(at),
         _ -> 0u8
@@ -156,7 +185,7 @@ public machine read(
         true -> {
             let value: u8 = item(device);
             // Saturate at EOF so arbitrary over-reads always return zero.
-            match device.cursor < size(device.selector) {
+            match device.cursor < size(device.selector, device.high_bytes) {
                 true -> {
                     device.cursor = device.cursor + 1u64;
                 },

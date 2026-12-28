@@ -56,15 +56,21 @@ public machine power_on(
     power_on_with_ram(256u64)
 }
 
-// The contiguous low RAM bank ends below the PCI window. Firmware reads
-// the same installed capacity from fw_cfg and battery-backed CMOS.
+// Reserve a 1 GiB PCI hole below 4 GiB. CMOS and fw_cfg must agree
+// about both banks, including a partial MiB count in the high bank.
 public machine power_on_with_ram(
     memory_mib: u64
 ) -> Pc
-    requires memory_mib >= 1u64 && memory_mib <= 3072u64
+    requires memory_mib >= 1u64 && memory_mib <= 16384u64
     reaches none
 {
-    mutable devices: |ports|::Devices = |ports|::with_ram(memory_mib);
+    let config: |fw_cfg|::Device = |fw_cfg|::split_ram(memory_mib);
+    let high: u64 = config.high_bytes >> 20u64;
+    mutable devices: |ports|::Devices = |ports|::with_ram(memory_mib -% high);
+    match high <= 0xFFFFFu64 {
+        true -> |ports|::high_ram(@mutable devices, high),
+        false -> {}
+    };
     _ = |ports|::write(@mutable devices, 0x92u16, 2u8);
     // The cold profile publishes an ACPI-only FADT without an SMI
     // command port. Start in ACPI mode before the guest enables PM I/O.
@@ -74,7 +80,7 @@ public machine power_on_with_ram(
         processor: |cpu|::create(0u64),
         phase: 0u8,
         devices: devices,
-        config: |fw_cfg|::reset(memory_mib),
+        config: config,
         pci: pci_bus
     }
 }

@@ -184,6 +184,12 @@ machine bootstrap(
     _ = |slice|::copy_bytes_range(@long_mode[..], rom, 0u64, 0xE100u64, long_mode.length);
 }
 
+data Mode {
+    case Default;
+    case Ata;
+    case High;
+}
+
 public machine main()
     reaches |process|::ProcessArguments + |process|::StandardOutput + |process|::StandardError + |exit|::ProcessExit
 {
@@ -192,11 +198,13 @@ public machine main()
     let kind: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable flag[..]);
     let end: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2u64, @mutable extra[..]);
     let status: i32 = match {
-        kind in |args|::ArgumentRead::End -> emit(false),
+        kind in |args|::ArgumentRead::End -> emit(Mode::Default),
         kind in |args|::ArgumentRead::Ok && kind.length == 10u64 && |slice|::bytes_equal(@flag[..], "--ata-bulk") && end in |args|::ArgumentRead::End ->
-            emit(true),
+            emit(Mode::Ata),
+        kind in |args|::ArgumentRead::Ok && kind.length == 10u64 && |slice|::bytes_equal(@flag[..], "--high-ram") && end in |args|::ArgumentRead::End ->
+            emit(Mode::High),
         _ -> {
-            |stderr|::ErrorConsole::write_line("usage: smoke_rom [--ata-bulk]");
+            |stderr|::ErrorConsole::write_line("usage: smoke_rom [--ata-bulk|--high-ram]");
             2i32
         }
     };
@@ -298,17 +306,94 @@ machine ata_bulk(
     _ = |slice|::copy_bytes_range(@bulk[..], rom, 0u64, 0xd200u64, bulk.length);
 }
 
+// Map the first and last 2 MiB pages of the 4 GiB profile's high
+// bank. Use different sentinels and check that physical zero survived.
+machine high_ram(
+    rom: @mutable [u8]
+)
+    requires rom.length == 65536u64
+    reaches none
+{
+    |bytes|::store_u64_le(rom, 0x9008u64, 0x100000083u64);
+    |bytes|::store_u64_le(rom, 0x9010u64, 0x13FE00083u64);
+    let test: [u8; 57] = [
+        // EDI = 2 MiB, ESI = 6 MiB - 4. Zero a low memory control.
+        0xbf,
+        0,
+        0,
+        0x20,
+        0,
+        0xbe,
+        0xfc,
+        0xff,
+        0x5f,
+        0,
+        0x31,
+        0xdb,
+        0x89,
+        0x1b,
+        // Store a word and its complement in the two distinct pages.
+        0xb8,
+        0x78,
+        0x56,
+        0x34,
+        0x12,
+        0x89,
+        0x07,
+        0xf7,
+        0xd0,
+        0x89,
+        0x06,
+        // Compare both words and the control. Any mismatch exits 11h.
+        0x39,
+        0x06,
+        0x75,
+        23,
+        0xf7,
+        0xd0,
+        0x39,
+        0x07,
+        0x75,
+        17,
+        0x39,
+        0x1b,
+        0x75,
+        13,
+        // COM1 'H', success 10h, or failure 11h.
+        0xba,
+        0xf8,
+        3,
+        0,
+        0,
+        0xb0,
+        0x48,
+        0xee,
+        0xb0,
+        0x10,
+        0xe6,
+        0xf4,
+        0xf4,
+        0xb0,
+        0x11,
+        0xe6,
+        0xf4,
+        0xf4
+    ];
+    _ = |slice|::copy_bytes_range(@test[..], rom, 0u64, 0xd200u64, test.length);
+}
+
 machine emit(
-    bulk: bool8
+    mode: Mode
 ) -> i32
     reaches |process|::StandardOutput
 {
     mutable rom: Rom = Rom { .. };
     _ = |smoke|::prepare(@mutable rom.image[..]);
     bootstrap(@mutable rom.image[..]);
-    match bulk {
-        true -> ata_bulk(@mutable rom.image[..]),
-        false -> {}
+    match mode {
+        Mode::Ata -> ata_bulk(@mutable rom.image[..]),
+        Mode::High -> high_ram(@mutable rom.image[..]),
+        Mode::Default -> {}
     };
     let result: |fs|::IoResult = |console|::Console::write_stdout_bytes(@rom.image[..]);
     let status: i32 = match result in |fs|::IoResult::Ok && result.count == 65536u64 {

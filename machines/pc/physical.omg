@@ -15,6 +15,59 @@ public data Map<'mem> {
     pam_high: u32;
 }
 
+// Back both RAM banks with a single packed slice. No index in the
+// slice corresponds to the PCI hole. The flash and MMIO decoders see
+// the physical transaction before this translation.
+public const LOW_END: u64 = 0xC0000000u64;
+public const HIGH: u64 = 0x100000000u64;
+
+public machine low_size(
+    installed: u64
+) -> u64
+    reaches none
+{
+    transition installed > LOW_END {
+        true -> LOW_END,
+        false -> installed
+    }
+}
+
+public machine packed(
+    address: u64,
+    bytes: u64
+) -> u64
+    reaches none
+{
+    transition {
+        address >= HIGH -> address - (HIGH - LOW_END),
+        address < LOW_END && bytes <= LOW_END - address -> address,
+        _ -> 0xFFFFFFFFFFFFFFFFu64
+    }
+}
+
+machine memory_access(
+    request: |bus|::BusAccess64,
+    base: u64,
+    size: u64
+) -> |bus|::BusAccess64
+    reaches none
+{
+    mutable routed: |bus|::BusAccess64 = request;
+    match base == 0u64 && size > LOW_END {
+        true -> {
+            let bytes: u64 = match request.width {
+                |bus|::BusWidth::Byte8 -> 1u64,
+                |bus|::BusWidth::Halfword16 -> 2u64,
+                |bus|::BusWidth::Word32 -> 4u64,
+                |bus|::BusWidth::Doubleword64 -> 8u64
+            };
+            routed.address = packed(request.address, bytes);
+        },
+        false -> {}
+    };
+    routed
+}
+
 machine gate(
     access: |bus|::BusAccess64,
     masked: bool8
@@ -80,10 +133,11 @@ public machine read<'mem>(
     let request: |bus|::BusAccess64 = gate(access, board.mask_a20);
     let crossing: bool8 = split(request, board.mask_a20, board.pam_low, board.pam_high, 1u32);
     let rom: bool8 = |flash|::claims(@board.rom, request) && !shadow(board, request.address, 1u32);
+    let routed: |bus|::BusAccess64 = memory_access(request, board.ram.base, board.ram.data_bytes.length);
     transition {
         crossing -> |bus|::fault_read64(|fault|::HardwareFaultKind::AlignmentFault, 0u64, 0u32),
         rom -> |flash|::read(@board.rom, request),
-        _ -> |mem|::read(@board.ram, request)
+        _ -> |mem|::read(@board.ram, routed)
     }
 }
 
@@ -97,10 +151,11 @@ public machine write<'mem>(
     let request: |bus|::BusAccess64 = gate(access, board.mask_a20);
     let crossing: bool8 = split(request, board.mask_a20, board.pam_low, board.pam_high, 2u32);
     let rom: bool8 = |flash|::claims(@board.rom, request) && !shadow(board, request.address, 2u32);
+    let routed: |bus|::BusAccess64 = memory_access(request, board.ram.base, board.ram.data_bytes.length);
     transition {
         crossing -> |bus|::fault_write(|fault|::HardwareFaultKind::AlignmentFault, 0u32),
         rom -> |flash|::write(@mutable board.rom, request, value),
-        _ -> |mem|::write(@mutable board.ram, request, value)
+        _ -> |mem|::write(@mutable board.ram, routed, value)
     }
 }
 

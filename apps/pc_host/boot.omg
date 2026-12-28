@@ -108,7 +108,7 @@ machine bootstrap<'m>(
     let local: bool8 = ready && |lapic|::pending(@memory.local);
     let pic: bool8 = ready && memory.cores.active == 0u8 && |ports|::interrupt(@board.devices);
     mutable word: u64 = 0u64;
-    let reason: |cpu|::Exit = match {
+    let issued: |cpu|::Exit = match {
         nmi || local || pic -> {
             let vector: u8 = match {
                 nmi -> {
@@ -127,6 +127,13 @@ machine bootstrap<'m>(
             |reset|::prefetched::<|cold|::System<'m>,
         |cold|::SystemBus::<'m>>(state, memory, word), _ -> |reset|::run::<|cold|::System<'m>,
         |cold|::SystemBus::<'m>>(state, memory, 1u64)
+    };
+    // A fault saves the unretired instruction's IP. Report any failure
+    // during delivery to the runner rather than recursively re-entering.
+    let reason: |cpu|::Exit = match legacy && !nmi && !local && !pic && (issued in |cpu|::Exit::PageFault || issued in |cpu|::Exit::GeneralProtection
+            || issued in |cpu|::Exit::DivideError || issued in |cpu|::Exit::GateFault) {
+        true -> |reset|::fault::<|cold|::System<'m>,
+        |cold|::SystemBus::<'m>>(state, memory, issued), false -> issued
     };
     let event: |pc|::Event = match {
         state.long_mode -> {

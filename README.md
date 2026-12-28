@@ -2,13 +2,14 @@
 
 An embeddable full-system emulator in [Omega](https://github.com/CathedralOS/Omega).
 The first machine targets x86-64 PCs, starting with the hardware exercised by
-[Cathedral](https://github.com/CathedralOS/Cathedral). Early development.
-No operating system boots yet.
+[Cathedral](https://github.com/CathedralOS/Cathedral). An archived Cathedral
+kernel reaches its final memory-check milestone via synthetic UEFI. General
+PC firmware, desktop and distribution boots remain in development.
 
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `ef0752a` or newer for the x86-64 interpreter and 64-bit bus.
+directories. Use Silicon `b6e2766` or newer for the x86-64 interpreter and 64-bit bus.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```
@@ -98,3 +99,34 @@ IRQ15, identify the disk and write, flush and read a sector.
 ```
 omega build --compare-tests devices/ata/build.omg
 ```
+
+## Run an x64 EFI application
+
+```
+omega build --compare-tests firmware/pe/build.omg
+omega build --compare-tests firmware/uefi/build.omg
+omega build --build-dir build/efi apps/efi/build.omg
+build/efi/osemu_efi < BOOTX64.EFI > build/guest.serial 2> build/guest.log
+```
+
+The native [EFI runner](apps/efi/boot.omg) takes up to 64 MiB of PE32+
+input. It loads the image at 4 MiB in a 256 MiB PC, installs identity
+translations and enters the relocated image with the x64 EFI calling
+convention. [Synthetic firmware](firmware/uefi/) provides a console, loaded
+image, graphics output, pool, memory map and ExitBootServices. The runner
+advances the PIT to the next edge on interruptible HLT. Active instructions
+consume no PIT clocks. The CPU executes the guest's own page table code.
+This path skips reset, firmware initialization and disk discovery.
+
+Guest text and COM1 go to stdout. Callback statuses and CPU stops go to
+stderr. Exit 0 means EFI success or a halt with no available wakeup. Always
+verify the serial milestones separately, since a guest can halt on failure.
+Exit 1 includes unsupported operations, guest errors and exhaustion of the
+250 million step budget. Exit 2 indicates a host input or image error.
+
+The archived October 24 Cathedral boot-harness application with SHA-256
+`4cb77c41fc8ac764d14eb181a77f9b1f2796a3f091743d3491624599cd8d4283`
+reached all 15 guest milestones from `Hello from Omega` to `Mapping checked`,
+then halted at RIP `0x9c120c`. Two runs produced identical output and
+retirement counts. The original QEMU log has the same milestones, with a
+different available memory count. Guest artifacts stay outside the repository.

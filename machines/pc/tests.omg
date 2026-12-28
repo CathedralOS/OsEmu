@@ -48,6 +48,7 @@ machine serial_poll_and_halt()
     expect(board.processor.retired == 7u64 && board.processor.rip == 18u64);
     let last: |pc|::Event = |pc|::run(@mutable board, @mutable ram, 1u64);
     expect(last in |pc|::Event::Stop && last.reason in |cpu|::Exit::Halted);
+    expect(!|pc|::wake_on_irq(@mutable board));
 }
 
 machine yield_and_resume_loop()
@@ -200,11 +201,16 @@ machine eight_timer_wakes()
     {
         let until: u64 = |pc|::wait_for_timer(board, 99999u64);
         expect((left == 8u64 && until == 0u64) || (left < 8u64 && until == 11932u64));
+        expect(|pc|::wake_on_irq(board));
         let dot: |pc|::Event = |pc|::run(board, ram, 12u64);
         expect(dot in |pc|::Event::Transmit && dot.byte == 46u8);
         let paused: |pc|::Event = |pc|::run(board, ram, 12u64);
         expect(paused in |pc|::Event::Stop && paused.reason in |cpu|::Exit::Halted);
         expect(board.processor.gpr[4u64] == |smoke|::INITIAL_STACK);
+        match left == 1u64 {
+            true -> expect(|pc|::wake_on_irq(board)),
+            false -> {}
+        };
         transition left == 1u64 {
             true -> {},
             false -> wake(board, ram, left - 1u64)

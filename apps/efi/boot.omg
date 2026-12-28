@@ -1,0 +1,271 @@
+use {osemu_diagnostics}/stop.omg as diag;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg;
+use {osemu_pe}/loader.omg as pe;
+use {osemu_uefi}/tables.omg;
+use {osemu_uefi}/services.omg;
+use {osemu_core}/memory.omg as mem;
+use {osemu_pc}/pc.omg;
+use {silicon_x86}/cpu.omg;
+
+public const RAM_SIZE: u64 = 0x10000000u64;
+const BASE: u64 = 0x400000u64;
+const STACK: u64 = 0x3FFFD8u64;
+
+public machine start(
+    file: @[u8],
+    backing: @mutable [u8]
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError
+{
+    transition backing.length >= RAM_SIZE {
+        true -> load(file, @mutable backing[0u64..RAM_SIZE]),
+        false -> 2i32
+    }
+}
+
+machine load(
+    file: @[u8],
+    ram: @mutable [u8]
+) -> i32
+    requires ram.length == RAM_SIZE
+    reaches |process|::StandardOutput + |process|::StandardError
+{
+    let image: |pe|::Image = |pe|::load(file, BASE, @mutable ram[BASE..0xFD00000u64]);
+    transition image.status == |pe|::Status::Ready {
+        true -> enter(image, ram),
+        false -> rejected(image.status)
+    }
+}
+
+machine rejected(
+    status: |pe|::Status
+) -> i32
+    reaches |process|::StandardError
+{
+    let reason: @[u8] = match status {
+        |pe|::Status::Ready -> "unexpected ready state",
+        |pe|::Status::Truncated -> "truncated",
+        |pe|::Status::BadSignature -> "bad signature",
+        |pe|::Status::WrongMachine -> "expected AMD64",
+        |pe|::Status::WrongSubsystem -> "expected EFI application",
+        |pe|::Status::BadHeaders -> "bad headers",
+        |pe|::Status::UnsupportedDirectory -> "unsupported directory",
+        |pe|::Status::BadSection -> "invalid section",
+        |pe|::Status::WritableCode -> "writable executable section",
+        |pe|::Status::BadEntry -> "bad entry point",
+        |pe|::Status::BadRelocations -> "bad relocations",
+        |pe|::Status::FixedBase -> "image cannot be rebased",
+        |pe|::Status::BadBase -> "invalid base",
+        |pe|::Status::ShortBacking -> "image too large"
+    };
+    |stderr|::ErrorConsole::write("EFI image rejected: ");
+    |stderr|::ErrorConsole::write_line(reason);
+    2i32
+}
+
+machine enter(
+    image: |pe|::Image,
+    ram: @mutable [u8]
+) -> i32
+    requires ram.length == RAM_SIZE
+    reaches |process|::StandardOutput + |process|::StandardError
+{
+    // Identity-map the guest using supervisor-only 2 MiB pages.
+    |bytes|::store_u64_le(ram, 0x200000u64, 0x201003u64);
+    |bytes|::store_u64_le(ram, 0x201000u64, 0x202003u64);
+    map_pages(ram, 0u64);
+    |bytes|::store_u64_le(ram, STACK, 0x2FF000u64);
+    ram[0x2FF000u64] = 0xF4u8;
+    mutable board: |pc|::Pc = |pc|::start(image.entry);
+    board.processor.paged = true;
+    board.processor.cr3 = 0x200000u64;
+    board.processor.gpr[1u64] = |tables|::IMAGE_HANDLE;
+    board.processor.gpr[2u64] = |tables|::SYSTEM_TABLE;
+    board.processor.gpr[4u64] = STACK;
+    |stderr|::ErrorConsole::write("entry=");
+    |diag|::number(image.entry);
+    |stderr|::ErrorConsole::write(" size=");
+    |diag|::number(image.image_size);
+    |stderr|::ErrorConsole::write_line("");
+    let ok: bool8 = |tables|::install(ram, BASE, image.image_size);
+    mutable firmware: |services|::State = |services|::start();
+    mutable memory: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: ram };
+    transition ok {
+        true -> execute(@mutable board, @mutable memory, @mutable firmware, 250000000u64),
+        false -> 2i32
+    }
+}
+
+machine map_pages(
+    ram: @mutable [u8],
+    pos: u64
+)
+    requires ram.length == RAM_SIZE && pos <= 128u64
+    terminates by 128u64 - pos
+    reaches none
+{
+    transition pos < 128u64 {
+        true -> map(ram, pos),
+        false -> {}
+    }
+
+    machine map(
+        ram: @mutable [u8],
+        pos: u64
+    )
+        requires ram.length == RAM_SIZE && pos < 128u64
+        terminates by 128u64 - pos
+        reaches none
+    {
+        |bytes|::store_u64_le(ram, 0x202000u64 + pos * 8u64, (pos <<% 21u64) | 0x83u64);
+        map_pages(ram, pos + 1u64)
+    }
+}
+
+machine execute<'a>(
+    board: @mutable |pc|::Pc,
+    ram: @mutable |mem|::Ram<'a>,
+    firmware: @mutable |services|::State,
+    left: u64
+) -> i32
+    terminates by left
+    reaches |process|::StandardOutput + |process|::StandardError
+{
+    let rip: u64 = board.processor.rip;
+    transition {
+        rip == 0x2FF000u64 && !firmware.exited -> returned(board.processor.gpr[0], board.processor.retired),
+        left == 0u64 -> |diag|::report(|cpu|::Exit::Budget, rip, board.processor.retired),
+        rip >= |tables|::FIRST_STUB && rip < |tables|::END_STUB && (rip & 15u64) == 0u64 -> service(board, ram, firmware, left),
+        _ -> issue(board, ram, firmware, left)
+    }
+
+    machine returned(
+        status: u64,
+        retired: u64
+    ) -> i32
+        reaches |process|::StandardError
+    {
+        |stderr|::ErrorConsole::write("EFI returned ");
+        |diag|::number(status);
+        |stderr|::ErrorConsole::write(" retired=");
+        |diag|::number(retired);
+        |stderr|::ErrorConsole::write_line("");
+        transition status == 0u64 {
+            true -> 0i32,
+            false -> 1i32
+        }
+    }
+
+    machine service<'m>(
+        board: @mutable |pc|::Pc,
+        ram: @mutable |mem|::Ram<'m>,
+        firmware: @mutable |services|::State,
+        left: u64
+    ) -> i32
+        requires left > 0u64
+        terminates by left
+        reaches |process|::StandardOutput + |process|::StandardError
+    {
+        let rip: u64 = board.processor.rip;
+        let call: |services|::Result = |services|::invoke (
+            firmware,
+            ram.data_bytes,
+            rip,
+            board.processor.gpr[1],
+            board.processor.gpr[2],
+            board.processor.gpr[8],
+            board.processor.gpr[9],
+            board.processor.gpr[4]
+        );
+        |stderr|::ErrorConsole::write("firmware ");
+        |diag|::number(rip);
+        |stderr|::ErrorConsole::write(" status=");
+        |diag|::number(call.status);
+        |stderr|::ErrorConsole::write_line("");
+        match call.outcome == |services|::Outcome::Console {
+            true -> text_output(@ram.data_bytes[..], call.string, call.units),
+            false -> {}
+        };
+        transition call.outcome {
+            |services|::Outcome::AfterExit -> 1i32,
+            |services|::Outcome::Unsupported -> 1i32,
+            |services|::Outcome::Malformed -> 1i32,
+            _ -> resume(board, ram, firmware, left, call.status)
+        }
+    }
+
+    machine resume<'m>(
+        board: @mutable |pc|::Pc,
+        ram: @mutable |mem|::Ram<'m>,
+        firmware: @mutable |services|::State,
+        left: u64,
+        status: u64
+    ) -> i32
+        requires left > 0u64
+        terminates by left
+        reaches |process|::StandardOutput + |process|::StandardError
+    {
+        board.processor.gpr[0] = status;
+        // Skip the registered UD2 sentinel. Execute RET through guest memory.
+        board.processor.rip = board.processor.rip +% 2u64;
+        execute(board, ram, firmware, left - 1u64)
+    }
+
+    machine issue<'m>(
+        board: @mutable |pc|::Pc,
+        ram: @mutable |mem|::Ram<'m>,
+        firmware: @mutable |services|::State,
+        left: u64
+    ) -> i32
+        requires left > 0u64
+        terminates by left
+        reaches |process|::StandardOutput + |process|::StandardError
+    {
+        let event: |pc|::Event = |pc|::step(board, ram);
+        match event {
+            |pc|::Event::Transmit { byte } -> |console|::Console::write_byte(byte as i32),
+            _ -> {}
+        };
+        let wake: bool8 = event in |pc|::Event::Stop && event.reason in |cpu|::Exit::Halted && |pc|::wake_on_irq(board);
+        transition {
+            wake -> execute(board, ram, firmware, left - 1u64),
+            event in |pc|::Event::Stop -> |diag|::report(event.reason, board.processor.rip, board.processor.retired),
+            _ -> execute(board, ram, firmware, left - 1u64)
+        }
+    }
+}
+
+machine text_output(
+    ram: @[u8],
+    offset: u64,
+    remaining: u64
+)
+    terminates by remaining
+    reaches |process|::StandardOutput
+{
+    transition remaining > 0u64 && offset < ram.length && offset + 1u64 < ram.length {
+        true -> unit(ram, offset, remaining),
+        false -> {}
+    }
+
+    machine unit(
+        ram: @[u8],
+        offset: u64,
+        remaining: u64
+    )
+        requires remaining > 0u64 && offset < ram.length && offset + 1u64 < ram.length
+        terminates by remaining
+        reaches |process|::StandardOutput
+    {
+        let value: u8 = ram[offset];
+        let output: u8 = match ram[offset + 1u64] == 0u8 && value < 128u8 {
+            true -> value,
+            false -> 63u8
+        };
+        |console|::Console::write_byte(output as i32);
+        text_output(ram, offset + 2u64, remaining - 1u64)
+    }
+}

@@ -1,0 +1,90 @@
+use {omega}/language/core/authority/process_authority.omg as process;
+use {system}/console/stderr.omg;
+use {silicon_x86}/cpu.omg;
+
+public machine number(
+    value: u64
+)
+    reaches |process|::StandardError
+{
+    let digits: @[u8] = "0123456789abcdef";
+    |stderr|::ErrorConsole::write("0x");
+    emit(digits, value, 16u64)
+
+    machine emit(
+        digits: @[u8],
+        value: u64,
+        left: u64
+    )
+        requires digits.length == 16u64
+        terminates by left
+        reaches |process|::StandardError
+    {
+        let idx: u64 = value >> 60u64;
+        |stderr|::ErrorConsole::write(@digits[idx..idx + 1u64]);
+        transition left > 1u64 {
+            true -> emit(digits, value <<% 4u64, left - 1u64),
+            false -> {}
+        }
+    }
+}
+
+public machine report(
+    reason: |cpu|::Exit,
+    rip: u64,
+    retired: u64
+) -> i32
+    reaches |process|::StandardError
+{
+    let name: @[u8] = match reason {
+        |cpu|::Exit::Budget -> "budget exhausted",
+        |cpu|::Exit::Halted -> "halted",
+        |cpu|::Exit::In { port, width } -> {
+            |stderr|::ErrorConsole::write("in ");
+            number(port as u64);
+            " unhandled"
+        },
+        |cpu|::Exit::Out { port, width, value } -> {
+            |stderr|::ErrorConsole::write("out ");
+            number(port as u64);
+            " unhandled"
+        },
+        |cpu|::Exit::Interrupt { vector } -> {
+            |stderr|::ErrorConsole::write("int ");
+            number(vector as u64);
+            " trapped"
+        },
+        |cpu|::Exit::Unsupported { opcode } -> {
+            |stderr|::ErrorConsole::write("opcode ");
+            number(opcode as u64);
+            " unsupported"
+        },
+        |cpu|::Exit::DivideError -> "#DE",
+        |cpu|::Exit::GeneralProtection -> "#GP",
+        |cpu|::Exit::GateFault { vector, error } -> {
+            |stderr|::ErrorConsole::write("exception ");
+            number(vector as u64);
+            |stderr|::ErrorConsole::write(" error=");
+            number(error as u64);
+            " gate fault"
+        },
+        |cpu|::Exit::PageFault { address, error } -> {
+            number(address);
+            " #PF"
+        },
+        |cpu|::Exit::BusFault { address } -> {
+            number(address);
+            " bus fault"
+        }
+    };
+    |stderr|::ErrorConsole::write(name);
+    |stderr|::ErrorConsole::write(" rip=");
+    number(rip);
+    |stderr|::ErrorConsole::write(" retired=");
+    number(retired);
+    |stderr|::ErrorConsole::write_line("");
+    transition reason {
+        |cpu|::Exit::Halted -> 0i32,
+        _ -> 1i32
+    }
+}

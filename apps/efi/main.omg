@@ -1,0 +1,88 @@
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use boot.omg;
+
+const INPUT_LIMIT: u64 = 0x4000000u64;
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |exit|::ProcessExit + |vm|::OsPageMemory
+{
+    let code: i32 = match |pages|::allocate_bytes(INPUT_LIMIT + 4096u64) {
+        |pages|::ZeroedAllocation::<u8>::Failed -> fail("cannot allocate input storage"),
+        |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
+            mutable buffer: |pages|::PageBuffer<u8> = move storage;
+            let result: i32 = blocks? ingest(|pages|::as_mut_slice::<u8>(@mutable buffer), 0u64);
+            |pages|::release_plain::<u8>(move buffer);
+            result
+        }
+    };
+    |exit|::ProcessExit::exit_process(code);
+}
+
+machine fail(
+    message: @[u8]
+) -> i32
+    reaches |process|::StandardError
+{
+    |stderr|::ErrorConsole::write_line(message);
+    2i32
+}
+
+// Read to EOF. A spare page distinguishes an exact-limit file from truncation.
+machine ingest(
+    input: @mutable [u8],
+    offset: u64
+) -> i32
+    requires offset <= input.length
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+{
+    let io: |fs|::IoResult = blocks? |console|::Console::read_stdin_bytes(@mutable input[offset..input.length]);
+    transition io {
+        |fs|::IoResult::Error { kind } -> fail("failed to read EFI image on stdin"),
+        |fs|::IoResult::Ok { count } -> blocks? advance(input, offset, count)
+    }
+
+    machine advance(
+        input: @mutable [u8],
+        offset: u64,
+        count: u64
+    ) -> i32
+        requires offset <= input.length
+        blocks?
+        terminates?
+        reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+    {
+        transition {
+            count > input.length - offset || offset + count > INPUT_LIMIT -> fail("EFI input exceeds 64 MiB"),
+            count == 0u64 && offset == 0u64 -> fail("provide a PE32+ EFI application on stdin"),
+            count == 0u64 -> allocate(@input[0u64..offset]),
+            _ -> blocks? ingest(input, offset + count)
+        }
+    }
+}
+
+machine allocate(
+    file: @[u8]
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+{
+    let outcome: i32 = match |pages|::allocate_bytes(|boot|::RAM_SIZE) {
+        |pages|::ZeroedAllocation::<u8>::Failed -> fail("cannot allocate guest RAM"),
+        |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
+            mutable ram: |pages|::PageBuffer<u8> = move storage;
+            let result: i32 = |boot|::start(file, |pages|::as_mut_slice::<u8>(@mutable ram));
+            |pages|::release_plain::<u8>(move ram);
+            result
+        }
+    };
+    outcome
+}

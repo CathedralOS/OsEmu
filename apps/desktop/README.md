@@ -26,7 +26,7 @@ may require substantially more storage than this boot test.
 
 ```
 build/desktop/osemu_desktop --boot --ram=4096 --cpu=x86-64-v2 \
-  --ahci-cd-msi --sparse=64,1024 --cdrom="$ISO" --tsc-per-pit=1024 \
+  --ahci-cd-msi --boot=cd-once --sparse=64,1024 --cdrom="$ISO" --tsc-per-pit=1024 \
   --reboot --save "$CODE" "$VARS" > build/installer.osfc
 ```
 
@@ -39,6 +39,14 @@ start date. The two raw disk options each accept up to 128 MiB. A secondary
 disk requires IDE and takes the place of a CD. Optical media can be up to
 8 GiB. `--sparse=GiB,MiB` replaces the raw primary with a blank sparse
 disk. [Checkpoint size limits](../../machines/cold_checkpoint/) still apply.
+
+With a primary disk and ISO attached, `--boot=cd` or `--boot=disk`
+asks OVMF to try that device first. `--boot=cd-once` prefers the CD until
+the first guest reset, then prefers the disk while leaving the ISO
+available. Pair it with `--reboot` to follow an installer reboot.
+The checkpoint carries the current preference. Omit these flags on
+resume. The desktop and headless runners produced identical SATA
+checkpoints before and after a synthetic guest reset.
 
 ### Boot a saved disk
 

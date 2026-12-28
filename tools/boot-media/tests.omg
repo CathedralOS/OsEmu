@@ -1,0 +1,192 @@
+use catalog.omg;
+use fat.omg;
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+
+public trait MediaTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine truncated_disc()
+    satisfies MediaTests::run
+{
+    mutable block: [u8; 4096];
+    check(|catalog|::volume(@block[..], 32768u64).catalog == 0u64);
+    block[0] = 1u8;
+    block[6] = 1u8;
+    block[80] = 100u8;
+    block[87] = 100u8;
+    block[129] = 8u8;
+    block[130] = 8u8;
+    block[2054] = 1u8;
+    block[2119] = 20u8;
+    _ = |slice|::copy_bytes_range("CD001", @mutable block[..], 0u64, 1u64, 5u64);
+    _ = |slice|::copy_bytes_range("CD001", @mutable block[..], 0u64, 2049u64, 5u64);
+    _ = |slice|::copy_bytes_range("EL TORITO SPECIFICATION", @mutable block[..], 0u64, 2055u64, 23u64);
+    check(|catalog|::volume(@block[..], 204800u64).catalog == 20u64);
+    check(|catalog|::volume(@block[..], 202752u64).catalog == 0u64);
+    check(|catalog|::volume(@block[..], 204801u64).catalog == 0u64);
+    check(|catalog|::volume(@block[..], 8589936640u64).catalog == 0u64);
+    block[87] = 101u8;
+    check(|catalog|::volume(@block[..], 204800u64).catalog == 0u64);
+    block[87] = 100u8;
+    block[2119] = 100u8;
+    check(|catalog|::volume(@block[..], 204800u64).catalog == 0u64);
+    block[2119] = 20u8;
+    block[2063] = 0u8;
+    check(|catalog|::volume(@block[..], 204800u64).catalog == 0u64);
+}
+
+machine efi_default()
+    satisfies MediaTests::run
+{
+    mutable sector: [u8; 2048];
+    let v: |catalog|::Volume = |catalog|::Volume { catalog: 55u64, blocks: 800u64 };
+    sector[0] = 1u8;
+    sector[1] = 239u8;
+    sector[28] = 170u8;
+    sector[29] = 102u8;
+    sector[30] = 85u8;
+    sector[31] = 170u8;
+    sector[32] = 136u8;
+    |b|::store_u32_le(@mutable sector[..], 38u64, 2880u32);
+    sector[40] = 80u8;
+    let result: |catalog|::Image = |catalog|::locate(@sector[..], v);
+    check(result.lba == 80u64 && result.bytes == 1474560u64);
+    sector[40] = 81u8;
+    check(|catalog|::locate(@sector[..], v).bytes == 0u64);
+    sector[40] = 55u8;
+    check(|catalog|::locate(@sector[..], v).bytes == 0u64);
+    sector[40] = 80u8;
+    sector[33] = 1u8;
+    check(|catalog|::locate(@sector[..], v).bytes == 0u64);
+    sector[33] = 0u8;
+    sector[16] = 1u8;
+    check(|catalog|::locate(@sector[..], v).bytes == 0u64);
+}
+
+machine bios_then_efi()
+    satisfies MediaTests::run
+{
+    mutable sector: [u8; 2048];
+    let v: |catalog|::Volume = |catalog|::Volume { catalog: 55u64, blocks: 800u64 };
+    sector[0] = 1u8;
+    sector[28] = 170u8;
+    sector[29] = 85u8;
+    sector[30] = 85u8;
+    sector[31] = 170u8;
+    sector[32] = 136u8;
+    sector[38] = 4u8;
+    sector[40] = 56u8;
+    sector[64] = 145u8;
+    sector[65] = 239u8;
+    sector[66] = 1u8;
+    sector[96] = 136u8;
+    |b|::store_u32_le(@mutable sector[..], 102u64, 2880u32);
+    sector[104] = 77u8;
+    check(|catalog|::locate(@sector[..], v).lba == 77u64);
+    sector[65] = 0u8;
+    check(|catalog|::locate(@sector[..], v).bytes == 0u64);
+    sector[65] = 239u8;
+    sector[66] = 64u8;
+    check(|catalog|::locate(@sector[..], v).bytes == 0u64);
+    sector[66] = 1u8;
+    sector[96] = 0u8;
+    check(|catalog|::locate(@sector[..], v).bytes == 0u64);
+}
+
+machine fat_links()
+    satisfies MediaTests::run
+{
+    mutable bytes: [u8; 16];
+    let v: |fat|::Volume = |fat|::Volume { table: 16u64, .. };
+    bytes[3] = 0x34u8;
+    bytes[4] = 0x62u8;
+    bytes[5] = 0x45u8;
+    check(|fat|::link(@bytes[..], v, 2u64) == 0x234u64 && |fat|::link(@bytes[..], v, 3u64) == 0x456u64);
+    bytes[5] = 255u8;
+    bytes[4] = 0x72u8;
+    check(|fat|::link(@bytes[..], v, 3u64) == 0u64);
+    bytes[4] = 0x82u8;
+    check(|fat|::link(@bytes[..], v, 3u64) == 65535u64);
+    let wide: |fat|::Volume = |fat|::Volume { table: 16u64, fat16: true, .. };
+    check(|fat|::link(@bytes[..], wide, 2u64) == 0xFF82u64);
+    bytes[4] = 248u8;
+    check(|fat|::link(@bytes[..], wide, 2u64) == 65535u64 && |fat|::link(@bytes[..], wide, 8u64) == 0u64);
+}
+
+machine fat_chain()
+    satisfies MediaTests::run
+{
+    mutable bytes: [u8; 5120];
+    bytes[12] = 2u8;
+    bytes[13] = 1u8;
+    bytes[14] = 1u8;
+    bytes[16] = 2u8;
+    bytes[17] = 16u8;
+    bytes[19] = 10u8;
+    bytes[22] = 1u8;
+    bytes[510] = 85u8;
+    bytes[511] = 170u8;
+    bytes[512] = 248u8;
+    |slice|::fill_bytes(@mutable bytes[513..518], 255u8);
+    bytes[518] = 5u8;
+    bytes[519] = 240u8;
+    bytes[520] = 255u8;
+    check(|fat|::decode(@bytes[..]).unit == 0u64);
+    bytes[1024] = 248u8;
+    |slice|::fill_bytes(@mutable bytes[1025..1030], 255u8);
+    bytes[1030] = 5u8;
+    bytes[1031] = 240u8;
+    bytes[1032] = 255u8;
+    let v: |fat|::Volume = |fat|::decode(@bytes[..]);
+    check(!v.fat16 && v.first == 2048u64 && v.count == 6u64);
+    _ = |slice|::copy_bytes_range("EFI        ", @mutable bytes[..], 0u64, 1536u64, 11u64);
+    bytes[1547] = 16u8;
+    bytes[1562] = 2u8;
+    _ = |slice|::copy_bytes_range("BOOT       ", @mutable bytes[..], 0u64, 2048u64, 11u64);
+    bytes[2059] = 16u8;
+    bytes[2074] = 3u8;
+    _ = |slice|::copy_bytes_range("BOOTX64 EFI", @mutable bytes[..], 0u64, 2560u64, 11u64);
+    bytes[2586] = 4u8;
+    |b|::store_u32_le(@mutable bytes[..], 2588u64, 640u32);
+    bytes[3072] = 77u8;
+    bytes[3073] = 90u8;
+    bytes[3132] = 128u8;
+    |b|::store_u32_le(@mutable bytes[..], 3200u64, 0x4550u32);
+    bytes[3204] = 0x64u8;
+    bytes[3205] = 0x86u8;
+    bytes[3224] = 11u8;
+    bytes[3225] = 2u8;
+    bytes[3292] = 10u8;
+    check(|fat|::loader(@bytes[..], v, false) == 640u64 && |fat|::loader(@bytes[..], v, true) == 0u64);
+    bytes[518] = 4u8;
+    check(|fat|::loader(@bytes[..], v, false) == 0u64);
+    bytes[518] = 5u8;
+    _ = |slice|::copy_bytes_range("BOOTAA64EFI", @mutable bytes[..], 0u64, 2560u64, 11u64);
+    check(|fat|::loader(@bytes[..], v, true) == 0u64);
+    bytes[3205] = 0xAAu8;
+    check(|fat|::loader(@bytes[..], v, true) == 640u64);
+    bytes[3292] = 3u8;
+    check(|fat|::loader(@bytes[..], v, true) == 0u64);
+    bytes[19] = 11u8;
+    check(|fat|::decode(@bytes[..]).unit == 0u64);
+}

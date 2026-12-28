@@ -13,6 +13,8 @@ The [native desktop app](apps/desktop/) boots firmware or resumes a checkpoint
 with live VGA, [PS/2 recording and replay](apps/desktop/#record-and-verify-input), save on close and
 [disk and firmware export](apps/desktop/#keep-disks-and-firmware-after-shutdown).
 The [osfc tool](tools/osfc/) inspects checkpoints and extracts their disks.
+The [boot media checker](tools/boot-media/) inspects x64 and ARM64
+UEFI boot images on local installer ISOs.
 For serial guests,
 [terminal_grid](tools/terminal/) renders the current screen from a UART log.
 The [Alpine live CD](docs/reset-frame.md#exercise-the-live-system) boots
@@ -20,7 +22,9 @@ through OVMF and GRUB, starts OpenRC and accepts a serial login.
 An [Alpine installation](docs/alpine-disk.md) on a 256 GiB sparse SATA
 disk booted without the CD to a login prompt in OsEmu and QEMU.
 Direct Linux boots also reached shells with Alpine and Ubuntu Base on
-VirtIO root disks. [Ubuntu Server 24.04.4](docs/ubuntu-iso.md) ran
+VirtIO root disks. A 64-bit Alpine kernel executed a
+[32-bit Linux program](tools/ia32-probe/) using INT 80h.
+[Ubuntu Server 24.04.4](docs/ubuntu-iso.md) ran
 Casper from a stock amd64 ISO and opened a shell on its live overlay.
 
 The [ARM64 virt lab](docs/arm64.md) boots Alpine Linux from a VirtIO

@@ -1,0 +1,122 @@
+// UEFI 2.10 section 13.3.2.1. Catalog LBAs are in 2 KiB blocks,
+// boot image lengths in 512-byte sectors. Both are independent of
+// the eventual FAT cluster size.
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+
+public const MAX_BYTES: u64 = 0x2_0000_0000u64;
+public data Volume [copy] {
+    catalog: u64;
+    blocks: u64;
+}
+
+public data Image [copy] {
+    lba: u64;
+    bytes: u64;
+}
+
+public machine word(
+    data_bytes: @[u8],
+    at: u64
+) -> u64
+    requires at < data_bytes.length && data_bytes.length - at >= 2u64
+    reaches none
+{
+    let hi: u64 = at + 1u64;
+    transition hi < data_bytes.length {
+        true -> (data_bytes[at] as u64) | ((data_bytes[hi] as u64) <<% 8u64),
+        false -> 0u64
+    }
+}
+
+public machine volume(
+    src: @[u8],
+    file_bytes: u64
+) -> Volume
+    requires src.length == 4096u64
+    reaches none
+{
+    let blocks: u64 = |b|::load_u32_le(src, 80u64) as u64;
+    let catalog: u64 = |b|::load_u32_le(src, 2119u64) as u64;
+    let valid: bool8 = file_bytes <= MAX_BYTES && (file_bytes & 2047u64) == 0u64 && src[0] == 1u8 && |slice|::bytes_equal(@src[1..6], "CD001")
+        && src[6] == 1u8 && src[80] == src[87] && src[81] == src[86] && src[82] == src[85] && src[83] == src[84] && |b|::load_u32_le(src, 128u64) == 0x00080800u32
+        && blocks <= (file_bytes >> 11u64) && src[2048] == 0u8 && |slice|::bytes_equal(@src[2049..2054], "CD001") && src[2054] == 1u8 && |slice|::bytes_equal(
+        @src[2055..2078],
+        "EL TORITO SPECIFICATION"
+    ) && catalog > 17u64 && catalog < blocks;
+    transition valid {
+        true -> Volume { catalog: catalog, blocks: blocks },
+        false -> Volume { .. }
+    }
+}
+
+machine checksum(
+    src: @[u8],
+    sum: u64
+) -> bool8
+    terminates by src.length
+    reaches none
+{
+    let value: u64 = match src.length >= 2u64 {
+        true -> word(src, 0u64),
+        false -> 0u64
+    };
+    transition src.length >= 2u64 {
+        true -> checksum(@src[2..], sum +% value),
+        false -> (sum & 65535u64) == 0u64
+    }
+}
+
+public machine locate(
+    src: @[u8],
+    v: Volume
+) -> Image
+    requires src.length == 2048u64
+    reaches none
+{
+    let ok: bool8 = src[0] == 1u8 && src[2] == 0u8 && src[3] == 0u8 && src[30] == 85u8 && src[31] == 170u8 && checksum(@src[..32], 0u64);
+    transition ok {
+        true -> scan(@src[32..], v, src[1] == 0xEFu8, 1u64, false),
+        false -> Image { .. }
+    }
+}
+
+machine scan(
+    src: @[u8],
+    v: Volume,
+    efi: bool8,
+    left: u64,
+    final_section: bool8
+) -> Image
+    terminates by src.length
+    reaches none
+{
+    let entries: u64 = match src.length >= 32u64 {
+        true -> word(src, 2u64),
+        false -> 0u64
+    };
+    transition {
+        src.length < 32u64 -> Image { .. },
+        left == 0u64 && (final_section || (src[0] != 0x90u8 && src[0] != 0x91u8) || entries == 0u64 || entries >(src.length - 32u64) / 32u64) -> Image { .. },
+        left == 0u64 -> scan(@src[32..], v, src[1] == 0xEFu8, entries, src[0] == 0x91u8),
+        efi && src[0] == 0x88u8 && src[1] == 0u8 -> image(@src[..32], v),
+        src[0] != 0x88u8 && src[0] != 0u8 -> Image { .. },
+        _ -> scan(@src[32..], v, efi, left - 1u64, final_section)
+    }
+}
+
+machine image(
+    src: @[u8],
+    v: Volume
+) -> Image
+    requires src.length == 32u64
+    reaches none
+{
+    let first: u64 = |b|::load_u32_le(src, 8u64) as u64;
+    let count: u64 = word(src, 6u64);
+    let end: u64 = first +% ((count +% 3u64) >> 2u64);
+    transition count > 1u64 && first > 17u64 && end <= v.blocks && (first > v.catalog || end <= v.catalog) {
+        true -> Image { lba: first, bytes: count <<% 9u64 },
+        false -> Image { .. }
+    }
+}

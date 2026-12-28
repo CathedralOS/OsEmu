@@ -1,0 +1,200 @@
+// Append one aligned newc member without unpacking the original initramfs.
+// Format: https://docs.kernel.org/driver-api/early-userspace/buffer-format.html
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+
+public machine append(
+    output: @mutable [u8; 515],
+    previous: u64
+) -> u64
+    ensures result >= 512u64 && result <= 515u64
+    reaches none
+{
+    let padding: u64 = (0u64 -% previous) & 3u64;
+    mutable member: [u8; 512];
+    header(@mutable member[0..124], false);
+    executable(@mutable member[124..348]);
+    header(@mutable member[348..472], true);
+    output[0] = 0u8;
+    output[1] = 0u8;
+    output[2] = 0u8;
+    _ = |slice|::copy_bytes_range(@member[..], @mutable output[..], 0u64, padding, 512u64);
+    padding + 512u64
+}
+
+machine header(
+    block: @mutable [u8],
+    trailer: bool8
+)
+    requires block.length == 124u64
+    reaches none
+{
+    _ = |slice|::copy_bytes_range("070701", block, 0u64, 0u64, 6u64);
+    zeros(block, 6u64);
+    block[45] = 49u8; // nlink = 1
+    block[101] = 98u8; // namesize = 11, including the terminator
+    match trailer {
+        true -> {
+            _ = |slice|::copy_bytes_range("TRAILER!!!", block, 0u64, 110u64, 10u64);
+        },
+        false -> {
+            block[13] = 49u8;
+            _ = |slice|::copy_bytes_range("81ed", block, 0u64, 18u64, 4u64);
+            _ = |slice|::copy_bytes_range("e0", block, 0u64, 60u64, 2u64);
+            _ = |slice|::copy_bytes_range("ia32-probe", block, 0u64, 110u64, 10u64);
+        }
+    };
+
+    machine zeros(
+        block: @mutable [u8],
+        i: u64
+    )
+        requires block.length == 124u64 && i < 110u64
+        terminates by 110u64 - i
+        reaches none
+    {
+        block[i] = 48u8;
+        transition i < 109u64 {
+            true -> zeros(block, i + 1u64),
+            false -> {}
+        }
+    }
+}
+
+machine executable(
+    elf: @mutable [u8]
+)
+    requires elf.length == 224u64
+    reaches none
+{
+    // ELF32 little-endian ET_EXEC, EM_386, one read/execute PT_LOAD.
+    let base: u32 = 0x08048000u32;
+    |bytes|::store_u32_le(elf, 0u64, 0x464c457fu32);
+    |bytes|::store_u32_le(elf, 4u64, 0x00010101u32);
+    |bytes|::store_u32_le(elf, 16u64, 0x00030002u32);
+    |bytes|::store_u32_le(elf, 20u64, 1u32);
+    |bytes|::store_u32_le(elf, 24u64, base + 116u32);
+    |bytes|::store_u32_le(elf, 28u64, 52u32);
+    |bytes|::store_u32_le(elf, 40u64, 0x00200034u32);
+    |bytes|::store_u32_le(elf, 44u64, 2u32);
+    |bytes|::store_u32_le(elf, 52u64, 1u32);
+    |bytes|::store_u32_le(elf, 60u64, base);
+    |bytes|::store_u32_le(elf, 64u64, base);
+    |bytes|::store_u32_le(elf, 68u64, 224u32);
+    |bytes|::store_u32_le(elf, 72u64, 224u32);
+    |bytes|::store_u32_le(elf, 76u64, 5u32);
+    |bytes|::store_u32_le(elf, 80u64, 4096u32);
+    // PT_GNU_STACK requests a non-executable stack.
+    |bytes|::store_u32_le(elf, 84u64, 0x6474e551u32);
+    |bytes|::store_u32_le(elf, 108u64, 6u32);
+    |bytes|::store_u32_le(elf, 112u64, 16u32);
+    let code: [u8; 73] = [
+        // INC ESI uses a legacy one-byte opcode. PUSH, CALL and RET
+        // exercise four-byte slots and an ESP-based SIB operand.
+        0xbe,
+        41,
+        0,
+        0,
+        0,
+        0x46,
+        0x56,
+        0xe8,
+        56,
+        0,
+        0,
+        0,
+        0x5a,
+        0x39,
+        0xd0,
+        0x75,
+        37,
+        0x83,
+        0xf8,
+        42,
+        0x75,
+        32,
+        // Linux i386 write(1, *absolute_pointer, 14) via INT 80h.
+        0xb8,
+        4,
+        0,
+        0,
+        0,
+        0xbb,
+        1,
+        0,
+        0,
+        0,
+        0x8b,
+        0x0d,
+        0xd4,
+        0x80,
+        4,
+        8,
+        0xba,
+        14,
+        0,
+        0,
+        0,
+        0xcd,
+        0x80,
+        // Check the return count before exit(0). Any mismatch exits 1.
+        0x83,
+        0xf8,
+        14,
+        0x75,
+        4,
+        0x31,
+        0xdb,
+        0xeb,
+        5,
+        0xbb,
+        1,
+        0,
+        0,
+        0,
+        0xb8,
+        1,
+        0,
+        0,
+        0,
+        0xcd,
+        0x80,
+        0x0f,
+        0x0b,
+        0x8b,
+        0x44,
+        0x24,
+        4,
+        0xc3
+    ];
+    _ = |slice|::copy_bytes_range(@code[..], elf, 0u64, 116u64, code.length);
+    _ = |slice|::copy_bytes_range("OSEMU-IA32-42\n", elf, 0u64, 192u64, 14u64);
+    |bytes|::store_u32_le(elf, 212u64, base + 192u32);
+}
+
+public trait ProbeTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine test_probe()
+    satisfies ProbeTests::run
+{
+    mutable block: [u8; 515];
+    block[0] = 0xffu8;
+    let end: u64 = append(@mutable block, 1u64);
+    let aligned: bool8 = end == 515u64 && block[0] == 0u8 && |slice|::bytes_equal(@block[3..9], "070701");
+    let names: bool8 = |slice|::bytes_equal(@block[113..123], "ia32-probe") && |slice|::bytes_equal(@block[461..471], "TRAILER!!!");
+    let image: bool8 = |bytes|::load_u32_le(@block[..], 127u64) == 0x464c457fu32 && |bytes|::load_u32_le(@block[..], 151u64) == 0x08048074u32;
+    let size: bool8 = |slice|::bytes_equal(@block[57..65], "000000e0") && |bytes|::load_u32_le(@block[..], 195u64) == 224u32;
+    transition aligned && names && image && size {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}

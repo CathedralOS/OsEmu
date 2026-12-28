@@ -1,0 +1,231 @@
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/authority/filesystem_authority.omg as access;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+use {system}/arguments/arguments.omg as args;
+use {system}/console/stderr.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {system}/virtual_memory/pages.omg;
+use catalog.omg;
+use fat.omg;
+
+machine fail(
+    reason: @[u8]
+) -> i32
+    reaches |process|::StandardError
+{
+    |stderr|::ErrorConsole::write_line(reason);
+    2i32
+}
+
+machine print(
+    name: @[u8],
+    number: u64
+)
+    reaches |process|::StandardError
+{
+    mutable digits: [u8; 20];
+    let at: u64 = decimal(number, @mutable digits, 20u64);
+    |stderr|::ErrorConsole::write(name);
+    match at < 20u64 {
+        true -> |stderr|::ErrorConsole::write_line(@digits[at..]),
+        false -> {}
+    };
+
+    machine decimal(
+        value: u64,
+        digits: @mutable [u8; 20],
+        left: u64
+    ) -> u64
+        requires left > 0u64 && left <= 20u64
+        terminates by left
+        reaches none
+    {
+        digits[left - 1u64] = 48u8 + (value % 10u64) as u8;
+        transition {
+            left <= 1u64 || value < 10u64 -> left - 1u64,
+            _ -> decimal(value / 10u64, digits, left - 1u64)
+        }
+    }
+}
+
+machine read(
+    file: |fs|::File,
+    offset: u64,
+    dst: @mutable [u8]
+) -> bool8
+    blocks?
+    reaches |access|::FilesystemContentRead
+{
+    // Psi host file calls can write to a local buffer. Copy the bytes
+    // into the private page-backed FAT volume after each successful read.
+    mutable scratch: [u8; 65536];
+    blocks? fill(file, offset, dst, @mutable scratch[..])
+}
+
+machine fill(
+    file: |fs|::File,
+    offset: u64,
+    dst: @mutable [u8],
+    scratch: @mutable [u8]
+) -> bool8
+    blocks?
+    terminates by dst.length
+    reaches |access|::FilesystemContentRead
+{
+    let amount: u64 = match dst.length < scratch.length {
+        true -> dst.length,
+        false -> scratch.length
+    };
+    let n: u64 = match amount > 0u64 && amount <= scratch.length && offset < |catalog|::MAX_BYTES && dst.length <= |catalog|::MAX_BYTES - offset {
+        true ->
+            match blocks? |fs|::Filesystem::read_at(file, @mutable scratch[..amount], amount, offset as i64) {
+                |fs|::IoResult::Ok { count } ->
+                    match count <= amount && |slice|::copy_bytes_range(@scratch[..], dst, 0u64, 0u64, count) {
+                        true -> count,
+                        false -> 0u64
+                    },
+                _ -> 0u64
+            },
+        false -> 0u64
+    };
+    transition {
+        n == dst.length -> true,
+        n == 0u64 || n > dst.length -> false,
+        _ -> blocks? fill(file, offset +% n, @mutable dst[n..], scratch)
+    }
+}
+
+machine inspect(
+    data_bytes: @[u8],
+    arm: bool8
+) -> i32
+    reaches |process|::StandardError
+{
+    let volume: |fat|::Volume = match data_bytes.length >= 512u64 {
+        true -> |fat|::decode(data_bytes),
+        false -> |fat|::Volume { .. }
+    };
+    let kind: @[u8] = match volume.fat16 {
+        true -> "FAT16",
+        false -> "FAT12"
+    };
+    let loader: u64 = |fat|::loader(data_bytes, volume, arm);
+    let label: @[u8] = match arm {
+        true -> "EFI/BOOT/BOOTAA64.EFI bytes=",
+        false -> "EFI/BOOT/BOOTX64.EFI bytes="
+    };
+    let code: i32 = match {
+        volume.count == 0u64 -> fail("invalid or unsupported EFI boot volume, expected FAT12 or FAT16"),
+        loader == 0u64 -> fail("missing fallback application, invalid FAT chain or wrong PE architecture"),
+        _ -> {
+            |stderr|::ErrorConsole::write_line(kind);
+            print(label, loader);
+            0i32
+        }
+    };
+    code
+}
+
+machine run(
+    file: |fs|::File,
+    length: u64,
+    arm: bool8
+) -> i32
+    blocks?
+    reaches |process|::StandardError + |access|::FilesystemContentRead + |vm|::OsPageMemory
+{
+    mutable block: [u8; 4096];
+    let v: |catalog|::Volume = match length >= 38912u64 && length <= |catalog|::MAX_BYTES && blocks? read(file, 32768u64, @mutable block[..]) {
+        true -> |catalog|::volume(@block[..], length),
+        false -> |catalog|::Volume { .. }
+    };
+    let image: |catalog|::Image = match v.catalog != 0u64 && blocks? read(file, v.catalog <<% 11u64, @mutable block[..2048]) {
+        true -> |catalog|::locate(@block[..2048], v),
+        false -> |catalog|::Image { .. }
+    };
+    let code: i32 = match {
+        v.catalog == 0u64 -> fail("expected a complete ISO with El Torito boot record and at most 8 GiB"),
+        image.bytes == 0u64 -> fail("invalid catalog or missing no-emulation EFI boot image"),
+        _ ->
+            match |pages|::allocate_bytes(image.bytes) {
+                |pages|::ZeroedAllocation::<u8>::Failed -> fail("could not reserve EFI volume"),
+                |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
+                    mutable buffer: |pages|::PageBuffer<u8> = move storage;
+                    let bytes: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buffer);
+                    let ok: bool8 = bytes.length == image.bytes && blocks? read(file, image.lba <<% 11u64, bytes);
+                    let status: i32 = match ok {
+                        true -> {
+                            print("catalog_lba=", v.catalog);
+                            print("efi_lba=", image.lba);
+                            print("efi_bytes=", image.bytes);
+                            inspect(@bytes[..], arm)
+                        },
+                        false -> fail("short read of the EFI boot volume")
+                    };
+                    |pages|::release_plain::<u8>(move buffer);
+                    status
+                }
+            }
+    };
+    code
+}
+
+machine open(
+    path: @[u8],
+    arm: bool8
+) -> i32
+    blocks?
+    reaches |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    let size: u64 = match |b|::no_nul(path) {
+        true ->
+            match blocks? |fs|::Filesystem::metadata_path(path as + |paths|::Path) {
+                |fs|::MetadataResult::Ok { meta } ->
+                    match |fs|::metadata_is_file(@meta) && meta.length > 0 {
+                        true -> meta.length as u64,
+                        false -> 0u64
+                    },
+                _ -> 0u64
+            },
+        false -> 0u64
+    };
+    let code: i32 = match size != 0u64 && |b|::no_nul(path) {
+        true ->
+            match blocks? |fs|::Filesystem::open(path as + |paths|::Path) {
+                |fs|::OpenResult::Ok { file } -> {
+                    let status: i32 = blocks? run(file, size, arm);
+                    let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
+                    match closed in |fs|::UnitResult::Ok {
+                        true -> status,
+                        false -> fail("could not close image")
+                    }
+                },
+                _ -> fail("could not open image")
+            },
+        false -> fail("expected a regular ISO file")
+    };
+    code
+}
+
+public machine main()
+    blocks?
+    reaches |process|::ProcessArguments + |exit|::ProcessExit + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    mutable flag: [u8; 8];
+    mutable path: [u8; 4096];
+    mutable extra: [u8; 1];
+    let a: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable flag[..]);
+    let b: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2u64, @mutable path[..]);
+    let end: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(3u64, @mutable extra[..]);
+    let x64: bool8 = a in |args|::ArgumentRead::Ok && a.length == 5u64 && |slice|::bytes_equal(@flag[..5], "--x64");
+    let arm: bool8 = a in |args|::ArgumentRead::Ok && a.length == 7u64 && |slice|::bytes_equal(@flag[..7], "--arm64");
+    let code: i32 = match (x64 || arm) && b in |args|::ArgumentRead::Ok && b.length != 0u64 && b.length <= 4096u64 && end in |args|::ArgumentRead::End {
+        true -> blocks? open(@path[..b.length], arm),
+        false -> fail("usage: boot_media (--x64 | --arm64) IMAGE.iso")
+    };
+    |exit|::ProcessExit::exit_process(code);
+}

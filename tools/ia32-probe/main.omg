@@ -1,0 +1,70 @@
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/authority/filesystem_authority.omg as access;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/arguments/arguments.omg as args;
+use {osemu_images}/input.omg;
+use probe.omg;
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |exit|::ProcessExit
+{
+    mutable arg: [u8; 16];
+    let extra: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable arg[..]);
+    let code: i32 = match extra in |args|::ArgumentRead::End {
+        true -> blocks? |input|::bounded::<Overlay>("", 268435456u64),
+        false -> fail("usage: osemu_ia32_probe < initramfs > probe.initramfs")
+    };
+    |exit|::ProcessExit::exit_process(code);
+}
+
+Overlay satisfies |input|::Guest {
+    machine ram_size(
+        options: @[u8]
+    ) -> u64
+        reaches none
+    {
+        4096u64
+    }
+
+    machine start(
+        primary: @[u8],
+        secondary: @mutable [u8],
+        ram: @mutable [u8],
+        media: @mutable [u8],
+        options: @[u8]
+    ) -> i32
+        reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+    {
+        mutable overlay: [u8; 515];
+        let length: u64 = |probe|::append(@mutable overlay, primary.length);
+        let complete: bool8 = emit(primary) && emit(@overlay[0u64..length]);
+        transition complete {
+            true -> 0i32,
+            false -> fail("could not write the full initramfs")
+        }
+    }
+}
+
+machine emit(
+    data: @[u8]
+) -> bool8
+    reaches |process|::StandardOutput
+{
+    let result: |fs|::IoResult = |console|::Console::write_stdout_bytes(data);
+    result in |fs|::IoResult::Ok && result.count == data.length
+}
+
+machine fail(
+    message: @[u8]
+) -> i32
+    reaches |process|::StandardError
+{
+    |stderr|::ErrorConsole::write_line(message);
+    2i32
+}

@@ -1,0 +1,125 @@
+use {osemu_terminal}/grid.omg;
+use {osemu_terminal}/terminal.omg;
+use {osemu_terminal}/plain.omg;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {system}/arguments/arguments.omg as args;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg;
+use {system}/filesystem/filesystem.omg as fs;
+
+public data Size [copy] {
+    cols: u64;
+    rows: u64;
+}
+
+public machine parse(
+    text: @[u8]
+) -> Size
+    reaches none
+{
+    parse_part(text, 0u64, 0u64, 0u64)
+
+    machine parse_part(
+        text: @[u8],
+        i: u64,
+        cols: u64,
+        value: u64
+    ) -> Size
+        requires i <= text.length
+        terminates by text.length - i
+        reaches none
+    {
+        transition {
+            value > |grid|::WIDTH -> Size { .. },
+            i == text.length && cols > 0u64 && value > 0u64 && value <= |grid|::HEIGHT -> Size { cols: cols, rows: value },
+            i < text.length && text[i] == 120u8 && cols == 0u64 && value > 0u64 -> parse_part(text, i + 1u64, value, 0u64),
+            i < text.length && text[i] >= 48u8 && text[i] <= 57u8 -> parse_part(text, i + 1u64, cols, value *% 10u64 +% (text[i] as u64) -% 48u64),
+            _ -> Size { .. }
+        }
+    }
+}
+
+machine error(
+    message: @[u8]
+) -> i32
+    reaches |process|::StandardError
+{
+    |stderr|::ErrorConsole::write_line(message);
+    2i32
+}
+
+machine render<'a>(
+    s: @|grid|::Screen<'a>,
+    line: @mutable [u8],
+    row: u64
+) -> i32
+    requires row < s.rows
+    terminates by s.rows - row
+    reaches |process|::StandardOutput + |process|::StandardError
+{
+    let n: u64 = |plain|::row(s, row, line);
+    let ok: bool8 = match n < line.length {
+        true -> {
+            line[n] = 10u8;
+            let io: |fs|::IoResult = |console|::Console::write_stdout_bytes(@line[..n + 1u64]);
+            io in |fs|::IoResult::Ok && io.count == n + 1u64
+        },
+        false -> false
+    };
+    transition {
+        !ok -> error("cannot write terminal row"),
+        row + 1u64 < s.rows -> render(s, line, row + 1u64),
+        _ -> 0i32
+    }
+}
+
+machine ingest<'a>(
+    p: @mutable |terminal|::Parser,
+    s: @mutable |grid|::Screen<'a>,
+    buffer: @mutable [u8]
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError
+{
+    let read: |fs|::IoResult = blocks? |console|::Console::read_stdin_bytes(buffer);
+    let count: u64 = match read in |fs|::IoResult::Ok {
+        true -> read.count,
+        false -> 0u64
+    };
+    match count > 0u64 && count <= buffer.length {
+        true -> |terminal|::feed(p, s, @buffer[..count]),
+        false -> |terminal|::finish(p, s)
+    };
+    transition {
+        !(read in |fs|::IoResult::Ok) || count > buffer.length -> error("cannot read terminal transcript"),
+        count > 0u64 -> blocks? ingest(p, s, buffer),
+        s.rows > 0u64 -> render(@$s, buffer, 0u64),
+        _ -> error("invalid terminal dimensions")
+    }
+}
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |exit|::ProcessExit
+{
+    mutable arg: [u8; 16];
+    mutable buffer: [u8; 4096];
+    mutable cells: [|grid|::Cell; 20480];
+    let first: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable arg[..]);
+    let extra: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2u64, @mutable buffer[..]);
+    let dims: Size = match {
+        first in |args|::ArgumentRead::End -> Size { cols: 80u64, rows: 24u64 },
+        first in |args|::ArgumentRead::Ok && first.length <= 16u64 -> parse(@arg[..first.length]),
+        _ -> Size { .. }
+    };
+    mutable screen: |grid|::Screen = |grid|::create(@mutable cells[..], dims.cols, dims.rows);
+    mutable parser: |terminal|::Parser = |terminal|::Parser { .. };
+    let code: i32 = match screen.rows != 0u64 && extra in |args|::ArgumentRead::End {
+        true -> blocks? ingest(@mutable parser, @mutable screen, @mutable buffer[..]),
+        false -> error("usage: terminal_grid [COLSxROWS] < serial.log  (default 80x24, maximum 160x64)")
+    };
+    |exit|::ProcessExit::exit_process(code);
+}

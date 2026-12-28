@@ -1,0 +1,240 @@
+use grid.omg;
+use terminal.omg;
+use plain.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public trait TerminalTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine equal<'a>(
+    s: @|grid|::Screen<'a>,
+    y: u64,
+    want: @[u8]
+)
+    crashes? Trap
+{
+    mutable line: [u8; 640];
+    let n: u64 = |plain|::row(s, y, @mutable line[..]);
+    check(n <= 640u64 && |slice|::bytes_equal(@line[..n], want));
+}
+
+machine esc<'a>(
+    p: @mutable |terminal|::Parser,
+    s: @mutable |grid|::Screen<'a>,
+    seq: @[u8]
+)
+    reaches none
+{
+    |terminal|::byte(p, s, 27u8);
+    |terminal|::feed(p, s, seq)
+}
+
+machine wrap_and_controls()
+    satisfies TerminalTests::run
+{
+    mutable cells: [|grid|::Cell; 24];
+    mutable s: |grid|::Screen = |grid|::create(@mutable cells[..], 4u64, 3u64);
+    mutable p: |terminal|::Parser = |terminal|::Parser { .. };
+    |terminal|::feed(@mutable p, @mutable s, "abcd");
+    check(s.cursor.pending && s.cursor.y == 0u64);
+    |terminal|::feed(@mutable p, @mutable s, "e\rxy\r\n1234");
+    equal(@s, 0u64, "abcd");
+    equal(@s, 1u64, "xy");
+    equal(@s, 2u64, "1234");
+    |terminal|::feed(@mutable p, @mutable s, "5");
+    equal(@s, 0u64, "xy");
+    equal(@s, 1u64, "1234");
+    equal(@s, 2u64, "5");
+    |terminal|::byte(@mutable p, @mutable s, 8u8);
+    |terminal|::feed(@mutable p, @mutable s, "6");
+    equal(@s, 2u64, "6");
+}
+
+machine cursor_and_editing()
+    satisfies TerminalTests::run
+{
+    mutable cells: [|grid|::Cell; 60];
+    mutable s: |grid|::Screen = |grid|::create(@mutable cells[..], 10u64, 3u64);
+    mutable p: |terminal|::Parser = |terminal|::Parser { .. };
+    |terminal|::feed(@mutable p, @mutable s, "1\t9");
+    equal(@s, 0u64, "1       9");
+    esc(@mutable p, @mutable s, "[2;1Habcdef");
+    esc(@mutable p, @mutable s, "[3D");
+    esc(@mutable p, @mutable s, "[2@X");
+    equal(@s, 1u64, "abcX def");
+    esc(@mutable p, @mutable s, "[2P");
+    equal(@s, 1u64, "abcXef");
+    esc(@mutable p, @mutable s, "[s");
+    esc(@mutable p, @mutable s, "[H");
+    esc(@mutable p, @mutable s, "[K");
+    equal(@s, 0u64, "");
+    esc(@mutable p, @mutable s, "[u");
+    esc(@mutable p, @mutable s, "[4hY");
+    equal(@s, 1u64, "abcXYef");
+    esc(@mutable p, @mutable s, "[4l");
+    esc(@mutable p, @mutable s, "[X");
+    equal(@s, 1u64, "abcXY f");
+    esc(@mutable p, @mutable s, "[1K");
+    equal(@s, 1u64, "      f");
+    esc(@mutable p, @mutable s, "[2J");
+    equal(@s, 1u64, "");
+    check(s.cursor.x == 5u64 && s.cursor.y == 1u64);
+}
+
+machine scroll_region()
+    satisfies TerminalTests::run
+{
+    mutable cells: [|grid|::Cell; 32];
+    mutable s: |grid|::Screen = |grid|::create(@mutable cells[..], 4u64, 4u64);
+    mutable p: |terminal|::Parser = |terminal|::Parser { .. };
+    |terminal|::feed(@mutable p, @mutable s, "head\r\nB\r\nC\r\nfoot");
+    esc(@mutable p, @mutable s, "[2;3r");
+    esc(@mutable p, @mutable s, "[?6h");
+    esc(@mutable p, @mutable s, "[2;1HD\r\nE");
+    equal(@s, 0u64, "head");
+    equal(@s, 1u64, "D");
+    equal(@s, 2u64, "E");
+    equal(@s, 3u64, "foot");
+    esc(@mutable p, @mutable s, "[H");
+    esc(@mutable p, @mutable s, "MA");
+    equal(@s, 1u64, "A");
+    equal(@s, 2u64, "D");
+    esc(@mutable p, @mutable s, "[M");
+    equal(@s, 1u64, "D");
+    equal(@s, 2u64, "");
+    esc(@mutable p, @mutable s, "[L");
+    equal(@s, 1u64, "");
+    equal(@s, 2u64, "D");
+    equal(@s, 3u64, "foot");
+    esc(@mutable p, @mutable s, "[999999999999999999;999999H!");
+    equal(@s, 2u64, "D  !");
+}
+
+machine alternate_and_attributes()
+    satisfies TerminalTests::run
+{
+    mutable cells: [|grid|::Cell; 32];
+    mutable s: |grid|::Screen = |grid|::create(@mutable cells[..], 8u64, 2u64);
+    mutable p: |terminal|::Parser = |terminal|::Parser { .. };
+    |terminal|::feed(@mutable p, @mutable s, "old");
+    esc(@mutable p, @mutable s, "[?1049h");
+    esc(@mutable p, @mutable s, "[?7;25l");
+    check(!s.visible && !s.wrap && s.alternate);
+    esc(@mutable p, @mutable s, "[1;4;93;41mN");
+    let cell: |grid|::Cell = |grid|::get(@s, 0u64, 0u64);
+    check(cell.style == (|grid|::BOLD | |grid|::UNDERLINE | 267u32));
+    esc(@mutable p, @mutable s, "[0;38;2;255;0;0;48;5;43mE");
+    check(|grid|::get(@s, 1u64, 0u64).style == (196u32 | (43u32 << 8u32)));
+    esc(@mutable p, @mutable s, "[0;8mH");
+    esc(@mutable p, @mutable s, "[28mW123456789");
+    equal(@s, 0u64, "NE W1239");
+    esc(@mutable p, @mutable s, "[?1049l!");
+    equal(@s, 0u64, "old!");
+    esc(@mutable p, @mutable s, "c");
+    check(s.visible && s.wrap && !s.alternate && s.cursor.style == |grid|::NORMAL);
+    equal(@s, 0u64, "");
+}
+
+machine unicode_and_fragments()
+    satisfies TerminalTests::run
+{
+    mutable cells: [|grid|::Cell; 64];
+    mutable s: |grid|::Screen = |grid|::create(@mutable cells[..], 16u64, 2u64);
+    mutable p: |terminal|::Parser = |terminal|::Parser { .. };
+    esc(@mutable p, @mutable s, "[2;");
+    |terminal|::feed(@mutable p, @mutable s, "2H");
+    |terminal|::byte(@mutable p, @mutable s, 195u8);
+    check(s.cursor.x == 1u64);
+    |terminal|::byte(@mutable p, @mutable s, 169u8);
+    esc(@mutable p, @mutable s, "(0lqk");
+    esc(@mutable p, @mutable s, "(B");
+    |terminal|::feed(@mutable p, @mutable s, "█𐍈");
+    equal(@s, 1u64, " é┌─┐█𐍈");
+    check(|grid|::get(@s, 6u64, 1u64).scalar == 0x10348u32);
+    |terminal|::byte(@mutable p, @mutable s, 226u8);
+    |terminal|::feed(@mutable p, @mutable s, "X");
+    |terminal|::byte(@mutable p, @mutable s, 240u8);
+    |terminal|::finish(@mutable p, @mutable s);
+    equal(@s, 1u64, " é┌─┐█𐍈�X�");
+}
+
+machine ignored_controls()
+    satisfies TerminalTests::run
+{
+    mutable cells: [|grid|::Cell; 64];
+    mutable s: |grid|::Screen = |grid|::create(@mutable cells[..], 16u64, 2u64);
+    mutable p: |terminal|::Parser = |terminal|::Parser { .. };
+    |terminal|::feed(@mutable p, @mutable s, "a");
+    esc(@mutable p, @mutable s, "]0;title");
+    |terminal|::byte(@mutable p, @mutable s, 7u8);
+    |terminal|::feed(@mutable p, @mutable s, "b");
+    esc(@mutable p, @mutable s, "Pignored");
+    esc(@mutable p, @mutable s, "\\c");
+    esc(@mutable p, @mutable s, "[31;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1md");
+    esc(@mutable p, @mutable s, "[12");
+    |terminal|::finish(@mutable p, @mutable s);
+    equal(@s, 0u64, "abcd");
+    check(s.cursor.style == |grid|::NORMAL && p.state == 0u8);
+}
+
+machine bounded_buffers()
+    satisfies TerminalTests::run
+{
+    check(|grid|::required(160u64, 64u64) == 20480u64);
+    check(|grid|::required(161u64, 10u64) == 0u64 && |grid|::required(80u64, 0u64) == 0u64);
+    mutable cells: [|grid|::Cell; 7];
+    mutable s: |grid|::Screen = |grid|::create(@mutable cells[..], 2u64, 2u64);
+    mutable p: |terminal|::Parser = |terminal|::Parser { .. };
+    |terminal|::feed(@mutable p, @mutable s, "invalid");
+    check(s.rows == 0u64 && |grid|::get(@s, 0u64, 0u64).scalar == 32u32);
+}
+
+machine wrapped_page_operations()
+    satisfies TerminalTests::run
+{
+    mutable cells: [|grid|::Cell; 32];
+    mutable s: |grid|::Screen = |grid|::create(@mutable cells[..], 4u64, 4u64);
+    mutable p: |terminal|::Parser = |terminal|::Parser { .. };
+    |terminal|::feed(@mutable p, @mutable s, "A\r\nB\r\nC\r\nD\r\nE\r\nF");
+    equal(@s, 0u64, "C");
+    equal(@s, 1u64, "D");
+    equal(@s, 2u64, "E");
+    equal(@s, 3u64, "F");
+    esc(@mutable p, @mutable s, "[?1049hX");
+    equal(@s, 0u64, "X");
+    equal(@s, 3u64, "");
+    esc(@mutable p, @mutable s, "[?1049l!");
+    equal(@s, 0u64, "C");
+    equal(@s, 3u64, "F!");
+    esc(@mutable p, @mutable s, "[2;3r");
+    esc(@mutable p, @mutable s, "[T");
+    equal(@s, 0u64, "C");
+    equal(@s, 1u64, "");
+    equal(@s, 2u64, "D");
+    equal(@s, 3u64, "F!");
+    esc(@mutable p, @mutable s, "[r");
+    esc(@mutable p, @mutable s, "[T");
+    equal(@s, 0u64, "");
+    equal(@s, 1u64, "C");
+    equal(@s, 2u64, "");
+    equal(@s, 3u64, "D");
+}

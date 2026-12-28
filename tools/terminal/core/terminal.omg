@@ -1,0 +1,506 @@
+// Incremental ANSI/DEC terminal parser. The parser and both screen
+// buffers belong to the caller. Packet boundaries have no meaning.
+use grid.omg;
+
+const GROUND: u8 = 0u8;
+const ESCAPE: u8 = 1u8;
+const CSI: u8 = 2u8;
+const STRING: u8 = 3u8;
+const STRING_ESC: u8 = 4u8;
+const CHARSET: u8 = 5u8;
+const IGNORE: u8 = 6u8;
+
+public data Parser [copy] {
+    state: u8;
+    params: [u64; 16];
+    last: u64;
+    dec: bool8;
+    skip: bool8;
+    remaining: u8;
+    code: u32;
+    least: u32;
+}
+
+public machine feed<'a>(
+    p: @mutable Parser,
+    s: @mutable |grid|::Screen<'a>,
+    data_bytes: @[u8]
+)
+    terminates by data_bytes.length
+    reaches none
+{
+    match data_bytes.length > 0u64 {
+        true -> byte(p, s, data_bytes[0]),
+        false -> {}
+    };
+    transition data_bytes.length > 0u64 {
+        true -> feed(p, s, @data_bytes[1u64..]),
+        false -> {}
+    }
+}
+
+public machine finish<'a>(
+    p: @mutable Parser,
+    s: @mutable |grid|::Screen<'a>
+)
+    reaches none
+{
+    match p.remaining != 0u8 {
+        true -> |grid|::put(s, 0xFFFDu32),
+        false -> {}
+    };
+    $p = Parser { .. };
+}
+
+public machine byte<'a>(
+    p: @mutable Parser,
+    s: @mutable |grid|::Screen<'a>,
+    b: u8
+)
+    reaches none
+{
+    let next: bool8 = b >= 128u8 && b < 192u8;
+    match p.remaining > 0u8 && !next {
+        true -> {
+            p.remaining = 0u8;
+            |grid|::put(s, 0xFFFDu32);
+        },
+        false -> {}
+    };
+    match {
+        p.remaining > 0u8 -> {
+            p.code = (p.code <<% 6u32) | ((b & 63u8) as u32);
+            p.remaining = p.remaining -% 1u8;
+            let c: u32 = p.code;
+            match p.remaining == 0u8 {
+                true -> {
+                    let valid: bool8 = c >= p.least && c >= 160u32 && c <= 0x10FFFFu32 && (c < 0xD800u32 || c > 0xDFFFu32);
+                    match valid {
+                        true -> |grid|::put(s, c),
+                        false -> |grid|::put(s, 0xFFFDu32)
+                    };
+                },
+                false -> {}
+            };
+        },
+        p.state == STRING || p.state == STRING_ESC -> {
+            p.state = match {
+                b == 7u8 || b == 24u8 || b == 26u8 || (p.state == STRING_ESC && b == 92u8) -> GROUND,
+                b == 27u8 -> STRING_ESC,
+                _ -> STRING
+            };
+        },
+        b == 27u8 -> {
+            p.state = ESCAPE;
+        },
+        b == 24u8 || b == 26u8 -> {
+            p.state = GROUND;
+        },
+        b == 127u8 || s.rows == 0u64 || s.columns == 0u64 -> {},
+        b < 32u8 -> control(s, b),
+        p.state == ESCAPE -> escape(p, s, b),
+        p.state == CSI -> sequence(p, s, b),
+        p.state == CHARSET -> {
+            s.graphics = b == 48u8;
+            p.state = GROUND;
+        },
+        p.state == IGNORE -> {
+            p.state = GROUND;
+        },
+        b < 128u8 -> |grid|::put(s, b as u32),
+        b >= 194u8 && b <= 223u8 -> {
+            p.remaining = 1u8;
+            p.least = 128u32;
+            p.code = (b & 31u8) as u32;
+        },
+        b >= 224u8 && b <= 239u8 -> {
+            p.remaining = 2u8;
+            p.least = 2048u32;
+            p.code = (b & 15u8) as u32;
+        },
+        b >= 240u8 && b <= 244u8 -> {
+            p.remaining = 3u8;
+            p.least = 65536u32;
+            p.code = (b & 7u8) as u32;
+        },
+        _ -> |grid|::put(s, 0xFFFDu32)
+    };
+}
+
+machine control<'a>(
+    s: @mutable |grid|::Screen<'a>,
+    b: u8
+)
+    reaches none
+{
+    match b {
+        8u8 -> {
+            s.cursor.pending = false;
+            match s.cursor.x > 0u64 {
+                true -> {
+                    s.cursor.x = s.cursor.x -% 1u64;
+                },
+                false -> {}
+            };
+        },
+        9u8 -> {
+            s.cursor.pending = false;
+            s.cursor.x = |grid|::minimum(((s.cursor.x >> 3u64) +% 1u64) <<% 3u64, s.columns -% 1u64);
+        },
+        10u8 -> |grid|::index(s, false),
+        11u8 -> |grid|::index(s, false),
+        12u8 -> |grid|::index(s, false),
+        13u8 -> {
+            s.cursor.pending = false;
+            s.cursor.x = 0u64;
+        },
+        14u8 -> {
+            s.graphics = true;
+        },
+        15u8 -> {
+            s.graphics = false;
+        },
+        _ -> {}
+    };
+}
+
+machine escape<'a>(
+    p: @mutable Parser,
+    s: @mutable |grid|::Screen<'a>,
+    b: u8
+)
+    reaches none
+{
+    p.state = GROUND;
+    match {
+        b == 91u8 -> {
+            $p = Parser { state: CSI, .. };
+        },
+        b == 93u8 || b == 80u8 || b == 94u8 || b == 95u8 || b == 88u8 -> {
+            p.state = STRING;
+        },
+        b == 40u8 -> {
+            p.state = CHARSET;
+        },
+        b >= 32u8 && b < 48u8 -> {
+            p.state = IGNORE;
+        },
+        b == 55u8 -> {
+            s.saved = s.cursor;
+        },
+        b == 56u8 -> {
+            s.cursor = s.saved;
+        },
+        b == 68u8 -> |grid|::index(s, false),
+        b == 69u8 -> {
+            s.cursor.x = 0u64;
+            |grid|::index(s, false);
+        },
+        b == 77u8 -> |grid|::index(s, true),
+        b == 99u8 -> |grid|::reset(s),
+        _ -> {}
+    };
+}
+
+machine sequence<'a>(
+    p: @mutable Parser,
+    s: @mutable |grid|::Screen<'a>,
+    b: u8
+)
+    reaches none
+{
+    let i: u64 = p.last;
+    match {
+        b >= 64u8 && b <= 126u8 -> {
+            p.state = GROUND;
+            match !p.skip {
+                true -> apply(@$p, s, b),
+                false -> {}
+            };
+        },
+        b >= 48u8 && b <= 57u8 && i < 16u64 -> {
+            p.params[i] = |grid|::minimum(p.params[i] *% 10u64 +% (b as u64) -% 48u64, 65535u64);
+        },
+        b == 59u8 && i < 15u64 -> {
+            p.last = i +% 1u64;
+        },
+        b == 63u8 && i == 0u64 && p.params[0] == 0u64 -> {
+            p.dec = true;
+        },
+        _ -> {
+            p.skip = true;
+        }
+    };
+}
+
+machine count(
+    value: u64
+) -> u64
+    reaches none
+{
+    transition value == 0u64 {
+        true -> 1u64,
+        false -> value
+    }
+}
+
+machine home<'a>(
+    s: @mutable |grid|::Screen<'a>
+)
+    reaches none
+{
+    s.cursor.x = 0u64;
+    s.cursor.y = match s.origin {
+        true -> s.top,
+        false -> 0u64
+    };
+    s.cursor.pending = false;
+}
+
+machine mode<'a>(
+    p: @Parser,
+    s: @mutable |grid|::Screen<'a>,
+    enabled: bool8,
+    i: u64
+)
+    requires i < 16u64
+    terminates by 16u64 - i
+    reaches none
+{
+    let v: u64 = p.params[i];
+    match {
+        !p.dec && v == 4u64 -> {
+            s.insert = enabled;
+        },
+        !p.dec -> {},
+        v == 25u64 -> {
+            s.visible = enabled;
+        },
+        v == 7u64 -> {
+            s.wrap = enabled;
+            s.cursor.pending = false;
+        },
+        v == 6u64 -> {
+            s.origin = enabled;
+            home(s);
+        },
+        v == 1048u64 && enabled -> {
+            s.saved = s.cursor;
+        },
+        v == 1048u64 -> {
+            s.cursor = s.saved;
+        },
+        (v == 1049u64 || v == 1047u64 || v == 47u64) && s.alternate != enabled -> {
+            s.alternate = enabled;
+            match enabled {
+                true -> {
+                    s.primary = s.cursor;
+                    s.primary_head = s.head;
+                    s.head = 0u64;
+                    home(s);
+                    let end: u64 = s.rows *% s.columns;
+                    |grid|::blank(s, 0u64, end);
+                },
+                false -> {
+                    s.cursor = s.primary;
+                    s.head = s.primary_head;
+                }
+            };
+        },
+        _ -> {}
+    };
+    transition i < p.last && i < 15u64 {
+        true -> mode(p, s, enabled, i + 1u64),
+        false -> {}
+    }
+}
+
+machine apply<'a>(
+    p: @Parser,
+    s: @mutable |grid|::Screen<'a>,
+    b: u8
+)
+    reaches none
+{
+    let x: u64 = s.cursor.x;
+    let y: u64 = s.cursor.y;
+    let w: u64 = s.columns;
+    let h: u64 = s.rows;
+    let low: u64 = match s.origin {
+        true -> s.top,
+        false -> 0u64
+    };
+    let high: u64 = match s.origin {
+        true -> s.bottom -% 1u64,
+        false -> h -% 1u64
+    };
+    let row: u64 = y *% w;
+    let at: u64 = row +% x;
+    let end: u64 = row +% w;
+    let arg: u64 = p.params[0];
+    let n: u64 = count(arg);
+    let next: u64 = p.params[1];
+    let col: u64 = |grid|::minimum(n, w) -% 1u64;
+    let line: u64 = |grid|::minimum(low +% n -% 1u64, high);
+    match !p.dec && ((b >= 64u8 && b <= 84u8) || b == 88u8 || b == 100u8) {
+        true -> {
+            s.cursor.pending = false;
+        },
+        false -> {}
+    };
+    match {
+        b == 104u8 || b == 108u8 -> mode(p, s, b == 104u8, 0u64),
+        p.dec -> {},
+        b == 109u8 -> {
+            s.cursor.style = rendition(p, s.cursor.style, 0u64);
+        },
+        b == 72u8 || b == 102u8 -> {
+            s.cursor.pending = false;
+            s.cursor.y = line;
+            s.cursor.x = |grid|::minimum(count(next), w) -% 1u64;
+        },
+        b == 65u8 || b == 70u8 -> {
+            s.cursor.y = match y < low {
+                true -> low,
+                false -> y -% |grid|::minimum(y -% low, n)
+            };
+            match b == 70u8 {
+                true -> {
+                    s.cursor.x = 0u64;
+                },
+                false -> {}
+            };
+        },
+        b == 66u8 || b == 69u8 -> {
+            s.cursor.y = |grid|::minimum(high, y +% n);
+            match b == 69u8 {
+                true -> {
+                    s.cursor.x = 0u64;
+                },
+                false -> {}
+            };
+        },
+        b == 67u8 -> {
+            s.cursor.x = |grid|::minimum(w -% 1u64, x +% n);
+        },
+        b == 68u8 -> {
+            s.cursor.x = x -% |grid|::minimum(x, n);
+        },
+        b == 71u8 -> {
+            s.cursor.x = col;
+        },
+        b == 100u8 -> {
+            s.cursor.y = line;
+        },
+        b == 74u8 && arg == 0u64 -> |grid|::blank(s, at, w *% h),
+        b == 74u8 && arg == 1u64 -> |grid|::blank(s, 0u64, at +% 1u64),
+        b == 74u8 && arg == 2u64 -> |grid|::blank(s, 0u64, w *% h),
+        b == 75u8 && arg == 0u64 -> |grid|::blank(s, at, end),
+        b == 75u8 && arg == 1u64 -> |grid|::blank(s, row, at +% 1u64),
+        b == 75u8 && arg == 2u64 -> |grid|::blank(s, row, end),
+        b == 88u8 -> |grid|::blank(s, at, |grid|::minimum(at +% n, end)),
+        b == 64u8 || b == 80u8 -> |grid|::shift(s, at, end, n, b == 64u8),
+        b == 76u8 || b == 77u8 -> |grid|::scroll(s, y, n, b == 76u8),
+        b == 83u8 || b == 84u8 -> {
+            let first: u64 = s.top;
+            |grid|::scroll(s, first, n, b == 84u8);
+        },
+        b == 115u8 -> {
+            s.saved = s.cursor;
+        },
+        b == 117u8 -> {
+            s.cursor = s.saved;
+        },
+        b == 114u8 && n <= h && (next == 0u64 || (next >= n && next <= h)) -> {
+            s.top = n -% 1u64;
+            s.bottom = match next == 0u64 {
+                true -> h,
+                false -> next
+            };
+            home(s);
+        },
+        _ -> {}
+    };
+}
+
+machine palette(
+    style: u32,
+    value: u64,
+    fg: bool8
+) -> u32
+    reaches none
+{
+    let color: u32 = (value & 255u64) as u32;
+    transition fg {
+        true -> (style & 0xFFFFFF00u32) | color,
+        false -> (style & 0xFFFF00FFu32) | (color <<% 8u32)
+    }
+}
+
+machine quantize(
+    c: u64
+) -> u64
+    reaches none
+{
+    (|grid|::minimum(c, 255u64) *% 5u64 +% 127u64) / 255u64
+}
+
+machine rendition(
+    p: @Parser,
+    style: u32,
+    i: u64
+) -> u32
+    requires i < 16u64
+    terminates by 16u64 - i
+    reaches none
+{
+    let v: u64 = p.params[i];
+    let ext: bool8 = (v == 38u64 || v == 48u64) && i < p.last && i < 15u64;
+    let kind: u64 = match ext && i < 15u64 {
+        true -> p.params[i + 1u64],
+        false -> 0u64
+    };
+    let extra: u64 = match {
+        kind == 5u64 -> 2u64,
+        kind == 2u64 -> 4u64,
+        ext -> 1u64,
+        _ -> 0u64
+    };
+    let next: u32 = match {
+        kind == 5u64 && i <= 13u64 && i + 2u64 <= p.last -> palette(style, p.params[i + 2u64], v == 38u64),
+        kind == 2u64 && i <= 11u64 && i + 4u64 <= p.last -> {
+            let r: u64 = quantize(p.params[i + 2u64]);
+            let g: u64 = quantize(p.params[i + 3u64]);
+            let b: u64 = quantize(p.params[i + 4u64]);
+            palette(style, 16u64 +% 36u64 *% r +% 6u64 *% g +% b, v == 38u64)
+        },
+        v >= 30u64 && v <= 37u64 -> palette(style, v -% 30u64, true),
+        v >= 40u64 && v <= 47u64 -> palette(style, v -% 40u64, false),
+        v >= 90u64 && v <= 97u64 -> palette(style, v -% 82u64, true),
+        v >= 100u64 && v <= 107u64 -> palette(style, v -% 92u64, false),
+        v == 39u64 -> palette(style, 7u64, true),
+        v == 49u64 -> palette(style, 0u64, false),
+        v == 0u64 -> |grid|::NORMAL,
+        v == 1u64 -> style | |grid|::BOLD,
+        v == 2u64 -> style | |grid|::FAINT,
+        v == 3u64 -> style | |grid|::ITALIC,
+        v == 4u64 -> style | |grid|::UNDERLINE,
+        v == 5u64 -> style | |grid|::BLINK,
+        v == 7u64 -> style | |grid|::INVERSE,
+        v == 8u64 -> style | |grid|::CONCEAL,
+        v == 9u64 -> style | |grid|::STRIKE,
+        v == 22u64 -> style & (0xFFFFFFFFu32 ^ (|grid|::BOLD | |grid|::FAINT)),
+        v == 23u64 -> style & (0xFFFFFFFFu32 ^ |grid|::ITALIC),
+        v == 24u64 -> style & (0xFFFFFFFFu32 ^ |grid|::UNDERLINE),
+        v == 25u64 -> style & (0xFFFFFFFFu32 ^ |grid|::BLINK),
+        v == 27u64 -> style & (0xFFFFFFFFu32 ^ |grid|::INVERSE),
+        v == 28u64 -> style & (0xFFFFFFFFu32 ^ |grid|::CONCEAL),
+        v == 29u64 -> style & (0xFFFFFFFFu32 ^ |grid|::STRIKE),
+        _ -> style
+    };
+    let j: u64 = i +% extra +% 1u64;
+    transition j > i && j < 16u64 && j <= p.last {
+        true -> rendition(p, next, j),
+        false -> next
+    }
+}

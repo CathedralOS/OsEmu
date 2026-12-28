@@ -1,0 +1,340 @@
+// A UART writes bytes into a caller-owned pair of terminal pages.
+// Row and column coordinates are zero-based. Styles are packed as
+// foreground, background (8-bit palette indices), then rendition flags.
+public const NORMAL: u32 = 7u32;
+public const BOLD: u32 = 65536u32;
+public const FAINT: u32 = 131072u32;
+public const ITALIC: u32 = 262144u32;
+public const UNDERLINE: u32 = 524288u32;
+public const BLINK: u32 = 1048576u32;
+public const INVERSE: u32 = 2097152u32;
+public const CONCEAL: u32 = 4194304u32;
+public const STRIKE: u32 = 8388608u32;
+public const WIDTH: u64 = 160u64;
+public const HEIGHT: u64 = 64u64;
+
+public data Cell [copy] {
+    scalar: u32;
+    style: u32;
+}
+
+public data Cursor [copy] {
+    x: u64;
+    y: u64;
+    style: u32;
+    pending: bool8;
+}
+
+public data Screen<'a> {
+    cells: @'a mutable [Cell];
+    columns: u64;
+    rows: u64;
+    // The top row can wrap within the current page. This makes serial
+    // log scrolling proportional to the newly exposed rows.
+    head: u64;
+    primary_head: u64;
+    top: u64;
+    bottom: u64;
+    cursor: Cursor;
+    saved: Cursor;
+    primary: Cursor;
+    alternate: bool8;
+    visible: bool8;
+    wrap: bool8;
+    origin: bool8;
+    insert: bool8;
+    graphics: bool8;
+}
+
+public machine required(
+    columns: u64,
+    rows: u64
+) -> u64
+    reaches none
+{
+    transition columns > 0u64 && columns <= WIDTH && rows > 0u64 && rows <= HEIGHT {
+        true -> columns *% rows *% 2u64,
+        false -> 0u64
+    }
+}
+
+public machine create<'a>(
+    cells: @'a mutable [Cell],
+    columns: u64,
+    rows: u64
+) -> Screen<'a>
+    reaches none
+{
+    let size: u64 = required(columns, rows);
+    let ok: bool8 = size != 0u64 && size <= cells.length;
+    let w: u64 = match ok {
+        true -> columns,
+        false -> 0u64
+    };
+    let h: u64 = match ok {
+        true -> rows,
+        false -> 0u64
+    };
+    mutable s: Screen<'a> = Screen { cells: cells, columns: w, rows: h, .. };
+    reset(@mutable s);
+    s
+}
+
+public machine reset<'a>(
+    s: @mutable Screen<'a>
+)
+    reaches none
+{
+    s.cursor = Cursor { style: NORMAL, .. };
+    s.primary = s.cursor;
+    s.saved = s.cursor;
+    s.alternate = false;
+    s.head = 0u64;
+    s.primary_head = 0u64;
+    s.visible = true;
+    s.wrap = true;
+    s.origin = false;
+    s.insert = false;
+    s.graphics = false;
+    s.top = 0u64;
+    s.bottom = s.rows;
+    blank(s, 0u64, s.columns *% s.rows);
+}
+
+machine slot(
+    index: u64,
+    head: u64,
+    total: u64
+) -> u64
+    reaches none
+{
+    let position: u64 = index +% head;
+    transition position >= total {
+        true -> position -% total,
+        false -> position
+    }
+}
+
+public machine get<'a>(
+    s: @Screen<'a>,
+    x: u64,
+    y: u64
+) -> Cell
+    reaches none
+{
+    let offset: u64 = match s.alternate {
+        true -> s.rows *% s.columns,
+        false -> 0u64
+    };
+    let i: u64 = offset +% slot(y *% s.columns +% x, s.head, s.columns *% s.rows);
+    transition x < s.columns && y < s.rows && i < s.cells.length {
+        true -> s.cells[i],
+        false -> Cell { scalar: 32u32, style: NORMAL }
+    }
+}
+
+public machine minimum(
+    a: u64,
+    b: u64
+) -> u64
+    reaches none
+{
+    transition a < b {
+        true -> a,
+        false -> b
+    }
+}
+
+// Shift [first,end) in logical row order, including row moves. Traverse
+// backward for insertions so overlapping copies retain the original cells.
+public machine shift<'a>(
+    s: @mutable Screen<'a>,
+    first: u64,
+    end: u64,
+    count: u64,
+    insert: bool8
+)
+    reaches none
+{
+    let offset: u64 = match s.alternate {
+        true -> s.rows *% s.columns,
+        false -> 0u64
+    };
+    let total: u64 = s.rows *% s.columns;
+    let head: u64 = s.head;
+    let empty: Cell = Cell { scalar: 32u32, style: s.cursor.style };
+    let stop: u64 = offset +% total;
+    transition first < end && end <= total && offset < stop && stop <= s.cells.length {
+        true -> move_cells(@mutable s.cells[offset..stop], head, first, end, count, insert, empty, end - first),
+        false -> {}
+    }
+
+    machine move_cells(
+        cells: @mutable [Cell],
+        head: u64,
+        first: u64,
+        end: u64,
+        count: u64,
+        insert: bool8,
+        empty: Cell,
+        left: u64
+    )
+        terminates by left
+        reaches none
+    {
+        let at: u64 = match insert {
+            true -> first +% left -% 1u64,
+            false -> end -% left
+        };
+        let from: u64 = match insert {
+            true -> at -% count,
+            false -> at +% count
+        };
+        let source: u64 = slot(from, head, cells.length);
+        let dest: u64 = slot(at, head, cells.length);
+        let value: Cell = match from >= first && from < end && source < cells.length {
+            true -> cells[source],
+            false -> empty
+        };
+        match dest < cells.length {
+            true -> {
+                cells[dest] = value;
+            },
+            false -> {}
+        };
+        transition left > 1u64 {
+            true -> move_cells(cells, head, first, end, count, insert, empty, left - 1u64),
+            false -> {}
+        }
+    }
+}
+
+public machine blank<'a>(
+    s: @mutable Screen<'a>,
+    first: u64,
+    end: u64
+)
+    reaches none
+{
+    shift(s, first, end, end -% first, false)
+}
+
+public machine scroll<'a>(
+    s: @mutable Screen<'a>,
+    first: u64,
+    lines: u64,
+    down: bool8
+)
+    reaches none
+{
+    let w: u64 = s.columns;
+    let end: u64 = s.bottom;
+    match {
+        first == 0u64 && s.top == 0u64 && end == s.rows && lines < end -> {
+            let total: u64 = end *% w;
+            let n: u64 = lines *% w;
+            let delta: u64 = match down {
+                true -> total -% n,
+                false -> n
+            };
+            s.head = slot(delta, s.head, total);
+            match down {
+                true -> blank(s, 0u64, n),
+                false -> blank(s, total -% n, total)
+            };
+        },
+        first >= s.top && first < end -> shift(s, first *% w, end *% w, lines *% w, down),
+        _ -> {}
+    };
+}
+
+public machine index<'a>(
+    s: @mutable Screen<'a>,
+    reverse: bool8
+)
+    reaches none
+{
+    let y: u64 = s.cursor.y;
+    let top: u64 = s.top;
+    match {
+        reverse && y == top -> scroll(s, top, 1u64, true),
+        reverse && y > 0u64 -> {
+            s.cursor.y = y - 1u64;
+        },
+        reverse -> {},
+        y +% 1u64 == s.bottom -> scroll(s, top, 1u64, false),
+        y +% 1u64 < s.rows -> {
+            s.cursor.y = y +% 1u64;
+        },
+        _ -> {}
+    };
+    s.cursor.pending = false;
+}
+
+machine line_art(
+    code: u32
+) -> u32
+    reaches none
+{
+    transition code {
+        96u32 -> 9670u32,
+        97u32 -> 9618u32,
+        106u32 -> 9496u32,
+        107u32 -> 9488u32,
+        108u32 -> 9484u32,
+        109u32 -> 9492u32,
+        110u32 -> 9532u32,
+        113u32 -> 9472u32,
+        116u32 -> 9500u32,
+        117u32 -> 9508u32,
+        118u32 -> 9524u32,
+        119u32 -> 9516u32,
+        120u32 -> 9474u32,
+        _ -> code
+    }
+}
+
+public machine put<'a>(
+    s: @mutable Screen<'a>,
+    code: u32
+)
+    reaches none
+{
+    match s.cursor.pending && s.wrap {
+        true -> {
+            s.cursor.x = 0u64;
+            index(s, false);
+        },
+        false -> {}
+    };
+    let x: u64 = s.cursor.x;
+    let y: u64 = s.cursor.y;
+    let w: u64 = s.columns;
+    let at: u64 = y *% w +% x;
+    match s.insert {
+        true -> shift(s, at, (y +% 1u64) *% w, 1u64, true),
+        false -> {}
+    };
+    let offset: u64 = match s.alternate {
+        true -> s.rows *% w,
+        false -> 0u64
+    };
+    let pos: u64 = offset +% slot(at, s.head, w *% s.rows);
+    let glyph: u32 = match s.graphics {
+        true -> line_art(code),
+        false -> code
+    };
+    match x < w && y < s.rows && pos < s.cells.length {
+        true -> {
+            s.cells[pos] = Cell { scalar: glyph, style: s.cursor.style };
+        },
+        false -> {}
+    };
+    s.cursor.pending = s.wrap && x +% 1u64 >= w;
+    match x +% 1u64 < w {
+        true -> {
+            s.cursor.x = x +% 1u64;
+        },
+        false -> {}
+    };
+}

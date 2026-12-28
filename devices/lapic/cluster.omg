@@ -1,0 +1,180 @@
+// Two fixed xAPIC identities. The active controller lives on the bus,
+// the inactive controller here. Only the scheduler can switch them.
+use lapic.omg;
+
+public data Signal [copy] {
+    case None;
+    case Init;
+    case Startup(vector: u8);
+}
+
+public data Pair [copy] {
+    dual: bool8;
+    active: u8;
+    peer: |lapic|::Local;
+    signal: Signal;
+}
+
+public machine create(
+) -> Pair
+    reaches none
+{
+    Pair { dual: true, peer: |lapic|::reset(), signal: Signal::None, .. }
+}
+
+public machine select_cpu(
+    pair: @mutable Pair,
+    local: @mutable |lapic|::Local,
+    id: u8
+) -> bool8
+    reaches none
+{
+    let valid: bool8 = id < 2u8 && pair.dual && pair.signal in Signal::None;
+    match valid && id != pair.active {
+        true -> {
+            let other: |lapic|::Local = pair.peer;
+            pair.peer = $local;
+            $local = other;
+            pair.active = id;
+        },
+        false -> {}
+    };
+    valid
+}
+
+public machine read(
+    pair: @Pair,
+    local: @|lapic|::Local,
+    offset: u16
+) -> |lapic|::Read
+    reaches none
+{
+    transition pair.dual && offset == 0x20u16 {
+        true -> |lapic|::Read { handled: true, value: (pair.active as u32) <<% 24u32 },
+        false -> |lapic|::read(local, offset)
+    }
+}
+
+// Bits 0 and 1 denote the active and inactive controller respectively.
+// Sort lowest-priority ties by physical ID, independent of who sent it.
+public machine targets(
+    pair: @Pair,
+    local: @|lapic|::Local,
+    dest: u8,
+    control: u32
+) -> u8
+    reaches none
+{
+    let here: bool8 = |lapic|::selected(local, pair.active, pair.active, dest, control);
+    let other: bool8 = pair.dual && |lapic|::selected(@pair.peer, pair.active ^ 1u8, pair.active, dest, control);
+    let lowest: bool8 = (control & 0x700u32) == 0x100u32;
+    let a: u32 = |lapic|::read(local, 0xa0u16).value & 0xf0u32;
+    let b: u32 = |lapic|::read(@pair.peer, 0xa0u16).value & 0xf0u32;
+    transition {
+        !here && !other -> 0u8,
+        !other -> 1u8,
+        !here -> 2u8,
+        !lowest -> 3u8,
+        (local.svr & 256u32) == 0u32 -> 2u8,
+        (pair.peer.svr & 256u32) == 0u32 -> 1u8,
+        a < b || (a == b && pair.active == 0u8) -> 1u8,
+        _ -> 2u8
+    }
+}
+
+// Always visit both selected controllers, including broadcast vectors.
+public machine offer(
+    pair: @mutable Pair,
+    local: @mutable |lapic|::Local,
+    mask: u8,
+    vector: u8,
+    level: bool8
+) -> bool8
+    reaches none
+{
+    let here: bool8 = (mask & 1u8) != 0u8 && |lapic|::receive(local, vector, level);
+    let other: bool8 = pair.dual && (mask & 2u8) != 0u8 && |lapic|::receive(@mutable pair.peer, vector, level);
+    here || other
+}
+
+public machine write(
+    pair: @mutable Pair,
+    local: @mutable |lapic|::Local,
+    offset: u16,
+    value: u32
+) -> bool8
+    reaches none
+{
+    transition {
+        !pair.dual -> |lapic|::write(local, offset, value),
+        offset == 0x20u16 -> (value >> 24u32) == (pair.active as u32),
+        offset == 0x300u16 -> send(pair, local, value),
+        _ -> |lapic|::write(local, offset, value)
+    }
+}
+
+machine send(
+    pair: @mutable Pair,
+    local: @mutable |lapic|::Local,
+    low: u32
+) -> bool8
+    reaches none
+{
+    let dest: u8 = (local.icr_hi >> 24u32) as u8;
+    let mask: u8 = targets(@$pair, @$local, dest, low);
+    let vector: u8 = (low & 255u32) as u8;
+    let mode: u32 = (low >> 8u32) & 7u32;
+    let level: bool8 = (low & 0x8000u32) != 0u32;
+    let deassert: bool8 = level && (low & 0x4000u32) == 0u32;
+    let ap: bool8 = match pair.active == 0u8 {
+        true -> (mask & 2u8) != 0u8,
+        false -> (mask & 1u8) != 0u8
+    };
+    // A board can restart the AP, never silently reset the BSP.
+    let accepted: bool8 = pair.signal in Signal::None && (mask == 0u8 || mode <= 1u32 || mode == 6u32 || (mode == 5u32 && (deassert || (ap && mask != 3u8))));
+    match accepted {
+        true -> {
+            local.icr_lo = low & 0x000c_cfffu32;
+            match {
+                mask == 0u8 || deassert -> {},
+                mode == 5u32 -> {
+                    pair.signal = Signal::Init;
+                },
+                mode == 6u32 && ap -> {
+                    pair.signal = Signal::Startup { vector: vector };
+                },
+                mode == 6u32 -> {},
+                vector < 16u8 -> {
+                    local.esr = local.esr | 32u32;
+                },
+                _ -> {
+                    _ = offer(pair, local, mask, vector, level);
+                }
+            };
+        },
+        false -> {}
+    };
+    accepted
+}
+
+// Consume a pending startup request before running another instruction.
+// INIT resets the AP's interrupt state even if it was already halted.
+public machine take(
+    pair: @mutable Pair,
+    local: @mutable |lapic|::Local
+) -> Signal
+    reaches none
+{
+    let action: Signal = pair.signal;
+    match {
+        action in Signal::Init && pair.active == 0u8 -> {
+            pair.peer = |lapic|::reset();
+        },
+        action in Signal::Init -> {
+            $local = |lapic|::reset();
+        },
+        _ -> {}
+    };
+    pair.signal = Signal::None;
+    action
+}

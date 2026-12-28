@@ -1,3 +1,4 @@
+use cluster.omg;
 use lapic.omg;
 
 public trait LapicTests {
@@ -255,4 +256,70 @@ machine test_external_request()
     check(|lapic|::acknowledge(@mutable apic) == 0x52u8);
     set(@mutable apic, 0xB0u16, 0u32);
     check(get(@apic, 0x1A0u16) == 0u32);
+}
+
+machine dual_ipi()
+    satisfies LapicTests::run
+{
+    mutable pair: |cluster|::Pair = |cluster|::create();
+    mutable cpu: |lapic|::Local = |lapic|::reset();
+    set(@mutable cpu, 0xf0u16, 0x1ffu32);
+    set(@mutable pair.peer, 0xf0u16, 0x1ffu32);
+    set(@mutable cpu, 0x310u16, 0x01000000u32);
+    check(|cluster|::write(@mutable pair, @mutable cpu, 0x300u16, 0x45u32));
+    check(!|lapic|::pending(@cpu) && |lapic|::pending(@pair.peer));
+    check(|cluster|::select_cpu(@mutable pair, @mutable cpu, 1u8));
+    check(|cluster|::read(@pair, @cpu, 0x20u16).value == 0x01000000u32);
+    check(!|cluster|::write(@mutable pair, @mutable cpu, 0x20u16, 0u32));
+    check(|lapic|::acknowledge(@mutable cpu) == 0x45u8);
+    check(|cluster|::write(@mutable pair, @mutable cpu, 0x300u16, 0xc0055u32));
+    check(cpu.requested == 0u8 && pair.peer.requested == 0x55u8);
+    check(|cluster|::write(@mutable pair, @mutable cpu, 0x300u16, 0x40066u32));
+    check(cpu.requested == 0x66u8 && pair.peer.requested == 0x55u8);
+    check(|cluster|::write(@mutable pair, @mutable cpu, 0x300u16, 0x80077u32));
+    check(cpu.requested == 0x77u8 && pair.peer.requested == 0x77u8);
+    check(!|cluster|::write(@mutable pair, @mutable cpu, 0x300u16, 0xc0400u32));
+    check(cpu.icr_lo == 0x80077u32);
+    check(!|cluster|::select_cpu(@mutable pair, @mutable cpu, 2u8));
+}
+
+machine dual_logical()
+    satisfies LapicTests::run
+{
+    mutable pair: |cluster|::Pair = |cluster|::create();
+    mutable cpu: |lapic|::Local = |lapic|::reset();
+    set(@mutable cpu, 0xf0u16, 0x1ffu32);
+    set(@mutable pair.peer, 0xf0u16, 0x1ffu32);
+    set(@mutable cpu, 0xd0u16, 0x01000000u32);
+    set(@mutable pair.peer, 0xd0u16, 0x02000000u32);
+    check(|cluster|::targets(@pair, @cpu, 3u8, 0x840u32) == 3u8);
+    check(|cluster|::targets(@pair, @cpu, 2u8, 0x840u32) == 2u8);
+    check(|cluster|::targets(@pair, @cpu, 2u8, 0x40u32) == 0u8);
+    check(|cluster|::targets(@pair, @cpu, 255u8, 0x140u32) == 1u8);
+    set(@mutable cpu, 0x80u16, 0x20u32);
+    check(|cluster|::targets(@pair, @cpu, 255u8, 0x140u32) == 2u8);
+    set(@mutable pair.peer, 0xe0u16, 0u32);
+    set(@mutable pair.peer, 0xd0u16, 0x22000000u32);
+    check(|cluster|::targets(@pair, @cpu, 0x12u8, 0x840u32) == 0u8);
+    check(|cluster|::targets(@pair, @cpu, 0x22u8, 0x840u32) == 2u8);
+}
+
+machine dual_startup()
+    satisfies LapicTests::run
+{
+    mutable pair: |cluster|::Pair = |cluster|::create();
+    mutable cpu: |lapic|::Local = |lapic|::reset();
+    set(@mutable pair.peer, 0xf0u16, 0x1ffu32);
+    check(|cluster|::write(@mutable pair, @mutable cpu, 0x300u16, 0xcc500u32));
+    check(!|cluster|::select_cpu(@mutable pair, @mutable cpu, 1u8));
+    check(!|cluster|::write(@mutable pair, @mutable cpu, 0x300u16, 0xc4608u32));
+    check(|cluster|::take(@mutable pair, @mutable cpu) in |cluster|::Signal::Init);
+    check(pair.peer.svr == 0xffu32);
+    check(|cluster|::write(@mutable pair, @mutable cpu, 0x300u16, 0x88500u32));
+    check(|cluster|::take(@mutable pair, @mutable cpu) in |cluster|::Signal::None);
+    check(|cluster|::write(@mutable pair, @mutable cpu, 0x300u16, 0xc4608u32));
+    let startup: |cluster|::Signal = |cluster|::take(@mutable pair, @mutable cpu);
+    check(startup in |cluster|::Signal::Startup && startup.vector == 8u8);
+    check(|cluster|::take(@mutable pair, @mutable cpu) in |cluster|::Signal::None);
+    check(!|cluster|::write(@mutable pair, @mutable cpu, 0x300u16, 0x44500u32));
 }

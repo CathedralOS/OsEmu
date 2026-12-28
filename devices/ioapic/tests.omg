@@ -1,3 +1,4 @@
+use {osemu_lapic}/cluster.omg;
 use ioapic.omg;
 use checkpoint.omg;
 use {osemu_lapic}/lapic.omg;
@@ -306,4 +307,38 @@ machine test_shared_level_directed_eoi()
     check(|ioapic|::service(@mutable io, @mutable local));
     check(get(@mutable io, 0x30u32) == 0x8050u32 && get(@mutable io, 0x32u32) == 0xC050u32);
     check(|lapic|::acknowledge(@mutable local) == 0x50u8);
+}
+
+machine dual_routes()
+    satisfies IoapicTests::run
+{
+    mutable io: |ioapic|::Controller = |ioapic|::reset();
+    mutable pair: |cluster|::Pair = |cluster|::create();
+    mutable cpu: |lapic|::Local = |lapic|::reset();
+    check(|lapic|::write(@mutable cpu, 0xf0u16, 0x1ffu32));
+    check(|lapic|::write(@mutable pair.peer, 0xf0u16, 0x1ffu32));
+    // Send a level interrupt to the AP while the BSP owns the bus.
+    set(@mutable io, 0x23u32, 0x01000000u32);
+    set(@mutable io, 0x22u32, 0x8051u32);
+    check(|ioapic|::set_irq(@mutable io, 9u8, true));
+    check(|ioapic|::service_pair(@mutable io, @mutable cpu, @mutable pair));
+    check(cpu.requested == 0u8 && pair.peer.requested == 0x51u8);
+    check(!|ioapic|::service_pair(@mutable io, @mutable cpu, @mutable pair));
+    check(|cluster|::select_cpu(@mutable pair, @mutable cpu, 1u8));
+    check(|lapic|::acknowledge(@mutable cpu) == 0x51u8);
+    check(|ioapic|::set_irq(@mutable io, 9u8, false));
+    finish(@mutable io, @mutable cpu);
+    check(!|ioapic|::service_pair(@mutable io, @mutable cpu, @mutable pair));
+    // Physical broadcast reaches both even when CPU 1 is active.
+    set(@mutable io, 0x15u32, 0xff000000u32);
+    set(@mutable io, 0x14u32, 0x61u32);
+    check(|ioapic|::set_irq(@mutable io, 2u8, true));
+    check(|ioapic|::service_pair(@mutable io, @mutable cpu, @mutable pair));
+    check(cpu.requested == 0x61u8 && pair.peer.requested == 0x61u8);
+    // Lowest priority chooses physical ID zero on equal PPRs.
+    set(@mutable io, 0x19u32, 0xff000000u32);
+    set(@mutable io, 0x18u32, 0x171u32);
+    check(|ioapic|::set_irq(@mutable io, 4u8, true));
+    check(|ioapic|::service_pair(@mutable io, @mutable cpu, @mutable pair));
+    check(cpu.requested == 0x61u8 && pair.peer.requested == 0x71u8);
 }

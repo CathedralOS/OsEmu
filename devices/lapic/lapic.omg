@@ -209,22 +209,26 @@ public machine read(
     }
 }
 
-// Physical ID zero, flat and clustered logical delivery. Single-CPU
-// broadcasts excluding the sender and directed sends to absent APs
-// finish immediately, including INIT and STARTUP to absent processors.
-machine addressed(
+// xAPIC physical, flat logical and clustered logical destination matching.
+// The board owns APIC IDs. A shorthand destination overrides the high ICR.
+public machine selected(
     local: @Local,
+    identity: u8,
+    sender: u8,
+    destination: u8,
     low: u32
 ) -> bool8
     reaches none
 {
     let shorthand: u32 = (low >> 18u32) & 3u32;
-    let id: u32 = local.icr_hi >> 24u32;
+    let id: u32 = destination as u32;
     let logical: u32 = local.ldr >> 24u32;
     transition {
-        shorthand != 0u32 -> shorthand != 3u32,
+        shorthand == 1u32 -> identity == sender,
+        shorthand == 2u32 -> true,
+        shorthand == 3u32 -> identity != sender,
         id == 255u32 -> true,
-        (low & 0x800u32) == 0u32 -> id == 0u32,
+        (low & 0x800u32) == 0u32 -> identity == destination,
         local.dfr == 0xFFFF_FFFFu32 -> (id & logical) != 0u32,
         _ -> (id & 0xF0u32) == (logical & 0xF0u32) && (id & logical & 15u32) != 0u32
     }
@@ -238,7 +242,7 @@ machine send(
 {
     let vector: u8 = (low & 255u32) as u8;
     let mode: u32 = (low >> 8u32) & 7u32;
-    let target: bool8 = addressed(@$local, low);
+    let target: bool8 = selected(@$local, 0u8, 0u8, (local.icr_hi >> 24u32) as u8, low);
     let level: bool8 = (low & 0x8000u32) != 0u32;
     let accepted: bool8 = !target || mode == 0u32 || mode == 1u32;
     match accepted {

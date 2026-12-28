@@ -22,6 +22,34 @@ machine guest_stops()
     expect(e.kind == |wire|::STOP && e.tag == |wire|::HALTED);
 }
 
+machine power_off()
+    satisfies ReplayTests::run
+{
+    // OUT DX,AX. The trailing HLT must never be reached.
+    mutable code: [u8; 3] = [0x66, 0xEF, 0xF4];
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable code[..] };
+    mutable board: |pc|::Pc = ready();
+    mutable keys: [|wire|::Event; 1];
+    mutable trace: [u8; 56];
+    let r: |engine|::Result = |engine|::record(@mutable board, @mutable ram, @keys[..0], 2u64, 0u64, @mutable trace[..]);
+    expect(r.status in |engine|::Status::Ok && r.size == 56u64 && r.step == 0u64);
+    mutable again: |pc|::Pc = ready();
+    let played: |engine|::Result = |engine|::replay(@mutable again, @mutable ram, @trace[..], 2u64);
+    expect(played.status in |engine|::Status::Ok && played.actual.tag == |wire|::POWER_OFF && again.processor.rip == 2u64);
+
+    machine ready(
+    ) -> |pc|::Pc
+        reaches none
+    {
+        mutable b: |pc|::Pc = |pc|::power_on();
+        b.pci.chipset.pm_base = 0xB000u32;
+        b.pci.chipset.pm_enabled = true;
+        b.processor.gpr[0] = 0x2001u64;
+        b.processor.gpr[2] = 0xB004u64;
+        b
+    }
+}
+
 machine uart_echo()
     satisfies ReplayTests::run
 {

@@ -127,7 +127,29 @@ public machine claims(
 {
     let aligned: bool8 = width == 1u8 || (width == 2u8 && (port & 1u16) == 0u16) || (width == 4u8 && (port & 3u16) == 0u16);
     let probe: bool8 = width == 1u8 && (port == 0xCFBu16 || port == 0xCFAu16 || port == 0xCF8u16);
-    probe || handles(port, width) || (aligned && (bitmap(bus, port) || |chipset|::pm_port(@bus.chipset, port)))
+    probe || (bus.chipset.present && width == 1u8 && port == 0xCF9u16) || handles(port, width) || (aligned && (bitmap(bus, port) || |chipset|::pm_port(
+        @bus.chipset,
+        port
+    )))
+}
+
+// Inspect the just-completed transaction, including its byte enables.
+// SLP_EN is a write strobe and cannot be recovered from PM1_CNT.
+public machine soft_off(
+    bus: @Bus,
+    port: u16,
+    width: u8,
+    value: u32
+) -> bool8
+    reaches none
+{
+    let offset: u32 = (port as u32) -% bus.chipset.pm_base;
+    let strobe: bool8 = match {
+        offset == 4u32 && (width == 2u8 || width == 4u8) -> (value & 0x2000u32) != 0u32,
+        offset == 5u32 && width == 1u8 -> (value & 0x20u32) != 0u32,
+        _ -> false
+    };
+    strobe && !bitmap(bus, port) && |chipset|::pm_port(@bus.chipset, port) && (bus.chipset.pm_control & 0x1C00u32) == 0u32
 }
 
 machine byte_mask(
@@ -155,6 +177,9 @@ public machine write_width(
     let bits: u32 = (value <<% shift) & mask;
     match {
         !claims(bus, port, width) -> {},
+        width == 1u8 && port == 0xCF9u16 && (value & 4u32) == 0u32 -> {
+            bus.chipset.system_reset = (value & 2u32) != 0u32;
+        },
         // Linux selects mechanism 1 with OUTB CFBh. Only a dword
         // transfer at CF8h changes CONFIG_ADDRESS on this chipset.
         width == 1u8 && port >= 0xCF8u16 && port <= 0xCFBu16 -> {},
@@ -192,6 +217,11 @@ public machine read(
 {
     let word: u32 = match {
         !claims(bus, port, width) -> 0xFFFF_FFFFu32,
+        port == 0xCF9u16 && width == 1u8 ->
+            match bus.chipset.system_reset {
+                true -> 0x200u32,
+                false -> 0u32
+            },
         width == 1u8 && port >= 0xCF8u16 && port <= 0xCFBu16 -> 0xFFFF_FFFFu32,
         port == 0xCF8u16 -> bus.address,
         handles(port, width) -> |chipset|::configuration(@bus.chipset, bus.address),

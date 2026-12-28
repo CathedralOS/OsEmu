@@ -44,7 +44,7 @@ can record or play a budget stop without attempting an instruction.
 One virtual step applies due inputs, advances `pc.active_step` and calls
 `pc.step` once. Time starts at zero. An interrupt or REP iteration counts as
 an attempt even when the retired instruction count is unchanged. The first
-halt, reset or unhandled exit ends the run. This adapter leaves halted timer
+halt, reset, soft-off or unhandled exit ends the run. This adapter leaves halted timer
 wakeups and other machine-specific scheduling to the caller. A custom
 driver can reuse `events.inject`, `events.observe`, `wire.put` and
 `wire.seal`. Use `wire.inspect` before consuming a trace with `wire.get`.
@@ -113,6 +113,7 @@ the state and multiply by 16777619 modulo 2³².
 | 9 Page fault | Error | Address |
 | 10 Bus fault | 0 | Address |
 | 11 Gate fault | Error | Vector |
+| 12 ACPI power off | 0 | 0 |
 
 Budget records use the number of attempts as the timestamp, immediately
 before the next unexecuted instruction. Every other stop uses the step

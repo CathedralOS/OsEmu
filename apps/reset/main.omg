@@ -677,10 +677,26 @@ machine execute<'m, 's>(
         failed -> frame_failure(),
         missed -> refused(plan.limit -% left),
         event in |pc|::Event::Reset -> |diag|::reset(),
+        event in |pc|::Event::PowerOff -> power_off(board.processor.retired, session),
         event in |pc|::Event::Stop && !wake -> stopped(state, board, event.reason, @memory.memory.ram.data_bytes[..]),
         session.done -> 0i32,
         steps > 0u64 && steps <= left -> execute(state, board, memory, plan, capture, session, left - steps),
         _ -> 1i32
+    }
+
+    machine power_off<'c>(
+        retired: u64,
+        session: @mutable |shell|::Session<'c>
+    ) -> i32
+        reaches |process|::StandardError
+    {
+        // A submitted shell command may shut down the guest instead
+        // of returning to a prompt. Explicit dialog waits still apply.
+        session.done = session.done || (session.submitted && !session.dialog.enabled);
+        |stderr|::ErrorConsole::write("ACPI power off retired=");
+        |diag|::number(retired);
+        |stderr|::ErrorConsole::write_line("");
+        0i32
     }
 
     machine frame_failure(

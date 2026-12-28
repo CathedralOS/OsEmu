@@ -22,7 +22,7 @@ programmed I/O.
 | 0005h, 000Fh | Boot CPU count and APIC ID limit, both 1 |
 | 0019h | Big-endian count and six 64-byte file records |
 | 0020h | `etc/e820`, two or three packed little-endian address ranges |
-| 0021h | `etc/acpi/tables`, 713 bytes of relocatable ACPI data |
+| 0021h | `etc/acpi/tables`, 725 bytes of relocatable ACPI data |
 | 0022h | `etc/table-loader`, twelve 128-byte linker commands |
 | 0023h | `etc/acpi/rsdp`, 20-byte revision 0 root pointer |
 | 0024h | `etc/smbios/smbios-anchor`, 24-byte SMBIOS 3.0 entry point |
@@ -115,7 +115,7 @@ OVMF discovers tables from the pointer targets and builds its own root tables.
 | 0C0h | FADT (`FACP`) | SCI 9, PM1 events at B000h, control at B004h, 24-bit timer at B008h |
 | 140h | MADT (`APIC`) | Local APIC 0 at FEE00000h, I/O APIC 0 at FEC00000h, legacy PIC pair |
 | 1A0h | RSDT | Pointers to FADT and MADT |
-| 1D0h | DSDT | Processor 0, PCI bus 0, PCI root windows, slot 3 INTA, PIIX4 PM at 00:01.3 |
+| 1D0h | DSDT | Processor 0, PCI bus 0, PCI root windows, slot 3 INTA, PIIX4 PM at 00:01.3 and root `_S5` |
 
 PCI0.`_CRS` uses fixed [address descriptors](https://uefi.org/specs/ACPI/6.5/06_Device_Configuration.html#address-space-resource-descriptors)
 for buses 00–FF, the I/O space outside CF8–CFF, the legacy VGA window
@@ -136,7 +136,37 @@ triggering. The PM ports assume the
 [OVMF PIIX4 base](https://github.com/tianocore/edk2/blob/master/OvmfPkg/Include/OvmfPlatforms.h)
 and [timer initialization](https://github.com/tianocore/edk2/blob/master/OvmfPkg/Library/AcpiTimerLib/BaseAcpiTimerLib.c).
 The board owns PCI decode and SCI enable. The table set has no SMI command
-port, system sleep methods, hotplug, or PCI interrupt link devices.
+port, suspend or hibernation states, hotplug, or PCI interrupt link devices.
+
+### Power requests
+
+The root [soft-off package](https://github.com/qemu/qemu/blob/master/hw/i386/acpi-build.c)
+selects sleep type zero. A write to the enabled PM1 control block
+with [SLP_EN](https://uefi.org/specs/ACPI/6.5/04_ACPI_Hardware_Specification.html)
+set and that type selected produces `Event::PowerOff`. The strobe
+reads back as zero. Both byte lanes, word writes and dword writes
+respect the active PM base. The [PIIX reset control](https://github.com/qemu/qemu/blob/master/hw/isa/piix.c)
+at CF9h stores the system reset type on bit 1 and requests reset on
+bit 2. A dword PCI configuration address write at CF8h has no reset
+side effect. The host stops at a reset request and can save the
+[writable images](../../firmware/flash/#save-variables-with-a-disk)
+for a new invocation.
+
+To test shutdown with the [Alpine serial image](../../docs/reset-frame.md#boot-the-alpine-initramfs-on-the-serial-console)
+as `$ISO`, use fresh output paths and a disposable blank disk.
+
+```
+build/reset/osemu_reset --ram=512 --vars-out=build/off.fd --steps=3000000000 \
+  '--shell=b=/bin/busybox; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; echo STOP-$((7*6)); $b poweroff -fn' \
+  --sparse=64,128 --disk-out=build/off.osad --cdrom "$ISO" "$VARS" < "$CODE"
+```
+
+Alpine reported S0 and S5, printed `STOP-42` and `reboot: Power down`.
+The runner observed the hardware request, reported `ACPI power off`,
+returned 0 and saved a 540,672-byte store and 2,048-byte blank OSAD.
+A separate dialog run requiring a final unmatched string returned 1
+at power-off. The BusyBox `-n` option skips synchronization. Use this
+probe only on disposable media.
 
 Run `omega build --compare-tests devices/fw_cfg/build.omg` from OsEmu.
 The ACPI tests read the port streams, apply the linker commands at several

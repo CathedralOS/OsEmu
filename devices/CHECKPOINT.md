@@ -42,6 +42,10 @@ u16 at 4, size 688 as u16 at 6 and FNV-1a-64 over bytes 16 through 687 at
 | 464 | 160 | RTC calendar, CMOS selector and battery, crystal phase and PIT remainder, then all 128 CMOS bytes |
 | 624 | 64 | PCI configuration address, i440FX and PIIX4 registers, 24-bit PM counter and fractional remainder |
 
+Byte 630 holds the PIIX reset type latch as a boolean. Older snapshots
+restore this bit as zero. A reset or power-off request is a terminal
+event, so neither strobe is carried into a later step.
+
 Older snapshots set the ELCR bytes to zero, selecting edge-triggered
 inputs. A reader predating ELCR rejects snapshots with nonzero ELCR.
 Only bits 0xf8 on the primary and 0xde on the secondary can select

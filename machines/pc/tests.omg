@@ -498,6 +498,43 @@ machine reset_machine_fw_cfg()
     expect(board.processor.gpr[0] == 85u64);
 }
 
+machine piix_power_requests()
+    satisfies PcTests::run
+{
+    mutable board: |pc|::Pc = |pc|::power_on();
+    expect(out(@mutable board, 0xCF8u16, 4u8, 0x80000B40u32) in |pc|::Event::Continue);
+    expect(out(@mutable board, 0xCF9u16, 1u8, 0xFAu32) in |pc|::Event::Continue);
+    expect(|pc|::dispatch(@mutable board, |cpu|::Exit::In { port: 0xCF9u16, width: 1u8 }) in |pc|::Event::Continue);
+    expect(board.processor.gpr[0] == 2u64 && board.pci.address == 0x80000B40u32);
+    expect(out(@mutable board, 0xCF9u16, 1u8, 6u32) in |pc|::Event::Reset);
+    expect(out(@mutable board, 0xCFCu16, 4u8, 0xB401u32) in |pc|::Event::Continue);
+    expect(out(@mutable board, 0xB404u16, 2u8, 0x2000u32) in |pc|::Event::Stop);
+    expect(out(@mutable board, 0xCF8u16, 4u8, 0x80000B80u32) in |pc|::Event::Continue);
+    expect(out(@mutable board, 0xCFCu16, 1u8, 1u32) in |pc|::Event::Continue);
+    expect(out(@mutable board, 0xB004u16, 2u8, 0x2000u32) in |pc|::Event::Stop);
+    expect(out(@mutable board, 0xB404u16, 2u8, 0x2401u32) in |pc|::Event::Continue);
+    expect(board.pci.chipset.pm_control == 0x401u32);
+    expect(out(@mutable board, 0xB404u16, 1u8, 0x2001u32) in |pc|::Event::Continue);
+    expect(out(@mutable board, 0xB405u16, 1u8, 0x20u32) in |pc|::Event::PowerOff);
+    expect(board.pci.chipset.pm_control == 1u32);
+    expect(out(@mutable board, 0xB404u16, 2u8, 0x2001u32) in |pc|::Event::PowerOff);
+    expect(out(@mutable board, 0xB404u16, 4u8, 0x2000u32) in |pc|::Event::PowerOff);
+    expect(out(@mutable board, 0xB400u16, 2u8, 0x2000u32) in |pc|::Event::Continue);
+    mutable direct: |pc|::Pc = |pc|::start(0u64);
+    expect(out(@mutable direct, 0xCF9u16, 1u8, 4u32) in |pc|::Event::Stop);
+
+    machine out(
+        board: @mutable |pc|::Pc,
+        port: u16,
+        width: u8,
+        value: u32
+    ) -> |pc|::Event
+        reaches none
+    {
+        |pc|::dispatch(board, |cpu|::Exit::Out { port: port, width: width, value: value })
+    }
+}
+
 machine firmware_debug_and_pm_timer()
     satisfies PcTests::run
 {

@@ -5,6 +5,10 @@ use {silicon_core}/bus.omg;
 use {silicon_core}/fault.omg;
 use {silicon_x86}/cpu.omg;
 use physical.omg;
+use platform.omg as cold;
+use pc.omg;
+use {osemu_lapic}/lapic.omg;
+use {osemu_vga}/vga.omg;
 
 public trait BusTests {
     machine run()
@@ -141,4 +145,101 @@ machine test_a20_wrap()
     expect(|physical|::read(@board, transaction(0xFFFFFu64, |bus|::BusWidth::Halfword16)).fault_kind == |fault|::HardwareFaultKind::AlignmentFault);
     board.mask_a20 = false;
     expect(|physical|::read(@board, high).fault_kind == |fault|::HardwareFaultKind::UnmappedRead);
+}
+
+data ColdStorage {
+    rom: [u8; 4096];
+    vars: [u8; 4096];
+    ram: [u8; 8192];
+    video: [u8; 262144];
+}
+
+machine fixture<'f>(
+    storage: @'f mutable ColdStorage
+) -> |cold|::System<'f>
+    reaches none
+{
+    |cold|::System {
+        local: |lapic|::reset(),
+        video: |vga|::reset(0x40000u64),
+        vram: @mutable storage.video[..],
+        memory: |physical|::Map {
+            ram: |mem|::Ram { base: 0u64, data_bytes: @mutable storage.ram[..] },
+            rom: |flash|::Flash {
+                code: @storage.rom[..],
+                vars: @mutable storage.vars[..],
+                legacy: true,
+                ..
+            },
+            ..
+        }
+    }
+}
+
+machine test_local_timer_subclock_wakeup()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    mutable reg: |bus|::BusAccess64 = transaction(0xFEE000F0u64, |bus|::BusWidth::Word32);
+    expect(|cold|::write(@mutable system, reg, 0x1FFu64).fault_kind == |fault|::HardwareFaultKind::None);
+    reg.kind = |bus|::BusAccessKind::DataRead;
+    expect(|cold|::read(@mutable system, reg).value == 0x1FFu64);
+    reg.kind = |bus|::BusAccessKind::InstructionFetch;
+    expect(|cold|::read(@mutable system, reg).fault_kind != |fault|::HardwareFaultKind::None);
+    reg.kind = |bus|::BusAccessKind::DataWrite;
+    reg.privilege = |bus|::BusPrivilege::User;
+    expect(|cold|::write(@mutable system, reg, 0u64).fault_kind != |fault|::HardwareFaultKind::None);
+    reg.privilege = |bus|::BusPrivilege::Supervisor;
+    reg.width = |bus|::BusWidth::Halfword16;
+    expect(|cold|::write(@mutable system, reg, 0u64).fault_kind != |fault|::HardwareFaultKind::None);
+    expect(|lapic|::write(@mutable system.local, 0x320u16, 0x41u32));
+    expect(|lapic|::write(@mutable system.local, 0x380u16, 2u32));
+    board.phase = 62u8;
+    board.processor.halted = true;
+    expect(!|cold|::wake(@mutable board, @mutable system));
+    expect(system.local.current == 2u32);
+    board.processor.rflags = 0x202u64;
+    expect(|cold|::wake(@mutable board, @mutable system));
+    // The first PIT period spans slightly less than three PM ticks.
+    expect(board.phase == 2u8 && board.pci.chipset.timer == 2u32);
+    expect(|lapic|::acknowledge(@mutable system.local) == 0x41u8);
+    expect(!|cold|::wake(@mutable board, @mutable system));
+}
+
+machine send<'m>(
+    board: @mutable |pc|::Pc,
+    system: @mutable |cold|::System<'m>,
+    port: u16,
+    width: u8,
+    value: u32
+)
+    crashes? Trap
+{
+    let event: |pc|::Event = |cold|::dispatch(board, system, |cpu|::Exit::Out { port: port, width: width, value: value });
+    expect(event in |pc|::Event::Continue);
+}
+
+machine test_pci_framebuffer()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    send(@mutable board, @mutable system, 0xCF8u16, 4u8, 0x80001000u32);
+    let event: |pc|::Event = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::In { port: 0xCFCu16, width: 4u8 });
+    expect(event in |pc|::Event::Continue && board.processor.gpr[0u64] == 0x11111234u64);
+    send(@mutable board, @mutable system, 0xCF8u16, 4u8, 0x80001010u32);
+    send(@mutable board, @mutable system, 0xCFCu16, 4u8, 0xE0000000u32);
+    let pixel: |bus|::BusAccess64 = transaction(0xE0000000u64, |bus|::BusWidth::Word32);
+    expect(|cold|::write(@mutable system, pixel, 0x6789u64).fault_kind != |fault|::HardwareFaultKind::None);
+    send(@mutable board, @mutable system, 0xCF8u16, 4u8, 0x80001004u32);
+    send(@mutable board, @mutable system, 0xCFCu16, 2u8, 3u32);
+    expect(|cold|::write(@mutable system, pixel, 0x12345678u64).fault_kind == |fault|::HardwareFaultKind::None);
+    expect(system.vram.length > 0u64 && system.vram[0] == 0x78u8);
+    expect(|cold|::read(@mutable system, pixel).value == 0x12345678u64);
+    send(@mutable board, @mutable system, 0x1CEu16, 2u8, 0u32);
+    let response: |pc|::Event = |cold|::dispatch(@mutable board, @mutable system, |cpu|::Exit::In { port: 0x1CFu16, width: 2u8 });
+    expect(response in |pc|::Event::Continue && (board.processor.gpr[0u64] & 0xFFF0u64) == 0xB0C0u64);
 }

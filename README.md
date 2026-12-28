@@ -139,9 +139,13 @@ window. It combines the i8042 and port 92h A20 gates. Masked transactions
 spanning an A20 discontinuity currently fault. Firmware can query memory
 and processor count via [fw_cfg](devices/fw_cfg/).
 
+The [cold PC bus](machines/pc/platform.omg) routes xAPIC MMIO and a
+[PCI VGA adapter](devices/vga/) with 16 MiB of video memory at 00:02.0.
 The Homebrew QEMU 11.0.2 EDK2 x64 CODE and i386 VARS pair reached long
-mode at `0xfffff773` with Silicon `8af5e55`. OVMF initialization and disk
-boot remain in progress. This path has no synthetic EFI services.
+mode at `0xfffff773`, decompressed its firmware volume and loaded
+`PlatformPei.efi`. The first unsupported instruction there was INSB at
+`0x8429f0` on fw_cfg port 511h. OVMF initialization and disk boot
+remain in progress. This path has no synthetic EFI services.
 
 ## Run an x64 EFI application
 
@@ -218,6 +222,8 @@ The [Alpine 3.22.2 netboot pair](https://dl-cdn.alpinelinux.org/alpine/v3.22/rel
 entered at `0x1000200`, decompressed Linux `6.12.51-0-virt`, enabled its
 `ttyS0` console and calibrated the TSC at 76.361 MHz via the PIT. Linux
 reports the custom CPU vendor as unknown and uses generic initialization.
+With 1 GiB it passed the switch to the TSC clocksource and reported
+`Freeing initrd memory: 8928K` at 10.64 seconds of guest time.
 The [Ubuntu 24.04.4 netboot archive](https://releases.ubuntu.com/noble/ubuntu-24.04.4-netboot-amd64.tar.gz)
 provides the amd64 pair in the last command. With 256 MiB and the
 original two-billion-step limit, its `6.17.0-14-generic` kernel reached

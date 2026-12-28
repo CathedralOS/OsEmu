@@ -1,0 +1,273 @@
+// Cold-boot PC. PCI configuration and register I/O share the devices
+// that own the physical apertures, including during reset execution.
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use {silicon_x86}/cpu.omg;
+use {osemu_devices}/ports.omg;
+use {osemu_devices}/pci.omg;
+use {osemu_lapic}/lapic.omg;
+use {osemu_vga}/vga.omg;
+use pc.omg;
+use physical.omg;
+
+public data System<'mem> {
+    memory: |physical|::Map<'mem>;
+    video: |vga|::Controller;
+    vram: @'mem mutable [u8];
+    local: |lapic|::Local;
+}
+
+machine width_bytes(
+    width: |bus|::BusWidth
+) -> u8
+    reaches none
+{
+    transition width {
+        |bus|::BusWidth::Byte8 -> 1u8,
+        |bus|::BusWidth::Halfword16 -> 2u8,
+        |bus|::BusWidth::Word32 -> 4u8,
+        |bus|::BusWidth::Doubleword64 -> 8u8
+    }
+}
+
+machine touches_local(
+    address: u64,
+    width: u8
+) -> bool8
+    reaches none
+{
+    address < |lapic|::BASE + 4096u64 && address +% (width as u64) > |lapic|::BASE
+}
+
+machine register(
+    access: |bus|::BusAccess64
+) -> bool8
+    reaches none
+{
+    access.width == |bus|::BusWidth::Word32 && (access.address & 15u64) == 0u64 && access.privilege == |bus|::BusPrivilege::Supervisor
+}
+
+public machine read<'m>(
+    system: @mutable System<'m>,
+    access: |bus|::BusAccess64
+) -> |bus|::BusReadResult64
+    reaches none
+{
+    let size: u8 = width_bytes(access.width);
+    let address: u64 = access.address;
+    let result: |bus|::BusReadResult64 = match {
+        touches_local(address, size) -> {
+            let reply: |lapic|::Read = match register(access) && access.kind == |bus|::BusAccessKind::DataRead {
+                true -> |lapic|::read(@system.local, (address & 4095u64) as u16),
+                false -> |lapic|::Read { .. }
+            };
+            match reply.handled {
+                true -> |bus|::ok_read64(reply.value as u64, 0u32),
+                false -> |bus|::fault_read64(|fault|::HardwareFaultKind::MmuPermissionViolation, 0u64, 0u32)
+            }
+        },
+        |vga|::claims(@system.video, address, size) -> {
+            let reply: |vga|::MemoryRead = match access.kind == |bus|::BusAccessKind::InstructionFetch {
+                true -> |vga|::MemoryRead { .. },
+                false -> |vga|::memory_read(@mutable system.video, system.vram, address, size)
+            };
+            match reply.handled {
+                true -> |bus|::ok_read64(reply.value, 0u32),
+                false -> |bus|::fault_read64(|fault|::HardwareFaultKind::UnmappedRead, 0u64, 0u32)
+            }
+        },
+        _ -> |physical|::read(@system.memory, access)
+    };
+    result
+}
+
+public machine write<'m>(
+    system: @mutable System<'m>,
+    access: |bus|::BusAccess64,
+    value: u64
+) -> |bus|::BusWriteResult
+    reaches none
+{
+    let size: u8 = width_bytes(access.width);
+    let address: u64 = access.address;
+    let result: |bus|::BusWriteResult = match {
+        touches_local(address, size) -> {
+            let accepted: bool8 = register(access) && access.kind == |bus|::BusAccessKind::DataWrite && |lapic|::write(
+                @mutable system.local,
+                (address & 4095u64) as u16,
+                (value & 0xFFFFFFFFu64) as u32
+            );
+            match accepted {
+                true -> |bus|::ok_write(0u32),
+                false -> |bus|::fault_write(|fault|::HardwareFaultKind::MmuPermissionViolation, 0u32)
+            }
+        },
+        |vga|::claims(@system.video, address, size) -> {
+            let accepted: bool8 = |vga|::memory_write(@mutable system.video, system.vram, address, size, value);
+            match accepted {
+                true -> |bus|::ok_write(0u32),
+                false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
+            }
+        },
+        _ -> |physical|::write(@mutable system.memory, access, value)
+    };
+    result
+}
+
+public SystemBus<'m> satisfies |bus|::HardwareBus64<System<'m>> {
+    machine read64(
+        system: @mutable System<'m>,
+        access: |bus|::BusAccess64
+    ) -> |bus|::BusReadResult64
+        reaches none
+    {
+        read(system, access)
+    }
+
+    machine write64(
+        system: @mutable System<'m>,
+        access: |bus|::BusAccess64,
+        value: u64
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        write(system, access, value)
+    }
+}
+
+machine selected(
+    address: u32,
+    port: u16,
+    width: u8
+) -> bool8
+    reaches none
+{
+    port >= 0xCFCu16 && |pci|::handles(port, width) && (address & 0xFFFFFF00u32) == 0x80001000u32
+}
+
+machine offset(
+    address: u32,
+    port: u16
+) -> u8
+    reaches none
+{
+    ((address & 0xFCu32) | ((port as u32) & 3u32)) as u8
+}
+
+public machine dispatch<'m>(
+    board: @mutable |pc|::Pc,
+    system: @mutable System<'m>,
+    reason: |cpu|::Exit
+) -> |pc|::Event
+    reaches none
+{
+    let address: u32 = board.pci.address;
+    let result: |pc|::Event = match reason {
+        |cpu|::Exit::In { port, width } -> {
+            let reply: |vga|::Read = match selected(address, port, width) {
+                true -> |vga|::Read {
+                        handled: true,
+                        value: |vga|::config_read(@system.video, offset(address, port), width)
+                    },
+                false -> |vga|::read(@mutable system.video, port, width)
+            };
+            match reply.handled {
+                true -> {
+                    |cpu|::complete_in(@mutable board.processor, width, reply.value);
+                    |pc|::Event::Continue
+                },
+                false -> |pc|::dispatch(board, reason)
+            }
+        },
+        |cpu|::Exit::Out { port, width, value } -> {
+            let handled: bool8 = match selected(address, port, width) {
+                true -> |vga|::config_write(@mutable system.video, offset(address, port), width, value),
+                false -> |vga|::write(@mutable system.video, system.vram, port, width, value)
+            };
+            match handled {
+                true -> |pc|::Event::Continue,
+                false -> |pc|::dispatch(board, reason)
+            }
+        },
+        _ -> |pc|::dispatch(board, reason)
+    };
+    result
+}
+
+public machine advance<'m>(
+    board: @mutable |pc|::Pc,
+    system: @mutable System<'m>
+)
+    reaches none
+{
+    system.memory.mask_a20 = !|ports|::a20(@board.devices);
+    system.memory.pam_low = board.pci.chipset.pam_low;
+    system.memory.pam_high = board.pci.chipset.pam_high;
+    |pc|::active_step(board);
+    |lapic|::tick(@mutable system.local, 1u64);
+    match board.phase == 0u8 {
+        true -> |vga|::tick_pit(@mutable system.video, 1u64),
+        false -> {}
+    };
+}
+
+public machine step<'m>(
+    board: @mutable |pc|::Pc,
+    system: @mutable System<'m>
+) -> |pc|::Event
+    reaches none
+{
+    let ready: bool8 = |cpu|::interrupt_ready(@board.processor);
+    let local: bool8 = ready && |lapic|::pending(@system.local);
+    let reason: |cpu|::Exit = match local || (ready && |ports|::interrupt(@board.devices)) {
+        true -> {
+            let vector: u8 = match local {
+                true -> |lapic|::acknowledge(@mutable system.local),
+                false -> |ports|::acknowledge(@mutable board.devices)
+            };
+            |cpu|::hardware_interrupt::<System<'m>, SystemBus::<'m>>(@mutable board.processor, system, vector)
+        },
+        false -> |cpu|::run::<System<'m>,
+        SystemBus::<'m>>(@mutable board.processor, system, 1u64)
+    };
+    dispatch(board, system, reason)
+}
+
+// Respect the fraction of a PIT clock already consumed at HLT. A local
+// deadline can fall before the first complete PIT tick.
+public machine wake<'m>(
+    board: @mutable |pc|::Pc,
+    system: @mutable System<'m>
+) -> bool8
+    reaches none
+{
+    let ready: bool8 = board.processor.halted && |cpu|::interrupt_ready(@board.processor);
+    let pending: bool8 = |lapic|::pending(@system.local) || |ports|::interrupt(@board.devices);
+    let elapsed: bool8 = match ready && !pending {
+        false -> ready && pending,
+        true -> {
+            let deadline: u64 = |lapic|::until_timer(@system.local);
+            let phase: u64 = board.phase as u64;
+            let limit: u64 = match deadline == 0u64 {
+                true -> 0xFFFF_FFFF_FFFF_FFFFu64,
+                false -> (deadline +% phase) / 64u64
+            };
+            let waited: u64 = |pc|::wait_for_timer(board, limit);
+            let extra: u64 = match waited == 0u64 && deadline != 0u64 {
+                true -> limit,
+                false -> 0u64
+            };
+            |pc|::tick(board, extra);
+            let pit: u64 = waited +% extra;
+            let clocks: u64 = match {
+                waited != 0u64 && |ports|::interrupt(@board.devices) -> waited *% 64u64 -% phase,
+                _ -> deadline
+            };
+            board.phase = ((clocks +% phase) & 63u64) as u8;
+            |vga|::tick_pit(@mutable system.video, pit);
+            |lapic|::tick(@mutable system.local, clocks);
+            |ports|::interrupt(@board.devices) || |lapic|::pending(@system.local)
+        }
+    };
+    elapsed
+}

@@ -1,4 +1,4 @@
-// Synthetic UEFI 2.10 x64, guest physical addresses. See UEFI §§4, 9, 12.
+// Synthetic UEFI 2.10 x64, guest physical addresses. See UEFI §§4, 9, 12, 13.
 // The table image is data. The host dispatches an exact registered guest
 // RIP rather than interpreting any guest-supplied value as a host pointer.
 use {omega}/language/core/collections/byte_observation.omg as bytes;
@@ -21,6 +21,9 @@ public const LOADED_IMAGE: u64 = 0x104000u64;
 public const GOP: u64 = 0x105000u64;
 public const GOP_MODE: u64 = 0x105100u64;
 public const GOP_INFO: u64 = 0x105200u64;
+public const FILESYSTEM: u64 = 0x106000u64;
+public const ROOT_FILE: u64 = 0x106100u64;
+public const BUNDLE_FILE: u64 = 0x106200u64;
 public const FIRST_STUB: u64 = 0x110000u64;
 public const END_STUB: u64 = 0x110600u64;
 public const TABLE_BYTES: u64 = END_STUB - FIRST;
@@ -54,6 +57,10 @@ public data Callback [copy] {
     case FreePool;
     case QueryMode;
     case SetMode;
+    case OpenVolume;
+    case FileOpen;
+    case FileClose;
+    case FileRead;
     case SetVirtualAddressMap;
     case CalculateCrc32;
     case CopyMem;
@@ -65,7 +72,7 @@ public data Callback [copy] {
 }
 
 // Boot slots 0..43 follow the 24-byte EFI_TABLE_HEADER. Runtime starts
-// at slot 48, text output at 64, GOP at 80 and text input at 88.
+// at slot 48, text output at 64, GOP at 80, text input at 88 and ESP at 90.
 // Boot slot 17 is reserved. Gaps and interiors never identify a service.
 public machine callback(
     rip: u64
@@ -94,6 +101,11 @@ public machine callback(
         slot == 65u64 -> Callback::OutputString,
         slot == 80u64 -> Callback::QueryMode,
         slot == 81u64 -> Callback::SetMode,
+        slot == 90u64 -> Callback::OpenVolume,
+        slot == 91u64 -> Callback::FileOpen,
+        slot == 92u64 -> Callback::FileClose,
+        slot == 94u64 -> Callback::FileRead,
+        slot == 93u64 || slot == 95u64 -> Callback::Unsupported,
         slot < 44u64 || (slot >= 48u64 && slot < 62u64) || (slot >= 64u64 && slot < 73u64) || slot == 82u64 || slot == 88u64 || slot == 89u64 ->
             Callback::Unsupported,
         _ -> Callback::Unknown
@@ -273,7 +285,41 @@ public machine install_tables(
         text_console(area);
         loaded_image(@mutable area[LOADED_IMAGE - FIRST..LOADED_IMAGE - FIRST + 96u64], image_base, image_size);
         graphics(area);
+        filesystem(area);
         true
+    }
+}
+
+machine filesystem(
+    area: @mutable [u8]
+)
+    requires area.length == TABLE_BYTES
+    reaches none
+{
+    // EFI_SIMPLE_FILE_SYSTEM_PROTOCOL and two EFI_FILE_PROTOCOL v1 handles.
+    // Only the protocol discovery service publishes these to a mounted guest.
+    |bytes|::store_u64_le(area, FILESYSTEM - FIRST, 0x10000u64);
+    slots(area, FILESYSTEM + 8u64, 90u64, 1u64);
+    slots(area, ROOT_FILE + 8u64, 91u64, 5u64);
+    slots(area, BUNDLE_FILE + 8u64, 91u64, 5u64);
+    file_table(@mutable area[ROOT_FILE - FIRST..ROOT_FILE - FIRST + 88u64]);
+    file_table(@mutable area[BUNDLE_FILE - FIRST..BUNDLE_FILE - FIRST + 88u64]);
+
+    machine file_table(
+        handle: @mutable [u8]
+    )
+        requires handle.length == 88u64
+        reaches none
+    {
+        |bytes|::store_u64_le(handle, 0u64, 0x10000u64);
+        // GetPosition, SetPosition, GetInfo, SetInfo and Flush share the
+        // registered unsupported service used by Write.
+        let unsupported: u64 = |bytes|::load_u64_le(handle, 40u64);
+        |bytes|::store_u64_le(handle, 48u64, unsupported);
+        |bytes|::store_u64_le(handle, 56u64, unsupported);
+        |bytes|::store_u64_le(handle, 64u64, unsupported);
+        |bytes|::store_u64_le(handle, 72u64, unsupported);
+        |bytes|::store_u64_le(handle, 80u64, unsupported);
     }
 }
 

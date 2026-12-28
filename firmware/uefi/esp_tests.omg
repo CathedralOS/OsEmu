@@ -1,0 +1,162 @@
+use tables.omg;
+use guest.omg;
+use services.omg;
+
+public trait EspTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine expect(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+data Fixture {
+    ram: [u8; 1245184];
+    bundle: [u8; 72];
+    state: |services|::State;
+}
+
+machine setup(
+    f: @mutable Fixture
+)
+    crashes? Trap
+{
+    f.state = |services|::start();
+    expect(|tables|::install_tables(@mutable f.ram[0x100000u64..], 0x400000u64, 0x5000u64));
+    // Simple File System GUID and UTF-16 \EFI\CATHEDRAL\BUNDLE.BIN
+    |guest|::store(@mutable f.ram[..], 0x80u64, 0x11D2_6459_964E_5B22u64);
+    |guest|::store(@mutable f.ram[..], 0x88u64, 0x3B72_69C9_A000_398Eu64);
+    |guest|::store(@mutable f.ram[..], 0x200u64, 0x0049_0046_0045_005Cu64);
+    |guest|::store(@mutable f.ram[..], 0x208u64, 0x0054_0041_0043_005Cu64);
+    |guest|::store(@mutable f.ram[..], 0x210u64, 0x0052_0044_0045_0048u64);
+    |guest|::store(@mutable f.ram[..], 0x218u64, 0x0042_005C_004C_0041u64);
+    |guest|::store(@mutable f.ram[..], 0x220u64, 0x004C_0044_004E_0055u64);
+    |guest|::store(@mutable f.ram[..], 0x228u64, 0x0049_0042_002E_0045u64);
+    |guest|::store(@mutable f.ram[..], 0x230u64, 0x004Eu64);
+    // Minimal header and opaque payload. Guest code validates bundle contents.
+    |guest|::store(@mutable f.bundle[..], 0u64, 0x3144_4E42_4854_4143u64);
+    |guest|::store(@mutable f.bundle[..], 8u64, 2u64);
+    |guest|::store(@mutable f.bundle[..], 16u64, 8u64);
+    |guest|::store(@mutable f.bundle[..], 24u64, 1u64);
+    |guest|::store(@mutable f.bundle[..], 64u64, 0x8877_6655_4433_2211u64);
+}
+
+// Follow guest table fields, including the receiver in RCX on protocol calls.
+machine call(
+    f: @mutable Fixture,
+    field: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64
+) -> |services|::Result
+    reaches none
+{
+    let stub: u64 = |guest|::load(@f.ram[..], field);
+    |services|::invoke_with_bundle(@mutable f.state, @mutable f.ram[..], @f.bundle[..], stub, rcx, rdx, r8, r9, 0x100u64)
+}
+
+machine mount(
+    f: @mutable Fixture
+)
+    crashes? Trap
+{
+    setup(f);
+    let drive: u64 = |guest|::load(@f.ram[..], |tables|::LOADED_IMAGE + 24u64);
+    let probe: |services|::Result = call(f, |tables|::BOOT_SERVICES + 152u64, drive, 0x80u64, 8u64, 0u64);
+    let protocol: u64 = |guest|::load(@f.ram[..], 8u64);
+    expect(probe.status == 0u64 && protocol == |tables|::FILESYSTEM && |guest|::load(@f.ram[..], protocol) == 0x10000u64);
+    let volume: |services|::Result = call(f, protocol +% 8u64, protocol, 16u64, 0u64, 0u64);
+    expect(volume.status == 0u64 && |guest|::load(@f.ram[..], 16u64) == |tables|::ROOT_FILE);
+}
+
+machine open_bundle(
+    f: @mutable Fixture
+)
+    crashes? Trap
+{
+    mount(f);
+    let root: u64 = |guest|::load(@f.ram[..], 16u64);
+    let opened: |services|::Result = call(f, root +% 8u64, root, 24u64, 0x200u64, 1u64);
+    expect(opened.status == 0u64 && |guest|::load(@f.ram[..], 24u64) == |tables|::BUNDLE_FILE);
+    let closed: |services|::Result = call(f, root +% 16u64, root, 0u64, 0u64, 0u64);
+    expect(closed.status == 0u64 && !f.state.volume.root_open && f.state.volume.file_open);
+}
+
+machine test_bundle_header_payload_eof_and_close()
+    satisfies EspTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    open_bundle(@mutable f);
+    let file: u64 = |guest|::load(@f.ram[..], 24u64);
+    |guest|::store(@mutable f.ram[..], 32u64, 64u64);
+    let header: |services|::Result = call(@mutable f, file +% 32u64, file, 32u64, 1024u64, 0u64);
+    expect(header.status == 0u64 && |guest|::load(@f.ram[..], 32u64) == 64u64);
+    expect(|guest|::load(@f.ram[..], 1024u64) == 0x3144_4E42_4854_4143u64 && |guest|::load(@f.ram[..], 1040u64) == 8u64);
+    f.ram[1096u64] = 0xABu8;
+    let payload: |services|::Result = call(@mutable f, file +% 32u64, file, 32u64, 1088u64, 0u64);
+    expect(payload.status == 0u64 && |guest|::load(@f.ram[..], 32u64) == 8u64 && f.ram[1096u64] == 0xABu8);
+    expect(|guest|::load(@f.ram[..], 1088u64) == 0x8877_6655_4433_2211u64);
+    let eof: |services|::Result = call(@mutable f, file +% 32u64, file, 32u64, 1088u64, 0u64);
+    expect(eof.status == 0u64 && |guest|::load(@f.ram[..], 32u64) == 0u64);
+    let closed: |services|::Result = call(@mutable f, file +% 16u64, file, 0u64, 0u64, 0u64);
+    expect(closed.status == 0u64 && !f.state.volume.file_open);
+    let stale: |services|::Result = call(@mutable f, file +% 32u64, file, 32u64, 1024u64, 0u64);
+    expect(stale.outcome == |services|::Outcome::Malformed);
+}
+
+machine test_absent_and_read_only_filesystem()
+    satisfies EspTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    setup(@mutable f);
+    let stub: u64 = |guest|::load(@f.ram[..], |tables|::BOOT_SERVICES + 152u64);
+    let absent: |services|::Result = |services|::invoke (@mutable f.state, @mutable f.ram[..], stub, |tables|::DEVICE_HANDLE, 0x80u64, 8u64, 0u64, 0x100u64);
+    expect(absent.outcome == |services|::Outcome::Returned && absent.status == |services|::UNSUPPORTED);
+    expect(|guest|::load(@f.ram[..], 8u64) == 0u64);
+    mount(@mutable f);
+    let root: u64 = |guest|::load(@f.ram[..], 16u64);
+    let denied: |services|::Result = call(@mutable f, root +% 8u64, root, 24u64, 0x200u64, 3u64);
+    expect(denied.status == |services|::WRITE_PROTECTED && !f.state.volume.file_open);
+    f.ram[0x230u64] = 0x58u8;
+    let miss: |services|::Result = call(@mutable f, root +% 8u64, root, 24u64, 0x200u64, 1u64);
+    expect(miss.status == |services|::NOT_FOUND && |guest|::load(@f.ram[..], 24u64) == 0u64);
+    f.ram[0x230u64] = 0x6Eu8;
+    let lower: |services|::Result = call(@mutable f, root +% 8u64, root, 24u64, 0x200u64, 1u64);
+    expect(lower.status == 0u64 && f.state.volume.file_open);
+    let busy: |services|::Result = call(@mutable f, root +% 8u64, root, 32u64, 0x200u64, 1u64);
+    expect(busy.status == |services|::OUT_OF_RESOURCES && |guest|::load(@f.ram[..], 32u64) == 0u64);
+}
+
+machine test_bundle_failed_reads_leave_cursor_and_outputs_untouched()
+    satisfies EspTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    open_bundle(@mutable f);
+    let file: u64 = |guest|::load(@f.ram[..], 24u64);
+    |guest|::store(@mutable f.ram[..], 32u64, 64u64);
+    f.ram[1245183u64] = 0xABu8;
+    let short: |services|::Result = call(@mutable f, file +% 32u64, file, 32u64, 1245183u64, 0u64);
+    expect(short.outcome == |services|::Outcome::Malformed && f.ram[1245183u64] == 0xABu8);
+    let alias: |services|::Result = call(@mutable f, file +% 32u64, file, 32u64, 33u64, 0u64);
+    expect(alias.outcome == |services|::Outcome::Malformed);
+    let protected: |services|::Result = call(@mutable f, file +% 32u64, file, 32u64, |tables|::SYSTEM_TABLE, 0u64);
+    expect(protected.outcome == |services|::Outcome::Malformed);
+    expect(f.state.volume.cursor == 0u64 && |guest|::load(@f.ram[..], 32u64) == 64u64);
+    let retry: |services|::Result = call(@mutable f, file +% 32u64, file, 32u64, 1024u64, 0u64);
+    expect(retry.status == 0u64 && |guest|::load(@f.ram[..], 1024u64) == 0x3144_4E42_4854_4143u64);
+}

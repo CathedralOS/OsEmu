@@ -1,0 +1,174 @@
+// Read-only synthetic ESP. One root handle and one independent file handle,
+// backed only by bytes loaned to the current invocation. UEFI 2.10 §§13.4-5.
+use {omega}/language/core/collections/slice.omg;
+use tables.omg;
+use guest.omg;
+
+public data State [copy] {
+    root_open: bool8;
+    file_open: bool8;
+    cursor: u64;
+    length: u64;
+}
+
+public data Status [copy] {
+    case Success;
+    case Malformed;
+    case NotFound;
+    case WriteProtected;
+    case NoHandles;
+    case Unsupported;
+}
+
+public machine volume(
+    state: @mutable State,
+    ram: @mutable [u8],
+    pool: @[u64; 16],
+    receiver: u64,
+    out: u64
+) -> Status
+    reaches none
+{
+    let status: Status = match {
+        receiver != |tables|::FILESYSTEM || !|guest|::writable(ram, pool, out, 8u64) -> Status::Malformed,
+        state.root_open -> Status::NoHandles,
+        _ -> {
+            |guest|::store(ram, out, |tables|::ROOT_FILE);
+            state.root_open = true;
+            Status::Success
+        }
+    };
+    status
+}
+
+// Only the absolute Cathedral bundle path is exposed. A path is never
+// passed to the host, even if the name includes directory components.
+machine bundle_path(
+    ram: @[u8],
+    ptr: u64,
+    units: u64
+) -> bool8
+    reaches none
+{
+    transition units == 25u64 && ptr <= ram.length && 52u64 <= ram.length - ptr {
+        true -> compare(@ram[ptr..ptr + 52u64], 0u64),
+        false -> false
+    }
+
+    machine compare(
+        name: @[u8],
+        at: u64
+    ) -> bool8
+        requires name.length == 52u64 && at <= 25u64
+        terminates by 25u64 - at
+        reaches none
+    {
+        let path: [u16; 26] = utf16 "\\EFI\\CATHEDRAL\\BUNDLE.BIN\0";
+        let unit: u16 = (name[at * 2u64] as u16) | ((name[at * 2u64 + 1u64] as u16) <<% 8u16);
+        let upper: u16 = match unit >= 97u16 && unit <= 122u16 {
+            true -> unit -% 32u16,
+            false -> unit
+        };
+        transition {
+            upper != path[at] -> false,
+            at < 25u64 -> compare(name, at + 1u64),
+            _ -> true
+        }
+    }
+}
+
+public machine open_file(
+    state: @mutable State,
+    ram: @mutable [u8],
+    pool: @[u64; 16],
+    length: u64,
+    receiver: u64,
+    out: u64,
+    path: u64,
+    mode: u64,
+    rsp: u64
+) -> Status
+    reaches none
+{
+    let units: u64 = |guest|::string_units(ram, path);
+    let valid: bool8 = |guest|::writable(ram, pool, out, 8u64) && |guest|::readable(ram, rsp, 48u64) && units < 65536u64 && !|guest|::overlaps(
+        out,
+        8u64,
+        path,
+        (units +% 1u64) <<% 1u64
+    );
+    let status: Status = match {
+        receiver != |tables|::ROOT_FILE || !state.root_open || !valid -> Status::Malformed,
+        mode == 3u64 || mode == 0x8000_0000_0000_0003u64 -> Status::WriteProtected,
+        mode != 1u64 -> Status::Malformed,
+        !bundle_path(ram, path, units) -> Status::NotFound,
+        state.file_open -> Status::NoHandles,
+        _ -> {
+            |guest|::store(ram, out, |tables|::BUNDLE_FILE);
+            state.file_open = true;
+            state.cursor = 0u64;
+            state.length = length;
+            Status::Success
+        }
+    };
+    status
+}
+
+public machine close_file(
+    state: @mutable State,
+    receiver: u64
+) -> Status
+    reaches none
+{
+    let status: Status = match {
+        receiver == |tables|::ROOT_FILE && state.root_open -> {
+            state.root_open = false;
+            Status::Success
+        },
+        receiver == |tables|::BUNDLE_FILE && state.file_open -> {
+            state.file_open = false;
+            state.cursor = 0u64;
+            state.length = 0u64;
+            Status::Success
+        },
+        _ -> Status::Malformed
+    };
+    status
+}
+
+public machine read_file(
+    state: @mutable State,
+    ram: @mutable [u8],
+    pool: @[u64; 16],
+    bundle: @[u8],
+    receiver: u64,
+    size: u64,
+    buffer: u64
+) -> Status
+    reaches none
+{
+    let requested: u64 = |guest|::load(ram, size);
+    let left: u64 = bundle.length -% state.cursor;
+    let count: u64 = match requested < left {
+        true -> requested,
+        false -> left
+    };
+    let valid: bool8 = |guest|::writable(ram, pool, size, 8u64) && |guest|::writable(ram, pool, buffer, count) && (count == 0u64 || !|guest|::overlaps(
+        size,
+        8u64,
+        buffer,
+        count
+    ));
+    let status: Status = match {
+        receiver == |tables|::ROOT_FILE && state.root_open -> Status::Unsupported,
+        receiver != |tables|::BUNDLE_FILE || !state.file_open || !valid -> Status::Malformed,
+        state.length != bundle.length || state.cursor > bundle.length -> Status::Malformed,
+        count == 0u64 || |slice|::copy_bytes_range(bundle, ram, state.cursor, buffer, count) -> {
+            |guest|::store(ram, size, count);
+            state.cursor = state.cursor +% count;
+            Status::Success
+        },
+        _ -> Status::Malformed
+    };
+    status
+}

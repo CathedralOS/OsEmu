@@ -4,11 +4,13 @@ use {omega}/language/core/collections/slice.omg;
 use tables.omg;
 use guest.omg;
 use memory_map.omg;
+use esp.omg;
 
 public const SUCCESS: u64 = 0u64;
 public const INVALID_PARAMETER: u64 = 0x8000_0000_0000_0002u64;
 public const UNSUPPORTED: u64 = 0x8000_0000_0000_0003u64;
 public const BUFFER_TOO_SMALL: u64 = 0x8000_0000_0000_0005u64;
+public const WRITE_PROTECTED: u64 = 0x8000_0000_0000_0008u64;
 public const OUT_OF_RESOURCES: u64 = 0x8000_0000_0000_0009u64;
 public const NOT_FOUND: u64 = 0x8000_0000_0000_000Eu64;
 
@@ -34,6 +36,7 @@ public data State [copy] {
     mapped_image_end: u64;
     pool: [u64; 16];
     loader_pages: u64;
+    volume: |esp|::State;
 }
 
 public machine start(
@@ -81,6 +84,7 @@ machine console(
 machine protocol(
     state: @State,
     ram: @mutable [u8],
+    has_bundle: bool8,
     locate: bool8,
     handle: u64,
     guid: u64,
@@ -91,9 +95,11 @@ machine protocol(
     let valid: bool8 = |guest|::readable(ram, guid, 16u64) && |guest|::writable(ram, @state.pool, out, 8u64) && !|guest|::overlaps(guid, 16u64, out, 8u64);
     let loaded: bool8 = |guest|::guid(ram, guid, |tables|::LOADED_IMAGE_GUID);
     let graphics: bool8 = |guest|::guid(ram, guid, |tables|::GOP_GUID);
+    let filesystem: bool8 = has_bundle && |guest|::guid(ram, guid, |tables|::FILESYSTEM_GUID);
     let found: u64 = match {
         loaded && (locate || handle == |tables|::IMAGE_HANDLE) -> |tables|::LOADED_IMAGE,
         graphics && (locate || handle == |tables|::CONSOLE_HANDLE) -> |tables|::GOP,
+        filesystem && (locate || handle == |tables|::DEVICE_HANDLE) -> |tables|::FILESYSTEM,
         _ -> 0u64
     };
     let result: Result = match {
@@ -345,13 +351,70 @@ public machine invoke(
 ) -> Result
     reaches none
 {
+    invoke_with_bundle(state, ram, "", address, rcx, rdx, r8, r9, rsp)
+}
+
+machine file_status(
+    status: |esp|::Status
+) -> Result
+    reaches none
+{
+    transition status {
+        |esp|::Status::Success -> finish(Outcome::Returned, SUCCESS),
+        |esp|::Status::Malformed -> malformed(),
+        |esp|::Status::NotFound -> finish(Outcome::Returned, NOT_FOUND),
+        |esp|::Status::WriteProtected -> finish(Outcome::Returned, WRITE_PROTECTED),
+        |esp|::Status::NoHandles -> finish(Outcome::Returned, OUT_OF_RESOURCES),
+        |esp|::Status::Unsupported -> finish(Outcome::Unsupported, UNSUPPORTED)
+    }
+}
+
+machine file_service(
+    state: @mutable State,
+    ram: @mutable [u8],
+    bundle: @[u8],
+    service: |tables|::Callback,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64
+) -> Result
+    reaches none
+{
+    let status: |esp|::Status = match service {
+        |tables|::Callback::OpenVolume -> |esp|::volume(@mutable state.volume, ram, @state.pool, rcx, rdx),
+        |tables|::Callback::FileOpen -> |esp|::open_file(@mutable state.volume, ram, @state.pool, bundle.length, rcx, rdx, r8, r9, rsp),
+        |tables|::Callback::FileClose -> |esp|::close_file(@mutable state.volume, rcx),
+        |tables|::Callback::FileRead -> |esp|::read_file(@mutable state.volume, ram, @state.pool, bundle, rcx, rdx, r8),
+        _ -> |esp|::Status::Unsupported
+    };
+    file_status(status)
+}
+
+// Pass the same immutable BUNDLE.BIN file on every call for this boot.
+// An empty slice leaves the optional filesystem protocol unpublished.
+public machine invoke_with_bundle(
+    state: @mutable State,
+    ram: @mutable [u8],
+    bundle: @[u8],
+    address: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64
+) -> Result
+    reaches none
+{
     let service: |tables|::Callback = |tables|::callback(address);
+    let mounted: bool8 = bundle.length > 0u64;
     transition {
         service == |tables|::Callback::Unknown -> finish(Outcome::Unsupported, UNSUPPORTED),
         state.exited -> finish(Outcome::AfterExit, UNSUPPORTED),
         service == |tables|::Callback::OutputString -> console(ram, rcx, rdx),
-        service == |tables|::Callback::HandleProtocol -> protocol(state, ram, false, rcx, rdx, r8),
-        service == |tables|::Callback::LocateProtocol -> protocol(state, ram, true, rdx, rcx, r8),
+        service == |tables|::Callback::HandleProtocol -> protocol(state, ram, mounted, false, rcx, rdx, r8),
+        service == |tables|::Callback::LocateProtocol -> protocol(state, ram, mounted, true, rdx, rcx, r8),
         service == |tables|::Callback::GetMemoryMap -> get_map(state, ram, rcx, rdx, r8, r9, rsp),
         service == |tables|::Callback::ExitBootServices -> exit_boot(state, ram, rcx, rdx),
         service == |tables|::Callback::QueryMode -> query_mode(state, ram, rcx, rdx, r8, r9),
@@ -360,6 +423,7 @@ public machine invoke(
         service == |tables|::Callback::FreePages -> free_pages(state, rcx, rdx),
         service == |tables|::Callback::AllocatePool && (rcx & 0xFFFF_FFFFu64) == 4u64 -> allocate(state, ram, rdx, r8, 0u64),
         service == |tables|::Callback::FreePool -> release(state, rcx),
+        mounted -> file_service(state, ram, bundle, service, rcx, rdx, r8, r9, rsp),
         _ -> finish(Outcome::Unsupported, UNSUPPORTED)
     }
 }

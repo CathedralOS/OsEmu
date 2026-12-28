@@ -88,6 +88,81 @@ machine prp_chain()
     check(p.start[1] == 0x5000u64 && p.start[2] == 0x3000u64);
 }
 
+machine command_effects_and_log_offsets()
+    satisfies NvmeTests::run
+{
+    mutable ram: [u8; 65536];
+    mutable media: [u8; 8192];
+    mutable drive: |ata|::Drive = |ata|::attach(@mutable media[..]);
+    mutable d: |s|::Device = |n|::reset(false);
+    start(@mutable d, @mutable drive, @mutable ram[..]);
+    ram[0x5fff] = 0xffu8;
+    ram[0x6040] = 0x5au8;
+    ram[0x7000] = 0x5bu8;
+    entry(@mutable ram[..], 0x1000u64, 0x10002u32, 0xffffffffu32, 0x5000u64, 0x03ff0005u32, 0u32, 0u32);
+    entry(@mutable ram[..], 0x1040u64, 0x20002u32, 0xffffffffu32, 0x6000u64, 0x000f0005u32, 0u32, 1024u32);
+    entry(@mutable ram[..], 0x1080u64, 0x30002u32, 0xffffffffu32, 0x7000u64, 0x00010005u32, 0u32, 4092u32);
+    wr(@mutable d, @mutable drive, @mutable ram[..], 4096u32, 3u32);
+    check(d.errors == 1u64 && d.error_cid == 3u32 && d.error_code == |s|::INVALID_FIELD && ram[0x7000] == 0x5bu8);
+    check(ram[0x5000] == 1u8 && ram[0x5004] == 1u8 && ram[0x5008] == 1u8 && ram[0x500c] == 0u8 && ram[0x5030] == 1u8);
+    check(ram[0x5200] == 0u8 && ram[0x5400] == 3u8 && ram[0x5404] == 3u8 && ram[0x5408] == 1u8 && ram[0x5410] == 0u8 && ram[0x5fff] == 0u8);
+    check(ram[0x6014] == 1u8 && ram[0x6020] == 3u8 && ram[0x6024] == 3u8 && ram[0x6030] == 1u8 && ram[0x6034] == 0u8 && ram[0x6040] == 0x5au8);
+}
+
+machine compare_and_verify()
+    satisfies NvmeTests::run
+{
+    mutable ram: [u8; 65536];
+    mutable media: [u8; 8192];
+    media[512] = 0x5au8;
+    media[1535] = 0xefu8;
+    mutable drive: |ata|::Drive = |ata|::attach(@mutable media[..]);
+    mutable d: |s|::Device = |n|::reset(false);
+    configure(@mutable d, @mutable drive, @mutable ram[..]);
+    // A two-block Compare split between low and high RAM.
+    ram[0x5e00] = 0x5au8;
+    ram[0x91ff] = 0xefu8;
+    entry(@mutable ram[..], 0x4000u64, 0x10005u32, 1u32, 0x5e00u64, 1u32, 0u32, 1u32);
+    |b|::store_u64_le(@mutable ram[..], 0x4020u64, 0x1_0000_1000u64);
+    // Verify ignores data pointers and accepts FUA and limited retry.
+    entry(@mutable ram[..], 0x4040u64, 0x2000cu32, 1u32, 0x1000u64, 1u32, 0u32, 0xc0000001u32);
+    entry(@mutable ram[..], 0x4080u64, 0x30005u32, 1u32, 0x5e00u64, 1u32, 0u32, 1u32);
+    |b|::store_u64_le(@mutable ram[..], 0x40a0u64, 0x1_0000_1000u64);
+    wr(@mutable d, @mutable drive, @mutable ram[..], 4104u32, 3u32);
+    check(d.last_code == 0u32 && d.high_transfers == 1u64 && d.read_bytes == 1024u64);
+    ram[0x91ff] = 0xeeu8;
+    wr(@mutable d, @mutable drive, @mutable ram[..], 4108u32, 1u32);
+    check(d.last_code == 0u32 && d.high_transfers == 1u64 && d.read_bytes == 2048u64);
+    wr(@mutable d, @mutable drive, @mutable ram[..], 4108u32, 0u32);
+    check(d.error_code == 0x4285u32 && d.error_op == 5u32 && d.errors == 1u64 && d.read_bytes == 3072u64 && d.written_bytes == 0u64);
+    check(drive.media.length > 1535u64 && drive.media[1535] == 0xefu8 && ram[0x91ff] == 0xeeu8 && ram[0x5e00] == 0x5au8);
+    entry(@mutable ram[..], 0x10c0u64, 0x40002u32, 0xffffffffu32, 0x6000u64, 0x000f0001u32, 0u32, 0u32);
+    wr(@mutable d, @mutable drive, @mutable ram[..], 4096u32, 0u32);
+    check(|b|::load_u64_le(@ram[..], 0x6010u64) == 1u64 && |b|::load_u32_le(@ram[..], 0x6018u64) == 1u32);
+}
+
+machine verify_sparse_read_failure()
+    satisfies NvmeTests::run
+{
+    mutable ram: [u8; 65536];
+    mutable media: [u8; 65548];
+    mutable drive: |ata|::Drive = |ata|::attach(@mutable media[..]);
+    check(|ata|::blank(@mutable drive, 384u64));
+    mutable d: |s|::Device = |n|::reset(false);
+    configure(@mutable d, @mutable drive, @mutable ram[..]);
+    entry(@mutable ram[..], 0x4000u64, 0x1000cu32, 1u32, 0u64, 127u32, 0u32, 1u32);
+    entry(@mutable ram[..], 0x4040u64, 0x2000cu32, 1u32, 0u64, 127u32, 0u32, 1u32);
+    entry(@mutable ram[..], 0x4080u64, 0x30005u32, 1u32, 0x5e00u64, 0u32, 0u32, 1u32);
+    wr(@mutable d, @mutable drive, @mutable ram[..], 4104u32, 3u32);
+    check(d.errors == 0u64 && d.read_bytes == 1024u64 && drive.layout.allocated == 0u64);
+    // A broken second mapping must cause a media error, not success.
+    put(drive.media, 4u64, 1u32);
+    wr(@mutable d, @mutable drive, @mutable ram[..], 4108u32, 1u32);
+    check(d.last_code == 0x4281u32 && d.read_bytes == 1024u64 && drive.layout.allocated == 0u64);
+    wr(@mutable d, @mutable drive, @mutable ram[..], 4108u32, 0u32);
+    check(d.last_code == |s|::TRANSFER && d.errors == 2u64 && d.read_bytes == 1024u64);
+}
+
 machine msix_table_and_pending()
     satisfies NvmeTests::run
 {
@@ -370,7 +445,7 @@ machine command_set_identify()
     entry(@mutable ram[..], 0x1000u64, 0x10006u32, 0u32, 0x5000u64, 6u32, 0u32, 0u32);
     entry(@mutable ram[..], 0x1040u64, 0x20006u32, 0u32, 0x6000u64, 6u32, 0x02000000u32, 0u32);
     wr(@mutable d, @mutable drive, @mutable ram[..], 4096u32, 2u32);
-    check(ram[0x5000] == 0u8 && ram[0x5fff] == 0u8 && ram[0x6000] == 0xffu8);
+    check(ram[0x5000] == 5u8 && ram[0x5fff] == 0u8 && ram[0x6000] == 0xffu8);
     check(ram[0x5001] == 5u8 && ram[0x5003] == 64u8 && |b|::load_u32_le(@ram[..], 0x5004u64) == 32768u32);
     check(|b|::load_u64_le(@ram[..], 0x5008u64) == 2097152u64);
     check(d.issued == 2u64 && d.errors == 1u64 && d.error_cid == 2u32 && d.error_code == |s|::INVALID_FIELD);
@@ -604,7 +679,7 @@ machine pci_admin_interrupt()
     wr(@mutable d, @mutable drive, @mutable ram[..], 4096u32, 2u32);
     check(d.errors == 0u64 && d.issued == 2u64 && |n|::interrupt(@d));
     check(ram[0x504d] == 5u8 && ram[0x5200] == 0x66u8 && ram[0x6082] == 9u8 && |b|::load_u64_le(@ram[..], 0x6000u64) == 16u64);
-    check(ram[0x5208] == 12u8 && ram[0x6021] == 9u8);
+    check(ram[0x5105] == 6u8 && ram[0x5208] == 0x8du8 && ram[0x6021] == 9u8);
     check(|b|::load_u32_le(@ram[..], 0x201cu64) == 0x10200u32 && |b|::load_u32_le(@ram[..], 0x2018u64) == 2u32);
     wr(@mutable d, @mutable drive, @mutable ram[..], 12u32, 1u32);
     check(!|n|::interrupt(@d));

@@ -53,8 +53,16 @@ of two paired I/O queues. The namespace is fixed. There are no hotplug
 events. Abort reports no command aborted. A reset drops outstanding
 requests. The model supports the two queue pairs used by
 [EDK II](https://github.com/tianocore/edk2/blob/master/MdeModulePkg/Bus/Pci/NvmExpressDxe/NvmExpressHci.c).
-It also answers the [Linux 6.8 NVM command-set controller probe](https://github.com/torvalds/linux/blob/v6.8/drivers/nvme/host/core.c#L2821-L2837)
-with the supported Dataset Management and Write Zeroes limits.
+It answers the [Linux 6.8 NVM command-set controller probe](https://github.com/torvalds/linux/blob/v6.8/drivers/nvme/host/core.c#L2821-L2837)
+with the supported Verify, Dataset Management and Write Zeroes limits.
+
+The Commands Supported and Effects log at ID 05h reports the implemented
+admin and NVM opcodes. As in [QEMU](https://github.com/qemu/qemu/blob/master/hw/nvme/ctrl.c),
+the logical block content change bit is set for Flush, Write, Write Zeroes
+and Dataset Management. Microsoft documents this log as part of
+[StorNVMe pass-through](https://learn.microsoft.com/en-us/windows/win32/fileio/working-with-nvme-devices#supporting-the-command-effects-log)
+and maps [SCSI Verify to NVMe Verify](https://learn.microsoft.com/en-us/windows-hardware/drivers/storage/stornvme-scsi-translation-support).
+These interfaces have been tested with Linux. Windows boot remains unverified.
 
 Submission and completion queues must be contiguous, page-aligned,
 disjoint and 2 to 256 entries long. The controller consumes ready
@@ -70,6 +78,13 @@ preflight the complete sparse allocation. Capacity failures leave the
 medium unchanged. The disk is write-through, so FUA has the same effect
 as ordinary Write and Flush completes in issue order. There is no
 volatile cache, SGL, namespace management or format.
+
+Compare reads up to 128 KiB from the disk and compares it to the entire
+PRP buffer without writing either one. A difference returns Compare
+Failure. Verify reads up to 128 KiB without DMA to the host. It detects
+unreadable media mappings. The backing store has no independent integrity
+metadata to detect changes to readable bytes. Both commands count toward
+the SMART data units read. Fused commands are unsupported.
 
 Dataset Management accepts up to 64 ranges of 1 to 32,768 sectors each.
 The controller reads the complete descriptor list through the PRPs and
@@ -157,6 +172,10 @@ cmp build/control.osfc build/window.osfc
 ```
 
 ### Exercise a sparse disk from Ubuntu
+
+The command counts below were recorded before advertising the
+Commands Supported and Effects log. A guest probing it can submit
+an additional command.
 
 Prepare a [private Ubuntu Server 24.04.4 ISO](../../docs/ubuntu-iso.md#cold-boot-into-the-initramfs)
 as `build/nvme.iso` with these GRUB lines and a trailing LF.
@@ -254,3 +273,27 @@ The Cathedral boot and restore comparison above also passed using
 step checkpoint and a further 12 million step checkpoint each matched
 byte for byte between headless and desktop. Resuming the latter reached
 `Ring-3 fault ok`.
+
+### Check the command log and media reads
+
+Use the two-core test ISO without `nosmp` and a fresh blank namespace.
+Ubuntu's read-only squashfs contains
+[`sg_raw` 1.46](https://github.com/hreinecke/sg3_utils/blob/v1.46/doc/sg_raw.8).
+The guest requests 64 bytes starting at log offset 1024, verifies the
+first sector and compares it with zeroes. It then writes a marker and
+repeats the comparison, which should fail. The temporary command
+descriptor in `/dev/cmd` is inside the guest's devtmpfs.
+
+```
+build/reset/osemu_reset --ram=4096 --nvme-msix --boot=cd --smp=2 --steps=50000000000 \
+  '--shell=b=/bin/busybox; $b mkdir -p /proc /sys /dev /cdrom /lower; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b mount -t devtmpfs devtmpfs /dev; /sbin/modprobe nvme; /sbin/modprobe loop; /sbin/modprobe squashfs; $b sleep 1; $b mount -t iso9660 -o ro /dev/sr0 /cdrom && /sbin/losetup /dev/loop0 /cdrom/casper/ubuntu-server-minimal.squashfs && $b mount -t squashfs -o ro /dev/loop0 /lower && $b mount --bind /dev /lower/dev; z="00 00 00 00"; q="$z $z"; s="$b chroot /lower /usr/bin/sg_raw -C 2"; n=/dev/nvme0n1; h="00 00 00 01 00 00 00 $q $q"; $s -r 64 $n 02 00 00 00 ff ff ff ff $q $q fe ff ff ff ff ff ff ff $z fe ff ff ff 05 00 0f 00 $z 00 04 00 00 $z $q; $s -N $n 0c $h $q $q $q $q $q; echo 05 $h fd ff ff ff ff ff ff ff $z fd ff ff ff $q $q $q > /dev/cmd; $s -N -s 512 -i /dev/zero -c /dev/cmd $n; echo CHANGED >$n; $b sync; $s -N -s 512 -i /dev/zero -c /dev/cmd $n' \
+  --sparse=64,8 --map-iso build/nvme.iso "$VARS" < "$CODE" \
+  > build/nvme-log.serial 2> build/nvme-log.log
+```
+
+The first 16 NVM opcode dwords matched QEMU, including 3 for opcodes
+0, 1, 8 and 9 and 1 for opcodes 2, 5 and 12. Log retrieval, Verify
+and the first Compare all reported `NVMe Result=0x0`. The second
+Compare reported `Compare failure [0x285]`. OsEmu recorded one error
+in 36 commands, queue 2, opcode 5, status 0x4285 including the
+Do Not Retry bit.

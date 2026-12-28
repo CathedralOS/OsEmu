@@ -19,7 +19,7 @@ public machine execute<'a, const Map: |prp|::Translate>(
     let count: u64 = ((c.dw12 & 65535u32) as u64) + 1u64;
     let capacity: u64 = |ata|::sectors(disk);
     let code: u32 = match {
-        c.op > 2u32 && c.op != 8u32 && c.op != 9u32 -> |s|::INVALID_OPCODE,
+        c.op > 2u32 && c.op != 5u32 && c.op != 8u32 && c.op != 9u32 && c.op != 12u32 -> |s|::INVALID_OPCODE,
         capacity == 0u64 || (c.ns != 1u32 && !(c.op == 0u32 && c.ns == 0xffff_ffffu32)) -> |s|::INVALID_NS,
         c.op == 0u32 -> {
             d.flushes = d.flushes +% 1u64;
@@ -27,6 +27,7 @@ public machine execute<'a, const Map: |prp|::Translate>(
         },
         c.op == 9u32 -> |ranges|::dataset::<Map>(d, disk, ram, c, capacity),
         count > 256u64 || (c.dw12 & 0x3cff_0000u32) != 0u32 -> |s|::INVALID_FIELD,
+        (c.op == 5u32 || c.op == 12u32) && (c.dw12 & 0x0300_0000u32) != 0u32 -> |s|::INVALID_FIELD,
         lba >= capacity || count > capacity -% lba -> 0x4080u32,
         c.op == 8u32 -> |ranges|::zero(disk, lba, count, c.dw12),
         _ -> transfer::<Map>(d, disk, ram, c, lba, count)
@@ -45,18 +46,22 @@ machine transfer<'a, const Map: |prp|::Translate>(
     reaches none
 {
     let write: bool8 = c.op == 1u32;
+    let verify: bool8 = c.op == 12u32;
     let sparse: bool8 = disk.layout.mode in |sparse|::Mode::Sparse;
     let bytes: u64 = count <<% 9u64;
     let r: |prp|::Rings = |s|::rings(@$d);
     mutable p: |prp|::Plan = |prp|::Plan { .. };
     mutable sector: [u8; 512];
+    mutable expected: [u8; 512];
+    mutable mismatch: bool8 = false;
     let code: u32 = match {
-        !|prp|::prepare::<Map>(@mutable p, @ram[..], @r, c.prp1, c.prp2, bytes) -> |s|::TRANSFER,
+        !verify && !|prp|::prepare::<Map>(@mutable p, @ram[..], @r, c.prp1, c.prp2, bytes) -> |s|::TRANSFER,
+        !write && sparse && !|sparse|::readable(@disk.media[..], disk.layout, lba, count) -> 0x4281u32,
         write && sparse && !|sparse|::room(@disk.media[..], disk.layout, lba, count) -> {
             disk.layout.exhausted = true;
             0x4081u32
         },
-        !run(disk, ram, @p, lba, count, 0u64, write, sparse, @mutable sector[..]) -> |s|::TRANSFER,
+        !run(disk, ram, @p, lba, count, 0u64, c.op, sparse, @mutable sector[..], @mutable expected[..], @mutable mismatch) -> |s|::TRANSFER,
         _ -> {
             match write {
                 true -> {
@@ -72,7 +77,10 @@ machine transfer<'a, const Map: |prp|::Translate>(
                 },
                 false -> {}
             };
-            0u32
+            match mismatch {
+                true -> 0x4285u32,
+                false -> 0u32
+            }
         }
     };
     code
@@ -84,20 +92,34 @@ machine transfer<'a, const Map: |prp|::Translate>(
         lba: u64,
         count: u64,
         offset: u64,
-        write: bool8,
+        op: u32,
         sparse: bool8,
-        data: @mutable [u8]
+        data: @mutable [u8],
+        expected: @mutable [u8],
+        mismatch: @mutable bool8
     ) -> bool8
         terminates by count
         reaches none
     {
         let start: u64 = lba <<% 9u64;
+        let write: bool8 = op == 1u32;
         let ready: bool8 = match {
             write -> true,
             sparse -> |sparse|::read(@disk.media[..], disk.layout, lba, data),
             _ -> |slice|::copy_bytes_range(@disk.media[..], data, start, 0u64, 512u64)
         };
-        let moved: bool8 = ready && |prp|::copy(p, ram, offset, data, write);
+        // Verify reads the medium without host DMA. Compare consumes
+        // every specified block and never writes the guest's buffer.
+        let moved: bool8 = match {
+            !ready -> false,
+            op == 12u32 -> true,
+            op == 5u32 -> {
+                let copied: bool8 = |prp|::copy(p, ram, offset, expected, true);
+                $mismatch = $mismatch || !|slice|::bytes_equal(@data[..], @expected[..]);
+                copied
+            },
+            _ -> |prp|::copy(p, ram, offset, data, write)
+        };
         let ok: bool8 = match {
             !moved || !write -> moved,
             sparse -> |sparse|::write(disk.media, @mutable disk.layout, lba, @data[..]),
@@ -106,7 +128,7 @@ machine transfer<'a, const Map: |prp|::Translate>(
         transition {
             !ok -> false,
             count <= 1u64 -> true,
-            _ -> run(disk, ram, p, lba +% 1u64, count - 1u64, offset +% 512u64, write, sparse, data)
+            _ -> run(disk, ram, p, lba +% 1u64, count - 1u64, offset +% 512u64, op, sparse, data, expected, mismatch)
         }
     }
 }

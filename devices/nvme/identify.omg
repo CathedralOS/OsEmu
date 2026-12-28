@@ -19,12 +19,12 @@ machine controller(
     page[78] = 1u8;
     |b|::store_u32_le(@mutable page[..], 80u64, |s|::VERSION);
     page[260] = 3u8; // One read-only firmware slot.
-    page[261] = 4u8; // Extended log offsets.
+    page[261] = 6u8; // Extended log offsets and Commands Supported and Effects.
     |b|::store_u32_le(@mutable page[..], 266u64, 0x0166_0157u32);
     page[512] = 0x66u8;
     page[513] = 0x44u8;
     page[516] = 1u8;
-    page[520] = 12u8; // ONCS, Dataset Management and Write Zeroes.
+    page[520] = 0x8du8; // ONCS, Compare, Dataset Management, Write Zeroes and Verify.
     text(@mutable page[..], 768u64, "nqn.2014-08.org.nvmexpress:uuid:6e8fdfdb-7233-45c6-b115-6cdf0a7d1fd0");
     page[2048] = 100u8;
 
@@ -64,6 +64,7 @@ machine identify(
         // Linux probes the NVM command-set controller page separately.
         kind == 6u32 && c.dw11 == 0u32 -> {
             page[1] = |ranges|::ZERO_SHIFT;
+            page[0] = 5u8; // VSL, 32 pages at the minimum 4 KiB page size.
             page[3] = |ranges|::RANGES;
             |b|::store_u32_le(@mutable page[..], 4u64, |ranges|::BLOCKS);
             |b|::store_u64_le(@mutable page[..], 8u64, (|ranges|::RANGES as u64) * (|ranges|::BLOCKS as u64));
@@ -104,7 +105,7 @@ machine log(
                     |b|::store_u64_le(@mutable page[..], 0u64, d.errors);
                     |b|::store_u32_le(@mutable page[..], 8u64, d.error_qid | (d.error_cid <<% 16u32));
                     |b|::store_u32_le(@mutable page[..], 12u64, 0xffff_0000u32 | (d.error_code <<% 1u32));
-                    match d.error_qid != 0u32 && (d.error_op == 1u32 || d.error_op == 2u32 || d.error_op == 8u32) {
+                    match d.error_qid != 0u32 && (d.error_op == 1u32 || d.error_op == 2u32 || d.error_op == 5u32 || d.error_op == 8u32 || d.error_op == 12u32) {
                         true -> {
                             |b|::store_u32_le(@mutable page[..], 16u64, d.error_dw10);
                             |b|::store_u32_le(@mutable page[..], 20u64, d.error_dw11);
@@ -133,6 +134,28 @@ machine log(
             0u32
         },
         4u32 -> 0u32,
+        5u32 -> {
+            // One little-endian dword per opcode. Bit 0 is supported.
+            // Bit 1 indicates possible logical block content changes.
+            page[0] = 1u8; // Delete SQ
+            page[4] = 1u8; // Create SQ
+            page[8] = 1u8; // Get Log Page
+            page[16] = 1u8; // Delete CQ
+            page[20] = 1u8; // Create CQ
+            page[24] = 1u8; // Identify
+            page[32] = 1u8; // Abort
+            page[36] = 1u8; // Set Features
+            page[40] = 1u8; // Get Features
+            page[48] = 1u8; // Async Event Request
+            page[1024] = 3u8; // Flush
+            page[1028] = 3u8; // Write
+            page[1032] = 1u8; // Read
+            page[1044] = 1u8; // Compare
+            page[1056] = 3u8; // Write Zeroes
+            page[1060] = 3u8; // Dataset Management
+            page[1072] = 1u8; // Verify
+            0u32
+        },
         _ -> 0x4109u32
     };
     code

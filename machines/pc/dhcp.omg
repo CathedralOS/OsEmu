@@ -1,0 +1,146 @@
+// One permanently assigned address on a private, two-station link.
+// No host interface, lease table, clock, relay or default route.
+use {omega}/language/core/collections/slice.omg;
+
+const CLIENT: [u8; 4] = [192, 0, 2, 2];
+const SERVER: [u8; 4] = [192, 0, 2, 1];
+const ZERO: [u8; 4] = [0, 0, 0, 0];
+const MAGIC: [u8; 4] = [99, 130, 83, 99];
+// Message type, server identifier, one day lease and subnet mask.
+const OFFER: [u8; 21] = [
+    53, 1, 2, 54, 4, 192, 0, 2, 1, 51, 4, 0, 1, 81, 128, 1, 4, 255, 255, 255, 0
+];
+
+data Request [copy] {
+    kind: u8;
+    server: bool8;
+    asked: bool8;
+    matches: bool8;
+    client: u64;
+    length: u64;
+    complete: bool8;
+}
+
+machine scan(
+    src: @[u8],
+    i: u64,
+    r: Request
+) -> Request
+    requires i <= src.length
+    terminates by src.length - i
+    reaches none
+{
+    let tag: u8 = match i < src.length {
+        true -> src[i],
+        false -> 0u8
+    };
+    let n: u64 = match src.length - i >= 2u64 && i +% 1u64 < src.length {
+        true -> src[i +% 1u64] as u64,
+        false -> 0u64
+    };
+    let start: u64 = i +% 2u64;
+    let end: u64 = start +% n;
+    mutable next: Request = r;
+    let valid: bool8 = match {
+        tag == 255u8 -> {
+            next.complete = true;
+            true
+        },
+        tag == 0u8 -> true,
+        end < start || end > src.length || start > src.length -> false,
+        tag == 53u8 && n == 1u64 && start < src.length && r.kind == 0u8 -> {
+            next.kind = src[start];
+            next.kind == 1u8 || next.kind == 3u8
+        },
+        tag == 54u8 && !r.server -> {
+            next.server = true;
+            |slice|::bytes_equal(@src[start..end], @SERVER[..])
+        },
+        tag == 50u8 && n == 4u64 && !r.asked -> {
+            next.asked = true;
+            // DISCOVER can suggest a stale address. A REQUEST for
+            // another address must never receive our ACK.
+            next.matches = |slice|::bytes_equal(@src[start..end], @CLIENT[..]);
+            true
+        },
+        tag == 61u8 && n >= 2u64 && r.length == 0u64 -> {
+            next.client = start;
+            next.length = n;
+            true
+        },
+        // Reject duplicate singleton options and option overload.
+        tag == 50u8 || tag == 52u8 || tag == 53u8 || tag == 54u8 || tag == 61u8 -> false,
+        _ -> true
+    };
+    transition {
+        !valid || i == src.length -> Request { .. },
+        next.complete -> next,
+        tag == 0u8 && i < src.length -> scan(src, i + 1u64, next),
+        end > i && end <= src.length -> scan(src, end, next),
+        _ -> Request { .. }
+    }
+}
+
+// The caller has checked IP/UDP and the Ethernet addresses. Build the
+// answer separately so ignored messages never modify the input.
+public machine answer(
+    data: @mutable [u8],
+    count: u64,
+    renewal: bool8,
+    mac: @[u8]
+) -> u64
+    reaches none
+{
+    let ready: bool8 = count > 240u64 && count <= data.length && data.length >= 300u64 && data[0] == 1u8 && data[1] == 1u8 && data[2] == 6u8 && data[3] == 0u8
+        && |slice|::bytes_equal(@data[28..34], mac) && |slice|::bytes_equal(@data[24..28], @ZERO[..]) && |slice|::bytes_equal(@data[236..240], @MAGIC[..]);
+    let r: Request = match ready && count > 240u64 && count <= data.length {
+        true -> scan(@data[..count], 240u64, Request { .. }),
+        false -> Request { .. }
+    };
+    let choice: bool8 = match {
+        !r.complete || data.length < 300u64 -> false,
+        renewal -> r.kind == 3u8 && !r.server && !r.asked && |slice|::bytes_equal(@data[12..16], @CLIENT[..]),
+        _ -> |slice|::bytes_equal(@data[12..16], @ZERO[..]) && ((r.kind == 1u8 && !r.server) || (r.kind == 3u8 && r.matches))
+    };
+    let end: u64 = match r.length == 0u64 {
+        true -> 261u64,
+        false -> 263u64 +% r.length
+    };
+    let size: u64 = match end < 300u64 {
+        true -> 300u64,
+        false -> end +% 1u64
+    };
+    let sent: u64 = match choice && data.length >= 300u64 && end < 520u64 && size <= data.length && size <= 520u64 && r.length <= 255u64 {
+        true -> {
+            mutable reply: [u8; 520];
+            |slice|::fill_bytes(@mutable reply[..], 0u8);
+            _ = |slice|::copy_bytes_range(@data[..], @mutable reply[..], 0u64, 0u64, 8u64);
+            reply[0] = 2u8;
+            reply[10] = data[10] & 128u8;
+            _ = |slice|::copy_bytes_range(@data[..], @mutable reply[..], 12u64, 12u64, 4u64);
+            _ = |slice|::copy_bytes_range(@CLIENT[..], @mutable reply[..], 0u64, 16u64, 4u64);
+            _ = |slice|::copy_bytes_range(mac, @mutable reply[..], 0u64, 28u64, 6u64);
+            _ = |slice|::copy_bytes_range(@MAGIC[..], @mutable reply[..], 0u64, 236u64, 4u64);
+            _ = |slice|::copy_bytes_range(@OFFER[..], @mutable reply[..], 0u64, 240u64, 21u64);
+            match r.kind == 3u8 {
+                true -> {
+                    reply[242] = 5u8;
+                },
+                false -> {}
+            };
+            match r.length > 0u64 && r.length <= 255u64 {
+                true -> {
+                    reply[261] = 61u8;
+                    reply[262] = r.length as u8;
+                    _ = |slice|::copy_bytes_range(@data[..], @mutable reply[..], r.client, 263u64, r.length);
+                },
+                false -> {}
+            };
+            reply[end] = 255u8;
+            _ = |slice|::copy_bytes_range(@reply[..], data, 0u64, 0u64, size);
+            size
+        },
+        false -> 0u64
+    };
+    sent
+}

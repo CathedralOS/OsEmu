@@ -49,7 +49,7 @@ initramfs shell and [Ubuntu Base on disk](docs/arm64.md#ubuntu-base-on-arm64)
 runs dash as PID 1. [Ubuntu Minimal 24.04.5 LTS](firmware/arm64/#ubuntu-minimal-with-systemd)
 starts systemd and reaches the serial login prompt across four checkpoints.
 The [isolated network lab](docs/net.md) runs
-an x86 Linux guest against an in-memory ARP and ICMP peer.
+an x86 Linux guest against an in-memory DHCPv4, ARP and ICMP peer.
 
 ## Develop
 

@@ -1,7 +1,8 @@
-// A single Ethernet peer for the opt-in direct Linux lab. No socket,
-// routing, clock, dynamic address assignment or forwarding. Frames stay
+// A single Ethernet peer for the opt-in PC lab. No socket,
+// routing, clock or forwarding. Frames stay
 // in caller-owned buffers. Only the synthetic guest can address this peer.
 use {omega}/language/core/collections/slice.omg;
+use dhcp.omg;
 
 const GUEST_MAC: [u8; 6] = [2, 0, 0, 0, 0, 1];
 const PEER_MAC: [u8; 6] = [2, 0, 0, 0, 0, 2];
@@ -15,7 +16,16 @@ public machine checksum(
 ) -> u16
     reaches none
 {
-    fold(data, 0u64, 0u32)
+    seeded(data, 0u32)
+}
+
+machine seeded(
+    data: @[u8],
+    seed: u32
+) -> u16
+    reaches none
+{
+    fold(data, 0u64, seed)
 
     machine fold(
         data: @[u8],
@@ -41,6 +51,86 @@ public machine checksum(
             _ -> fold(data, offset + 1u64, updated)
         }
     }
+}
+
+// Add the IPv4 pseudo-header without copying the payload.
+public machine udp_checksum(
+    ip: @[u8],
+    udp: @[u8]
+) -> u16
+    requires ip.length == 20u64
+    requires udp.length <= 1480u64
+    reaches none
+{
+    let addresses: u32 = (checksum(@ip[12..20]) ^ 65535u16) as u32;
+    seeded(udp, addresses +% 17u32 +% (udp.length & 65535u64) as u32)
+}
+
+machine lease(
+    p: @mutable [u8],
+    received: u64,
+    local: bool8
+) -> u64
+    requires p.length >= 342u64
+    reaches none
+{
+    let any: [u8; 4] = [0, 0, 0, 0];
+    let total: u64 = ((p[16] as u64) <<% 8u64) | (p[17] as u64);
+    let udp: u64 = ((p[38] as u64) <<% 8u64) | (p[39] as u64);
+    let end: u64 = total +% 14u64;
+    let renewing: bool8 = |slice|::bytes_equal(@p[26..30], @GUEST_IP[..]);
+    let address: bool8 = match local {
+        true -> renewing && |slice|::bytes_equal(@p[30..34], @PEER_IP[..]),
+        false -> |slice|::bytes_equal(@p[30..34], @BROADCAST[..4]) && (renewing || |slice|::bytes_equal(@p[26..30], @any[..]))
+    };
+    let ok: bool8 = address && p[14] == 0x45u8 && total <= 1500u64 && total >= 269u64 && udp +% 20u64 == total && end <= received && end <= p.length
+        && end >= 283u64 && end <= 1514u64 && (p[20] & 0xbfu8) == 0u8 && p[21] == 0u8 && p[22] != 0u8 && p[23] == 17u8 && p[34] == 0u8 && p[35] == 68u8
+        && p[36] == 0u8 && p[37] == 67u8 && checksum(@p[14..34]) == 0u16 && ((p[40] | p[41]) == 0u8 || udp_checksum(@p[14..34], @p[34..end]) == 0u16);
+    let broadcast: bool8 = !renewing && (p[52] & 128u8) != 0u8;
+    let n: u64 = match ok {
+        true -> |dhcp|::answer(@mutable p[42..], end -% 42u64, renewing, @GUEST_MAC[..]),
+        false -> 0u64
+    };
+    let size: u64 = n +% 42u64;
+    let result: u64 = match n > 0u64 && size >= 342u64 && size <= p.length && size <= 1514u64 {
+        true -> {
+            let length: u64 = size - 14u64;
+            let segment: u64 = size - 34u64;
+            p[15] = 0u8;
+            p[16] = ((length >> 8u64) & 255u64) as u8;
+            p[17] = (length & 255u64) as u8;
+            |slice|::fill_bytes(@mutable p[18..22], 0u8);
+            p[22] = 64u8;
+            p[24] = 0u8;
+            p[25] = 0u8;
+            _ = |slice|::copy_bytes_range(@PEER_IP[..], p, 0u64, 26u64, 4u64);
+            match broadcast {
+                true -> |slice|::fill_bytes(@mutable p[30..34], 255u8),
+                false -> {
+                    _ = |slice|::copy_bytes_range(@GUEST_IP[..], p, 0u64, 30u64, 4u64);
+                }
+            };
+            p[35] = 67u8;
+            p[37] = 68u8;
+            p[38] = ((segment >> 8u64) & 255u64) as u8;
+            p[39] = (segment & 255u64) as u8;
+            p[40] = 0u8;
+            p[41] = 0u8;
+            let ip: u16 = checksum(@p[14..34]);
+            let sum: u16 = udp_checksum(@p[14..34], @p[34..size]);
+            let wire: u16 = match sum == 0u16 {
+                true -> 65535u16,
+                false -> sum
+            };
+            p[24] = (ip >> 8u16) as u8;
+            p[25] = (ip & 255u16) as u8;
+            p[40] = (wire >> 8u16) as u8;
+            p[41] = (wire & 255u16) as u8;
+            size
+        },
+        false -> 0u64
+    };
+    result
 }
 
 machine arp(
@@ -116,8 +206,10 @@ public machine reply(
             && packet[12] == 8u8 {
         true -> {
             let local: bool8 = |slice|::bytes_equal(@packet[0..6], @PEER_MAC[..]);
+            let to_peer: bool8 = local || |slice|::bytes_equal(@packet[0..6], @BROADCAST[..]);
             match {
-                packet[13] == 6u8 && (local || |slice|::bytes_equal(@packet[0..6], @BROADCAST[..])) -> arp(packet),
+                packet[13] == 6u8 && to_peer -> arp(packet),
+                packet[13] == 0u8 && packet[23] == 17u8 && to_peer && packet.length >= 342u64 -> lease(packet, received, local),
                 packet[13] == 0u8 && local -> echo(packet, received),
                 _ -> 0u64
             }
@@ -126,7 +218,12 @@ public machine reply(
     };
     let padded: u64 = match size > 0u64 && packet.length >= 60u64 {
         true -> {
-            _ = |slice|::copy_bytes_range(@GUEST_MAC[..], packet, 0u64, 0u64, 6u64);
+            match packet[13] == 0u8 && packet[23] == 17u8 && packet[30] == 255u8 {
+                true -> |slice|::fill_bytes(@mutable packet[..6], 255u8),
+                false -> {
+                    _ = |slice|::copy_bytes_range(@GUEST_MAC[..], packet, 0u64, 0u64, 6u64);
+                }
+            };
             _ = |slice|::copy_bytes_range(@PEER_MAC[..], packet, 0u64, 6u64, 6u64);
             match size < 60u64 {
                 true -> {

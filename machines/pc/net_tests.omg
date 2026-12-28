@@ -5,6 +5,7 @@ use {osemu_devices}/pic.omg;
 use {silicon_x86}/cpu.omg;
 use {omega}/language/core/collections/byte_observation.omg as b;
 use pc.omg;
+use {omega}/language/core/collections/slice.omg;
 
 public trait NetTests {
     machine run()
@@ -26,6 +27,138 @@ machine check(
     {
         crash Trap;
     }
+}
+
+machine discover(
+    p: @mutable [u8; 600],
+    renew: bool8
+)
+    reaches none
+{
+    |slice|::fill_bytes(@mutable p[..], 0u8);
+    |slice|::fill_bytes(@mutable p[..6], 255u8);
+    p[6] = 2u8;
+    p[11] = 1u8;
+    p[12] = 8u8;
+    p[14] = 69u8;
+    p[16] = 1u8;
+    p[17] = 72u8;
+    p[22] = 64u8;
+    p[23] = 17u8;
+    |slice|::fill_bytes(@mutable p[30..34], 255u8);
+    p[35] = 68u8;
+    p[37] = 67u8;
+    p[38] = 1u8;
+    p[39] = 52u8;
+    p[42] = 1u8;
+    p[43] = 1u8;
+    p[44] = 6u8;
+    p[46] = 23u8;
+    p[49] = 94u8;
+    p[52] = 128u8;
+    p[70] = 2u8;
+    p[75] = 1u8;
+    let options: [u8; 15] = [99, 130, 83, 99, 53, 1, 1, 0, 61, 4, 9, 8, 7, 6, 255];
+    _ = |slice|::copy_bytes_range(@options[..], @mutable p[..], 0u64, 278u64, 15u64);
+    match renew {
+        true -> {
+            |slice|::fill_bytes(@mutable p[..6], 0u8);
+            p[0] = 2u8;
+            p[5] = 2u8;
+            let addresses: [u8; 8] = [192, 0, 2, 2, 192, 0, 2, 1];
+            _ = |slice|::copy_bytes_range(@addresses[..], @mutable p[..], 0u64, 26u64, 8u64);
+            _ = |slice|::copy_bytes_range(@addresses[..], @mutable p[..], 0u64, 54u64, 4u64);
+            p[284] = 3u8;
+        },
+        false -> {}
+    };
+    let ip: u16 = |peer|::checksum(@p[14..34]);
+    p[24] = (ip >> 8u16) as u8;
+    p[25] = (ip & 255u16) as u8;
+}
+
+machine dhcp_offer_and_renew()
+    satisfies NetTests::run
+{
+    mutable p: [u8; 600];
+    discover(@mutable p, false);
+    let udp: u16 = |peer|::udp_checksum(@p[14..34], @p[34..342]);
+    p[40] = (udp >> 8u16) as u8;
+    p[41] = (udp & 255u16) as u8;
+    check(|peer|::reply(@mutable p[..], 342u64) == 342u64);
+    check(p[0] == 255u8 && p[5] == 255u8 && p[11] == 2u8 && p[33] == 255u8 && p[35] == 67u8 && p[37] == 68u8);
+    check(p[42] == 2u8 && p[46] == 23u8 && p[49] == 94u8 && p[58] == 192u8 && p[61] == 2u8 && p[284] == 2u8);
+    check(p[303] == 61u8 && p[304] == 4u8 && p[305] == 9u8 && p[308] == 6u8 && p[309] == 255u8);
+    check(|peer|::checksum(@p[14..34]) == 0u16 && |peer|::udp_checksum(@p[14..34], @p[34..342]) == 0u16);
+    discover(@mutable p, true);
+    check(|peer|::reply(@mutable p[..], 342u64) == 342u64);
+    check(p[5] == 1u8 && p[33] == 2u8 && p[57] == 2u8 && p[61] == 2u8 && p[284] == 5u8);
+    discover(@mutable p, false);
+    p[52] = 0u8;
+    p[284] = 3u8;
+    let select: [u8; 13] = [50, 4, 192, 0, 2, 2, 54, 4, 192, 0, 2, 1, 255];
+    _ = |slice|::copy_bytes_range(@select[..], @mutable p[..], 0u64, 292u64, 13u64);
+    p[303] = 7u8;
+    check(|peer|::reply(@mutable p[..], 342u64) == 0u64);
+    p[303] = 1u8;
+    check(|peer|::reply(@mutable p[..], 342u64) == 342u64 && p[5] == 1u8 && p[284] == 5u8);
+}
+
+machine stale_dhcp_address()
+    satisfies NetTests::run
+{
+    mutable p: [u8; 600];
+    discover(@mutable p, false);
+    let preference: [u8; 7] = [50, 4, 192, 0, 2, 55, 255];
+    _ = |slice|::copy_bytes_range(@preference[..], @mutable p[..], 0u64, 292u64, 7u64);
+    p[284] = 3u8;
+    check(|peer|::reply(@mutable p[..], 342u64) == 0u64);
+    p[284] = 1u8;
+    check(|peer|::reply(@mutable p[..], 342u64) == 342u64 && p[61] == 2u8 && p[284] == 2u8);
+}
+
+machine long_dhcp_identifier()
+    satisfies NetTests::run
+{
+    mutable p: [u8; 600];
+    discover(@mutable p, false);
+    p[287] = 55u8;
+    p[342] = 79u8;
+    p[343] = 255u8;
+    p[17] = 74u8;
+    p[39] = 54u8;
+    p[24] = 0u8;
+    p[25] = 0u8;
+    let ip: u16 = |peer|::checksum(@p[14..34]);
+    p[24] = (ip >> 8u16) as u8;
+    p[25] = (ip & 255u16) as u8;
+    check(|peer|::reply(@mutable p[..344], 344u64) == 0u64 && p[42] == 1u8);
+    check(|peer|::reply(@mutable p[..], 344u64) == 361u64);
+    check(p[303] == 61u8 && p[304] == 55u8 && p[359] == 79u8 && p[360] == 255u8);
+    check(|peer|::udp_checksum(@p[14..34], @p[34..361]) == 0u16);
+}
+
+machine invalid_dhcp_is_ignored()
+    satisfies NetTests::run
+{
+    mutable p: [u8; 600];
+    discover(@mutable p, false);
+    check(|peer|::reply(@mutable p[..], 341u64) == 0u64);
+    p[41] = 1u8;
+    check(|peer|::reply(@mutable p[..], 342u64) == 0u64);
+    p[41] = 0u8;
+    p[75] = 3u8;
+    check(|peer|::reply(@mutable p[..], 342u64) == 0u64);
+    p[75] = 1u8;
+    p[287] = 255u8;
+    check(|peer|::reply(@mutable p[..], 342u64) == 0u64);
+    p[287] = 4u8;
+    p[292] = 53u8;
+    p[293] = 1u8;
+    p[294] = 1u8;
+    p[295] = 255u8;
+    check(|peer|::reply(@mutable p[..], 342u64) == 0u64);
+    check(p[0] == 255u8 && p[35] == 68u8 && p[42] == 1u8 && p[284] == 1u8 && p[292] == 53u8);
 }
 
 machine guest_net_probe()

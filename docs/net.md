@@ -9,14 +9,47 @@ external packet path.
 
 | Endpoint | Ethernet address | IPv4 address |
 | --- | --- | --- |
-| Guest | `02:00:00:00:00:01` | Configure `192.0.2.2/24` |
+| Guest | `02:00:00:00:00:01` | DHCP or static `192.0.2.2/24` |
 | Synthetic peer | `02:00:00:00:00:02` | `192.0.2.1` |
 
 The peer responds to Ethernet ARP requests and unicast IPv4 ICMP
 echo requests from the guest for those addresses. It checks the
 IPv4 and ICMP checksums, rejects fragments and IP options, and
-returns the identifier, sequence and payload. It ignores other
-traffic, including IPv6. There is no DHCP, DNS or default route.
+returns the identifier, sequence and payload. It also handles DHCPv4
+for this single interface. Other traffic, including IPv6, is ignored.
+There is no DNS or default route.
+
+## Configure the guest automatically
+
+Alpine's netboot initramfs contains the BusyBox DHCP client and its
+configuration script. Run the following from the OsEmu checkout.
+The guest installs BusyBox applet links so its own script can find
+`ip`. No static address is assigned in the command.
+
+```
+omega build --build-dir build/linux-app apps/linux/build.omg
+build/linux-app/osemu_linux \
+  '--net-shell=b=/bin/busybox; $b mkdir -p /usr/bin /usr/sbin; $b --install -s; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b mount -t devtmpfs devtmpfs /dev; $b modprobe virtio_net; $b ip link set eth0 up; $b udhcpc -i eth0 -n -q -t 3; echo DHCP-$?; $b ip -4 addr show dev eth0; $b ip route; $b ping -c 2 -W 2 192.0.2.1; echo PING-$?' \
+  build/linux/initramfs-virt <build/linux/vmlinuz-virt
+```
+
+Check the address and routes as well as the lease. A client can
+report success even when its configuration script is missing.
+With Alpine 3.22.2 and BusyBox 1.37.0 the guest acquired `192.0.2.2`
+for 86,400 seconds, installed the local /24 route and received both
+ping replies. The peer delivered five frames with zero misses.
+
+The [DHCP responder](../machines/pc/dhcp.omg) uses the
+[DHCPv4 message format](https://www.rfc-editor.org/rfc/rfc2131#section-4.3.1)
+and [options](https://www.rfc-editor.org/rfc/rfc2132#section-9).
+It offers a fixed reservation in response to DISCOVER, acknowledges
+selection, reboot and renewal for that address, and echoes the
+[client identifier](https://www.rfc-editor.org/rfc/rfc6842#section-3)
+when supplied. A stale address hint in DISCOVER still gets the fixed
+offer. A REQUEST for another address or server gets no reply.
+The reservation is permanent, so the peer needs no clock or lease
+database in checkpoints. It does not support relays, option overload,
+dynamic pools, INFORM or boot files.
 
 ## Reproduce the exchange
 

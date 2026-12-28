@@ -3,15 +3,35 @@
 use {omega}/language/core/collections/byte_observation.omg as b;
 use {omega}/language/core/collections/slice.omg;
 use {osemu_uefi}/tables.omg as checksum;
+use {osemu_uefi}/partition.omg;
 
 public data Layout [copy] {
     valid: bool8;
     esp: u64;
     length: u64;
+    number: u32;
+    low: u64;
+    high: u64;
     root: u64;
     root_length: u64;
     volume: u64;
     volume_length: u64;
+}
+
+public machine identity(
+    layout: Layout
+) -> |partition|::Identity
+    reaches none
+{
+    |partition|::Identity {
+        number: layout.number,
+        start: layout.esp,
+        sectors: layout.length,
+        low: layout.low,
+        high: layout.high,
+        scheme: 2u8,
+        signature: 2u8
+    }
 }
 
 public machine protective(
@@ -98,13 +118,17 @@ machine walk(
                 16u64
             ) | |b|::load_u64_le(table, 24u64)) != 0u64 && separate(@table[128..], @table[..128]));
             mutable next: Layout = layout;
-            next.esp = match esp {
-                true -> first,
-                false -> layout.esp
-            };
-            next.length = match esp {
-                true -> last -% first +% 1u64,
-                false -> layout.length
+            match esp {
+                true -> {
+                    next.esp = first;
+                    next.length = last -% first +% 1u64;
+                    // The remaining array includes this slot. Number slots
+                    // from one, including unused entries before the ESP.
+                    next.number = ((129u64 -% (table.length >> 7u64)) & 255u64) as u32;
+                    next.low = |b|::load_u64_le(table, 16u64);
+                    next.high = |b|::load_u64_le(table, 24u64);
+                },
+                false -> {}
             };
             let root: bool8 = linux && table.length == 16256u64;
             next.root = match root {

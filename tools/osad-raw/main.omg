@@ -6,6 +6,9 @@ use {system}/filesystem/filesystem.omg as fs;
 use {system}/filesystem/filesystem_host.omg as paths;
 use {system}/arguments/arguments.omg as args;
 use {system}/console/stderr.omg;
+use {system}/console/console.omg;
+use {osemu_uefi}/partition.omg;
+use gpt.omg;
 use {osemu_ata_stream}/stream.omg;
 use convert.omg;
 use format.omg as raw;
@@ -53,6 +56,29 @@ machine convert_file(
                 !blocks? |ext4_io|::extract(reader, target) -> fail("cannot read the requested ext4 regular file or write its contents"),
                 blocks? |files|::size(source) != size -> fail("source size changed"),
                 _ -> 0i32
+            }
+        },
+        options.esp_id -> {
+            let d: |probe|::Disk = |probe|::Disk {
+                file: source,
+                sectors: work.cursor.layout.sectors,
+                records: work.cursor.records
+            };
+            let layout: |gpt|::Layout = blocks? |probe|::partitions(d);
+            mutable buf: [u8; 128];
+            let n: u64 = |partition|::format(|gpt|::identity(layout), @mutable buf[..]);
+            match {
+                !layout.valid || layout.esp == 0u64 -> fail("expected a valid GPT with one EFI System Partition"),
+                blocks? |files|::size(source) != size -> fail("source size changed"),
+                n > 0u64 && n < buf.length -> {
+                    buf[n] = 10u8;
+                    let io: |fs|::IoResult = |console|::Console::write_stdout_bytes(@buf[..n + 1u64]);
+                    match io in |fs|::IoResult::Ok && io.count == n + 1u64 {
+                        true -> 0i32,
+                        false -> fail("cannot write ESP identity")
+                    }
+                },
+                _ -> fail("invalid ESP identity")
             }
         },
         options.ubuntu_files -> {
@@ -203,7 +229,7 @@ public machine main()
         valid && b.length <= 4096u64 && !options.probe && c in |args|::ArgumentRead::Ok && c.length > 0u64 && c.length <= 4096u64 ->
             blocks? run(@source[..b.length], @target [..c.length], options),
         _ ->
-            fail("usage: osad_raw --to-raw SOURCE.osad NEW.raw | --to-qcow2 SOURCE.osad NEW.qcow2 | --from-raw[=MIB] SOURCE.raw NEW.osad | --from-qcow2[=MIB] SOURCE.qcow2 NEW.osad | --check-gpt SOURCE.osad | --check-ubuntu-lvm SOURCE.osad | --check-ubuntu-files SOURCE.osad | --check-ubuntu-efi[-arm64] SOURCE.osad | --check-uefi[-arm64] SOURCE.osad | --check-alpine[-arm64] SOURCE.osad | --read-ext4=/PATH SOURCE.osad | --read-ubuntu-root=/PATH SOURCE.osad | --read-ubuntu-boot=/PATH SOURCE.osad")
+            fail("usage: osad_raw --to-raw SOURCE.osad NEW.raw | --to-qcow2 SOURCE.osad NEW.qcow2 | --from-raw[=MIB] SOURCE.raw NEW.osad | --from-qcow2[=MIB] SOURCE.qcow2 NEW.osad | --check-gpt SOURCE.osad | --esp-id SOURCE.osad | --check-ubuntu-lvm SOURCE.osad | --check-ubuntu-files SOURCE.osad | --check-ubuntu-efi[-arm64] SOURCE.osad | --check-uefi[-arm64] SOURCE.osad | --check-alpine[-arm64] SOURCE.osad | --read-ext4=/PATH SOURCE.osad | --read-ubuntu-root=/PATH SOURCE.osad | --read-ubuntu-boot=/PATH SOURCE.osad")
     };
     |exit|::ProcessExit::exit_process(code);
 }

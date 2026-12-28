@@ -129,6 +129,7 @@ success or 2 on failure.
 
 ```
 build/osad/osad_raw --check-gpt build/system.osad
+build/osad/osad_raw --esp-id build/system.osad
 build/osad/osad_raw --check-uefi build/system.osad
 build/osad/osad_raw --check-alpine build/system.osad
 build/osad/osad_raw --check-uefi-arm64 build/arm64/edk/installed8.osad
@@ -146,6 +147,13 @@ expects the 92-byte GPT v1 headers and two arrays of 128 entries of
 128 bytes each, at LBA 2 and 32 sectors before the backup header.
 This profile allows at most one EFI System Partition. It can check a
 partitioning checkpoint before formatting or installing a bootloader.
+
+`--esp-id` requires one EFI System Partition on a validated GPT. It
+prints its one-based GPT slot, starting LBA, sector count and unique
+partition GUID in the same format as a hard drive node in
+[`uefi_vars`](../uefi-vars/README.md). Compare the fields on the
+desired active boot entry to check whether it still points at this
+partition. This test does not inspect the filesystem or EFI loader.
 
 `--check-uefi` also follows the short names for `EFI/BOOT/BOOTX64.EFI` in a single
 FAT32 ESP with 512-byte sectors and two mirrored FATs. It compares

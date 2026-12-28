@@ -52,6 +52,8 @@ machine modes()
     check(|raw|::parse("--check-uefi").probe && !|raw|::parse("--check-uefi").alpine);
     let gpt: |raw|::Options = |raw|::parse("--check-gpt");
     check(gpt.valid && gpt.probe && gpt.gpt_only && gpt.from_osad && !gpt.arm64 && !gpt.alpine);
+    let id: |raw|::Options = |raw|::parse("--esp-id");
+    check(id.valid && id.probe && id.esp_id && id.from_osad && !id.gpt_only && !gpt.esp_id && !|raw|::parse("--esp-id=").valid);
     check(!|raw|::parse("--check-uefi").gpt_only && !|raw|::parse("--check-gpt-arm64").valid);
     let ubuntu: |raw|::Options = |raw|::parse("--check-ubuntu-lvm");
     check(ubuntu.probe && ubuntu.from_osad && ubuntu.ubuntu && !ubuntu.alpine && !ubuntu.gpt_only);
@@ -208,8 +210,18 @@ machine table_entries()
     |b|::store_u32_le(@mutable header[..], 88u64, crc);
     let layout: |gpt|::Layout = |gpt|::entries(@header[..], @header[..], @table[..], @table[..]);
     check(layout.valid && layout.esp == 270532608u64 && layout.root == 270925824u64);
+    check(layout.number == 1u32 && layout.low == 1u64 && layout.high == 0u64 && |gpt|::identity(layout).sectors == 393216u64);
     check(layout.volume == 271450112u64 && layout.volume_length == 16384u64);
     check(!|gpt|::entries(@header[..], @header[..], @table[..], @table[..16383]).valid);
+    // Moving the ESP after a gap changes the node number, not its LBA.
+    mutable esp: [u8; 128];
+    _ = |slice|::copy_bytes_range(@table[..], @mutable esp[..], 0u64, 0u64, 128u64);
+    |slice|::fill_bytes(@mutable table[..128], 0u8);
+    _ = |slice|::copy_bytes_range(@esp[..], @mutable table[..], 0u64, 16256u64, 128u64);
+    let moved_crc: u32 = |checksum|::crc32(@table[..]);
+    |b|::store_u32_le(@mutable header[..], 88u64, moved_crc);
+    let moved: |gpt|::Layout = |gpt|::entries(@header[..], @header[..], @table[..], @table[..]);
+    check(moved.valid && moved.number == 128u32 && moved.esp == layout.esp);
     |b|::store_u64_le(@mutable table[..], 160u64, 270925823u64);
     let overlap: u32 = |checksum|::crc32(@table[..]);
     |b|::store_u32_le(@mutable header[..], 88u64, overlap);

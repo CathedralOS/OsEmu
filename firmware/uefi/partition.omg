@@ -1,0 +1,134 @@
+// Shared by the saved Boot#### and boot disk readers. The partition
+// signature in an HD() node identifies a partition, not its GPT type.
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+
+public data Identity [copy] {
+    number: u32;
+    start: u64;
+    sectors: u64;
+    low: u64;
+    high: u64;
+    scheme: u8;
+    signature: u8;
+}
+
+public machine node(
+    src: @[u8]
+) -> Identity
+    requires src.length == 42u64
+    reaches none
+{
+    Identity {
+        number: |b|::load_u32_le(src, 4u64),
+        start: |b|::load_u64_le(src, 8u64),
+        sectors: |b|::load_u64_le(src, 16u64),
+        low: |b|::load_u64_le(src, 24u64),
+        high: |b|::load_u64_le(src, 32u64),
+        scheme: src[40],
+        signature: src[41]
+    }
+}
+
+machine decimal(
+    dst: @mutable [u8],
+    at: u64,
+    n: u64,
+    unit: u64
+) -> u64
+    requires unit > 0u64
+    terminates by unit
+    reaches none
+{
+    let next: u64 = match (unit == 1u64 || n >= unit) && at < dst.length {
+        true -> {
+            dst[at] = 48u8 +% (((n / unit) % 10u64) as u8);
+            at + 1u64
+        },
+        false -> at
+    };
+    transition unit >= 10u64 {
+        true -> decimal(dst, next, n, unit / 10u64),
+        false -> next
+    }
+}
+
+machine digits(
+    dst: @mutable [u8],
+    n: u64
+)
+    terminates by dst.length
+    reaches none
+{
+    let nibble: u8 = (n & 15u64) as u8;
+    match dst.length > 0u64 {
+        true -> {
+            dst[dst.length - 1u64] = match nibble < 10u8 {
+                true -> nibble +% 48u8,
+                false -> nibble +% 87u8
+            };
+        },
+        false -> {}
+    };
+    let length: u64 = dst.length;
+    transition length > 1u64 {
+        true -> digits(@mutable dst[..length - 1u64], n >> 4u64),
+        false -> {}
+    }
+}
+
+machine guid(
+    dst: @mutable [u8],
+    id: Identity
+)
+    requires dst.length == 36u64
+    reaches none
+{
+    // EFI_GUID stores its first three fields little-endian. The final
+    // eight bytes stay in address order.
+    digits(@mutable dst[..8], id.low);
+    dst[8] = 45u8;
+    digits(@mutable dst[9..13], id.low >> 32u64);
+    dst[13] = 45u8;
+    digits(@mutable dst[14..18], id.low >> 48u64);
+    dst[18] = 45u8;
+    digits(@mutable dst[19..21], id.high);
+    digits(@mutable dst[21..23], id.high >> 8u64);
+    dst[23] = 45u8;
+    digits(@mutable dst[24..26], id.high >> 16u64);
+    digits(@mutable dst[26..28], id.high >> 24u64);
+    digits(@mutable dst[28..30], id.high >> 32u64);
+    digits(@mutable dst[30..32], id.high >> 40u64);
+    digits(@mutable dst[32..34], id.high >> 48u64);
+    digits(@mutable dst[34..36], id.high >> 56u64);
+}
+
+public machine format(
+    id: Identity,
+    dst: @mutable [u8]
+) -> u64
+    requires dst.length >= 128u64
+    reaches none
+{
+    _ = |slice|::copy_bytes_range("part=", dst, 0u64, 0u64, 5u64);
+    let first: u64 = decimal(dst, 5u64, id.number as u64, 1000000000u64);
+    _ = |slice|::copy_bytes_range(" start=", dst, 0u64, first, 7u64);
+    let second: u64 = decimal(dst, first +% 7u64, id.start, 10000000000000000000u64);
+    _ = |slice|::copy_bytes_range(" sectors=", dst, 0u64, second, 9u64);
+    let end: u64 = decimal(dst, second +% 9u64, id.sectors, 10000000000000000000u64);
+    let size: u64 = match {
+        end > 71u64 -> 0u64,
+        id.scheme == 2u8 && id.signature == 2u8 -> {
+            _ = |slice|::copy_bytes_range(" gpt=", dst, 0u64, end, 5u64);
+            guid(@mutable dst[end + 5u64..end + 41u64], id);
+            end + 41u64
+        },
+        id.scheme == 1u8 && id.signature == 1u8 -> {
+            _ = |slice|::copy_bytes_range(" mbr=", dst, 0u64, end, 5u64);
+            digits(@mutable dst[end + 5u64..end + 13u64], id.low);
+            end + 13u64
+        },
+        _ -> end
+    };
+    size
+}

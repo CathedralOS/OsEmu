@@ -25,6 +25,13 @@ BootOrder=0000,0001,0002,0003
 Boot0003 active "EFI Internal Shell"
 ```
 
+Hard drive nodes add `part=`, `start=` and `sectors=` in decimal. A
+GPT node with a GUID signature also includes `gpt=` with the unique
+partition GUID. An MBR node with a disk signature adds `mbr=` in hex.
+For a GPT installation, compare these fields to the output of
+[`osad_raw --esp-id install.osad`](../osad-raw/README.md).
+Generic firmware entries may name a device without any partition.
+
 File-path device nodes add a quoted `file=` field. Backslashes are
 doubled. Quotes, control codes and non-ASCII UTF-16 code units use
 `\uNNNN` escapes. Other device nodes and optional binary data are omitted.

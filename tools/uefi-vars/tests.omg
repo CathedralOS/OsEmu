@@ -1,4 +1,5 @@
 use variables.omg as vars;
+use {osemu_uefi}/partition.omg;
 use {omega}/language/core/collections/byte_observation.omg as b;
 use {omega}/language/core/collections/slice.omg;
 public trait CliTests {
@@ -195,4 +196,49 @@ machine file_device_path_and_optional_data()
     data[17] = 1u8;
     check(!|vars|::payload(10u64, @data[..]));
     check(!|vars|::payload(|vars|::NEXT, @data[..4]) && !|vars|::payload(|vars|::ORDER, @data[..3]));
+}
+
+machine hard_drive_node()
+    satisfies CliTests::run
+{
+    mutable data: [u8; 62];
+    |slice|::fill_bytes(@mutable data[..], 0u8);
+    data[4] = 54u8;
+    |b|::store_u32_le(@mutable data[..], 8u64, 0x002A0104u32);
+    |b|::store_u32_le(@mutable data[..], 12u64, 2u32);
+    |b|::store_u64_le(@mutable data[..], 16u64, 2048u64);
+    |b|::store_u64_le(@mutable data[..], 24u64, 4294967296u64);
+    |b|::store_u64_le(@mutable data[..], 32u64, 0x48A63F464F48B59Du64);
+    |b|::store_u64_le(@mutable data[..], 40u64, 0x28DDDFCED00025BDu64);
+    data[48] = 2u8;
+    data[49] = 2u8;
+    |b|::store_u64_le(@mutable data[..], 50u64, 0x0000004100080404u64);
+    |b|::store_u32_le(@mutable data[..], 58u64, 0x0004FF7Fu32);
+    check(|vars|::payload(1u64, @data[..]));
+    mutable buf: [u8; 128];
+    let n: u64 = |partition|::format(|partition|::node(@data[8..50]), @mutable buf[..]);
+    check(n <= buf.length && |slice|::bytes_equal(@buf[..n], "part=2 start=2048 sectors=4294967296 gpt=4f48b59d-3f46-48a6-bd25-00d0cedfdd28"));
+    data[48] = 1u8;
+    data[49] = 1u8;
+    let m: u64 = |partition|::format(|partition|::node(@data[8..50]), @mutable buf[..]);
+    check(m <= buf.length && |slice|::bytes_equal(@buf[..m], "part=2 start=2048 sectors=4294967296 mbr=4f48b59d"));
+    // A short HD() node with otherwise valid path framing.
+    data[10] = 4u8;
+    data[4] = 8u8;
+    |b|::store_u32_le(@mutable data[..], 12u64, 0x0004FF7Fu32);
+    check(!|vars|::payload(1u64, @data[..]));
+}
+
+machine maximum_disk_geometry()
+    satisfies CliTests::run
+{
+    mutable buf: [u8; 128];
+    let id: |partition|::Identity = |partition|::Identity {
+        number: 4294967295u32,
+        start: 18446744073709551615u64,
+        sectors: 18446744073709551615u64,
+        ..
+    };
+    let n: u64 = |partition|::format(id, @mutable buf[..]);
+    check(n == 71u64 && |slice|::bytes_equal(@buf[..71], "part=4294967295 start=18446744073709551615 sectors=18446744073709551615"));
 }

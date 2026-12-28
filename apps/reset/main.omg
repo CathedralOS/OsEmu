@@ -31,6 +31,7 @@ use {osemu_flash}/flash.omg;
 use {osemu_diagnostics}/stop.omg as diag;
 use {osemu_inspect}/window.omg;
 use {silicon_x86}/cpu.omg;
+use {silicon_x86}/code_cache.omg;
 use {silicon_x86_reset}/reset.omg;
 use {system}/console/console.omg;
 use {system}/filesystem/filesystem.omg as fs;
@@ -890,7 +891,7 @@ machine start_system<'s>(
             };
             let result: i32 = match ready && base <= 0xFFFFFFFFFFFFFFFFu64 - limit {
                 true ->
-                    execute(
+                    run_cached(
                         @mutable state,
                         @mutable board,
                         @mutable memory,
@@ -1041,7 +1042,9 @@ data Stop {
     elapsed: u64;
 }
 
-machine execute<'m, 's>(
+// Keep decode storage separate from the CPU, guest RAM and snapshots.
+// A board can fall back to the small inline cache under memory pressure.
+machine run_cached<'m, 's>(
     state: @mutable |reset|::State,
     board: @mutable |pc|::Pc,
     memory: @mutable |cold|::System<'m>,
@@ -1050,6 +1053,34 @@ machine execute<'m, 's>(
     session: @mutable |shell|::Session<'s>,
     left: u64,
     stop: @mutable Stop
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+{
+    let result: i32 = match |pages|::allocate_zeroed::<|code_cache|::Entry>(|code_cache|::EXTRA) {
+        |pages|::ZeroedAllocation::<|code_cache|::Entry>::Failed -> {
+            mutable empty: [|code_cache|::Entry; 1];
+            execute(state, board, memory, plan, capture, session, left, stop, @mutable empty[..0])
+        },
+        |pages|::ZeroedAllocation::<|code_cache|::Entry>::Ready { storage } -> {
+            mutable buffer: |pages|::PageBuffer<|code_cache|::Entry> = move storage;
+            let status: i32 = execute(state, board, memory, plan, capture, session, left, stop, |pages|::as_mut_slice::<|code_cache|::Entry>(@mutable buffer));
+            |pages|::release_plain::<|code_cache|::Entry>(move buffer);
+            status
+        }
+    };
+    result
+}
+
+machine execute<'m, 's>(
+    state: @mutable |reset|::State,
+    board: @mutable |pc|::Pc,
+    memory: @mutable |cold|::System<'m>,
+    plan: @mutable |schedule|::Plan,
+    capture: bool8,
+    session: @mutable |shell|::Session<'s>,
+    left: u64,
+    stop: @mutable Stop,
+    extra: @mutable [|code_cache|::Entry]
 ) -> i32
     terminates by left
     reaches |process|::StandardOutput + |process|::StandardError
@@ -1082,7 +1113,7 @@ machine execute<'m, 's>(
                 event: |pc|::Event::Stop { reason: |cpu|::Exit::Budget },
                 steps: 0u64
             },
-        state.long_mode && limit > 0u64 -> |cold|::active_slice(board, memory, limit),
+        state.long_mode && limit > 0u64 -> |cold|::active_cached(board, memory, limit, extra),
         _ -> {
             |cold|::advance(board, memory);
             let first: |pc|::Event = bootstrap(state, board, memory);
@@ -1130,7 +1161,7 @@ machine execute<'m, 's>(
         event in |pc|::Event::Stop && !wake -> stopped(state, board, event.reason, @memory.memory.ram),
         session.done && stop.saving && state.long_mode -> 3i32,
         session.done -> 0i32,
-        steps > 0u64 && steps <= left -> execute(state, board, memory, plan, capture, session, left - steps, stop),
+        steps > 0u64 && steps <= left -> execute(state, board, memory, plan, capture, session, left - steps, stop, extra),
         _ -> 1i32
     }
 

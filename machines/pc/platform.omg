@@ -3,6 +3,7 @@
 use {silicon_core}/bus.omg;
 use {silicon_core}/fault.omg;
 use {silicon_x86}/cpu.omg;
+use {silicon_x86}/code_cache.omg;
 use {osemu_devices}/ports.omg;
 use {osemu_lapic}/lapic.omg;
 use {osemu_hpet}/hpet.omg;
@@ -777,7 +778,8 @@ public machine step<'m>(
 {
     synchronize(board, system);
     let pic: bool8 = |ports|::interrupt(@board.devices);
-    let result: |pc|::Advance = issue(board, system, pic, 1u64, 0u64);
+    mutable empty: [|code_cache|::Entry; 1];
+    let result: |pc|::Advance = issue(board, system, pic, 1u64, 0u64, @mutable empty[..0]);
     result.event
 }
 
@@ -793,6 +795,21 @@ public machine active_slice<'m>(
     requires limit > 0u64
     reaches none
 {
+    mutable empty: [|code_cache|::Entry; 1];
+    active_cached(board, system, limit, @mutable empty[..0])
+}
+
+// Optional secondary storage follows cpu::run_clocked_cached. Its
+// lifetime is independent of the PC, device state and guest memory.
+public machine active_cached<'m>(
+    board: @mutable |pc|::Pc,
+    system: @mutable System<'m>,
+    limit: u64,
+    extra: @mutable [|code_cache|::Entry]
+) -> |pc|::Advance
+    requires limit > 0u64
+    reaches none
+{
     advance(board, system);
     synchronize(board, system);
     let ratio: u64 = period(@$system);
@@ -803,8 +820,8 @@ public machine active_slice<'m>(
     };
     let pic: bool8 = |ports|::interrupt(@board.devices);
     transition window < limit {
-        true -> issue(board, system, pic, window, 0u64),
-        false -> issue(board, system, pic, limit, 0u64)
+        true -> issue(board, system, pic, window, 0u64, extra),
+        false -> issue(board, system, pic, limit, 0u64, extra)
     }
 }
 
@@ -813,7 +830,8 @@ machine issue<'m>(
     system: @mutable System<'m>,
     pic: bool8,
     budget: u64,
-    done: u64
+    done: u64,
+    extra: @mutable [|code_cache|::Entry]
 ) -> |pc|::Advance
     requires done < budget
     ensures result.steps > 0u64 && result.steps <= budget
@@ -850,9 +868,10 @@ machine issue<'m>(
             |cpu|::Window { reason: exit, steps: 1u64 }
         },
         // Only the RAM window shares a code/data view.
-        board.processor.code_cache.ram_start == 0x100000u64 -> |cpu|::run_clocked_window::<System<'m>,
-        SystemBus::<'m>, BankedRam::<'m>, Clock::<'m>>(@mutable board.processor, system, budget - done, true), _ -> |cpu|::run_clocked_window::<System<'m>,
-        SystemBus::<'m>, HighCode::<'m>, Clock::<'m>>(@mutable board.processor, system, budget - done, false)
+        board.processor.code_cache.ram_start == 0x100000u64 -> |cpu|::run_clocked_cached::<System<'m>,
+        SystemBus::<'m>, BankedRam::<'m>, Clock::<'m>>(@mutable board.processor, system, budget - done, true, extra), _ ->
+            |cpu|::run_clocked_cached::<System<'m>,
+        SystemBus::<'m>, HighCode::<'m>, Clock::<'m>>(@mutable board.processor, system, budget - done, false, extra)
     };
     let reason: |cpu|::Exit = window.reason;
     let steps: u64 = done + window.steps;
@@ -865,7 +884,7 @@ machine issue<'m>(
     let boundary: bool8 = system.timer.enabled && |hpet|::boundary(@system.timer, system.pit_shift);
     transition {
         reason in |cpu|::Exit::Budget && steps < budget && !interrupt && !boundary && !system.sata_dirty && system.io.ready == 0u32 && board.processor.cr8_writes == writes ->
-            issue(board, system, pic, budget, steps),
+            issue(board, system, pic, budget, steps, extra),
         _ -> finish(board, system, reason, writes, steps, ticks)
     }
 

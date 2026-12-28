@@ -27,6 +27,20 @@ const BUDGET: u64 = 10000000000u64;
 const EXTENDED_BUDGET: u64 = 100000000000u64;
 const PROMPT: u64 = 0xFFFFFFFFFFFFFFFFu64;
 const DIALOG: u64 = 0xFFFFFFFFFFFFFFFEu64;
+const STOP: u64 = 0xFFFFFFFFFFFFFFFDu64;
+
+machine stop_mode(
+    mode: @[u8],
+    resume: bool8
+) -> bool8
+    reaches none
+{
+    let selected: bool8 = match resume {
+        true -> |slice|::bytes_equal(mode, "--resave-uefi-stop") || |slice|::bytes_starts_with(mode, "--resave-uefi-stop="),
+        false -> |slice|::bytes_equal(mode, "--save-uefi-stop") || |slice|::bytes_starts_with(mode, "--save-uefi-stop=")
+    };
+    selected
+}
 
 public machine target(
     mode: @[u8]
@@ -54,9 +68,11 @@ public machine target(
         "--resave-casper-prompt"
     );
     let capture: bool8 = |slice|::bytes_starts_with(mode, "--save-uefi-dialog=") || |slice|::bytes_starts_with(mode, "--resave-uefi-dialog=");
+    let stop: bool8 = stop_mode(mode, false) || stop_mode(mode, true);
     transition {
         prompt -> PROMPT,
         capture -> DIALOG,
+        stop -> STOP,
         skip != 0u64 && skip < mode.length -> parse(mode, skip, 0u64),
         _ -> 0u64
     }
@@ -146,8 +162,10 @@ public machine uefi(
     reaches none
 {
     let step: u64 = target (mode);
-    |slice|::bytes_equal(mode, "--uefi-shell") || |slice|::bytes_equal(mode, "--uefi-dtb") || |slice|::bytes_starts_with(mode, "--uefi-dialog=")
-        || |slice|::bytes_starts_with(mode, "--save-uefi-dialog=") || (|slice|::bytes_starts_with(mode, "--save-uefi-at=") && step > 0u64 && step <= EXTENDED_BUDGET)
+    stop_mode(mode, false) || |slice|::bytes_equal(mode, "--uefi-shell") || |slice|::bytes_equal(mode, "--uefi-dtb") || |slice|::bytes_starts_with(
+        mode,
+        "--uefi-dialog="
+    ) || |slice|::bytes_starts_with(mode, "--save-uefi-dialog=") || (|slice|::bytes_starts_with(mode, "--save-uefi-at=") && step > 0u64 && step <= EXTENDED_BUDGET)
 }
 
 public machine uefi_load(
@@ -155,10 +173,8 @@ public machine uefi_load(
 ) -> bool8
     reaches none
 {
-    |slice|::bytes_starts_with(mode, "--load-uefi-dialog=") || |slice|::bytes_starts_with(mode, "--resave-uefi-dialog=") || (|slice|::bytes_starts_with(
-        mode,
-        "--resave-uefi-at="
-    ) && target (mode) != 0u64)
+    stop_mode(mode, true) || |slice|::bytes_starts_with(mode, "--load-uefi-dialog=") || |slice|::bytes_starts_with(mode, "--resave-uefi-dialog=")
+        || (|slice|::bytes_starts_with(mode, "--resave-uefi-at=") && target (mode) != 0u64)
 }
 
 public machine dialog_offset(
@@ -169,8 +185,9 @@ public machine dialog_offset(
     let offset: u64 = match {
         |slice|::bytes_starts_with(mode, "--live-dialog=") || |slice|::bytes_starts_with(mode, "--load-dialog=") || |slice|::bytes_starts_with(mode, "--uefi-dialog=") ->
             14u64,
-        |slice|::bytes_starts_with(mode, "--systemd-dialog=") -> 17u64,
-        |slice|::bytes_starts_with(mode, "--load-uefi-dialog=") || |slice|::bytes_starts_with(mode, "--save-uefi-dialog=") -> 19u64,
+        |slice|::bytes_starts_with(mode, "--systemd-dialog=") || |slice|::bytes_starts_with(mode, "--save-uefi-stop=") -> 17u64,
+        |slice|::bytes_starts_with(mode, "--load-uefi-dialog=") || |slice|::bytes_starts_with(mode, "--save-uefi-dialog=") || |slice|::bytes_starts_with(mode, "--resave-uefi-stop=") ->
+            19u64,
         |slice|::bytes_starts_with(mode, "--resave-uefi-dialog=") -> 21u64,
         _ -> 0u64
     };
@@ -318,6 +335,7 @@ machine usage(
     |stderr|::ErrorConsole::write_line("usage: osemu_arm64 [--rtc] [--dtb|--shell=COMMAND|--root-shell=COMMAND|--local-shell=COMMAND|--save-[root-|local-]at=STEP|--save-[root-|local-]prompt] [initrd [disk]] < Image");
     |stderr|::ErrorConsole::write_line("       osemu_arm64 [--server=1024|--server=2048] --uefi-shell|--uefi-dialog=PLAN|--uefi-dtb|--save-uefi-at=STEP|--save-uefi-dialog=PLAN vars.fd [disk] < code.fd");
     |stderr|::ErrorConsole::write_line("       osemu_arm64 [--server=1024|--server=2048] --load-uefi-dialog=PLAN|--resave-uefi-dialog=PLAN|--resave-uefi-at=STEP code.fd [disk] < checkpoint.osav");
+    |stderr|::ErrorConsole::write_line("       use --save-uefi-stop[=PLAN] or --resave-uefi-stop[=PLAN] to also save at an unsupported instruction");
     |stderr|::ErrorConsole::write_line("       osemu_arm64 [--rtc] --fb-dtb|--fb-shell=COMMAND initrd [disk] < Image");
     |stderr|::ErrorConsole::write_line("       osemu_arm64 --fb-ppm < frame.xrgb > frame.ppm");
     |stderr|::ErrorConsole::write_line("       osemu_arm64 [--rtc] --live-login|--live-dialog=PLAN|--live-dtb|--save-live-at=STEP initrd disk.iso < Image");
@@ -480,7 +498,7 @@ machine cold(
     let save: u64 = target (options);
     let result: i32 = match {
         code.length != |nor|::BANK || variables.length != |nor|::BANK -> fail("expected separate 64 MiB firmware and variable images"),
-        save != DIALOG && save > limit -> fail("firmware target exceeds the boot budget"),
+        save != DIALOG && save != STOP && save > limit -> fail("firmware target exceeds the boot budget"),
         ram.length >= size && size >= 4096u64 -> {
             let length: u64 = |tree|::firmware(@mutable ram[..4096], size, media.length != 0u64);
             match {
@@ -529,7 +547,7 @@ machine firmware_resume(
     let ok: bool8 = info.valid && info.firmware && info.ram == size && info.disk == media.length && code.length == |nor|::BANK;
     let result: i32 = match {
         !ok || info.step > 1000000000000u64 -> fail("expected an ARM64 firmware checkpoint with original code and disk"),
-        save != 0u64 && save != DIALOG && (save <= info.step || save -% info.step > limit) -> fail("invalid firmware checkpoint target"),
+        save != 0u64 && save != DIALOG && save != STOP && (save <= info.step || save -% info.step > limit) -> fail("invalid firmware checkpoint target"),
         info.ram <= ram.length ->
             match |pages|::allocate_bytes(|nor|::BANK) {
                 |pages|::ZeroedAllocation::<u8>::Failed -> fail("cannot allocate variable bank"),
@@ -764,18 +782,18 @@ machine run<'a>(
         true -> |shell|::feed_pl011(@mutable session, @mutable b.uart),
         false -> {}
     };
-    let budget: u64 = match save != PROMPT && save != DIALOG && save > start {
+    let budget: u64 = match save != PROMPT && save != DIALOG && save != STOP && save > start {
         true -> save - start,
         false -> limit
     };
     let outcome: Outcome = match save == PROMPT && ready {
-        true -> Outcome { event: |board|::Event::Continue, remaining: budget },
+        true -> Outcome { event: |board|::Event::Continue, remaining: budget, .. },
         false -> execute(state, b, @mutable session, budget, save, scanout)
     };
     let event: |board|::Event = outcome.event;
     let step: u64 = start +% budget -% outcome.remaining;
-    let saving: bool8 = save != 0u64 && event in |board|::Event::Continue && (save != PROMPT || |shell|::at_prompt(session.recent)) && (save != DIALOG
-        || (dialog && session.done));
+    let saving: bool8 = outcome.retry || (save != 0u64 && event in |board|::Event::Continue && (save != PROMPT || |shell|::at_prompt(session.recent))
+        && ((save != DIALOG && save != STOP) || (dialog && session.done)));
     field("pc=0x", state.pc);
     field(" retired=0x", state.retired);
     match {
@@ -792,12 +810,16 @@ machine run<'a>(
                 |cpu|::Exit::Waiting -> |stderr|::ErrorConsole::write(" waiting for interrupt"),
                 _ -> |stderr|::ErrorConsole::write(" CPU stop")
             },
-        saving -> field(" saving step=0x", step),
+        saving -> {},
         session.done && dialog -> |stderr|::ErrorConsole::write(" serial dialog matched"),
         session.done -> |stderr|::ErrorConsole::write(" shell prompt returned"),
         event in |board|::Event::Continue -> |stderr|::ErrorConsole::write(" budget exhausted"),
         event in |board|::Event::Reset -> |stderr|::ErrorConsole::write(" system reset"),
         _ -> |stderr|::ErrorConsole::write(" system off")
+    };
+    match saving {
+        true -> field(" saving step=0x", step),
+        false -> {}
     };
     |stderr|::ErrorConsole::write_line("");
     let frame_ready: bool8 = !scanout || !session.done || |frame|::emit(@b.ram.data_bytes[..]);
@@ -812,6 +834,39 @@ machine run<'a>(
 data Outcome [copy] {
     event: |board|::Event;
     remaining: u64;
+    retry: bool8;
+}
+
+// Keep the fetch translation and any interrupt already taken. An
+// unsupported instruction has not retired. Do not charge time twice
+// if a newer core retries it. A partially injected line is not in OSAV.
+public machine retryable(
+    save: u64,
+    event: |board|::Event,
+    active: bool8
+) -> bool8
+    reaches none
+{
+    save == STOP && !active && event in |board|::Event::Stop && event.reason in |cpu|::Exit::Unsupported
+}
+
+public machine issue<'a>(
+    state: @mutable |cpu|::Cpu,
+    b: @mutable |board|::Board<'a>,
+    save: u64,
+    active: bool8
+) -> |board|::Event
+    reaches none
+{
+    let cycles: u64 = state.cycles;
+    let event: |board|::Event = |board|::step(state, b);
+    match retryable(save, event, active) {
+        true -> {
+            state.cycles = cycles;
+        },
+        false -> |board|::advance_cpu(state, b, 1u64)
+    };
+    event
 }
 
 machine execute<'a, 's>(
@@ -830,17 +885,14 @@ machine execute<'a, 's>(
         false -> |board|::window(state, b, left)
     };
     let event: |board|::Event = match steps == 0u64 {
-        true -> {
-            let step: |board|::Event = |board|::step(state, b);
-            |board|::advance_cpu(state, b, 1u64);
-            step
-        },
+        true -> issue(state, b, save, session.active),
         false -> |board|::Event::Continue
     };
     let used: u64 = match steps != 0u64 && steps <= left {
         true -> steps,
         false -> 1u64
     };
+    let retry: bool8 = retryable(save, event, session.active);
     let output_byte: bool8 = b.pending;
     match b.pending {
         true -> {
@@ -862,7 +914,8 @@ machine execute<'a, 's>(
     transition {
         !matched && !session.done && used > 0u64 && left > used && (event in |board|::Event::Continue || resume) ->
             execute(state, b, session, left - used, save, scanout),
-        resume -> Outcome { event: |board|::Event::Continue, remaining: left -% used },
-        _ -> Outcome { event: event, remaining: left -% used }
+        resume -> Outcome { event: |board|::Event::Continue, remaining: left -% used, .. },
+        retry -> Outcome { event: event, remaining: left, retry: true },
+        _ -> Outcome { event: event, remaining: left -% used, .. }
     }
 }

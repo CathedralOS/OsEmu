@@ -129,6 +129,34 @@ and the entire 64 MiB variable image. All numbers are little-endian.
 The code image and block disk remain external. Check their release
 hashes separately and keep the checkpoint private.
 
+### Saving at an unsupported ARM64 instruction
+
+`--save-uefi-stop` starts from reset and `--resave-uefi-stop` continues
+an OSAV. Both save only if the CPU reaches an unsupported instruction.
+Append `=PLAN` to also save on a successful serial dialog. The launch
+arguments, external media and output streams follow the firmware save
+rules above. For example, use a checkpoint taken before the shell prompt
+to wait for the prompt or preserve an earlier unsupported instruction.
+
+```
+app/osemu_arm64 '--resave-uefi-stop=Shell> ' /opt/homebrew/share/qemu/edk2-aarch64-code.fd <snap1.osav >next.osav 2>next.log
+```
+
+Check stderr for `unsupported=0x` and `saving step=0x`. Either kind of
+successful save returns zero. For strict serial matching, continue to
+use `--resave-uefi-dialog`. An unsupported instruction remains at the
+saved PC. Interrupt entry and fetch translation are retained. The failed
+attempt costs no step, CPU cycle or device time. With a core that now
+implements the instruction, resume with a fresh plan for the remaining
+UART interaction. The launcher skips capture during a partially injected
+input line, on budget exhaustion or on any other CPU or board stop.
+
+For the EDK2 shell example, `--resave-uefi-stop` and
+`--resave-uefi-dialog` produced byte-identical checkpoints at
+step `0x2cb4c556`. A three-instruction test ROM wrote one byte on
+PL011 before an unsupported opcode. The stop checkpoint matched the
+save at step 3 and another retry produced the same bytes.
+
 ### Optional UEFI server profiles
 
 Put `--server=1024` or `--server=2048` before the firmware option to

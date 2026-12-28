@@ -1,0 +1,141 @@
+// Bare A64 differential for scalar and vector floating-point operations.
+// Every row starts with fresh inputs and FPCR and clears sticky status.
+use {osemu_arm_guest}/image.omg;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {system}/console/console.omg;
+use {system}/filesystem/filesystem.omg as fs;
+
+public const FORMS: u64 = 61u64;
+public const CASES: u64 = FORMS * 256u64;
+const START: u64 = |image|::FP_START;
+const ROW: u64 = 64u64;
+const STOP: u64 = START + CASES * ROW;
+public const SIZE: u64 = STOP + 16u64;
+
+public machine instruction(
+    form: u64
+) -> u32
+    requires form < FORMS
+    reaches none
+{
+    // Each vector operation uses V0 as both destination and first source.
+    let vectors: [u32; 11] = [
+        0x0E21D400u32, 0x0EA1D400u32, 0x2EA1D400u32, 0x2E21DC00u32, 0x2E21FC00u32, 0x0E21F400u32, 0x0EA1F400u32, 0x0E21C400u32, 0x0EA1C400u32, 0x0E21CC00u32,
+        0x0EA1CC00u32
+    ];
+    // FABD, FMAX, FMIN, FMAXNM, FMINNM, FNMUL, FMUL, FDIV, FADD, FSUB,
+    // FMADD, FMSUB, FSQRT and FCVT. Preserve the FP exception status.
+    let scalars: [u32; 14] = [
+        0x7EA1D400u32, 0x1E214800u32, 0x1E215800u32, 0x1E216800u32, 0x1E217800u32, 0x1E218800u32, 0x1E210800u32, 0x1E211800u32, 0x1E212800u32, 0x1E213800u32,
+        0x1F010000u32, 0x1F018000u32, 0x1E21C000u32, 0x1E22C000u32
+    ];
+    transition {
+        form < 11u64 -> vectors[form],
+        form < 22u64 -> vectors[form - 11u64] | 0x40000000u32,
+        form < 33u64 -> vectors[form - 22u64] | 0x40400000u32,
+        form < 47u64 -> scalars[form - 33u64],
+        form == 60u64 -> 0x1E624000u32, // FCVT S0,D0
+        _ -> scalars[form - 47u64] | 0x00400000u32
+    }
+}
+
+// A 16 x 16 Cartesian product for the low lane. The upper lanes vary
+// independently, including input bits outside the normal finite range.
+machine operand(
+    index: u64,
+    wide: bool8
+) -> u64
+    reaches none
+{
+    let a: [u64; 16] = [
+        0u64, 0x8000000000000000u64, 1u64, 0x8000000000000001u64, 0x7FF8000000002222u64, 0xFFF8000000003333u64, 0x7FF0000000006666u64, 0xFFF0000000007777u64,
+        0x7FF0000000000000u64, 0xFFF0000000000000u64, 0x3FF0000000000000u64, 0xBFF0000000000000u64, 0x0010000000000000u64, 0x8010000000000000u64,
+        0x4008000000000000u64, 0xC008000000000000u64
+    ];
+    let b: [u64; 16] = [
+        0u64, 0x80000000u64, 1u64, 0x80000001u64, 0x7FC02222u64, 0xFFC03333u64, 0x7F806666u64, 0xFF807777u64, 0x7F800000u64, 0xFF800000u64, 0x3F800000u64,
+        0xBF800000u64, 0x00800000u64, 0x80800000u64, 0x40400000u64, 0xC0400000u64
+    ];
+    transition wide {
+        true -> a[index & 15u64],
+        false -> b[index & 15u64]
+    }
+}
+
+machine input(
+    i: u64,
+    wide: bool8,
+    extra: u64
+) -> u64
+    reaches none
+{
+    let x: u64 = operand(i, wide);
+    let value: u64 = match wide {
+        true -> x,
+        false -> x | (operand(i +% extra, false) <<% 32u64)
+    };
+    value
+}
+
+machine rows(
+    out: @mutable [u8],
+    i: u64
+)
+    requires out.length == SIZE
+    requires i < CASES
+    terminates by CASES - i
+    reaches none
+{
+    let at: u64 = START +% i *% ROW;
+    let form: u64 = i >> 8u64;
+    let wide: bool8 = (form >= 22u64 && form < 33u64) || form >= 47u64;
+    let x: u64 = input(i, wide, 3u64);
+    let y: u64 = input(i >> 4u64, wide, 6u64);
+    // Vary FZ and DN with the two indices. Keep nearest-even rounding.
+    let fpcr: u64 = ((i ^ (i >> 4u64)) & 3u64) <<% 13u64;
+    match at <= STOP - ROW && form < FORMS {
+        true -> {
+            |bytes|::store_u64_le(out, at, 0xD51B4402D2A00002u64 | fpcr); // MOVZ X2 and MSR FPCR
+            |bytes|::store_u64_le(out, at + 8u64, 0xD5033FDFD51B443Fu64); // MSR FPSR,XZR and ISB
+            |bytes|::store_u64_le(out, at + 16u64, 0x9C0000E19C000080u64); // LDR Q0 and LDR Q1
+            |bytes|::store_u32_le(out, at + 24u64, instruction(form));
+            |bytes|::store_u32_le(out, at + 28u64, |image|::link(at + 28u64));
+            |bytes|::store_u64_le(out, at + 32u64, x);
+            |bytes|::store_u64_le(out, at + 40u64, i *% 0x83745320942EEEF5u64);
+            |bytes|::store_u64_le(out, at + 48u64, y);
+            |bytes|::store_u64_le(out, at + 56u64, i *% 0x550E518BFBD49303u64);
+        },
+        false -> {}
+    };
+    transition i + 1u64 < CASES {
+        true -> rows(out, i + 1u64),
+        false -> {}
+    }
+}
+
+public machine generate(
+    out: @mutable [u8]
+)
+    requires out.length == SIZE
+    reaches none
+{
+    |image|::frame(out, true);
+    rows(out, 0u64);
+}
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |process|::StandardOutput + |exit|::ProcessExit
+{
+    mutable image: [u8; 999728];
+    generate(@mutable image[..]);
+    let result: |fs|::IoResult = |console|::Console::write_stdout_bytes(@image[..]);
+    let code: i32 = match result in |fs|::IoResult::Ok && result.count == SIZE {
+        true -> 0i32,
+        false -> 1i32
+    };
+    |exit|::ProcessExit::exit_process(code);
+}

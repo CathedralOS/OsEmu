@@ -518,23 +518,35 @@ machine test_tablet_checkpoint()
     board.config.tablet = true;
     board.config.spcr = true;
     board.config.selector = 0x21u16;
-    board.config.cursor = 1092u64;
+    board.config.cursor = 1156u64;
     expect(|image|::measure(@s) == bytes.length);
     expect(|image|::save_serial(@board, @s, 7u64, 0u64, @mutable bytes[..]) in |image|::Status::Ok);
     let h: |image|::Header = |image|::header(@bytes[..]);
     expect(h.tablet && h.network && h.virtio && h.tablet_start == 14632u64 && h.ram_start == 14712u64);
-    expect(h.spcr && bytes[91] == 20u8);
+    expect(h.spcr && h.timer_aml && bytes[91] == 52u8);
     expect(|image|::inspect(@bytes[..]) in |image|::Status::Ok);
     s.usb = |uhci|::cold(false);
     expect(|image|::restore_fresh(@mutable board, @mutable s, @bytes[..]) in |image|::Status::Machine);
     s.usb = |uhci|::cold(true);
     board.config.tablet = false;
     board.config.spcr = false;
+    board.config.timer_aml = false;
+    // A valid checksum cannot make this EOF cursor fit the shorter
+    // pre-namespace table file. Reject before restoring the controller.
+    let original: u64 = |b|::load_u64_le(@bytes[..], 0u64);
+    bytes[91] = 20u8;
+    let stale: u64 = |codec|::fnv1a_hash_bytes(@bytes[8..]);
+    |b|::store_u64_le(@mutable bytes[..], 0u64, stale);
+    expect(|image|::restore_fresh(@mutable board, @mutable s, @bytes[..]) in |image|::Status::Format);
+    expect(!board.config.tablet && !board.config.spcr && s.usb.host.number == 0u16);
+    bytes[91] = 52u8;
+    |b|::store_u64_le(@mutable bytes[..], 0u64, original);
     expect(|image|::restore_fresh(@mutable board, @mutable s, @bytes[..]) in |image|::Status::Ok);
-    expect(board.config.tablet && board.config.spcr && board.config.cursor == 1092u64 && s.usb.host.number == 798u16 && s.usb.host.phase == 2321u64);
+    expect(board.config.tablet && board.config.spcr && board.config.timer_aml && board.config.cursor == 1156u64 && s.usb.host.number == 798u16
+        && s.usb.host.phase == 2321u64);
     expect(s.usb.host.tablet.configured && s.usb.host.tablet.pending && s.usb.host.tablet.x == 0x1234u16 && s.usb.host.tablet.wheel == -2i32);
     expect(|reboot|::restart(@mutable board, @mutable s, 512u64));
-    expect(board.config.spcr && board.config.cursor == 0u64);
+    expect(board.config.spcr && board.config.timer_aml && board.config.cursor == 0u64);
     expect(s.usb.bar != 0u32 && s.usb.host.number == 0u16 && !s.usb.host.tablet.configured);
     bytes[14632 + 48] = 255u8;
     let invalid: u64 = |codec|::fnv1a_hash_bytes(@bytes[8..]);
@@ -568,11 +580,17 @@ machine keyboard_checkpoint()
     s.usb.host.pipe.address = 2u8;
     s.usb.host.pipe.configured = true;
     s.usb.host.keys.leds = 2u8;
+    // Previous machines used the same HPET hardware without the
+    // additional AML device. Resume at the old end of the tables file.
+    board.config.timer_aml = false;
+    board.config.tablet = true;
+    board.config.selector = 0x21u16;
+    board.config.cursor = 984u64;
     expect(|cold|::hid(@mutable s, 4u8, true) && |cold|::hid(@mutable s, 4u8, false));
     expect(|image|::measure(@s) == bytes.length);
     expect(|image|::save_serial(@board, @s, 7u64, 0u64, @mutable bytes[..]) in |image|::Status::Ok);
     let h: |image|::Header = |image|::header(@bytes[..]);
-    expect(h.keyboard && h.tablet && h.ram_start == 14840u64 && bytes[91] == 12u8);
+    expect(h.keyboard && h.tablet && !h.timer_aml && h.ram_start == 14840u64 && bytes[91] == 12u8);
     bytes[91] = 8u8;
     expect(!|image|::header(@bytes[..]).valid);
     bytes[91] = 12u8;
@@ -580,10 +598,12 @@ machine keyboard_checkpoint()
     s.usb = |uhci|::cold(true);
     expect(|image|::restore_fresh(@mutable board, @mutable s, @bytes[..]) in |image|::Status::Machine);
     s.usb = |uhci|::pair(true, true);
+    board.config.timer_aml = true;
     expect(|image|::restore_fresh(@mutable board, @mutable s, @bytes[..]) in |image|::Status::Ok);
+    expect(!board.config.timer_aml && board.config.cursor == 984u64);
     expect(s.usb.host.pipe.configured && s.usb.host.keys.count == 2u64 && s.usb.host.keys.leds == 2u8);
     expect(|reboot|::restart(@mutable board, @mutable s, 512u64));
-    expect(s.usb.host.keyboard && !s.usb.host.pipe.configured && s.usb.host.keys.count == 0u64);
+    expect(s.usb.host.keyboard && !s.usb.host.pipe.configured && s.usb.host.keys.count == 0u64 && !board.config.timer_aml);
 }
 
 machine test_e1000_checkpoint()

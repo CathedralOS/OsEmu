@@ -6,7 +6,8 @@ use {osemu_hpet}/hpet.omg;
 
 public const FACS: u64 = 0u64;
 public const DSDT: u64 = 464u64;
-public const DSDT_SIZE: u64 = 36u64 + 81u64 + 112u64 + 20u64 + 174u64 + 12u64;
+const TIMER_AML: u64 = 64u64;
+public const DSDT_SIZE: u64 = 36u64 + 81u64 + 112u64 + 20u64 + 174u64 + 12u64 + TIMER_AML;
 
 public machine dsdt_size(
     network: bool8
@@ -25,7 +26,7 @@ public const MADT: u64 = 320u64;
 public const MADT_SIZE: u64 = 44u64 + 8u64 + 12u64 + 10u64 + 10u64;
 public const RSDT: u64 = 416u64;
 public const RSDT_SIZE: u64 = 36u64 + 12u64;
-public const HPET: u64 = 912u64;
+public const HPET: u64 = 912u64 + TIMER_AML;
 public const HPET_SIZE: u64 = 56u64;
 public const TABLES_SIZE: u64 = HPET + HPET_SIZE;
 public const RSDP_SIZE: u64 = 20u64;
@@ -94,6 +95,20 @@ public machine timer_offset(
     transition tablet {
         true -> base +% 16u64,
         false -> base
+    }
+}
+
+// A pre-HPET-namespace checkpoint may be partway through reading
+// the old table file. Keep offsets and linker checksums in agreement.
+public machine placement(
+    full: u64,
+    timer_aml: bool8
+) -> u64
+    reaches none
+{
+    transition !timer_aml && full >= TIMER_AML {
+        true -> full - TIMER_AML,
+        false -> full
     }
 }
 
@@ -298,11 +313,89 @@ machine isa(
     }
 }
 
+// IA-PC HPET 1.0a section 3.2.5. A single timer block at \_SB.HPET,
+// alongside PCI0. The counter does not replace the PIT or RTC, so it
+// has no firmware-assigned legacy IRQ descriptors. The OS programs
+// the comparators after discovering their possible routes.
+machine timer_device(
+    at: u64
+) -> u8
+    reaches none
+{
+    let aml: [u8; 54] = [
+        // Device (\_SB.HPET), Name (_HID, EisaId ("PNP0103"))
+        0x5b,
+        0x82,
+        62,
+        0x5c,
+        0x2e,
+        95,
+        83,
+        66,
+        95,
+        72,
+        80,
+        69,
+        84,
+        8,
+        95,
+        72,
+        73,
+        68,
+        12,
+        0x41,
+        0xd0,
+        1,
+        3,
+        // _UID, PAGE and ATTR agree with HPET table bytes 52 and 55.
+        8,
+        95,
+        85,
+        73,
+        68,
+        0,
+        8,
+        80,
+        65,
+        71,
+        69,
+        0,
+        8,
+        65,
+        84,
+        84,
+        82,
+        0,
+        // Name (_CRS, Buffer (14) { Memory32Fixed (ReadWrite, ...), EndTag })
+        8,
+        95,
+        67,
+        82,
+        83,
+        0x11,
+        17,
+        0x0a,
+        14,
+        0x86,
+        9,
+        0,
+        1
+    ];
+    transition {
+        at < 54u64 -> aml[at],
+        at < 58u64 -> little(|hpet|::BASE, at -% 54u64),
+        at < 62u64 -> little(1024u64, at -% 58u64),
+        at == 62u64 -> 0x79u8,
+        _ -> 0u8
+    }
+}
+
 machine dsdt(
     ram: u64,
     network: bool8,
     dual: bool8,
     tablet: bool8,
+    size: u64,
     index: u64
 ) -> u8
     reaches none
@@ -423,7 +516,6 @@ machine dsdt(
     let added: u64 = start -% 249u64;
     let scope: u64 = 366u64 +% added;
     let pci: u64 = 357u64 +% added;
-    let size: u64 = routed_length(network, dual, tablet);
     // Extend Scope (\_PR_) and insert Processor (CPU1, 1, 0, 0)
     // immediately after CPU0. The following scopes are unchanged.
     let ap: [u8; 13] = [0x5B, 0x83, 0x0B, 0x43, 0x50, 0x55, 0x31, 1, 0, 0, 0, 0, 0];
@@ -448,7 +540,8 @@ machine dsdt(
         at < usb_at -> literal(@nic[..], at -% 249u64),
         at < start -> literal(@usb[..], at -% usb_at),
         at < start +% 174u64 -> isa(at -% start),
-        _ -> literal(@off[..], at -% start -% 174u64)
+        at < start +% 186u64 -> literal(@off[..], at -% start -% 174u64),
+        _ -> timer_device(at -% start -% 186u64)
     }
 }
 
@@ -623,8 +716,23 @@ public machine with_pm(
 ) -> u8
     reaches none
 {
-    let size: u64 = routed_length(network, dual, tablet);
-    let timer: u64 = timer_offset(dual, tablet);
+    firmware(ram, at, network, dual, tablet, serial, pm, true)
+}
+
+public machine firmware(
+    ram: u64,
+    at: u64,
+    network: bool8,
+    dual: bool8,
+    tablet: bool8,
+    serial: bool8,
+    pm: u64,
+    timer_aml: bool8
+) -> u8
+    reaches none
+{
+    let size: u64 = placement(routed_length(network, dual, tablet), timer_aml);
+    let timer: u64 = placement(timer_offset(dual, tablet), timer_aml);
     let base: u64 = root(serial);
     transition {
         at < 4u64 -> literal("FACS", at),
@@ -636,7 +744,7 @@ public machine with_pm(
         at < RSDT + 40u64 -> little(FADT, at -% (RSDT + 36u64)),
         at < RSDT + 44u64 -> little(MADT, at -% (RSDT + 40u64)),
         at < DSDT -> little(timer, at -% (RSDT + 44u64)),
-        at < DSDT +% size -> dsdt(ram, network, dual, tablet, at -% DSDT),
+        at < DSDT +% size -> dsdt(ram, network, dual, tablet, size, at -% DSDT),
         at >= timer && at < timer +% HPET_SIZE -> event_timer(at -% timer),
         serial && at >= timer +% HPET_SIZE && at < timer +% HPET_SIZE +% SPCR_SIZE -> spcr(at -% timer -% HPET_SIZE),
         _ -> 0u8

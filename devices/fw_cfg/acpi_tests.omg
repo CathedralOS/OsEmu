@@ -156,7 +156,7 @@ machine relocate(
         crashes? Trap
     {
         let target: u32 = |bytes|::load_u32_le(dst, offset);
-        expect(target < 968u32 || (offset == 448u64 && (target == 968u32 || target == 984u32 || target == 1000u32)));
+        expect(target < 1032u32 || (offset == 448u64 && (target == 1032u32 || target == 1048u32 || target == 1064u32)));
         |bytes|::store_u32_le(dst, offset, base +% target);
     }
 }
@@ -198,7 +198,7 @@ machine checksum(
 
 data Image {
     rsdp: [u8; 20];
-    tables: [u8; 1108];
+    tables: [u8; 1172];
 }
 
 machine load(
@@ -232,11 +232,31 @@ machine configured(
 )
     crashes? Trap
 {
+    firmware(image, base, network, dual, tablet, serial, true)
+}
+
+machine firmware(
+    image: @mutable Image,
+    base: u32,
+    network: bool8,
+    dual: bool8,
+    tablet: bool8,
+    serial: bool8,
+    timer_aml: bool8
+)
+    crashes? Trap
+{
     mutable d: |cfg|::Device = |cfg|::reset(256u64);
+    expect(d.timer_aml);
+    d.timer_aml = timer_aml;
     d.network = network;
     d.dual = dual;
     d.tablet = tablet;
     d.spcr = serial;
+    let names: u64 = match timer_aml {
+        true -> 64u64,
+        false -> 0u64
+    };
     let extra: u64 = match serial {
         true -> 108u64,
         false -> 0u64
@@ -248,7 +268,7 @@ machine configured(
     };
     |util|::select_item(@mutable d, 0x21u32);
     fetch(@mutable d, @mutable image.tables[..], 0u64);
-    eof(@mutable d, length +% extra);
+    eof(@mutable d, length +% names +% extra);
     |util|::select_item(@mutable d, 0x23u32);
     fetch(@mutable d, @mutable image.rsdp[..], 0u64);
     eof(@mutable d, 20u64);
@@ -299,29 +319,63 @@ machine table(
     expect(|slice|::bytes_equal(@data[10u64..24u64], "OSEMU OSEMU440"));
 }
 
+machine legacy_timer_tables()
+    satisfies AcpiTests::run
+{
+    mutable image: Image = Image { .. };
+    firmware(@mutable image, 0x200000u32, true, true, true, true, false);
+    table(@image.tables[464..937], "DSDT");
+    table(@image.tables[944..1000], "HPET");
+    table(@image.tables[1000..1108], "SPCR");
+    expect(|bytes|::load_u32_le(@image.tables[..], 448u64) == 0x2003e8u32 && |bytes|::load_u32_le(@image.tables[..], 460u64) == 0x2003b0u32);
+}
+
+machine timer_resources(
+    aml: @[u8],
+    hpet: @[u8]
+)
+    requires aml.length == 64u64 && hpet.length == 56u64
+    crashes? Trap
+{
+    expect(aml[0] == 0x5bu8 && aml[1] == 0x82u8 && aml[2] == 62u8);
+    expect(aml[3] == 0x5cu8 && aml[4] == 0x2eu8 && |slice|::bytes_equal(@aml[5..13], "_SB_HPET"));
+    expect(aml[13] == 8u8 && |slice|::bytes_equal(@aml[14..18], "_HID") && aml[18] == 0x0cu8);
+    expect(|bytes|::load_u32_le(aml, 19u64) == 0x0301d041u32);
+    expect(aml[23] == 8u8 && |slice|::bytes_equal(@aml[24..28], "_UID") && aml[28] == 0u8 && aml[28] == hpet[52]);
+    expect(aml[29] == 8u8 && |slice|::bytes_equal(@aml[30..34], "PAGE") && aml[34] == 0u8 && hpet[55] == 0u8);
+    expect(aml[35] == 8u8 && |slice|::bytes_equal(@aml[36..40], "ATTR") && aml[40] == 0u8);
+    expect(aml[41] == 8u8 && |slice|::bytes_equal(@aml[42..46], "_CRS") && aml[46] == 0x11u8);
+    expect(aml[47] == 17u8 && aml[48] == 10u8 && aml[49] == 14u8);
+    expect(|bytes|::load_u32_le(aml, 50u64) == 0x01000986u32 && |bytes|::load_u32_le(aml, 54u64) == 0xfed00000u32);
+    expect((|bytes|::load_u32_le(aml, 54u64) as u64) == |bytes|::load_u64_le(hpet, 44u64));
+    expect(|bytes|::load_u32_le(aml, 58u64) == 1024u32 && aml[62] == 0x79u8 && aml[63] == 0u8);
+}
+
 machine test_spcr()
     satisfies AcpiTests::run
 {
     mutable image: Image;
     configured(@mutable image, 0x100000u32, false, false, false, true);
-    table(@image.tables[968..1076], "SPCR");
+    table(@image.tables[1032..1140], "SPCR");
     table(@image.tables[412..464], "RSDT");
-    expect(|bytes|::load_u32_le(@image.tables[..], 448u64) == 0x1003c8u32);
+    expect(|bytes|::load_u32_le(@image.tables[..], 448u64) == 0x100408u32);
     configured(@mutable image, 0x200000u32, true, true, true, true);
     let t: @[u8] = @image.tables[..];
     expect(sum(@image.rsdp[..], 20u64, 0u8) == 0u8 && |bytes|::load_u32_le(@image.rsdp[..], 16u64) == 0x20019cu32);
     table(@t[320..412], "APIC");
     table(@t[412..464], "RSDT");
-    table(@t[464..937], "DSDT");
-    table(@t[944..1000], "HPET");
-    table(@t[1000..1108], "SPCR");
-    expect(|bytes|::load_u32_le(t, 448u64) == 0x2003e8u32 && |bytes|::load_u32_le(t, 460u64) == 0x2003b0u32);
-    expect(|bytes|::load_u32_le(t, 1036u64) == 0u32 && |bytes|::load_u32_le(t, 1040u64) == 0x801u32);
-    expect(|bytes|::load_u64_le(t, 1044u64) == 0x3f8u64);
-    expect(t[1052] == 3u8 && t[1053] == 4u8 && |bytes|::load_u32_le(t, 1054u64) == 4u32);
-    expect(t[1058] == 7u8 && t[1060] == 1u8 && t[1062] == 2u8);
-    expect(|bytes|::load_u32_le(t, 1064u64) == 0xffffffffu32 && |bytes|::load_u32_le(t, 1076u64) == 1843200u32);
-    expect(t[1084] == 20u8 && t[1086] == 88u8 && |slice|::bytes_equal(@t[1088..1107], "\\_SB.PCI0.ISA0.COM1") && t[1107] == 0u8);
+    table(@t[464..1001], "DSDT");
+    table(@t[1008..1064], "HPET");
+    timer_resources(@t[937..1001], @t[1008..1064]);
+    let serial: @[u8] = @t[1064..1172];
+    table(serial, "SPCR");
+    expect(|bytes|::load_u32_le(t, 448u64) == 0x200428u32 && |bytes|::load_u32_le(t, 460u64) == 0x2003f0u32);
+    expect(|bytes|::load_u32_le(serial, 36u64) == 0u32 && |bytes|::load_u32_le(serial, 40u64) == 0x801u32);
+    expect(|bytes|::load_u64_le(serial, 44u64) == 0x3f8u64);
+    expect(serial[52] == 3u8 && serial[53] == 4u8 && |bytes|::load_u32_le(serial, 54u64) == 4u32);
+    expect(serial[58] == 7u8 && serial[60] == 1u8 && serial[62] == 2u8);
+    expect(|bytes|::load_u32_le(serial, 64u64) == 0xffffffffu32 && |bytes|::load_u32_le(serial, 76u64) == 1843200u32);
+    expect(serial[84] == 20u8 && serial[86] == 88u8 && |slice|::bytes_equal(@serial[88..107], "\\_SB.PCI0.ISA0.COM1") && serial[107] == 0u8);
 }
 
 machine test_link_at_top_of_256_mib()
@@ -336,19 +390,21 @@ machine test_link_at_top_of_256_mib()
     table(@image.tables[416u64..464u64], "RSDT");
     expect(|bytes|::load_u32_le(@image.tables[..], 452u64) == 0x0FFF_F040u32);
     expect(|bytes|::load_u32_le(@image.tables[..], 456u64) == 0x0FFF_F140u32);
-    expect(|bytes|::load_u32_le(@image.tables[..], 460u64) == 0x0FFF_F390u32);
-    table(@image.tables[912u64..968u64], "HPET");
-    expect(|bytes|::load_u32_le(@image.tables[..], 948u64) == 0x80862201u32);
-    expect(|bytes|::load_u32_le(@image.tables[..], 952u64) == 0u32);
-    expect(|bytes|::load_u64_le(@image.tables[..], 956u64) == 0xfed00000u64);
-    expect(|bytes|::load_u32_le(@image.tables[..], 964u64) == 0x8000u32);
+    expect(|bytes|::load_u32_le(@image.tables[..], 460u64) == 0x0FFF_F3D0u32);
+    let hpet: @[u8] = @image.tables[976..1032];
+    table(hpet, "HPET");
+    timer_resources(@image.tables[899..963], hpet);
+    expect(|bytes|::load_u32_le(hpet, 36u64) == 0x80862201u32);
+    expect(|bytes|::load_u32_le(hpet, 40u64) == 0u32);
+    expect(|bytes|::load_u64_le(hpet, 44u64) == 0xfed00000u64);
+    expect(|bytes|::load_u32_le(hpet, 52u64) == 0x8000u32);
     table(@image.tables[64u64..308u64], "FACP");
     expect(|bytes|::load_u32_le(@image.tables[..], 100u64) == 0x0FFF_F000u32);
     expect(|bytes|::load_u32_le(@image.tables[..], 104u64) == 0x0FFF_F1D0u32);
     expect(|bytes|::load_u64_le(@image.tables[..], 204u64) == 0x0FFF_F1D0u64);
     expect(|slice|::bytes_equal(@image.tables[0u64..4u64], "FACS"));
     expect(|bytes|::load_u32_le(@image.tables[..], 4u64) == 64u32);
-    table(@image.tables[464u64..899u64], "DSDT");
+    table(@image.tables[464u64..963u64], "DSDT");
     table(@image.tables[320u64..404u64], "APIC");
     // A stale RSDT checksum must not validate after moving its target.
     image.tables[452] = image.tables[452] ^ 1u8;
@@ -447,12 +503,13 @@ machine test_nic_route()
 {
     mutable image: Image = Image { .. };
     routing(@mutable image, 0xBFFF_F000u32, true, false, false);
-    expect(|bytes|::load_u32_le(@image.tables[..], 468u64) == 447u32 && sum(@image.tables[464..911], 447u64, 0u8) == 0u8);
+    table(@image.tables[464..975], "DSDT");
+    timer_resources(@image.tables[911..975], @image.tables[976..1032]);
     expect(image.tables[521] == 0x4Au8 && image.tables[522] == 0x17u8 && image.tables[530] == 0x41u8 && image.tables[531] == 0x17u8);
     expect(image.tables[699] == 26u8 && image.tables[700] == 2u8 && image.tables[712] == 11u8);
     expect(|bytes|::load_u32_le(@image.tables[..], 717u64) == 0x0004ffffu32 && image.tables[724] == 10u8);
     child_resources(@image.tables[743..790], "KBD_", 0x0303D041u32, 2u16);
-    expect(|slice|::bytes_equal(@image.tables[900..904], "_S5_") && |slice|::bytes_equal(@image.tables[912..916], "HPET"));
+    expect(|slice|::bytes_equal(@image.tables[900..904], "_S5_") && |slice|::bytes_equal(@image.tables[976..980], "HPET"));
 }
 
 machine dual_processor_tables()
@@ -460,13 +517,13 @@ machine dual_processor_tables()
 {
     mutable image: Image = Image { .. };
     routing(@mutable image, 0x0FFF_F000u32, false, true, false);
-    dual_tables(@image.tables[..984u64])
+    dual_tables(@image.tables[..1048u64])
 }
 
 machine dual_tables(
     t: @[u8]
 )
-    requires t.length == 984u64
+    requires t.length == 1048u64
     crashes? Trap
 {
     table(@t[320..412], "APIC");
@@ -475,7 +532,7 @@ machine dual_tables(
     expect(|bytes|::load_u32_le(t, 380u64) == 0x00020C01u32);
     expect(|bytes|::load_u32_le(t, 384u64) == 0xFEC00000u32 && |bytes|::load_u32_le(t, 388u64) == 0u32);
     expect(t[392] == 2u8 && t[396] == 2u8 && t[402] == 2u8 && t[406] == 9u8 && t[410] == 13u8);
-    table(@t[464..912], "DSDT");
+    table(@t[464..976], "DSDT");
     expect(t[500] == 0x10u8 && t[501] == 32u8 && |slice|::bytes_equal(@t[503..507], "_PR_"));
     expect(|slice|::bytes_equal(@t[510..514], "CPU0") && t[514] == 0u8);
     expect(t[520] == 0x5Bu8 && t[521] == 0x83u8 && t[522] == 11u8);
@@ -483,9 +540,9 @@ machine dual_tables(
     inspect_routes(@t[706..726]);
     expect(|slice|::bytes_equal(@t[901..905], "_S5_"));
     table(@t[416..464], "RSDT");
-    expect(|bytes|::load_u32_le(t, 460u64) == 0x0FFF_F3A0u32);
-    table(@t[928..984], "HPET");
-    expect(|bytes|::load_u64_le(t, 972u64) == 0xFED00000u64);
+    expect(|bytes|::load_u32_le(t, 460u64) == 0x0FFF_F3E0u32);
+    table(@t[992..1048], "HPET");
+    timer_resources(@t[912..976], @t[992..1048]);
 }
 
 machine dual_network_keeps_timer_and_routing()
@@ -493,14 +550,15 @@ machine dual_network_keeps_timer_and_routing()
 {
     mutable image: Image = Image { .. };
     routing(@mutable image, 0xBFFF_F000u32, true, true, false);
-    table(@image.tables[464..924], "DSDT");
+    table(@image.tables[464..988], "DSDT");
     expect(image.tables[534] == 0x4Au8 && image.tables[535] == 0x17u8 && image.tables[543] == 0x41u8);
     expect(image.tables[712] == 26u8 && image.tables[713] == 2u8 && image.tables[725] == 11u8);
     expect(|bytes|::load_u32_le(@image.tables[..], 730u64) == 0x0004ffffu32 && image.tables[737] == 10u8);
     child_resources(@image.tables[756..803], "KBD_", 0x0303D041u32, 2u16);
     expect(|slice|::bytes_equal(@image.tables[913..917], "_S5_"));
-    table(@image.tables[928..984], "HPET");
-    expect(|bytes|::load_u32_le(@image.tables[..], 460u64) == 0xBFFF_F3A0u32);
+    table(@image.tables[992..1048], "HPET");
+    timer_resources(@image.tables[924..988], @image.tables[992..1048]);
+    expect(|bytes|::load_u32_le(@image.tables[..], 460u64) == 0xBFFF_F3E0u32);
 }
 
 machine tablet_irq_and_timer()
@@ -508,18 +566,20 @@ machine tablet_irq_and_timer()
 {
     mutable image: Image = Image { .. };
     routing(@mutable image, 0xBFFF_F000u32, false, false, true);
-    table(@image.tables[464..912], "DSDT");
+    table(@image.tables[464..976], "DSDT");
     expect(image.tables[699] == 27u8 && image.tables[700] == 2u8);
     expect(|bytes|::load_u32_le(@image.tables[..], 717u64) == 0x0001ffffu32 && image.tables[722] == 3u8 && image.tables[725] == 5u8);
-    table(@image.tables[928..984], "HPET");
+    table(@image.tables[992..1048], "HPET");
+    timer_resources(@image.tables[912..976], @image.tables[992..1048]);
     routing(@mutable image, 0xBFFF_F000u32, true, true, true);
-    table(@image.tables[464..937], "DSDT");
+    table(@image.tables[464..1001], "DSDT");
     expect(image.tables[534] == 0x47u8 && image.tables[535] == 0x18u8 && image.tables[543] == 0x4Eu8 && image.tables[544] == 0x17u8);
     expect(image.tables[712] == 39u8 && image.tables[713] == 3u8 && image.tables[737] == 10u8);
     expect(|bytes|::load_u32_le(@image.tables[..], 742u64) == 0x0001ffffu32 && image.tables[747] == 3u8 && image.tables[750] == 5u8);
     child_resources(@image.tables[769..816], "KBD_", 0x0303D041u32, 2u16);
-    table(@image.tables[944..1000], "HPET");
-    expect(|bytes|::load_u32_le(@image.tables[..], 460u64) == 0xBFFF_F3B0u32);
+    table(@image.tables[1008..1064], "HPET");
+    timer_resources(@image.tables[937..1001], @image.tables[1008..1064]);
+    expect(|bytes|::load_u32_le(@image.tables[..], 460u64) == 0xBFFF_F3F0u32);
 }
 
 machine inspect_routes(
@@ -565,7 +625,7 @@ machine large_low_ram_window()
     satisfies AcpiTests::run
 {
     mutable d: |cfg|::Device = |cfg|::reset(3072u64);
-    mutable blob: [u8; 968];
+    mutable blob: [u8; 1032];
     |util|::select_item(@mutable d, 0x21u32);
     fetch(@mutable d, @mutable blob[..], 0u64);
     expect(|bytes|::load_u32_le(@blob[..], 675u64) == 0xC0000000u32);

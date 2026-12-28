@@ -59,6 +59,7 @@ public data Header [copy] {
     valid: bool8;
     dual: bool8;
     spcr: bool8;
+    timer_aml: bool8;
     detached: bool8;
     partner_start: u64;
     recent: u64;
@@ -126,13 +127,14 @@ public machine header(
         let split: u64 = start +% |b|::load_u64_le(src, 72u64);
         let disks: u64 = |b|::load_u64_le(src, 112u64);
         let ok: bool8 = |b|::load_u64_le(src, 8u64) == MAGIC && |flash|::layout(code, vars).valid && |pages|::large_bank(ram) && |pages|::supported(vram)
-            && |order|::valid(src[90]) && (src[91] & 0x61u8) == 0u8 && (!keyboard || tablet) && split >= start && split <= src.length && src.length <= MAX_IMAGE
+            && |order|::valid(src[90]) && (src[91] & 0x41u8) == 0u8 && (!keyboard || tablet) && split >= start && split <= src.length && src.length <= MAX_IMAGE
             && disks <= src.length -% split && (timers == 0u64 || timers == |hp|::SIZE) && (block == 0u64 || block == |virtio|::SIZE || block == |transport|::NVME
             || block == |transport|::MSIX) && (network == 0u64 || network == |ethernet|::SIZE || network == |ethernet|::INTEL);
         Header {
             valid: ok,
             dual: dual,
             spcr: (src[91] & 16u8) != 0u8,
+            timer_aml: (src[91] & 32u8) != 0u8,
             detached: (src[91] & 128u8) != 0u8,
             partner_start: second,
             tablet: tablet,
@@ -481,7 +483,7 @@ machine seal<'m>(
     // The selector occupies 16 bits. Zero at 90 preserves the original
     // six-file directory. A boot override binds both paths to the bus.
     out[90] = board.config.boot;
-    out[91] = (bit(system.cores.dual) <<% 1u8) | (bit(system.usb.bar != 0u32) <<% 2u8) | (bit(system.usb.host.keyboard) <<% 3u8) | (bit(board.config.spcr) <<% 4u8) | (bit(detached) <<% 7u8);
+    out[91] = (bit(system.cores.dual) <<% 1u8) | (bit(system.usb.bar != 0u32) <<% 2u8) | (bit(system.usb.host.keyboard) <<% 3u8) | (bit(board.config.spcr) <<% 4u8) | (bit(board.config.timer_aml) <<% 5u8) | (bit(detached) <<% 7u8);
     out[92] = board.phase;
     out[93] = system.pit_shift;
     out[94] = system.pit_group;
@@ -635,6 +637,7 @@ machine registers<'m>(
     next.config.selector = (|b|::load_u32_le(src, 88u64) & 65535u32) as u16;
     next.config.boot = src[90];
     next.config.spcr = (src[91] & 16u8) != 0u8;
+    next.config.timer_aml = (src[91] & 32u8) != 0u8;
     next.config.dual = system.cores.dual;
     next.config.tablet = system.usb.bar != 0u32;
     next.config.cursor = |b|::load_u64_le(src, 80u64);

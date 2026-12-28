@@ -41,6 +41,13 @@ Restore applies the setting before checking the fw_cfg cursor because
 the table and linker streams are longer in this configuration. A guest
 reboot preserves the setting and resets the cursor.
 
+Bit 5 selects the [HPET namespace device](../../devices/fw_cfg/#cold-firmware-acpi).
+The hardware timer is available in both layouts. Adding the device to
+the DSDT increases the ACPI table file by 64 bytes. The flag also
+selects the corresponding relocation and checksum records. Older
+images keep the original firmware stream, even when saved during
+a partial read or rebooted after restore.
+
 The checkpoint contains RAM, video memory, firmware CODE, writable VARS
 and, by default, private copies of all attached hard disks.
 The external primary option in the

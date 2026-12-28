@@ -25,6 +25,7 @@ public data Device [copy] {
     network: bool8;
     tablet: bool8;
     spcr: bool8;
+    timer_aml: bool8;
     dual: bool8;
     boot: u8;
     ram_bytes: u64;
@@ -45,7 +46,12 @@ public machine reset(
 {
     // Keep at least one MiB for PCI MMIO below the I/O APIC.
     transition memory_mib != 0u64 && memory_mib < 0xFECu64 {
-        true -> Device { valid: true, ram_bytes: memory_mib <<% 20u64, .. },
+        true -> Device {
+                valid: true,
+                timer_aml: true,
+                ram_bytes: memory_mib <<% 20u64,
+                ..
+            },
         false -> Device { .. }
     }
 }
@@ -62,6 +68,7 @@ public machine split_ram(
         memory_mib > 16384u64 -> Device { .. },
         _ -> Device {
                 valid: true,
+                timer_aml: true,
                 ram_bytes: memory_mib <<% 20u64,
                 high_bytes: (memory_mib -% 3072u64) <<% 20u64,
                 ..
@@ -106,7 +113,7 @@ machine size(
 ) -> u64
     reaches none
 {
-    let timer: u64 = |acpi|::timer_offset(device.dual, device.tablet);
+    let timer: u64 = |acpi|::placement(|acpi|::timer_offset(device.dual, device.tablet), device.timer_aml);
     let boot: u8 = device.boot;
     let high: u64 = device.high_bytes;
     transition {
@@ -202,8 +209,8 @@ machine item(
         key == DIRECTORY -> directory(at, device),
         key == BOOT_ORDER -> |order|::byte(device.boot, at),
         key == E820 -> e820(low, device.high_bytes, at),
-        key == TABLES -> |acpi|::with_pm(low, at, device.network, device.dual, device.tablet, device.spcr, pm),
-        key == LOADER -> |linker|::configured(at, device.network, device.dual, device.tablet, device.spcr),
+        key == TABLES -> |acpi|::firmware(low, at, device.network, device.dual, device.tablet, device.spcr, pm, device.timer_aml),
+        key == LOADER -> |linker|::firmware(at, device.network, device.dual, device.tablet, device.spcr, device.timer_aml),
         key == RSDP -> |acpi|::pointer(at, device.spcr),
         key == SMBIOS_ANCHOR -> |smbios|::anchor(device.high_bytes, at),
         key == SMBIOS_TABLES -> |smbios|::topology(device.ram_bytes, device.high_bytes, at, device.dual),

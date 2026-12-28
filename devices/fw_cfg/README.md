@@ -22,7 +22,7 @@ programmed I/O.
 | 0005h, 000Fh | Boot CPU count and APIC ID limit, both 1 by default or 2 for dual-core |
 | 0019h | Big-endian count and six 64-byte file records, seven with explicit boot order |
 | 0020h | `etc/e820`, two or three packed little-endian address ranges |
-| 0021h | `etc/acpi/tables`, 968 bytes by default or 984 for dual-core |
+| 0021h | `etc/acpi/tables`, 1,032 bytes by default or 1,048 for dual-core |
 | 0022h | `etc/table-loader`, fifteen 128-byte linker commands |
 | 0023h | `etc/acpi/rsdp`, 20-byte revision 0 root pointer |
 | 0024h | `etc/smbios/smbios-anchor`, 24-byte SMBIOS 3.0 entry point |
@@ -115,7 +115,7 @@ an earlier checkpoint preserves its existing firmware tables in RAM
 even when CPUID reports new features. The MADT has two enabled
 local APIC entries with IDs 0 and 1, corresponding to AML processors
 `CPU0` and `CPU1`. The I/O APIC ID is 2. The HPET table moves from
-390h to 3A0h to leave space for the longer DSDT with a NIC. Its MMIO
+3D0h to 3E0h to leave space for the longer DSDT with a NIC. Its MMIO
 address remains FED00000h. The tests read both profiles through the
 selector and data ports, apply relocations and verify table checksums
 with and without the extra interrupt route.
@@ -347,8 +347,8 @@ OVMF discovers tables from the pointer targets and builds its own root tables.
 | 040h | FADT (`FACP`) | SCI 9, PM1 events at B000h, control at B004h, 24-bit timer at B008h and reset at CF9h |
 | 140h | MADT (`APIC`) | Local APIC 0 at FEE00000h, I/O APIC 0 at FEC00000h, legacy PIC pair |
 | 1A0h | RSDT | Pointers to FADT, MADT and HPET |
-| 1D0h | DSDT | Processor 0, PCI bus 0, PCI root windows, ISA bridge, slot 3 and optional slot 4 INTA, PIIX4 PM at 00:01.3 and root `_S5` |
-| 390h | HPET | Timer block 0 at FED00000h with a minimum periodic interval of 128 ticks |
+| 1D0h | DSDT | Processor 0, PCI bus 0, PCI root windows, ISA bridge, slot 3 and optional slot 4 INTA, PIIX4 PM at 00:01.3, root `_S5` and `\_SB.HPET` |
+| 3D0h | HPET | Timer block 0 at FED00000h with a minimum periodic interval of 128 ticks |
 
 The [FADT](https://uefi.org/specs/ACPI/6.5/05_ACPI_Software_Programming_Model.html#fixed-acpi-description-table-fadt)
 supplies both legacy and extended power register addresses, advertises
@@ -358,6 +358,13 @@ revision 3 FACP. Its sysfs dump showed both DSDT fields pointing to
 0x1fb7c000, the CF9h byte register and the matching PM I/O addresses.
 After OSFC restore, BusyBox `reboot -fn` produced a machine reset
 event. This check did not identify which Linux reset method fired.
+
+The ACPI namespace describes the timer as `\_SB.HPET` with hardware
+ID `PNP0103`. Its `_UID` matches timer block 0. The `_CRS` buffer
+contains one writable fixed memory range, FED00000h–FED003FFh.
+The timer leaves the PIT and RTC in place, so firmware assigns it
+no legacy IRQs. Guests can route comparators through the I/O APIC.
+See [IA-PC HPET 1.0a section 3.2.5](https://www.intel.com/content/dam/www/public/us/en/documents/technical-specifications/software-developers-hpet-spec-1-0a.pdf#page=32).
 
 The [HPET table](https://github.com/tianocore/edk2/blob/master/MdePkg/Include/IndustryStandard/HighPrecisionEventTimerTable.h)
 uses the [timer device](../hpet/)'s block ID and base address. Alpine
@@ -374,6 +381,15 @@ cat "$c/current_clocksource"
 With 512 MiB, x86-64-v2, AHCI optical MSI and 1024 CPU clocks per PIT
 clock, the guest still reported `hpet` after OSFC restore. A one-second
 sleep advanced /proc/uptime from 0.81 to 1.82 seconds.
+
+With the two-core SPCR command above, Alpine 3.22.2 also exposed
+`/sys/bus/acpi/devices/PNP0103:00`. The `path` and `uid` files
+returned `\_SB_.HPET` and `0`. Linux listed `fed00000-fed003ff` for
+HPET 0 in `/proc/iomem`. Selecting `hpet` before saving and then
+restoring a 161,380,256-byte OSFC kept it active. The guest clock
+advanced from 12.73 to 13.77 seconds over `sleep 1`. Guest `cksum`
+values matched across restore for the 537-byte DSDT, 56-byte HPET
+and 108-byte SPCR.
 
 Under PCI0, ISA0 names the bridge at 00:01.0. Its children use
 [I/O and IRQ resource descriptors](https://uefi.org/specs/ACPI/6.5/06_Device_Configuration.html#small-resource-data-types).
@@ -415,14 +431,15 @@ uses the same slot on `--virtio-blk` boots. The slot stays empty on
 the PIIX-only profile.
 
 With [`--net`](../../docs/net.md#cold-boot-with-a-disk-and-network),
-the DSDT grows from 435 to 447 bytes to route slot 4 INTA to GSI 10.
+the DSDT grows from 499 to 511 bytes to route slot 4 INTA to GSI 10.
 The loader checksums the longer DSDT. All table offsets and file sizes
 stay fixed. Omitting the option preserves the original table stream.
 
 With the [UHCI tablet](../uhci/), PCI slot 1 INTD routes to GSI 5.
 That option adds 13 bytes to the DSDT and moves HPET another 16 bytes,
 independently of the second processor and network options. The largest
-combination has a 473-byte DSDT and 1,000 bytes in `etc/acpi/tables`.
+combination has a 537-byte DSDT and 1,064 bytes in `etc/acpi/tables`
+before the optional 108-byte SPCR.
 Alpine bound `uhci_hcd` on 00:01.2 and reported line 5 as IO-APIC
 fasteoi. Firmware loader tests relocate and verify checksums for both
 the tablet alone and the combined profile.

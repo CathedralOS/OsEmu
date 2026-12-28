@@ -80,6 +80,38 @@ prefixes matched, including those diagnostics and terminal escapes.
 | First prompt | `0x2cb4c556` | `badf5ab1fe86d57a17d226de4ba3b5f6390110fed3cc2ca960836be55a97c424` |
 | Prompt after `ver` | `0x2cd5b9a1` | `4d82792c04cc72fb7037b71dcfb22cd313d88acc7a3939a114dc9d327120e7ef` |
 
+### Send individual keys
+
+Use `--uefi-dialog-raw=` to type bytes without adding Enter. Each
+LF separates a literal wait from a literal input or vice versa.
+Start and end with a wait. Each part must be nonempty and waits are
+limited to 128 bytes. Input can include an explicit CR for Enter,
+Tab or an arrow key such as ESC followed by `[B`. LF and NUL cannot
+be sent in this format. A wait starts once the final input byte
+enters the UART. The existing line dialogs still append CR.
+
+The raw variants also support `--save-uefi-dialog-raw=`,
+`--load-uefi-dialog-raw=` and `--resave-uefi-dialog-raw=`.
+After restoring, `--load-uefi-send-raw=` and
+`--resave-uefi-send-raw=` start with input.
+The example below pauses EDK2 partway through typing `ver`, again
+after the last letter, and finally sends Enter.
+
+```
+VARS=/opt/homebrew/share/qemu/edk2-arm-vars.fd
+ROM=/opt/homebrew/share/qemu/edk2-aarch64-code.fd
+app/osemu_arm64 $'--save-uefi-dialog-raw=Shell> \nve\n\x1b[06;09He' "$VARS" <"$ROM" >keys1.osav 2>keys1.log
+app/osemu_arm64 $'--resave-uefi-send-raw=r\n\x1b[06;10Hr' "$ROM" <keys1.osav >keys2.osav 2>keys2.log
+app/osemu_arm64 $'--load-uefi-send-raw=\r\nShell> ' "$ROM" <keys2.osav >keys3.serial 2>keys3.log
+app/osemu_arm64 $'--uefi-dialog-raw=Shell> \nve\n\x1b[06;09He\nr\n\x1b[06;10Hr\n\r\nShell> ' "$VARS" <"$ROM" >keydirect.serial 2>keydirect.log
+cmp keys3.log keydirect.log
+```
+
+Both runs stopped at the second prompt after `0x2cd74b39` retired
+instructions. With this firmware, the first 1,898 bytes of `keys1.log`,
+the first 17 of `keys2.log` and all 125 bytes of `keys3.serial`
+reproduced the 2,040-byte uninterrupted transcript exactly.
+
 ### Keep the firmware boot order
 
 Put `--vars-out=NEW.fd` first to write a new 64 MiB EDK2 variable

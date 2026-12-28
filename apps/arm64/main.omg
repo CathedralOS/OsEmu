@@ -40,6 +40,77 @@ data Start [copy] {
     case Shell;
     case Wait;
     case Send;
+    case RawWait;
+    case RawSend;
+}
+
+data FirmwareDialog [copy] {
+    offset: u64;
+    load: bool8;
+    save: bool8;
+    raw: bool8;
+    send: bool8;
+}
+
+machine firmware_dialog(
+    mode: @[u8]
+) -> FirmwareDialog
+    reaches none
+{
+    let resume: bool8 = |slice|::bytes_starts_with(mode, "--load-uefi-");
+    let prefix: u64 = match {
+        |slice|::bytes_starts_with(mode, "--uefi-") -> 7u64,
+        |slice|::bytes_starts_with(mode, "--save-uefi-") || resume -> 12u64,
+        |slice|::bytes_starts_with(mode, "--resave-uefi-") -> 14u64,
+        _ -> 0u64
+    };
+    let load: bool8 = prefix == 14u64 || resume;
+    let save: bool8 = prefix == 14u64 || (prefix == 12u64 && !resume);
+    let rest: @[u8] = match prefix != 0u64 && prefix <= mode.length {
+        true -> @mode[prefix..],
+        false -> ""
+    };
+    let plan: FirmwareDialog = match {
+        |slice|::bytes_starts_with(rest, "dialog=") -> FirmwareDialog { offset: prefix +% 7u64, load: load, save: save, .. },
+        |slice|::bytes_starts_with(rest, "dialog-raw=") -> FirmwareDialog {
+                offset: prefix +% 11u64,
+                load: load,
+                save: save,
+                raw: true,
+                ..
+            },
+        load && |slice|::bytes_starts_with(rest, "send=") -> FirmwareDialog {
+                offset: prefix +% 5u64,
+                load: load,
+                save: save,
+                send: true,
+                ..
+            },
+        load && |slice|::bytes_starts_with(rest, "send-raw=") -> FirmwareDialog {
+                offset: prefix +% 9u64,
+                load: load,
+                save: save,
+                send: true,
+                raw: true,
+                ..
+            },
+        _ -> FirmwareDialog { .. }
+    };
+    plan
+}
+
+machine firmware_start(
+    mode: @[u8],
+    active: bool8
+) -> Start
+    reaches none
+{
+    let plan: FirmwareDialog = firmware_dialog(mode);
+    transition {
+        plan.raw && plan.send -> Start::RawSend,
+        plan.raw -> Start::RawWait,
+        _ -> initial(active, plan.send)
+    }
 }
 
 machine send_first(
@@ -47,10 +118,7 @@ machine send_first(
 ) -> bool8
     reaches none
 {
-    |slice|::bytes_starts_with(mode, "--load-uefi-send=") || |slice|::bytes_starts_with(mode, "--resave-uefi-send=") || |slice|::bytes_starts_with(
-        mode,
-        "--load-send="
-    ) || |slice|::bytes_starts_with(mode, "--resave-send=")
+    firmware_dialog(mode).send || |slice|::bytes_starts_with(mode, "--load-send=") || |slice|::bytes_starts_with(mode, "--resave-send=")
 }
 
 machine initial(
@@ -104,8 +172,7 @@ public machine target(
         mode,
         "--resave-casper-prompt"
     );
-    let capture: bool8 = |slice|::bytes_starts_with(mode, "--save-uefi-dialog=") || |slice|::bytes_starts_with(mode, "--resave-uefi-dialog=")
-        || |slice|::bytes_starts_with(mode, "--resave-uefi-send=") || |slice|::bytes_starts_with(mode, "--resave-send=") || |slice|::bytes_starts_with(
+    let capture: bool8 = firmware_dialog(mode).save || |slice|::bytes_starts_with(mode, "--resave-send=") || |slice|::bytes_starts_with(
         mode,
         "--resave-dialog="
     );
@@ -203,10 +270,9 @@ public machine uefi(
     reaches none
 {
     let step: u64 = target (mode);
-    stop_mode(mode, false) || |slice|::bytes_equal(mode, "--uefi-shell") || |slice|::bytes_equal(mode, "--uefi-dtb") || |slice|::bytes_starts_with(
-        mode,
-        "--uefi-dialog="
-    ) || |slice|::bytes_starts_with(mode, "--save-uefi-dialog=") || (|slice|::bytes_starts_with(mode, "--save-uefi-at=") && step > 0u64 && step <= EXTENDED_BUDGET)
+    let plan: FirmwareDialog = firmware_dialog(mode);
+    stop_mode(mode, false) || |slice|::bytes_equal(mode, "--uefi-shell") || |slice|::bytes_equal(mode, "--uefi-dtb") || (plan.offset != 0u64 && !plan.load)
+        || (|slice|::bytes_starts_with(mode, "--save-uefi-at=") && step > 0u64 && step <= EXTENDED_BUDGET)
 }
 
 public machine uefi_load(
@@ -214,11 +280,7 @@ public machine uefi_load(
 ) -> bool8
     reaches none
 {
-    stop_mode(mode, true) || |slice|::bytes_starts_with(mode, "--load-uefi-dialog=") || |slice|::bytes_starts_with(mode, "--resave-uefi-dialog=")
-        || |slice|::bytes_starts_with(mode, "--load-uefi-send=") || |slice|::bytes_starts_with(mode, "--resave-uefi-send=") || (|slice|::bytes_starts_with(
-        mode,
-        "--resave-uefi-at="
-    ) && target (mode) != 0u64)
+    stop_mode(mode, true) || firmware_dialog(mode).load || (|slice|::bytes_starts_with(mode, "--resave-uefi-at=") && target (mode) != 0u64)
 }
 
 public machine dialog_offset(
@@ -230,15 +292,10 @@ public machine dialog_offset(
         |slice|::bytes_starts_with(mode, "--load-send=") -> 12u64,
         |slice|::bytes_starts_with(mode, "--resave-send=") -> 14u64,
         |slice|::bytes_starts_with(mode, "--resave-dialog=") -> 16u64,
-        |slice|::bytes_starts_with(mode, "--load-uefi-send=") -> 17u64,
-        |slice|::bytes_starts_with(mode, "--resave-uefi-send=") -> 19u64,
-        |slice|::bytes_starts_with(mode, "--live-dialog=") || |slice|::bytes_starts_with(mode, "--load-dialog=") || |slice|::bytes_starts_with(mode, "--uefi-dialog=") ->
-            14u64,
+        |slice|::bytes_starts_with(mode, "--live-dialog=") || |slice|::bytes_starts_with(mode, "--load-dialog=") -> 14u64,
         |slice|::bytes_starts_with(mode, "--systemd-dialog=") || |slice|::bytes_starts_with(mode, "--save-uefi-stop=") -> 17u64,
-        |slice|::bytes_starts_with(mode, "--load-uefi-dialog=") || |slice|::bytes_starts_with(mode, "--save-uefi-dialog=") || |slice|::bytes_starts_with(mode, "--resave-uefi-stop=") ->
-            19u64,
-        |slice|::bytes_starts_with(mode, "--resave-uefi-dialog=") -> 21u64,
-        _ -> 0u64
+        |slice|::bytes_starts_with(mode, "--resave-uefi-stop=") -> 19u64,
+        _ -> firmware_dialog(mode).offset
     };
     offset
 }
@@ -249,9 +306,12 @@ public machine invalid_dialog(
     reaches none
 {
     let offset: u64 = dialog_offset(mode);
+    let plan: FirmwareDialog = firmware_dialog(mode);
     let valid: bool8 = match {
         offset == 0u64 -> true,
         mode.length <= offset -> false,
+        plan.raw && plan.send -> |dialog|::valid_send_raw(@mode[offset..]),
+        plan.raw -> |dialog|::valid_raw(@mode[offset..]),
         send_first(mode) -> |dialog|::valid_send(@mode[offset..]),
         _ -> |dialog|::valid(@mode[offset..])
     };
@@ -361,8 +421,8 @@ public machine exports(
 ) -> bool8
     reaches none
 {
-    |slice|::bytes_equal(mode, "--uefi-shell") || |slice|::bytes_starts_with(mode, "--uefi-dialog=") || |slice|::bytes_starts_with(mode, "--load-uefi-dialog=")
-        || |slice|::bytes_starts_with(mode, "--load-uefi-send=")
+    let plan: FirmwareDialog = firmware_dialog(mode);
+    |slice|::bytes_equal(mode, "--uefi-shell") || (plan.offset != 0u64 && !plan.save)
 }
 
 public machine main()
@@ -524,6 +584,7 @@ machine usage(
     |stderr|::ErrorConsole::write_line("       osemu_arm64 [--server=1024|--server=2048] --load-uefi-dialog=PLAN|--resave-uefi-dialog=PLAN|--resave-uefi-at=STEP code.fd [disk] < checkpoint.osav");
     |stderr|::ErrorConsole::write_line("       use --save-uefi-stop[=PLAN] or --resave-uefi-stop[=PLAN] to also save at an unsupported instruction");
     |stderr|::ErrorConsole::write_line("       --load-uefi-send=PLAN and --resave-uefi-send=PLAN start with input at a saved prompt");
+    |stderr|::ErrorConsole::write_line("       use -dialog-raw= or -send-raw= in UEFI modes for literal bytes, with explicit CR for Enter");
     |stderr|::ErrorConsole::write_line("       insert --target=GIB,MIB or --target-osad=DISK then --target-out=NEW.osad before a UEFI option");
     |stderr|::ErrorConsole::write_line("       --map-iso before the target or UEFI option requires a stable read-only ISO");
     |stderr|::ErrorConsole::write_line("       --rtc=YYYY-MM-DD after any --server option sets midnight UTC on a fresh boot (2000..2099)");
@@ -911,7 +972,7 @@ machine cold(
                         _ -> "Shell> "
                     };
                     let status: i32 = match !attached || b.target in |mmio|::Socket::Disk {
-                        true -> run(@mutable state, @mutable b, plan, save, 0u64, 0u64, initial(plan.length != 0u64, false), limit, false, policy),
+                        true -> run(@mutable state, @mutable b, plan, save, 0u64, 0u64, firmware_start(options, plan.length != 0u64), limit, false, policy),
                         false -> fail("invalid sparse target")
                     };
                     match b.target in |mmio|::Socket::Disk {
@@ -981,7 +1042,7 @@ machine firmware_resume(
                                         save,
                                         info.step,
                                         info.recent,
-                                        initial(plan.length != 0u64, send_first(options)),
+                                        firmware_start(options, plan.length != 0u64),
                                         limit,
                                         false,
                                         policy
@@ -1215,6 +1276,12 @@ machine run<'a>(
         ..
     };
     match serial {
+        Start::RawSend -> {
+            _ = |shell|::start_send_raw(@mutable session);
+        },
+        Start::RawWait -> {
+            _ = |shell|::start_dialog_raw(@mutable session);
+        },
         Start::Send -> {
             _ = |shell|::start_send(@mutable session);
         },

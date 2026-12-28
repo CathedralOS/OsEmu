@@ -12,15 +12,10 @@ use {omega}/language/core/collections/byte_observation.omg as bytes;
 use {osemu_core}/memory.omg as mem;
 use {osemu_pc}/physical.omg;
 use {osemu_pc}/platform.omg as cold;
+use {osemu_pc}/assembly.omg;
 use {osemu_pc}/reboot.omg;
-use {osemu_lapic}/lapic.omg;
-use {osemu_hpet}/hpet.omg;
 use {osemu_rtc}/calendar.omg;
-use {osemu_ioapic}/ioapic.omg;
 use {osemu_vga}/vga.omg;
-use {osemu_ide}/ide.omg;
-use {osemu_ahci}/ahci.omg;
-use {osemu_ahci}/pair.omg;
 use primary.omg;
 use {osemu_ata_stream}/stream.omg;
 use disk.omg;
@@ -782,49 +777,15 @@ machine start_system<'s>(
     let map: |flash|::Layout = |flash|::layout(code.length, vars.length);
     let mib: u64 = ram.length >> 20u64;
     let attached: bool8 = media.length != 0u64;
-    mutable memory: |cold|::System = |cold|::System {
-        sata: match mib > 3072u64 {
-            true -> |ahci|::reset64(profile.sata),
-            false -> |ahci|::reset(profile.sata)
-        },
-        optical: |pair|::optical(profile.optical),
-        disc: disc,
-        sata_dirty: false,
-        virtio: |cold|::block_adapter(profile.virtio),
-        disk: match {
-            secondary.length > 0u64 -> |ide|::attach_pair(media, secondary),
-            !profile.optical && disc.length > 0u64 -> |ide|::attach_cd(media, disc),
-            _ -> |ide|::attach(media)
-        },
-        video: |vga|::reset(vram.length),
-        vram: vram,
-        local: |lapic|::reset(),
-        timer: |hpet|::Hpet { .. },
-        io: |ioapic|::reset(),
-        pit_edge: false,
-        pit_shift: profile.pit_shift,
-        pit_group: 0u8,
-        memory: |physical|::Map {
-            mask_a20: false,
-            pam_low: 0u32,
-            pam_high: 0u32,
-            ram: |mem|::Ram { base: 0u64, data_bytes: ram },
-            rom: |flash|::Flash {
-                code: code,
-                vars: vars,
-                legacy: true,
-                ignore_code_writes: true,
-                ..
-            }
-        }
+    let config: |assembly|::Profile = |assembly|::Profile {
+        sata: profile.sata,
+        optical: profile.optical,
+        msi: profile.msi,
+        dma: profile.dma,
+        virtio: profile.virtio,
+        pit_shift: profile.pit_shift
     };
-    // QEMU's PIIX profile wires legacy IDE directly to the ISA ports.
-    // OVMF probes these before writing either IDETIM enable bit.
-    memory.disk.fixed_ports = true;
-    match profile.dma {
-        true -> |ide|::offer_dma(@mutable memory.disk),
-        false -> {}
-    };
+    mutable memory: |cold|::System = |assembly|::bind(config, code, vars, ram, vram, media, disc, secondary);
     let primary: |stream|::Status = |disk|::prepare(@mutable memory.disk, @$profile);
     mutable state: |reset|::State = |reset|::create();
     // A 40-bit bus leaves room for the high RAM bank without asking
@@ -840,10 +801,6 @@ machine start_system<'s>(
     };
     |calendar|::advance(@mutable board.devices.clock.time, profile.days *% 86400u64);
     let accepted: bool8 = |cpu|::set_x86_64_v2(@mutable state.cpu, profile.v2) && |cpu|::set_x86_64_v2(@mutable board.processor, profile.v2);
-    match profile.msi {
-        true -> |ahci|::offer_msi(@mutable memory.sata),
-        false -> {}
-    };
     match attached && !profile.sata && !profile.virtio {
         true -> {
             |ports|::primary_lba(@mutable board.devices);

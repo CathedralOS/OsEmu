@@ -1,0 +1,84 @@
+// A common cold PC for reset and checkpoint clients. The caller retains
+// all backing storage. An optical drive can sit on IDE or the SATA pair.
+use platform.omg as cold;
+use physical.omg;
+use {osemu_core}/memory.omg as mem;
+use {osemu_flash}/flash.omg;
+use {osemu_ide}/ide.omg;
+use {osemu_ahci}/ahci.omg;
+use {osemu_ahci}/pair.omg;
+use {osemu_lapic}/lapic.omg;
+use {osemu_hpet}/hpet.omg;
+use {osemu_ioapic}/ioapic.omg;
+use {osemu_vga}/vga.omg;
+
+public data Profile [copy] {
+    sata: bool8;
+    optical: bool8;
+    msi: bool8;
+    dma: bool8;
+    virtio: bool8;
+    pit_shift: u8;
+}
+
+public machine bind<'m>(
+    profile: Profile,
+    code: @'m [u8],
+    vars: @'m mutable [u8],
+    ram: @'m mutable [u8],
+    vram: @'m mutable [u8],
+    media: @'m mutable [u8],
+    disc: @'m [u8],
+    secondary: @'m mutable [u8]
+) -> |cold|::System<'m>
+    reaches none
+{
+    mutable sata: |ahci|::Controller = match ram.length > 0xc0000000u64 {
+        true -> |ahci|::reset64(profile.sata),
+        false -> |ahci|::reset(profile.sata)
+    };
+    match profile.msi {
+        true -> |ahci|::offer_msi(@mutable sata),
+        false -> {}
+    };
+    mutable disk: |ide|::Controller = match {
+        secondary.length > 0u64 -> |ide|::attach_pair(media, secondary),
+        !profile.optical && disc.length > 0u64 -> |ide|::attach_cd(media, disc),
+        _ -> |ide|::attach(media)
+    };
+    // OVMF probes legacy ports before writing either IDETIM enable bit.
+    disk.fixed_ports = true;
+    match profile.dma {
+        true -> |ide|::offer_dma(@mutable disk),
+        false -> {}
+    };
+    |cold|::System {
+        sata: sata,
+        optical: |pair|::optical(profile.optical),
+        disc: disc,
+        sata_dirty: false,
+        virtio: |cold|::block_adapter(profile.virtio),
+        disk: move disk,
+        video: |vga|::reset(vram.length),
+        vram: vram,
+        local: |lapic|::reset(),
+        timer: |hpet|::Hpet { .. },
+        io: |ioapic|::reset(),
+        pit_edge: false,
+        pit_shift: profile.pit_shift,
+        pit_group: 0u8,
+        memory: |physical|::Map {
+            mask_a20: false,
+            pam_low: 0u32,
+            pam_high: 0u32,
+            ram: |mem|::Ram { base: 0u64, data_bytes: ram },
+            rom: |flash|::Flash {
+                code: code,
+                vars: vars,
+                legacy: true,
+                ignore_code_writes: true,
+                ..
+            }
+        }
+    }
+}

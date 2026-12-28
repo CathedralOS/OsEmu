@@ -1,0 +1,287 @@
+use ata.omg;
+
+public trait AtaTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine test_reset()
+    satisfies AtaTests::run
+{
+    mutable media: [u8; 2048];
+    mutable drive: |ata|::Drive = |ata|::attach(@mutable media[..]);
+    check(|ata|::write(@mutable drive, 0x376u16, 1u8, 6u32));
+    check(|ata|::read(@mutable drive, 0x376u16, 1u8).value == 0x80u32);
+    check(|ata|::write(@mutable drive, 0x376u16, 1u8, 2u32));
+    check(|ata|::read(@mutable drive, 0x376u16, 1u8).value == 0x50u32);
+}
+
+machine put<'disk>(
+    drive: @mutable |ata|::Drive<'disk>,
+    port: u16,
+    value: u32
+)
+    crashes? Trap
+{
+    check(|ata|::write(drive, port, 1u8, value))
+}
+
+machine get<'disk>(
+    drive: @mutable |ata|::Drive<'disk>,
+    port: u16
+) -> u32
+    crashes? Trap
+{
+    let result: |ata|::Read = |ata|::read(drive, port, 1u8);
+    check(result.handled);
+    result.value
+}
+
+machine delay_four<'disk>(
+    drive: @mutable |ata|::Drive<'disk>
+) -> u32
+    crashes? Trap
+{
+    _ = get(drive, 0x376u16);
+    _ = get(drive, 0x376u16);
+    _ = get(drive, 0x376u16);
+    get(drive, 0x376u16)
+}
+
+machine issue<'disk>(
+    drive: @mutable |ata|::Drive<'disk>,
+    count: u32,
+    sector: u32,
+    command: u32
+)
+    crashes? Trap
+{
+    put(drive, 0x176u16, 0xE0u32 | ((sector >> 24u32) & 15u32));
+    _ = delay_four(drive);
+    put(drive, 0x172u16, count);
+    put(drive, 0x173u16, sector & 255u32);
+    put(drive, 0x174u16, (sector >> 8u32) & 255u32);
+    put(drive, 0x175u16, (sector >> 16u32) & 255u32);
+    put(drive, 0x177u16, command);
+}
+
+machine read_identify<'disk>(
+    drive: @mutable |ata|::Drive<'disk>,
+    words: @mutable [u32; 256],
+    remaining: u64
+)
+    requires remaining <= 256u64
+    terminates by remaining
+    crashes? Trap
+{
+    transition remaining == 0u64 {
+        true -> {},
+        false -> take(drive, words, remaining)
+    }
+
+    machine take<'a>(
+        drive: @mutable |ata|::Drive<'a>,
+        words: @mutable [u32; 256],
+        remaining: u64
+    )
+        requires remaining > 0u64 && remaining <= 256u64
+        terminates by remaining
+        crashes? Trap
+    {
+        let pair: |ata|::Read = |ata|::read(drive, 0x170u16, 2u8);
+        check(pair.handled);
+        words[256u64 - remaining] = pair.value;
+        read_identify(drive, words, remaining - 1u64)
+    }
+}
+
+machine test_cathedral_identify()
+    satisfies AtaTests::run
+{
+    mutable media: [u8; 8192];
+    mutable words: [u32; 256];
+    mutable drive: |ata|::Drive = |ata|::attach(@mutable media[..]);
+    put(@mutable drive, 0x376u16, 6u32);
+    put(@mutable drive, 0x376u16, 2u32);
+    put(@mutable drive, 0x176u16, 0xE0u32);
+    check(delay_four(@mutable drive) == 0x50u32);
+    put(@mutable drive, 0x177u16, 0xECu32);
+    check((delay_four(@mutable drive) & 0xA9u32) == 8u32);
+    check(!|ata|::interrupt(@drive));
+    read_identify(@mutable drive, @mutable words, 256u64);
+    check(delay_four(@mutable drive) == 0x50u32);
+    check(words[10u64] == 0x4341u32 && words[11u64] == 0x5448u32);
+    check(words[12u64] == 0x4544u32 && words[13u64] == 0x5241u32);
+    check(words[14u64] == 0x4C2Du32 && words[15u64] == 0x4C41u32);
+    check(words[16u64] == 0x422Du32 && words[17u64] == 0x4441u32);
+    check(words[18u64] == 0x5441u32 && words[19u64] == 0x2020u32);
+    check((words[49u64] & 0x200u32) != 0u32);
+    check((words[83u64] & 0x1000u32) != 0u32);
+    check(words[60u64] == 16u32 && words[61u64] == 0u32);
+}
+
+// A different word at each offset catches duplicated sectors, endian errors
+// and a cursor that advances on register reads rather than data transfers.
+machine sector_words<'disk>(
+    drive: @mutable |ata|::Drive<'disk>,
+    writing: bool8,
+    seed: u32,
+    remaining: u64
+)
+    terminates by remaining
+    crashes? Trap
+{
+    transition remaining == 0u64 {
+        true -> {},
+        false -> transfer(drive, writing, seed, remaining)
+    }
+
+    machine transfer<'a>(
+        drive: @mutable |ata|::Drive<'a>,
+        writing: bool8,
+        seed: u32,
+        remaining: u64
+    )
+        requires remaining > 0u64
+        terminates by remaining
+        crashes? Trap
+    {
+        match writing {
+            true -> check(|ata|::write(drive, 0x170u16, 2u8, seed)),
+            false -> {
+                let pair: |ata|::Read = |ata|::read(drive, 0x170u16, 2u8);
+                check(pair.handled && pair.value == (seed & 65535u32));
+            }
+        };
+        sector_words(drive, writing, seed +% 1u32, remaining - 1u64)
+    }
+}
+
+machine test_two_sector_round_trip()
+    satisfies AtaTests::run
+{
+    mutable media: [u8; 2048];
+    media[1023u64] = 0x77u8;
+    media[1024u64] = 0x88u8;
+    mutable drive: |ata|::Drive = |ata|::attach(@mutable media[..]);
+    issue(@mutable drive, 2u32, 2u32, 0x30u32);
+    check(delay_four(@mutable drive) == 0x58u32);
+    check(!|ata|::interrupt(@drive));
+    sector_words(@mutable drive, true, 0x1234u32, 255u64);
+    check(drive.media.length == 2048u64 && drive.media[1024u64] == 0x88u8);
+    check(get(@mutable drive, 0x172u16) == 2u32);
+    check(|ata|::write(@mutable drive, 0x170u16, 2u8, 0x1333u32));
+    check(drive.media.length == 2048u64 && drive.media[1023u64] == 0x77u8);
+    check(drive.media.length == 2048u64 && drive.media[1024u64] == 0x34u8 && drive.media[1025u64] == 0x12u8);
+    check(get(@mutable drive, 0x172u16) == 1u32);
+    check(get(@mutable drive, 0x173u16) == 3u32);
+    check(delay_four(@mutable drive) == 0x58u32 && |ata|::interrupt(@drive));
+    check(get(@mutable drive, 0x177u16) == 0x58u32 && !|ata|::interrupt(@drive));
+    sector_words(@mutable drive, true, 0xCD00u32, 256u64);
+    check(delay_four(@mutable drive) == 0x50u32);
+    check(get(@mutable drive, 0x172u16) == 0u32);
+    check(drive.media.length == 2048u64 && drive.media[2046u64] == 0xFFu8 && drive.media[2047u64] == 0xCDu8);
+    put(@mutable drive, 0x177u16, 0xE7u32);
+    check(delay_four(@mutable drive) == 0x50u32);
+    issue(@mutable drive, 2u32, 2u32, 0x20u32);
+    check(delay_four(@mutable drive) == 0x58u32);
+    sector_words(@mutable drive, false, 0x1234u32, 256u64);
+    check(get(@mutable drive, 0x172u16) == 1u32);
+    check(delay_four(@mutable drive) == 0x58u32);
+    sector_words(@mutable drive, false, 0xCD00u32, 256u64);
+    check(delay_four(@mutable drive) == 0x50u32);
+}
+
+machine test_bad_range_and_command()
+    satisfies AtaTests::run
+{
+    mutable media: [u8; 2048];
+    media[1536u64] = 0x5Au8;
+    mutable drive: |ata|::Drive = |ata|::attach(@mutable media[..]);
+    issue(@mutable drive, 2u32, 3u32, 0x30u32);
+    check(delay_four(@mutable drive) == 0x51u32);
+    check(get(@mutable drive, 0x171u16) == 0x10u32);
+    check(|ata|::write(@mutable drive, 0x170u16, 2u8, 0x0000u32));
+    check(drive.media.length == 2048u64 && drive.media[1536u64] == 0x5Au8);
+    issue(@mutable drive, 1u32, 0x0FFFFFFFu32, 0x20u32);
+    check(delay_four(@mutable drive) == 0x51u32);
+    check(get(@mutable drive, 0x176u16) == 0xEFu32);
+    issue(@mutable drive, 0u32, 0u32, 0x20u32);
+    check(get(@mutable drive, 0x171u16) == 0x10u32);
+    issue(@mutable drive, 1u32, 0u32, 0xC8u32);
+    check(get(@mutable drive, 0x171u16) == 4u32);
+    check(!|ata|::write(@mutable drive, 0x170u16, 1u8, 0u32));
+    check(!|ata|::write(@mutable drive, 0x177u16, 2u8, 0u32));
+    check(!|ata|::read(@mutable drive, 0x1F7u16, 1u8).handled);
+    check(!|ata|::read(@mutable drive, 0x170u16, 4u8).handled);
+}
+
+machine test_reset_discards_partial_sector()
+    satisfies AtaTests::run
+{
+    mutable media: [u8; 2048];
+    media[0u64] = 0xA5u8;
+    mutable drive: |ata|::Drive = |ata|::attach(@mutable media[..]);
+    issue(@mutable drive, 1u32, 0u32, 0x30u32);
+    sector_words(@mutable drive, true, 0x1234u32, 255u64);
+    put(@mutable drive, 0x376u16, 6u32);
+    check(get(@mutable drive, 0x376u16) == 0x80u32);
+    put(@mutable drive, 0x376u16, 2u32);
+    check(get(@mutable drive, 0x376u16) == 0x50u32);
+    check(drive.media.length == 2048u64 && drive.media[0u64] == 0xA5u8);
+    put(@mutable drive, 0x176u16, 0xF0u32);
+    check(get(@mutable drive, 0x376u16) == 0u32);
+    put(@mutable drive, 0x176u16, 0xE0u32);
+    check(get(@mutable drive, 0x376u16) == 0x50u32);
+}
+
+machine test_missing_or_unaligned_media()
+    satisfies AtaTests::run
+{
+    check(!|ata|::valid_media(0u64));
+    check(!|ata|::valid_media(1536u64));
+    check(|ata|::valid_media(2048u64));
+    check(|ata|::valid_media(0x1F_FFFF_FE00u64));
+    check(!|ata|::valid_media(0x20_0000_0000u64));
+    mutable media: [u8; 2049];
+    mutable drive: |ata|::Drive = |ata|::attach(@mutable media[..]);
+    put(@mutable drive, 0x177u16, 0xECu32);
+    check(delay_four(@mutable drive) == 0u32);
+}
+
+machine test_aborted_protocol_never_publishes_partial_data()
+    satisfies AtaTests::run
+{
+    mutable media: [u8; 2048];
+    media[0u64] = 0x8Cu8;
+    mutable drive: |ata|::Drive = |ata|::attach(@mutable media[..]);
+    issue(@mutable drive, 1u32, 0u32, 0x30u32);
+    check(|ata|::write(@mutable drive, 0x170u16, 2u8, 0x1234u32));
+    put(@mutable drive, 0x177u16, 0xE7u32);
+    check(get(@mutable drive, 0x171u16) == 4u32);
+    check(get(@mutable drive, 0x177u16) == 0x51u32);
+    issue(@mutable drive, 1u32, 0u32, 0x20u32);
+    check(|ata|::write(@mutable drive, 0x170u16, 2u8, 0x0000u32));
+    check(get(@mutable drive, 0x177u16) == 0x51u32);
+    issue(@mutable drive, 1u32, 0u32, 0x30u32);
+    check(|ata|::read(@mutable drive, 0x170u16, 2u8).value == 0xFFFFu32);
+    check(get(@mutable drive, 0x177u16) == 0x51u32);
+    check(drive.media.length == 2048u64 && drive.media[0u64] == 0x8Cu8);
+}

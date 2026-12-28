@@ -1,0 +1,345 @@
+// Secondary ISA ATA, master only. The board supplies the whole writable
+// disk image. PIO transfers are synchronous and publish one complete sector
+// at a time. There is no write cache between this controller and its image.
+use {omega}/language/core/collections/slice.omg;
+use identify.omg;
+
+public const DATA: u16 = 0x170u16;
+public const STATUS: u16 = 0x177u16;
+public const ALT_STATUS: u16 = 0x376u16;
+const READY: u8 = 0x50u8;
+const DATA_READY: u8 = 0x58u8;
+const ABORT: u8 = 0x04u8;
+const NO_SECTOR: u8 = 0x10u8;
+
+public data Phase [copy] {
+    case Idle;
+    case Identify;
+    case ReadSectors;
+    case WriteSectors;
+}
+
+public data Controller [copy] {
+    control: u8;
+    head: u8;
+    count: u8;
+    lba: u64;
+    status: u8;
+    error: u8;
+    irq: bool8;
+    phase: Phase;
+    cursor: u64;
+    staging: [u8; 512];
+}
+
+public data Drive<'disk> {
+    controller: Controller;
+    media: @'disk mutable [u8];
+}
+
+public data Read [copy] {
+    handled: bool8;
+    value: u32;
+}
+
+// Match the size and alignment constraints of Cathedral's data volume.
+public machine valid_media(
+    size: u64
+) -> bool8
+    reaches none
+{
+    size >= 2048u64 && size < 0x20_0000_0000u64 && (size & 511u64) == 0u64
+}
+
+machine reset(
+    control: u8
+) -> Controller
+    reaches none
+{
+    mutable buffer: [u8; 512];
+    let status: u8 = match (control & 4u8) != 0u8 {
+        true -> 0x80u8,
+        false -> READY
+    };
+    Controller {
+        control: control,
+        head: 0xA0u8,
+        count: 1u8,
+        lba: 1u64,
+        status: status,
+        error: 1u8,
+        irq: false,
+        phase: Phase::Idle,
+        cursor: 0u64,
+        staging: buffer
+    }
+}
+
+// Invalid media presents an empty channel. The slice remains in the caller's
+// custody and is never resized, reformatted, padded or truncated.
+public machine attach<'disk>(
+    media: @'disk mutable [u8]
+) -> Drive<'disk>
+    reaches none
+{
+    Drive { controller: reset(0u8), media: media }
+}
+
+public machine interrupt<'disk>(
+    drive: @Drive<'disk>
+) -> bool8
+    reaches none
+{
+    drive.controller.irq && (drive.controller.control & 6u8) == 0u8
+}
+
+machine abort(
+    task: @mutable Controller,
+    error: u8
+)
+    reaches none
+{
+    task.phase = Phase::Idle;
+    task.status = READY | 1u8;
+    task.error = error;
+    task.irq = true;
+    task.cursor = 0u64;
+}
+
+machine begin(
+    task: @mutable Controller,
+    command: u8,
+    sectors: u64
+)
+    reaches none
+{
+    // ATA encodes a request for 256 sectors with a count byte of zero.
+    let amount: u64 = match task.count == 0u8 {
+        true -> 256u64,
+        false -> task.count as u64
+    };
+    task.error = 0u8;
+    task.cursor = 0u64;
+    task.irq = true;
+    match {
+        command == 0xECu8 -> {
+            task.phase = Phase::Identify;
+            task.status = DATA_READY;
+        },
+        command == 0xE7u8 -> {
+            task.phase = Phase::Idle;
+            task.status = READY;
+        },
+        (command != 0x20u8 && command != 0x30u8) || (task.head & 0x40u8) == 0u8 -> abort(task, ABORT),
+        task.lba >= sectors || amount > sectors -% task.lba -> abort(task, NO_SECTOR),
+        command == 0x20u8 -> {
+            task.phase = Phase::ReadSectors;
+            task.status = DATA_READY;
+        },
+        _ -> {
+            task.phase = Phase::WriteSectors;
+            task.status = DATA_READY;
+            task.irq = false;
+        }
+    };
+}
+
+machine advance(
+    task: @mutable Controller
+)
+    reaches none
+{
+    task.cursor = task.cursor +% 1u64;
+    match task.cursor == 256u64 {
+        true -> {
+            task.cursor = 0u64;
+            match task.phase != Phase::Identify {
+                true -> {
+                    task.count = task.count -% 1u8;
+                    task.lba = task.lba +% 1u64;
+                    task.irq = task.irq || task.count != 0u8 || task.phase == Phase::WriteSectors;
+                },
+                false -> {}
+            };
+            match task.phase == Phase::Identify || task.count == 0u8 {
+                true -> {
+                    task.phase = Phase::Idle;
+                    task.status = READY;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+}
+
+machine receive_word<'disk>(
+    drive: @mutable Drive<'disk>
+) -> u16
+    reaches none
+{
+    let sectors: u64 = drive.media.length >> 9u64;
+    let cursor: u64 = drive.controller.cursor;
+    let lba: u64 = drive.controller.lba;
+    let offset: u64 = (lba <<% 9u64) | (cursor <<% 1u64);
+    let high: u64 = offset +% 1u64;
+    let value: u16 = match {
+        cursor >= 256u64 -> {
+            abort(@mutable drive.controller, ABORT);
+            0xFFFFu16
+        },
+        drive.controller.phase == Phase::Identify -> {
+            let result: u16 = |identify|::word(cursor, sectors);
+            advance(@mutable drive.controller);
+            result
+        },
+        drive.controller.phase == Phase::ReadSectors && lba < sectors && offset < drive.media.length && high < drive.media.length -> {
+            let lo: u16 = drive.media[offset] as u16;
+            let hi: u16 = drive.media[high] as u16;
+            advance(@mutable drive.controller);
+            lo | (hi <<% 8u16)
+        },
+        _ -> {
+            abort(@mutable drive.controller, ABORT);
+            0xFFFFu16
+        }
+    };
+    value
+}
+
+machine send_word(
+    task: @mutable Controller,
+    media: @mutable [u8],
+    value: u32
+)
+    reaches none
+{
+    let cursor: u64 = task.cursor;
+    let low: u64 = cursor <<% 1u64;
+    let high: u64 = low +% 1u64;
+    match {
+        task.phase != Phase::WriteSectors || cursor >= 256u64 -> abort(task, ABORT),
+        task.lba >= (media.length >> 9u64) -> abort(task, NO_SECTOR),
+        low < 512u64 && high < 512u64 -> {
+            task.staging[low] = (value & 0xFFu32) as u8;
+            task.staging[high] = ((value >> 8u32) & 0xFFu32) as u8;
+            let committed: bool8 = match cursor == 255u64 {
+                true -> |slice|::copy_bytes_range(@task.staging[..], media, 0u64, task.lba <<% 9u64, 512u64),
+                false -> true
+            };
+            match committed {
+                true -> advance(task),
+                false -> abort(task, NO_SECTOR)
+            };
+        },
+        _ -> abort(task, ABORT)
+    };
+}
+
+machine register_read(
+    task: @mutable Controller,
+    port: u16
+) -> u8
+    reaches none
+{
+    let value: u8 = match port {
+        0x171u16 -> task.error,
+        0x172u16 -> task.count,
+        0x173u16 -> (task.lba & 255u64) as u8,
+        0x174u16 -> ((task.lba >> 8u64) & 255u64) as u8,
+        0x175u16 -> ((task.lba >> 16u64) & 255u64) as u8,
+        0x176u16 -> task.head | (((task.lba >> 24u64) & 15u64) as u8),
+        0x177u16 -> {
+            task.irq = false;
+            task.status
+        },
+        _ -> task.status
+    };
+    value
+}
+
+machine register_write(
+    task: @mutable Controller,
+    port: u16,
+    value: u8,
+    sectors: u64
+)
+    reaches none
+{
+    let byte: u64 = value as u64;
+    match {
+        port == ALT_STATUS -> {
+            match ((task.control ^ value) & 4u8) != 0u8 {
+                true -> {
+                    $task = reset(value);
+                },
+                false -> {
+                    task.control = value;
+                }
+            };
+        },
+        (task.control & 4u8) != 0u8 -> {},
+        task.phase != Phase::Idle -> abort(task, ABORT),
+        port == 0x176u16 -> {
+            task.head = value & 0xF0u8;
+            task.lba = (task.lba & 0x00FF_FFFFu64) | ((byte & 15u64) <<% 24u64);
+        },
+        (task.head & 0x10u8) != 0u8 -> {},
+        port == 0x172u16 -> {
+            task.count = value;
+        },
+        port == 0x173u16 -> {
+            task.lba = (task.lba & 0x0FFF_FF00u64) | byte;
+        },
+        port == 0x174u16 -> {
+            task.lba = (task.lba & 0x0FFF_00FFu64) | (byte <<% 8u64);
+        },
+        port == 0x175u16 -> {
+            task.lba = (task.lba & 0x0F00_FFFFu64) | (byte <<% 16u64);
+        },
+        port == STATUS -> begin(task, value, sectors),
+        _ -> {}
+    };
+}
+
+public machine read<'disk>(
+    drive: @mutable Drive<'disk>,
+    port: u16,
+    width: u8
+) -> Read
+    reaches none
+{
+    let data_word: bool8 = port == DATA && width == 2u8;
+    let task_byte: bool8 = width == 1u8 && ((port > DATA && port <= STATUS) || port == ALT_STATUS);
+    let result: Read = match {
+        !data_word && !task_byte -> Read { handled: false, value: 0u32 },
+        !valid_media(drive.media.length) || (drive.controller.head & 0x10u8) != 0u8 -> Read { handled: true, value: 0u32 },
+        data_word && (drive.controller.control & 4u8) != 0u8 -> Read { handled: true, value: 0xFFFFu32 },
+        data_word -> Read { handled: true, value: receive_word(drive) as u32 },
+        _ -> Read {
+                handled: true,
+                value: register_read(@mutable drive.controller, port) as u32
+            }
+    };
+    result
+}
+
+public machine write<'disk>(
+    drive: @mutable Drive<'disk>,
+    port: u16,
+    width: u8,
+    value: u32
+) -> bool8
+    reaches none
+{
+    let data_word: bool8 = port == DATA && width == 2u8;
+    let task_byte: bool8 = width == 1u8 && ((port > DATA && port <= STATUS) || port == ALT_STATUS);
+    match {
+        !valid_media(drive.media.length) -> {},
+        data_word && (drive.controller.head & 0x10u8) == 0u8 && (drive.controller.control & 4u8) == 0u8 ->
+            send_word(@mutable drive.controller, drive.media, value),
+        task_byte -> register_write(@mutable drive.controller, port, (value & 255u32) as u8, drive.media.length >> 9u64),
+        _ -> {}
+    };
+    data_word || task_byte
+}

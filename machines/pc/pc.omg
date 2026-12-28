@@ -2,6 +2,7 @@
 // from the caller's RAM. Host I/O is deliberately outside this package.
 use {osemu_core}/memory.omg as mem;
 use {osemu_devices}/ports.omg;
+use {osemu_devices}/pit.omg;
 use {silicon_x86}/cpu.omg;
 
 public data Pc {
@@ -23,7 +24,27 @@ public data Event {
     case Stop(reason: |cpu|::Exit);
 }
 
-// Each call issues at most one instruction. Unmapped I/O exits stay visible
+// Advance no further than the next timer edge or the caller's deadline.
+// An unmasked pending IRQ is sampled before any subsequent instruction.
+public machine wait_for_timer(
+    pc: @mutable Pc,
+    max_ticks: u64
+) -> u64
+    reaches none
+{
+    let ready: bool8 = |cpu|::interrupt_ready(@pc.processor);
+    let pending: bool8 = |ports|::interrupt(@pc.devices);
+    let edge: u64 = |pit|::until_irq0(@pc.devices.pit);
+    let elapsed: u64 = match {
+        !pc.processor.halted || !ready || pending || edge == 0u64 -> 0u64,
+        edge > max_ticks -> max_ticks,
+        _ -> edge
+    };
+    |ports|::tick(@mutable pc.devices, elapsed);
+    elapsed
+}
+
+// Each call services one pending IRQ or issues one instruction. Unmapped I/O exits stay visible
 // to the owner, which can attach another device or stop the session.
 public machine step<'mem>(
     pc: @mutable Pc,
@@ -31,7 +52,14 @@ public machine step<'mem>(
 ) -> Event
     reaches none
 {
-    let reason: |cpu|::Exit = |cpu|::run::<|mem|::Ram<'mem>, |mem|::RamBus::<'mem>>(@mutable pc.processor, ram, 1u64);
+    let reason: |cpu|::Exit = match |cpu|::interrupt_ready(@pc.processor) && |ports|::interrupt(@pc.devices) {
+        true -> {
+            let vector: u8 = |ports|::acknowledge(@mutable pc.devices);
+            |cpu|::hardware_interrupt::<|mem|::Ram<'mem>, |mem|::RamBus::<'mem>>(@mutable pc.processor, ram, vector)
+        },
+        false -> |cpu|::run::<|mem|::Ram<'mem>,
+        |mem|::RamBus::<'mem>>(@mutable pc.processor, ram, 1u64)
+    };
     transition reason {
         |cpu|::Exit::Budget -> Event::Continue,
         |cpu|::Exit::In { port, width } -> input(pc, port, width),

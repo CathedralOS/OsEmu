@@ -8,7 +8,7 @@ No operating system boots yet.
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `67f7528` or newer for the x86-64 interpreter and 64-bit bus.
+directories. Use Silicon `ef0752a` or newer for the x86-64 interpreter and 64-bit bus.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```
@@ -88,3 +88,13 @@ writes 0x10 to isa-debug-exit. Guest validation failure writes 0x11 (status 35).
 The [ROM generator](tools/smoke-rom/main.omg) adds a reset-to-long-mode
 bootstrap for QEMU only. OsEmu starts at the kernel's first IRETQ.
 This checks a small guest kernel, not Cathedral's UEFI boot.
+
+The PC integration suite also runs a guest that remaps the PICs, programs
+the PIT with Cathedral's divisor, halts, and services eight interrupts.
+The test advances time only while halted. The optional [ATA adapter](devices/ata/)
+routes a borrowed disk through the secondary ISA ports. Guest programs exercise
+IRQ15, identify the disk and write, flush and read a sector.
+
+```
+omega build --compare-tests devices/ata/build.omg
+```

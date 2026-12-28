@@ -1,0 +1,51 @@
+// Optional secondary ISA disk. Keep RAM and disk as separate borrows and
+// forward only ports the base machine did not handle.
+use {osemu_ata}/ata.omg;
+use {osemu_core}/memory.omg as mem;
+use {osemu_devices}/pic.omg;
+use {silicon_x86}/cpu.omg;
+use pc.omg;
+
+public machine step_with_disk<'mem, 'disk>(
+    board: @mutable |pc|::Pc,
+    ram: @mutable |mem|::Ram<'mem>,
+    drive: @mutable |ata|::Drive<'disk>
+) -> |pc|::Event
+    reaches none
+{
+    let event: |pc|::Event = |pc|::step(board, ram);
+    transition event {
+        |pc|::Event::Stop { reason } -> route(board, drive, reason),
+        _ -> event
+    }
+}
+
+machine route<'disk>(
+    board: @mutable |pc|::Pc,
+    drive: @mutable |ata|::Drive<'disk>,
+    reason: |cpu|::Exit
+) -> |pc|::Event
+    reaches none
+{
+    let handled: bool8 = match reason {
+        |cpu|::Exit::In { port, width } -> {
+            let result: |ata|::Read = |ata|::read(drive, port, width);
+            match result.handled {
+                true -> |cpu|::complete_in(@mutable board.processor, width, result.value),
+                false -> {}
+            };
+            result.handled
+        },
+        |cpu|::Exit::Out { port, width, value } -> |ata|::write(drive, port, width, value),
+        _ -> false
+    };
+    let event: |pc|::Event = match handled {
+        true -> {
+            let asserted: bool8 = |ata|::interrupt(drive);
+            _ = |pic|::set_irq(@mutable board.devices.pic, 15u8, asserted);
+            |pc|::Event::Continue
+        },
+        false -> |pc|::Event::Stop { reason: reason }
+    };
+    event
+}

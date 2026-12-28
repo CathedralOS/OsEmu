@@ -1,3 +1,5 @@
+use {omega}/language/core/collections/slice.omg;
+use {osemu_devices}/ports.omg;
 use smoke.omg;
 use {omega}/language/core/collections/byte_observation.omg as bytes;
 use cathedral.omg;
@@ -158,4 +160,54 @@ machine syscall_rejects_wrong_argument_in_guest()
         _ -> false
     };
     expect(rejected && board.processor.cpl == 0u8 && board.processor.cr2 == 0u64);
+}
+
+machine eight_timer_wakes()
+    satisfies PcTests::run
+{
+    mutable storage: Guest = Guest { .. };
+    mutable board: |pc|::Pc = |smoke|::prepare(@mutable storage.ram[..]);
+    |bytes|::store_u64_le(@mutable storage.ram[..], 0xA200u64, 0x00008E000008D300u64);
+    // Remap both PICs, mask the slave, select PIT mode 2, program 11932
+    // clocks per tick, unmask IRQ0, then execute STI / HLT / JMP HLT.
+    let idle: [u8; 54] = [
+        0xB0, 0x11, 0xE6, 0x20, 0xE6, 0xA0, 0xB0, 0x20, 0xE6, 0x21, 0xB0, 0x28, 0xE6, 0xA1, 0xB0, 4, 0xE6, 0x21, 0xB0, 2, 0xE6, 0xA1, 0xB0, 1, 0xE6, 0x21, 0xE6,
+        0xA1, 0xB0, 0xFF, 0xE6, 0xA1, 0xE6, 0x21, 0xB0, 0x34, 0xE6, 0x43, 0xB0, 0x9C, 0xE6, 0x40, 0xB0, 0x2E, 0xE6, 0x40, 0xB0, 0xFE, 0xE6, 0x21, 0xFB, 0xF4,
+        0xEB, 0xFD
+    ];
+    // Send an EOI to the primary PIC, emit a dot, IRETQ.
+    let handler: [u8; 14] = [
+        0xB0, 0x20, 0xE6, 0x20, 0xBA, 0xF8, 3, 0, 0, 0xB0, 46, 0xEE, 0x48, 0xCF
+    ];
+    expect(|slice|::copy_bytes_range(@idle[..], @mutable storage.ram[..], 0u64, |smoke|::ENTRY, idle.length));
+    expect(|slice|::copy_bytes_range(@handler[..], @mutable storage.ram[..], 0u64, 0xD300u64, handler.length));
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable storage.ram[..] };
+    let start: |pc|::Event = |pc|::run(@mutable board, @mutable ram, 48u64);
+    expect(start in |pc|::Event::Stop && start.reason in |cpu|::Exit::Halted);
+    expect(|pc|::wait_for_timer(@mutable board, 11932u64) == 11932u64);
+    expect(!|ports|::interrupt(@board.devices));
+    expect(|pc|::wait_for_timer(@mutable board, 99999u64) == 1u64);
+    wake(@mutable board, @mutable ram, 8u64)
+
+    machine wake<'a>(
+        board: @mutable |pc|::Pc,
+        ram: @mutable |mem|::Ram<'a>,
+        left: u64
+    )
+        requires left > 0u64
+        crashes? Trap
+        terminates by left
+    {
+        let until: u64 = |pc|::wait_for_timer(board, 99999u64);
+        expect((left == 8u64 && until == 0u64) || (left < 8u64 && until == 11932u64));
+        let dot: |pc|::Event = |pc|::run(board, ram, 12u64);
+        expect(dot in |pc|::Event::Transmit && dot.byte == 46u8);
+        let paused: |pc|::Event = |pc|::run(board, ram, 12u64);
+        expect(paused in |pc|::Event::Stop && paused.reason in |cpu|::Exit::Halted);
+        expect(board.processor.gpr[4u64] == |smoke|::INITIAL_STACK);
+        transition left == 1u64 {
+            true -> {},
+            false -> wake(board, ram, left - 1u64)
+        }
+    }
 }

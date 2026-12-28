@@ -1,0 +1,237 @@
+use {osemu_ata}/ata.omg;
+use {osemu_core}/memory.omg as mem;
+use {osemu_devices}/ports.omg;
+use {silicon_x86}/cpu.omg;
+use pc.omg;
+use storage.omg;
+
+public trait StorageTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine expect(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine issue<'mem, 'disk>(
+    board: @mutable |pc|::Pc,
+    ram: @mutable |mem|::Ram<'mem>,
+    drive: @mutable |ata|::Drive<'disk>,
+    remaining: u64
+)
+    crashes? Trap
+    terminates by remaining
+{
+    transition remaining == 0u64 {
+        true -> {},
+        false -> one(board, ram, drive, remaining)
+    }
+
+    machine one<'m, 'd>(
+        board: @mutable |pc|::Pc,
+        ram: @mutable |mem|::Ram<'m>,
+        drive: @mutable |ata|::Drive<'d>,
+        remaining: u64
+    )
+        requires remaining > 0u64
+        crashes? Trap
+        terminates by remaining
+    {
+        let event: |pc|::Event = |storage|::step_with_disk(board, ram, drive);
+        expect(event in |pc|::Event::Continue);
+        issue(board, ram, drive, remaining - 1u64)
+    }
+}
+
+machine guest_identify_interrupt()
+    satisfies StorageTests::run
+{
+    mutable media: [u8; 2048];
+    mutable drive: |ata|::Drive = |ata|::attach(@mutable media[..]);
+    mutable code: [u8; 34] = [
+        // Unmask master cascade and slave IRQ15.
+        0xB0,
+        0xFB,
+        0xE6,
+        0x21,
+        0xB0,
+        0x7F,
+        0xE6,
+        0xA1,
+        // Select secondary master and issue IDENTIFY.
+        0xFB, // STI
+        0xBA,
+        0x76,
+        1,
+        0,
+        0,
+        0xB0,
+        0xE0,
+        0xEE,
+        0xB2,
+        0x77,
+        0xB0,
+        0xEC,
+        0xEE,
+        // Read status, then IN AX,DX with a sentinel in the upper bits.
+        0xEC,
+        0xB2,
+        0x70,
+        0xB8,
+        0xFF,
+        0xFF,
+        0xCD,
+        0xAB,
+        0x66,
+        0xED,
+        // Dword IN EAX,DX is outside the 16-bit data port contract.
+        0xED,
+        0xF4
+    ];
+    mutable board: |pc|::Pc = |pc|::start(0u64);
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable code[..] };
+    issue(@mutable board, @mutable ram, @mutable drive, 11u64);
+    expect(|ata|::interrupt(@drive));
+    expect(|ports|::interrupt(@board.devices));
+    let irq: |pc|::Event = |storage|::step_with_disk(@mutable board, @mutable ram, @mutable drive);
+    expect(irq in |pc|::Event::Stop && irq.reason in |cpu|::Exit::Interrupt && irq.reason.vector == 0x77u8);
+    expect(board.processor.retired == 11u64);
+    issue(@mutable board, @mutable ram, @mutable drive, 1u64);
+    expect(board.processor.gpr[0u64] == 0x58u64);
+    expect(!|ata|::interrupt(@drive));
+    issue(@mutable board, @mutable ram, @mutable drive, 3u64);
+    expect(board.processor.gpr[0u64] == 0xABCD0040u64);
+    expect(drive.controller.cursor == 1u64);
+    let event: |pc|::Event = |storage|::step_with_disk(@mutable board, @mutable ram, @mutable drive);
+    expect(event in |pc|::Event::Stop && event.reason in |cpu|::Exit::In && event.reason.port == 0x170u16 && event.reason.width == 4u8);
+    expect(drive.controller.cursor == 1u64);
+}
+
+// Straight-line IN/OUT words, so each transfer still fetches and decodes a
+// guest instruction. This fixture does not assume REP string I/O support.
+machine fill_sector_io(
+    dest: @mutable [u8],
+    opcode: u8,
+    remaining: u64
+)
+    requires dest.length == 512u64 && remaining <= 256u64
+    terminates by remaining
+    reaches none
+{
+    transition remaining == 0u64 {
+        true -> {},
+        false -> pair(dest, opcode, remaining)
+    }
+
+    machine pair(
+        dest: @mutable [u8],
+        opcode: u8,
+        remaining: u64
+    )
+        requires dest.length == 512u64 && remaining > 0u64 && remaining <= 256u64
+        terminates by remaining
+        reaches none
+    {
+        let index: u64 = (remaining - 1u64) * 2u64;
+        dest[index] = 0x66u8;
+        dest[index + 1u64] = opcode;
+        fill_sector_io(dest, opcode, remaining - 1u64)
+    }
+}
+
+machine guest_write_flush_read_sector()
+    satisfies StorageTests::run
+{
+    mutable media: [u8; 2048];
+    media[1023u64] = 0x42u8;
+    media[1536u64] = 0x41u8;
+    mutable drive: |ata|::Drive = |ata|::attach(@mutable media[..]);
+    mutable code: [u8; 1077];
+    let setup: [u8; 30] = [
+        // Select master, sector count 1, LBA 2, WRITE SECTORS.
+        0xBA,
+        0x76,
+        1,
+        0,
+        0,
+        0xB0,
+        0xE0,
+        0xEE,
+        0xB2,
+        0x72,
+        0xB0,
+        1,
+        0xEE,
+        0xB2,
+        0x73,
+        0xB0,
+        2,
+        0xEE,
+        0xB2,
+        0x77,
+        0xB0,
+        0x30,
+        0xEE,
+        0xB2,
+        0x70,
+        0xB8,
+        0xEF,
+        0xBE,
+        0,
+        0
+    ];
+    let reread: [u8; 22] = [
+        // FLUSH CACHE, sector count 1, LBA 2, READ SECTORS.
+        0xB2,
+        0x77,
+        0xB0,
+        0xE7,
+        0xEE,
+        0xB2,
+        0x72,
+        0xB0,
+        1,
+        0xEE,
+        0xB2,
+        0x73,
+        0xB0,
+        2,
+        0xEE,
+        0xB2,
+        0x77,
+        0xB0,
+        0x20,
+        0xEE,
+        0xB2,
+        0x70
+    ];
+    fill_sector_io(@mutable code[30u64..542u64], 0xEFu8, 256u64);
+    fill_sector_io(@mutable code[564u64..1076u64], 0xEDu8, 256u64);
+    code[1076u64] = 0xF4u8;
+    mutable board: |pc|::Pc = |pc|::start(0u64);
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable code[..] };
+    expect(|mem|::load(@mutable ram, 0u64, @setup[..]));
+    expect(|mem|::load(@mutable ram, 542u64, @reread[..]));
+    issue(@mutable board, @mutable ram, @mutable drive, 270u64);
+    expect(drive.media.length == 2048u64 && drive.media[1023u64] == 0x42u8 && drive.media[1024u64] == 0xEFu8);
+    expect(drive.media.length == 2048u64 && drive.media[1535u64] == 0xBEu8 && drive.media[1536u64] == 0x41u8);
+    issue(@mutable board, @mutable ram, @mutable drive, 269u64);
+    expect(board.processor.gpr[0u64] == 0xBEEFu64);
+    expect(drive.controller.status == 0x50u8 && drive.controller.count == 0u8);
+    let last: |pc|::Event = |storage|::step_with_disk(@mutable board, @mutable ram, @mutable drive);
+    expect(last in |pc|::Event::Stop && last.reason in |cpu|::Exit::Halted);
+}

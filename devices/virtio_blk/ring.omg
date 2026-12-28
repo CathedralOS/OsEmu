@@ -1,6 +1,11 @@
 // One legacy queue with 128 direct descriptors. The available ring starts
 // after the descriptors, the used ring at the next 4096-byte boundary.
-// Addresses in this module refer to guest physical RAM starting at zero.
+// The transport supplies a physical origin and a queue offset in RAM.
+// All validated addresses returned to the block engine are RAM offsets.
+public data Window [copy] {
+    origin: u64;
+    offset: u64;
+}
 public const SIZE: u64 = 128u64;
 public const AVAIL: u64 = 2048u64;
 public const USED: u64 = 4096u64;
@@ -116,6 +121,27 @@ public machine descriptor(
     }
 }
 
+public machine mapped(
+    ram: @[u8],
+    base: Window,
+    index: u64
+) -> Descriptor
+    reaches none
+{
+    mutable d: Descriptor = descriptor(ram, base.offset, index);
+    // A below-bank address is structurally invalid, even if subtracting
+    // the origin would wrap back into a host-sized offset.
+    match d.address < base.origin {
+        true -> {
+            d.length = 0u64;
+        },
+        false -> {
+            d.address = d.address -% base.origin;
+        }
+    };
+    d
+}
+
 machine outside(
     d: Descriptor,
     start: u64,
@@ -151,7 +177,7 @@ public data Request [copy] {
 // status pointer. Validate the entire chain before exposing any payload.
 public machine inspect(
     ram: @[u8],
-    base: u64,
+    base: Window,
     head: u64,
     seen: @mutable [u8; 128]
 ) -> Request
@@ -164,15 +190,15 @@ public machine inspect(
 
     machine begin(
         ram: @[u8],
-        base: u64,
+        base: Window,
         head: u64,
         seen: @mutable [u8; 128]
     ) -> Request
         requires head < SIZE
         reaches none
     {
-        let h: Descriptor = descriptor(ram, base, head);
-        let ok: bool8 = usable(h, base, ram.length) && h.flags == 1u64 && h.length == 16u64;
+        let h: Descriptor = mapped(ram, base, head);
+        let ok: bool8 = usable(h, base.offset, ram.length) && h.flags == 1u64 && h.length == 16u64;
         mutable r: Request = Request { .. };
         match ok {
             true -> {
@@ -191,7 +217,7 @@ public machine inspect(
 
     machine walk(
         ram: @[u8],
-        base: u64,
+        base: Window,
         header: u64,
         index: u64,
         left: u64,
@@ -211,7 +237,7 @@ public machine inspect(
 
     machine visit(
         ram: @[u8],
-        base: u64,
+        base: Window,
         header: u64,
         index: u64,
         left: u64,
@@ -223,8 +249,8 @@ public machine inspect(
         reaches none
     {
         seen[index] = 1u8;
-        let d: Descriptor = descriptor(ram, base, index);
-        let ok: bool8 = usable(d, base, ram.length) && outside(d, header, 16u64);
+        let d: Descriptor = mapped(ram, base, index);
+        let ok: bool8 = usable(d, base.offset, ram.length) && outside(d, header, 16u64);
         let tail: bool8 = (d.flags & 1u64) == 0u64;
         match {
             !ok -> {},
@@ -248,7 +274,7 @@ public machine inspect(
 
     machine disjoint(
         ram: @[u8],
-        base: u64,
+        base: Window,
         index: u64,
         left: u64,
         status: u64
@@ -264,7 +290,7 @@ public machine inspect(
 
     machine check_status(
         ram: @[u8],
-        base: u64,
+        base: Window,
         index: u64,
         left: u64,
         status: u64
@@ -273,7 +299,7 @@ public machine inspect(
         terminates by left
         reaches none
     {
-        let d: Descriptor = descriptor(ram, base, index);
+        let d: Descriptor = mapped(ram, base, index);
         let ok: bool8 = outside(d, status, 1u64);
         transition ok {
             true -> disjoint(ram, base, d.next, left - 1u64, status),

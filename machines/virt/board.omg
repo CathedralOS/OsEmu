@@ -6,10 +6,13 @@ use {silicon_core}/fault.omg;
 use {osemu_core}/memory.omg as mem;
 use {osemu_pl011}/pl011.omg as serial;
 use {osemu_gic}/gic.omg;
+use {osemu_virtio_blk}/mmio.omg;
+use {osemu_virtio_blk}/virtio_blk.omg as block;
 
 public const RAM: u64 = 0x40000000u64;
 public const UART: u64 = 0x09000000u64;
 public const GIC: u64 = 0x08000000u64;
+public const VIRTIO: u64 = 0x0A000000u64;
 public const ENTRY: u64 = 0x40200000u64;
 
 public data Board<'a> {
@@ -17,6 +20,8 @@ public data Board<'a> {
     uart: |serial|::Uart;
     uart_phase: u64;
     controller: |gic|::Controller;
+    transport: |mmio|::State;
+    socket: |mmio|::Socket<'a>;
     pending: bool8;
     byte: u8;
 }
@@ -31,9 +36,23 @@ public machine create<'a>(
         uart: |serial|::reset(),
         uart_phase: 0u64,
         controller: |gic|::reset(),
+        transport: |mmio|::State { .. },
+        socket: |mmio|::Socket::Empty,
         pending: false,
         byte: 0u8
     }
+}
+
+public machine disk<'a>(
+    ram: @'a mutable [u8],
+    storage: @'a mutable [u8],
+    read_only: bool8
+) -> Board<'a>
+    reaches none
+{
+    mutable board: Board = create(ram);
+    board.socket = |mmio|::attach(storage, read_only);
+    board
 }
 
 machine register(
@@ -56,13 +75,14 @@ machine mask(
     }
 }
 
-machine gic_width(
+machine width(
     access: |bus|::BusAccess64
 ) -> u64
     reaches none
 {
     transition access.width {
         |bus|::BusWidth::Byte8 -> 1u64,
+        |bus|::BusWidth::Halfword16 -> 2u64,
         |bus|::BusWidth::Word32 -> 4u64,
         _ -> 0u64
     }
@@ -74,11 +94,32 @@ public machine read<'a>(
 ) -> |bus|::BusReadResult64
     reaches none
 {
+    // All peripherals are below RAM. Keep fetches and table walks on
+    // the checked RAM path without decoding peripheral registers.
+    transition access.address >= RAM {
+        true -> |mem|::read(@b.ram, access),
+        false -> read_low(b, access)
+    }
+}
+
+machine read_low<'a>(
+    b: @mutable Board<'a>,
+    access: |bus|::BusAccess64
+) -> |bus|::BusReadResult64
+    reaches none
+{
     let result: |bus|::BusReadResult64 = match {
         access.address >= GIC && access.address < GIC + 0x20000u64 && access.kind == |bus|::BusAccessKind::DataRead -> {
-            let reply: |gic|::Reply = |gic|::read(@mutable b.controller, access.address - GIC, gic_width(access));
+            let reply: |gic|::Reply = |gic|::read(@mutable b.controller, access.address - GIC, width(access));
             match reply.handled {
                 true -> |bus|::ok_read64(reply.value, 0u32),
+                false -> |bus|::fault_read64(|fault|::HardwareFaultKind::UnmappedRead, 0u64, 0u32)
+            }
+        },
+        access.address >= VIRTIO && access.address < VIRTIO + 512u64 && access.kind == |bus|::BusAccessKind::DataRead -> {
+            let reply: |block|::Read = |mmio|::read(@b.transport, @b.socket, access.address - VIRTIO, width(access));
+            match reply.handled {
+                true -> |bus|::ok_read64(reply.value as u64, 0u32),
                 false -> |bus|::fault_read64(|fault|::HardwareFaultKind::UnmappedRead, 0u64, 0u32)
             }
         },
@@ -101,10 +142,38 @@ public machine write<'a>(
 ) -> |bus|::BusWriteResult
     reaches none
 {
+    transition access.address >= RAM {
+        true -> |mem|::write(@mutable b.ram, access, value),
+        false -> write_low(b, access, value)
+    }
+}
+
+machine write_low<'a>(
+    b: @mutable Board<'a>,
+    access: |bus|::BusAccess64,
+    value: u64
+) -> |bus|::BusWriteResult
+    reaches none
+{
     let narrow: u64 = value & mask(access.width);
     let result: |bus|::BusWriteResult = match {
         access.address >= GIC && access.address < GIC + 0x20000u64 && access.kind == |bus|::BusAccessKind::DataWrite -> {
-            let accepted: bool8 = |gic|::write(@mutable b.controller, access.address - GIC, gic_width(access), narrow);
+            let accepted: bool8 = |gic|::write(@mutable b.controller, access.address - GIC, width(access), narrow);
+            match accepted {
+                true -> |bus|::ok_write(0u32),
+                false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
+            }
+        },
+        access.address >= VIRTIO && access.address < VIRTIO + 512u64 && access.kind == |bus|::BusAccessKind::DataWrite -> {
+            let accepted: bool8 = |mmio|::write(
+                @mutable b.transport,
+                @mutable b.socket,
+                access.address - VIRTIO,
+                width(access),
+                (narrow & 0xFFFFFFFFu64) as u32,
+                b.ram.data_bytes,
+                b.ram.base
+            );
             match accepted {
                 true -> |bus|::ok_write(0u32),
                 false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
@@ -159,7 +228,8 @@ public data Event [copy] {
 }
 
 // The virtual timer drives PPI 11, the physical timer PPI 14 and
-// PL011 SPI 1. IRQ delivery does not implicitly acknowledge the GIC.
+// PL011 SPI 1. The block transport drives SPI 16. IRQ delivery does
+// not implicitly acknowledge the GIC.
 public machine synchronize<'a>(
     state: @|cpu|::Cpu,
     b: @mutable Board<'a>
@@ -178,7 +248,11 @@ public machine synchronize<'a>(
         true -> 0x200000000u64,
         false -> 0u64
     };
-    |gic|::sample(@mutable b.controller, physical | virtual | uart);
+    let storage: u64 = match |mmio|::interrupt(@b.transport) {
+        true -> 1u64 << 48u64,
+        false -> 0u64
+    };
+    |gic|::sample(@mutable b.controller, physical | virtual | uart | storage);
     |gic|::highest(@b.controller) != |gic|::NONE
 }
 

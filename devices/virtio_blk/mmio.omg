@@ -1,0 +1,199 @@
+// Legacy little-endian VirtIO MMIO version 1. One 128-descriptor split
+// queue, 4 KiB guest pages and used-ring alignment. The PCI transport
+// uses the same checked block request engine with a zero physical origin.
+use media.omg;
+use queue.omg;
+use ring.omg;
+use virtio_blk.omg as blk;
+
+public data State [copy] {
+    device_page: u32;
+    driver_page: u32;
+    features: u32;
+    page_size: u32;
+    selector: u32;
+    size: u32;
+    alignment: u32;
+    status: u32;
+    ring: |queue|::State;
+}
+
+public data Socket<'a> {
+    case Empty;
+    case Disk(image: |media|::Image<'a>);
+}
+
+public machine attach<'a>(
+    storage: @'a mutable [u8],
+    read_only: bool8
+) -> Socket<'a>
+    reaches none
+{
+    let valid: bool8 = |media|::valid(storage.length);
+    transition valid {
+        true -> Socket::Disk {
+                image: |media|::Image { storage: storage, read_only: read_only }
+            },
+        false -> Socket::Empty
+    }
+}
+
+public machine interrupt(
+    c: @State
+) -> bool8
+    reaches none
+{
+    c.ring.isr != 0u8
+}
+
+machine ok(
+    value: u32
+) -> |blk|::Read
+    reaches none
+{
+    |blk|::Read { handled: true, value: value }
+}
+
+machine config(
+    sectors: u64,
+    off: u64,
+    width: u64
+) -> |blk|::Read
+    reaches none
+{
+    let bytes: u64 = match off & 0xFCu64 {
+        0u64 -> sectors,
+        4u64 -> sectors >> 32u64,
+        8u64 -> |ring|::SEGMENT_MAX_BYTES,
+        12u64 -> |ring|::SIZE - 2u64,
+        20u64 -> 512u64,
+        _ -> 0u64
+    };
+    let mask: u64 = match width {
+        1u64 -> 255u64,
+        2u64 -> 65535u64,
+        4u64 -> 0xFFFFFFFFu64,
+        _ -> 0u64
+    };
+    let value: u64 = (bytes >>% ((off & 3u64) <<% 3u64)) & mask;
+    transition mask != 0u64 && (off & (width -% 1u64)) == 0u64 {
+        true -> ok((value & 0xFFFFFFFFu64) as u32),
+        false -> |blk|::Read { .. }
+    }
+}
+
+public machine read<'a>(
+    c: @State,
+    socket: @Socket<'a>,
+    offset: u64,
+    width: u64
+) -> |blk|::Read
+    reaches none
+{
+    let present: bool8 = socket in Socket::Disk;
+    let sectors: u64 = match socket in Socket::Disk {
+        true -> socket.image.storage.length >> 9u64,
+        false -> 0u64
+    };
+    let features: u32 = match socket in Socket::Disk {
+        true -> |blk|::offered(socket.image.read_only),
+        false -> 0u32
+    };
+    transition {
+        present && offset >= 0x100u64 && offset < 0x140u64 -> config(sectors, offset -% 0x100u64, width),
+        width != 4u64 || (offset & 3u64) != 0u64 -> |blk|::Read { .. },
+        offset == 0u64 -> ok(0x74726976u32),
+        offset == 4u64 -> ok(1u32),
+        offset == 8u64 && present -> ok(2u32),
+        offset == 12u64 -> ok(0x554D534Fu32),
+        offset == 8u64 -> ok(0u32),
+        !present -> |blk|::Read { .. },
+        offset == 0x10u64 && c.device_page == 0u32 -> ok(features),
+        offset == 0x10u64 -> ok(0u32),
+        offset == 0x34u64 && c.selector == 0u32 -> ok(128u32),
+        offset == 0x40u64 && c.selector == 0u32 -> ok(c.ring.pfn),
+        offset == 0x34u64 || offset == 0x40u64 || offset == 0xFCu64 -> ok(0u32),
+        offset == 0x60u64 -> ok(c.ring.isr as u32),
+        offset == 0x70u64 -> ok(c.status),
+        _ -> |blk|::Read { .. }
+    }
+}
+
+public machine write<'a>(
+    c: @mutable State,
+    socket: @mutable Socket<'a>,
+    offset: u64,
+    width: u64,
+    value: u32,
+    ram: @mutable [u8],
+    origin: u64
+) -> bool8
+    reaches none
+{
+    let ready: bool8 = (c.status & 0xC7u32) == 7u32;
+    mutable handled: bool8 = true;
+    match {
+        width != 4u64 || !(socket in Socket::Disk) -> {
+            handled = false;
+        },
+        offset == 0x70u64 && value == 0u32 -> {
+            // Linux sets GuestPageSize at transport probe, before its
+            // first status reset. Ring addresses and features reset,
+            // but the transport keeps the guest's page granularity.
+            let bytes: u32 = c.page_size;
+            $c = State { page_size: bytes, .. };
+        },
+        offset == 0x70u64 -> {
+            c.status = (value & 0x8Fu32) | (c.status & 64u32);
+        },
+        offset == 0x14u64 -> {
+            c.device_page = value;
+        },
+        offset == 0x24u64 -> {
+            c.driver_page = value;
+        },
+        offset == 0x20u64 && !ready && c.driver_page == 0u32 && socket in Socket::Disk -> {
+            c.features = value & |blk|::offered(socket.image.read_only);
+        },
+        offset == 0x20u64 -> {},
+        offset == 0x28u64 && !ready -> {
+            c.page_size = value;
+        },
+        offset == 0x30u64 -> {
+            c.selector = value;
+        },
+        offset == 0x38u64 && c.selector == 0u32 && c.ring.pfn == 0u32 -> {
+            c.size = value;
+        },
+        offset == 0x3Cu64 && c.selector == 0u32 && c.ring.pfn == 0u32 -> {
+            c.alignment = value;
+        },
+        offset == 0x40u64 && c.selector == 0u32 -> {
+            match {
+                value == 0u32 -> {
+                    c.ring = |queue|::State { .. };
+                },
+                c.ring.pfn == 0u32 && c.size == 128u32 && c.alignment == 4096u32 && c.page_size == 4096u32 -> {
+                    c.ring.pfn = value;
+                },
+                _ -> |queue|::fail(@mutable c.ring)
+            };
+        },
+        offset == 0x50u64 && value == 0u32 && ready && socket in Socket::Disk ->
+            |queue|::notify_at(@mutable c.ring, ram, origin, @mutable socket.image, (c.features & 512u32) != 0u32),
+        offset == 0x50u64 -> {},
+        offset == 0x64u64 -> {
+            c.ring.isr = c.ring.isr & (((value & 255u32) as u8) ^ 255u8);
+        },
+        _ -> {
+            handled = false;
+        }
+    };
+    match c.ring.broken {
+        true -> {
+            c.status = c.status | 64u32;
+        },
+        false -> {}
+    };
+    handled
+}

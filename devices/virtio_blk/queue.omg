@@ -52,7 +52,7 @@ machine result(
 machine copy<'disk>(
     image: @mutable |media|::Image<'disk>,
     ram: @mutable [u8],
-    base: u64,
+    base: |ring|::Window,
     op: u64,
     index: u64,
     offset: u64,
@@ -69,7 +69,7 @@ machine copy<'disk>(
     machine segment<'a>(
         image: @mutable |media|::Image<'a>,
         ram: @mutable [u8],
-        base: u64,
+        base: |ring|::Window,
         op: u64,
         index: u64,
         offset: u64,
@@ -79,7 +79,7 @@ machine copy<'disk>(
         terminates by remaining
         reaches none
     {
-        let d: |ring|::Descriptor = |ring|::descriptor(ram, base, index);
+        let d: |ring|::Descriptor = |ring|::mapped(ram, base, index);
         let ok: bool8 = match op == 8u64 {
             true -> |slice|::copy_bytes_range("OSEMU-VIRTIO-BLK-001", ram, offset, d.address, d.length),
             false -> |media|::transfer(image, ram, op == 1u64, offset, d.address, d.length)
@@ -99,8 +99,21 @@ public machine notify<'disk>(
 )
     reaches none
 {
-    let base: u64 = (q.pfn as u64) <<% 12u64;
-    let valid: bool8 = |ring|::contains (ram.length, base, |ring|::BYTES);
+    notify_at(q, ram, 0u64, image, flush)
+}
+
+public machine notify_at<'disk>(
+    q: @mutable State,
+    ram: @mutable [u8],
+    origin: u64,
+    image: @mutable |media|::Image<'disk>,
+    flush: bool8
+)
+    reaches none
+{
+    let start: u64 = (q.pfn as u64) <<% 12u64;
+    let base: |ring|::Window = |ring|::Window { origin: origin, offset: start -% origin };
+    let valid: bool8 = start >= origin && |ring|::contains (ram.length, base.offset, |ring|::BYTES);
     transition {
         q.broken || q.pfn == 0u32 -> {},
         !valid -> fail(q),
@@ -111,13 +124,13 @@ public machine notify<'disk>(
         q: @mutable State,
         ram: @mutable [u8],
         image: @mutable |media|::Image<'a>,
-        base: u64,
+        base: |ring|::Window,
         flush: bool8
     )
         reaches none
     {
-        let flags: u64 = |ring|::word(ram, base +% |ring|::AVAIL);
-        let end: u64 = |ring|::word(ram, base +% |ring|::AVAIL +% 2u64);
+        let flags: u64 = |ring|::word(ram, base.offset +% |ring|::AVAIL);
+        let end: u64 = |ring|::word(ram, base.offset +% |ring|::AVAIL +% 2u64);
         let count: u64 = (end -% (q.sequence as u64)) & 0xFFFFu64;
         mutable seen: [u8; 128];
         |slice|::fill_bytes(@mutable seen[..], 0u8);
@@ -131,7 +144,7 @@ public machine notify<'disk>(
         q: @mutable State,
         ram: @mutable [u8],
         image: @mutable |media|::Image<'a>,
-        base: u64,
+        base: |ring|::Window,
         flush: bool8,
         interrupt: bool8,
         left: u64,
@@ -150,7 +163,7 @@ public machine notify<'disk>(
         q: @mutable State,
         ram: @mutable [u8],
         image: @mutable |media|::Image<'a>,
-        base: u64,
+        base: |ring|::Window,
         flush: bool8,
         interrupt: bool8,
         left: u64,
@@ -161,7 +174,7 @@ public machine notify<'disk>(
         reaches none
     {
         let slot: u64 = ((q.sequence as u64) & 127u64) <<% 1u64;
-        let head: u64 = |ring|::word(ram, base +% |ring|::AVAIL +% 4u64 +% slot);
+        let head: u64 = |ring|::word(ram, base.offset +% |ring|::AVAIL +% 4u64 +% slot);
         let request: |ring|::Request = |ring|::inspect(ram, base, head, seen);
         let status: u8 = result(request, image.storage.length >> 9u64, image.read_only, flush);
         let offset: u64 = match request.operation == 8u64 {
@@ -175,7 +188,7 @@ public machine notify<'disk>(
                     true -> request.length,
                     false -> 0u64
                 };
-                |ring|::publish(ram, base, q.sequence, head, request.status, status, written);
+                |ring|::publish(ram, base.offset, q.sequence, head, request.status, status, written);
                 q.sequence = q.sequence +% 1u16;
                 match interrupt {
                     true -> {

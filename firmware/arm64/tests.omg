@@ -1,5 +1,6 @@
 use loader.omg;
 use tree.omg;
+use {omega}/language/core/collections/slice.omg;
 use {omega}/language/core/collections/byte_observation.omg as bytes;
 
 public trait BootTests {
@@ -35,6 +36,38 @@ machine header_and_reservation()
     check(out[59] == 1u8 && out[60] == 0u8);
     out[0] = 33u8;
     check(|tree|::write(@mutable out[0..128], |loader|::SIZE, 0u64, 0u64, "") == 0u64 && out[0] == 33u8);
+}
+
+machine has_transport(
+    blob: @[u8],
+    pos: u64
+) -> bool8
+    terminates by blob.length - pos
+    requires pos <= blob.length
+    reaches none
+{
+    let found: bool8 = |slice|::bytes_starts_with(@blob[pos..], "virtio,mmio\0");
+    transition {
+        found -> true,
+        pos < blob.length -> has_transport(blob, pos + 1u64),
+        _ -> false
+    }
+}
+
+machine optional_storage()
+    satisfies BootTests::run
+{
+    mutable out: [u8; 4096];
+    let initial: u64 = |tree|::write(@mutable out[..], |loader|::SIZE, 0u64, 0u64, "");
+    match initial <= 4096u64 {
+        true -> check(initial > 0u64 && !has_transport(@out[..initial], 0u64)),
+        false -> check(false)
+    };
+    let size: u64 = |tree|::profile(@mutable out[..], |loader|::SIZE, 0u64, 0u64, "", true);
+    match size <= 4096u64 {
+        true -> check(size > initial && has_transport(@out[..size], 0u64)),
+        false -> check(false)
+    };
 }
 
 machine reject_short_images()

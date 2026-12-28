@@ -1,4 +1,4 @@
-# Legacy PCI VirtIO block device
+# Legacy VirtIO block device
 
 `osemu_virtio_blk` provides a synchronous PIO transport for one
 sector-addressed disk. It uses a split queue in guest RAM and has no
@@ -75,6 +75,20 @@ interrupt. The malformed request does not transfer data or publish a
 completion. Earlier completions remain visible. Reset status to zero
 before reinitializing the device.
 
+## MMIO transport
+
+The [ARM64 board](../../machines/virt/board.omg) routes the 512-byte
+window at 0x0A000000 to [MMIO version 1](mmio.omg) and connects its
+level interrupt to GIC SPI 16. Use 32-bit register accesses, 4 KiB
+guest pages, 4 KiB ring alignment and a single 128-entry queue. Linux
+sets the page size before resetting device status. The reset clears
+queue state and negotiated features and retains the page size.
+
+Both transports use the same request engine. The MMIO caller supplies
+the RAM bank's physical origin. Queue PFNs and descriptor addresses are
+guest physical addresses. The engine rejects addresses below the bank
+and validates offsets against the full span before any DMA.
+
 ## Scope and checks
 
 This profile omits modern PCI capabilities, MSI-X, indirect or packed
@@ -85,5 +99,7 @@ Run `omega build --compare-tests devices/virtio_blk/build.omg` from
 OsEmu. The tests perform a PCI probe, boot-sector read, scatter/gather
 write and read, GET_ID and FLUSH batch, interrupt suppression and
 acknowledgement, 16-bit queue wrap and recovery from malformed requests.
-These are standalone guest-memory tests. A stock Linux boot with this
-device still requires board integration and guest verification.
+They also exercise MMIO reset, interrupt acknowledgement and malformed
+DMA to a nonzero RAM bank. For real guests see the [ARM64 disk
+lab](../../docs/arm64.md#alpine-root-disk) and [x86 Ubuntu
+Base](../../README.md#ubuntu-base).

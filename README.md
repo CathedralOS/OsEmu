@@ -13,15 +13,16 @@ Alpine runs shell commands from a [serial boot disc](docs/reset-frame.md#boot-th
 Direct Linux boots also reached shells with Alpine and Ubuntu Base on
 VirtIO root disks.
 
-The [ARM64 virt lab](docs/arm64.md) boots Alpine Linux on an emulated
-AArch64 CPU, including the stock initramfs, a PL011 serial shell and
-GICv2 timer interrupts. The [isolated network lab](docs/net.md) runs
+The [ARM64 virt lab](docs/arm64.md) boots Alpine Linux from a VirtIO
+MMIO root disk and runs a PL011 serial shell with GICv2 interrupts.
+The [Ubuntu arm64 netboot lab](firmware/arm64/) reaches the installer
+initramfs shell. The [isolated network lab](docs/net.md) runs
 an x86 Linux guest against an in-memory ARP and ICMP peer.
 
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `2420d0e` or newer for the processors and checkpoints.
+directories. Use Silicon `0343f02` or newer for the processors and checkpoints.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```

@@ -1,7 +1,8 @@
 # ARM64 virt lab
 
-Use Silicon `2420d0e` or later. The single-core board has a 256 MiB RAM
-bank at 0x40000000 and a PL011 UART at 0x09000000. Binary mode loads a
+Use Silicon `0343f02` or later. The single-core board has a RAM
+bank at 0x40000000 and a PL011 UART at 0x09000000. RAM is 256 MiB,
+or 512 MiB for Linux Images above 64 MiB. Binary mode loads a
 flat guest at 0x40200000. Linux mode follows the
 [arm64 Image boot protocol](https://docs.kernel.org/arch/arm64/booting.html).
 The guest begins at EL1 with the MMU off, interrupts masked and x0 pointing
@@ -93,4 +94,53 @@ then ran /bin/sh. At that prompt the following command printed `aarch64`,
 
 ```
 /bin/busybox uname -m; echo TREE-$((7*6)); /bin/busybox poweroff -f
+```
+
+## Alpine root disk
+
+Use the [Alpine 3.22.2 aarch64 minirootfs](https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/aarch64/alpine-minirootfs-3.22.2-aarch64.tar.gz)
+and its [checksum](https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/aarch64/alpine-minirootfs-3.22.2-aarch64.tar.gz.sha256).
+Start at the checkout root. Keep the two downloads beside the kernel
+and initramfs from the first lab.
+
+```
+omega build --compare-tests devices/virtio_blk/build.omg
+omega build --build-dir build/arm64/rootfs tools/rootfs/build.omg
+cd build/arm64
+shasum -a 256 -c alpine-minirootfs-3.22.2-aarch64.tar.gz.sha256
+gzip -dc alpine-minirootfs-3.22.2-aarch64.tar.gz > a64.tar
+rootfs/osemu_rootfs < a64.tar > a64.squashfs
+bin/osemu_arm64 --dtb initramfs-virt a64.squashfs < Image > disk.dtb
+bin/osemu_arm64 '--root-shell=cat /etc/alpine-release; readlink /proc/1/exe; grep " / " /proc/mounts; cat /proc/interrupts; echo ROOT-$((7*6))' initramfs-virt a64.squashfs < Image
+```
+
+The disk SHA-256 was `5be22bcc2c710ddc72844690702c947c27a78a7fb8eb20c2723e99b2edfecfb4`.
+The optional disk after the initrd adds a read-only VirtIO MMIO device
+at 0x0A000000 with GIC interrupt 48. Without a disk the node is absent.
+`--shell` keeps the shell in the initramfs. `--root-shell` runs Alpine's
+initramfs init, loads the drivers, mounts the 16,688-sector disk and
+requests a shell as PID 1 from the new root. No OpenRC services run.
+The guest printed the following lines and returned to the prompt at
+`0x8b2a2435` retired instructions.
+
+```text
+3.22.2
+/bin/busybox
+/dev/vda / squashfs ro,relatime,errors=continue 0 0
+ 14:         27 GIC-0  48 Level     virtio0
+Err:          0
+ROOT-42
+```
+
+The same files under QEMU produced the same root mount, PID 1 target,
+VirtIO interrupt count and result. Timer and UART interrupt counts
+differ. Use the command above at the guest prompt, then `poweroff -f`.
+
+```
+qemu-system-aarch64 -machine virt,accel=tcg,gic-version=2 -cpu cortex-a53 \
+  -m 256M -smp 1 -nodefaults -nographic -serial stdio -monitor none -no-reboot \
+  -dtb disk.dtb -kernel Image -initrd initramfs-virt \
+  -append 'earlycon=pl011,0x09000000 console=ttyAMA0 nokaslr modules=virtio_mmio,virtio_blk,squashfs root=/dev/vda rootfstype=squashfs ro init=/bin/sh' \
+  -drive file=a64.squashfs,format=raw,readonly=on,if=none,id=root \
+  -device virtio-blk-device,drive=root,bus=virtio-mmio-bus.0
 ```

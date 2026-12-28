@@ -5,7 +5,7 @@ public trait FwCfgTests {
         crashes? Trap;
 }
 
-machine expect(
+public machine expect(
     ok: bool8
 )
     crashes? Trap
@@ -22,7 +22,7 @@ machine expect(
     }
 }
 
-machine select_item(
+public machine select_item(
     device: @mutable |cfg|::Device,
     key: u32
 )
@@ -31,7 +31,7 @@ machine select_item(
     expect(|cfg|::write(device, 0x510u16, 2u8, key));
 }
 
-machine byte(
+public machine byte(
     device: @mutable |cfg|::Device
 ) -> u64
     crashes? Trap
@@ -128,14 +128,14 @@ machine test_find_file_and_parse_e820()
 {
     mutable d: |cfg|::Device = |cfg|::reset(384u64);
     select_item(@mutable d, 0x19u32);
-    expect(read_be(@mutable d, 4u64, 0u64) == 1u64);
+    expect(read_be(@mutable d, 4u64, 0u64) == 4u64);
     let size: u64 = read_be(@mutable d, 4u64, 0u64);
     let selector: u64 = read_be(@mutable d, 2u64, 0u64);
     expect(size == 40u64 && selector == 0x20u64);
     expect(read_be(@mutable d, 2u64, 0u64) == 0u64);
     expect(read_be(@mutable d, 8u64, 0u64) == 0x6574_632F_6538_3230u64);
     zeros(@mutable d, 48u64);
-    expect(d.cursor == 68u64 && byte(@mutable d) == 0u64);
+    expect(d.cursor == 68u64);
     select_item(@mutable d, (selector & 65535u64) as u32);
     expect(read_le(@mutable d, 8u64) == 0u64);
     expect(read_le(@mutable d, 8u64) == 0x1800_0000u64);
@@ -178,7 +178,7 @@ machine test_missing_keys_and_reselection()
     mutable d: |cfg|::Device = |cfg|::reset(256u64);
     select_item(@mutable d, 0x8000u32);
     zeros(@mutable d, 8u64);
-    select_item(@mutable d, 0x21u32);
+    select_item(@mutable d, 0x24u32);
     zeros(@mutable d, 8u64);
     select_item(@mutable d, 0x4000u32);
     expect(byte(@mutable d) == 0x51u64);
@@ -186,6 +186,64 @@ machine test_missing_keys_and_reselection()
     expect(byte(@mutable d) == 0x45u64);
     select_item(@mutable d, 0u32);
     expect(read_be(@mutable d, 4u64, 0u64) == 0x51454D55u64);
+}
+
+machine record(
+    d: @mutable |cfg|::Device,
+    name: @[u8],
+    length: u64,
+    selector: u64
+)
+    requires name.length < 56u64
+    crashes? Trap
+{
+    expect(read_be(d, 4u64, 0u64) == length);
+    expect(read_be(d, 2u64, 0u64) == selector);
+    zeros(d, 2u64);
+    verify(d, name, 0u64);
+    zeros(d, 56u64 - name.length)
+
+    machine verify(
+        d: @mutable |cfg|::Device,
+        name: @[u8],
+        i: u64
+    )
+        requires i <= name.length
+        terminates by name.length - i
+        crashes? Trap
+    {
+        transition i < name.length {
+            true -> take(d, name, i),
+            false -> {}
+        }
+    }
+
+    machine take(
+        d: @mutable |cfg|::Device,
+        name: @[u8],
+        i: u64
+    )
+        requires i < name.length
+        terminates by name.length - i
+        crashes? Trap
+    {
+        expect(byte(d) == name[i] as u64);
+        verify(d, name, i + 1u64)
+    }
+}
+
+machine test_complete_directory_and_eof()
+    satisfies FwCfgTests::run
+{
+    mutable d: |cfg|::Device = |cfg|::reset(256u64);
+    select_item(@mutable d, 0x19u32);
+    expect(read_be(@mutable d, 4u64, 0u64) == 4u64);
+    record(@mutable d, "etc/e820", 40u64, 0x20u64);
+    record(@mutable d, "etc/acpi/tables", 460u64, 0x21u64);
+    record(@mutable d, "etc/table-loader", 1536u64, 0x22u64);
+    record(@mutable d, "etc/acpi/rsdp", 20u64, 0x23u64);
+    zeros(@mutable d, 64u64);
+    expect(d.cursor == 260u64);
 }
 
 machine test_wrong_width_dma_and_invalid_layout()

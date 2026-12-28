@@ -1,0 +1,299 @@
+// Consumer tests for the wire protocol. Do not import the producer's
+// layout constants. All bytes come through selector/data-port accesses.
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+use fw_cfg.omg as cfg;
+use tests.omg as util;
+
+public trait AcpiTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine expect(
+    ok: bool8
+)
+    crashes? Trap
+{
+    |util|::expect(ok)
+}
+
+machine fetch(
+    d: @mutable |cfg|::Device,
+    out: @mutable [u8],
+    i: u64
+)
+    requires i <= out.length
+    terminates by out.length - i
+    crashes? Trap
+{
+    transition i < out.length {
+        true -> take(d, out, i),
+        false -> {}
+    }
+
+    machine take(
+        d: @mutable |cfg|::Device,
+        out: @mutable [u8],
+        i: u64
+    )
+        requires i < out.length
+        terminates by out.length - i
+        crashes? Trap
+    {
+        out[i] = (|util|::byte(d) & 255u64) as u8;
+        fetch(d, out, i + 1u64)
+    }
+}
+
+machine eof(
+    d: @mutable |cfg|::Device,
+    length: u64
+)
+    crashes? Trap
+{
+    expect(|util|::byte(d) == 0u64 && |util|::byte(d) == 0u64 && d.cursor == length);
+}
+
+machine sum(
+    data: @[u8],
+    count: u64,
+    acc: u8
+) -> u8
+    requires count <= data.length
+    terminates by count
+    reaches none
+{
+    transition count == 0u64 {
+        true -> acc,
+        false -> add(data, count, acc)
+    }
+
+    machine add(
+        data: @[u8],
+        count: u64,
+        acc: u8
+    ) -> u8
+        requires count > 0u64 && count <= data.length
+        terminates by count
+        reaches none
+    {
+        sum(data, count - 1u64, acc +% data[count - 1u64])
+    }
+}
+
+machine command(
+    d: @mutable |cfg|::Device,
+    data: @mutable [u8],
+    kind: u32,
+    root: bool8
+)
+    requires data.length == 128u64
+    crashes? Trap
+{
+    fetch(d, data, 0u64);
+    expect(|bytes|::load_u32_le(data, 0u64) == kind);
+    match root {
+        true -> {
+            expect(|slice|::bytes_equal(@data[4u64..17u64], "etc/acpi/rsdp") && data[17] == 0u8);
+        },
+        false -> {
+            expect(|slice|::bytes_equal(@data[4u64..19u64], "etc/acpi/tables") && data[19] == 0u8);
+        }
+    };
+}
+
+machine allocate(
+    d: @mutable |cfg|::Device,
+    root: bool8,
+    alignment: u32,
+    zone: u8
+)
+    crashes? Trap
+{
+    mutable cmd: [u8; 128];
+    command(d, @mutable cmd[..], 1u32, root);
+    expect(|bytes|::load_u32_le(@cmd[..], 60u64) == alignment && cmd[64] == zone);
+}
+
+machine relocate(
+    d: @mutable |cfg|::Device,
+    root: bool8,
+    dst: @mutable [u8],
+    base: u32
+)
+    crashes? Trap
+{
+    mutable cmd: [u8; 128];
+    command(d, @mutable cmd[..], 2u32, root);
+    expect(|slice|::bytes_equal(@cmd[60u64..75u64], "etc/acpi/tables") && cmd[75] == 0u8 && cmd[120] == 4u8);
+    let offset: u64 = |bytes|::load_u32_le(@cmd[..], 116u64) as u64;
+    transition offset + 4u64 <= dst.length {
+        true -> patch(dst, base, offset),
+        false -> expect(false)
+    }
+
+    machine patch(
+        dst: @mutable [u8],
+        base: u32,
+        offset: u64
+    )
+        requires embed(offset) + 4 <= embed(dst.length)
+        crashes? Trap
+    {
+        let target: u32 = |bytes|::load_u32_le(dst, offset);
+        expect(target < 460u32);
+        |bytes|::store_u32_le(dst, offset, base +% target);
+    }
+}
+
+machine checksum(
+    d: @mutable |cfg|::Device,
+    root: bool8,
+    dst: @mutable [u8]
+)
+    crashes? Trap
+{
+    mutable cmd: [u8; 128];
+    command(d, @mutable cmd[..], 3u32, root);
+    let at: u64 = |bytes|::load_u32_le(@cmd[..], 60u64) as u64;
+    let start: u64 = |bytes|::load_u32_le(@cmd[..], 64u64) as u64;
+    let length: u64 = |bytes|::load_u32_le(@cmd[..], 68u64) as u64;
+    let end: u64 = start + length;
+    transition start <= at && at < end && end <= dst.length {
+        true -> patch(dst, root, at, start, end),
+        false -> expect(false)
+    }
+
+    machine patch(
+        dst: @mutable [u8],
+        root: bool8,
+        at: u64,
+        start: u64,
+        end: u64
+    )
+        requires start <= at && at < end && end <= dst.length
+        crashes? Trap
+    {
+        expect(dst[at] == 0u8);
+        expect((root && at == 8u64) || (!root && at - start == 9u64));
+        let total: u8 = sum(@dst[start..end], end - start, 0u8);
+        dst[at] = 0u8 -% total;
+    }
+}
+
+data Image {
+    rsdp: [u8; 20];
+    tables: [u8; 460];
+}
+
+machine load(
+    image: @mutable Image,
+    base: u32
+)
+    crashes? Trap
+{
+    mutable d: |cfg|::Device = |cfg|::reset(256u64);
+    |util|::select_item(@mutable d, 0x21u32);
+    fetch(@mutable d, @mutable image.tables[..], 0u64);
+    eof(@mutable d, 460u64);
+    |util|::select_item(@mutable d, 0x23u32);
+    fetch(@mutable d, @mutable image.rsdp[..], 0u64);
+    eof(@mutable d, 20u64);
+    |util|::select_item(@mutable d, 0x22u32);
+    allocate(@mutable d, false, 64u32, 1u8);
+    allocate(@mutable d, true, 16u32, 2u8);
+    relocate(@mutable d, false, @mutable image.tables[..], base);
+    relocate(@mutable d, false, @mutable image.tables[..], base);
+    relocate(@mutable d, false, @mutable image.tables[..], base);
+    relocate(@mutable d, false, @mutable image.tables[..], base);
+    relocate(@mutable d, true, @mutable image.rsdp[..], base);
+    checksum(@mutable d, false, @mutable image.tables[..]);
+    checksum(@mutable d, false, @mutable image.tables[..]);
+    checksum(@mutable d, false, @mutable image.tables[..]);
+    checksum(@mutable d, false, @mutable image.tables[..]);
+    checksum(@mutable d, true, @mutable image.rsdp[..]);
+    eof(@mutable d, 1536u64)
+}
+
+machine table(
+    data: @[u8],
+    signature: @[u8]
+)
+    requires data.length >= 36u64
+    crashes? Trap
+{
+    expect(|slice|::bytes_equal(@data[0u64..4u64], signature));
+    expect(|bytes|::load_u32_le(data, 4u64) as u64 == data.length);
+    expect(data[8] == 1u8 && sum(data, data.length, 0u8) == 0u8);
+    expect(|slice|::bytes_equal(@data[10u64..24u64], "OSEMU OSEMU440"));
+}
+
+machine test_link_at_top_of_256_mib()
+    satisfies AcpiTests::run
+{
+    mutable image: Image = Image { .. };
+    load(@mutable image, 0x0FFF_F000u32);
+    expect(|slice|::bytes_equal(@image.rsdp[0u64..8u64], "RSD PTR "));
+    expect(|slice|::bytes_equal(@image.rsdp[9u64..15u64], "OSEMU "));
+    expect(image.rsdp[15] == 0u8 && sum(@image.rsdp[..], 20u64, 0u8) == 0u8);
+    expect(|bytes|::load_u32_le(@image.rsdp[..], 16u64) == 0x0FFF_F1A0u32);
+    table(@image.tables[416u64..460u64], "RSDT");
+    expect(|bytes|::load_u32_le(@image.tables[..], 452u64) == 0x0FFF_F0C0u32);
+    expect(|bytes|::load_u32_le(@image.tables[..], 456u64) == 0x0FFF_F140u32);
+    table(@image.tables[192u64..308u64], "FACP");
+    expect(|bytes|::load_u32_le(@image.tables[..], 228u64) == 0x0FFF_F000u32);
+    expect(|bytes|::load_u32_le(@image.tables[..], 232u64) == 0x0FFF_F040u32);
+    expect(|slice|::bytes_equal(@image.tables[0u64..4u64], "FACS"));
+    expect(|bytes|::load_u32_le(@image.tables[..], 4u64) == 64u32);
+    table(@image.tables[64u64..179u64], "DSDT");
+    table(@image.tables[320u64..404u64], "APIC");
+    // A stale RSDT checksum must not validate after moving its target.
+    image.tables[452] = image.tables[452] ^ 1u8;
+    expect(sum(@image.tables[416u64..460u64], 44u64, 0u8) != 0u8);
+}
+
+machine test_power_management_and_aml()
+    satisfies AcpiTests::run
+{
+    mutable image: Image = Image { .. };
+    load(@mutable image, 0x0420_0000u32);
+    table(@image.tables[192u64..308u64], "FACP");
+    expect(|bytes|::load_u32_le(@image.tables[..], 228u64) == 0x0420_0000u32);
+    expect(image.tables[238] == 9u8 && image.tables[239] == 0u8);
+    expect(|bytes|::load_u32_le(@image.tables[..], 248u64) == 0xB000u32);
+    expect(|bytes|::load_u32_le(@image.tables[..], 256u64) == 0xB004u32);
+    expect(|bytes|::load_u32_le(@image.tables[..], 268u64) == 0xB008u32);
+    expect(|bytes|::load_u32_le(@image.tables[..], 280u64) == 0x0400_0204u32);
+    expect((|bytes|::load_u32_le(@image.tables[..], 304u64) & 0x100u32) == 0u32);
+    // Single-byte AML package lengths start at the length byte. Check
+    // that each scope and nested device ends at a complete term boundary.
+    expect(image.tables[100] == 0x10u8 && image.tables[101] == 120u8 - 101u8);
+    expect(image.tables[107] == 0x5Bu8 && image.tables[108] == 0x83u8 && image.tables[109] == 120u8 - 109u8);
+    expect(|slice|::bytes_equal(@image.tables[110u64..114u64], "CPU0"));
+    expect(image.tables[114] == 0u8);
+    expect(image.tables[120] == 0x10u8 && image.tables[121] == 179u8 - 121u8);
+    expect(image.tables[127] == 0x5Bu8 && image.tables[128] == 0x82u8 && image.tables[129] == 179u8 - 129u8);
+    expect(|slice|::bytes_equal(@image.tables[130u64..134u64], "PCI0"));
+    expect(|bytes|::load_u32_le(@image.tables[..], 140u64) == 0x030A_D041u32);
+    expect(image.tables[162] == 0x5Bu8 && image.tables[163] == 0x82u8 && image.tables[164] == 179u8 - 164u8);
+    expect(|slice|::bytes_equal(@image.tables[165u64..169u64], "PM03"));
+    expect(|bytes|::load_u32_le(@image.tables[..], 175u64) == 0x0001_0003u32);
+}
+
+machine test_apic_and_isa_interrupts()
+    satisfies AcpiTests::run
+{
+    mutable image: Image = Image { .. };
+    load(@mutable image, 0x0FFE_0000u32);
+    let m: @[u8] = @image.tables[320u64..404u64];
+    expect(|bytes|::load_u32_le(m, 36u64) == 0xFEE0_0000u32);
+    expect(|bytes|::load_u32_le(m, 40u64) == 1u32);
+    expect(|bytes|::load_u32_le(m, 44u64) == 0x0800u32 && |bytes|::load_u32_le(m, 48u64) == 1u32);
+    expect(|bytes|::load_u32_le(m, 52u64) == 0x0C01u32 && |bytes|::load_u32_le(m, 56u64) == 0xFEC0_0000u32);
+    expect(|bytes|::load_u32_le(m, 60u64) == 0u32);
+    expect(|bytes|::load_u32_le(m, 64u64) == 0x0A02u32 && |bytes|::load_u32_le(m, 68u64) == 2u32);
+    expect(m[72] == 0u8 && m[73] == 0u8);
+    expect(|bytes|::load_u32_le(m, 74u64) == 0x0900_0A02u32 && |bytes|::load_u32_le(m, 78u64) == 9u32);
+    expect(m[82] == 0x0Du8 && m[83] == 0u8);
+}

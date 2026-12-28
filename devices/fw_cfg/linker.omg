@@ -1,0 +1,96 @@
+// QEMU BIOS linker loader. All offsets and sizes in a command are little
+// endian. The file directory, in contrast, uses big-endian integers.
+use acpi.omg;
+
+public const SIZE: u64 = 12u64 * 128u64;
+
+machine filename(
+    root: bool8,
+    at: u64
+) -> u8
+    reaches none
+{
+    transition root {
+        true -> |acpi|::literal("etc/acpi/rsdp", at),
+        false -> |acpi|::literal("etc/acpi/tables", at)
+    }
+}
+
+machine allocate(
+    root: bool8,
+    at: u64
+) -> u8
+    reaches none
+{
+    // FACS must be aligned to 64 bytes, RSDP to 16.
+    transition {
+        at == 0u64 -> 1u8,
+        at == 60u64 && root -> 16u8,
+        at == 60u64 -> 64u8,
+        at == 64u64 && root -> 2u8,
+        at == 64u64 -> 1u8,
+        _ -> filename(root, at -% 4u64)
+    }
+}
+
+machine relocate(
+    root: bool8,
+    offset: u64,
+    at: u64
+) -> u8
+    reaches none
+{
+    transition {
+        at == 0u64 -> 2u8,
+        at < 60u64 -> filename(root, at -% 4u64),
+        at < 116u64 -> filename(false, at -% 60u64),
+        at < 120u64 -> |acpi|::little(offset, at -% 116u64),
+        at == 120u64 -> 4u8,
+        _ -> 0u8
+    }
+}
+
+machine checksum(
+    root: bool8,
+    start: u64,
+    length: u64,
+    at: u64
+) -> u8
+    reaches none
+{
+    transition {
+        at == 0u64 -> 3u8,
+        at < 60u64 -> filename(root, at -% 4u64),
+        at < 64u64 && root -> |acpi|::little(8u64, at -% 60u64),
+        at < 64u64 -> |acpi|::little(start +% 9u64, at -% 60u64),
+        at < 68u64 -> |acpi|::little(start, at -% 64u64),
+        at < 72u64 -> |acpi|::little(length, at -% 68u64),
+        _ -> 0u8
+    }
+}
+
+public machine byte(
+    position: u64
+) -> u8
+    reaches none
+{
+    let record: u64 = position >> 7u64;
+    let at: u64 = position & 127u64;
+    // OVMF also uses the targets of these pointer records to discover
+    // the tables to install. Both FACS and DSDT precede their FADT.
+    transition {
+        record == 0u64 -> allocate(false, at),
+        record == 1u64 -> allocate(true, at),
+        record == 2u64 -> relocate(false, |acpi|::FADT + 36u64, at),
+        record == 3u64 -> relocate(false, |acpi|::FADT + 40u64, at),
+        record == 4u64 -> relocate(false, |acpi|::RSDT + 36u64, at),
+        record == 5u64 -> relocate(false, |acpi|::RSDT + 40u64, at),
+        record == 6u64 -> relocate(true, 16u64, at),
+        record == 7u64 -> checksum(false, |acpi|::DSDT, |acpi|::DSDT_SIZE, at),
+        record == 8u64 -> checksum(false, |acpi|::FADT, |acpi|::FADT_SIZE, at),
+        record == 9u64 -> checksum(false, |acpi|::MADT, |acpi|::MADT_SIZE, at),
+        record == 10u64 -> checksum(false, |acpi|::RSDT, |acpi|::RSDT_SIZE, at),
+        record == 11u64 -> checksum(true, 0u64, |acpi|::RSDP_SIZE, at),
+        _ -> 0u8
+    }
+}

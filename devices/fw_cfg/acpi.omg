@@ -1,0 +1,242 @@
+// ACPI 1.0-compatible i440FX/PIIX4 description. Pointer fields contain
+// offsets into etc/acpi/tables until firmware runs etc/table-loader.
+// Each item is an immutable byte stream. Reading it needs no guest RAM,
+// host allocator or per-machine copy of the firmware data.
+public const FACS: u64 = 0u64;
+public const DSDT: u64 = 64u64;
+public const DSDT_SIZE: u64 = 36u64 + 79u64;
+public const FADT: u64 = 192u64;
+public const FADT_SIZE: u64 = 116u64;
+public const MADT: u64 = 320u64;
+public const MADT_SIZE: u64 = 44u64 + 8u64 + 12u64 + 10u64 + 10u64;
+public const RSDT: u64 = 416u64;
+public const RSDT_SIZE: u64 = 36u64 + 8u64;
+public const TABLES_SIZE: u64 = RSDT + RSDT_SIZE;
+public const RSDP_SIZE: u64 = 20u64;
+
+public machine little(
+    value: u64,
+    at: u64
+) -> u8
+    reaches none
+{
+    let shift: u64 = (at & 7u64) <<% 3u64;
+    transition at < 8u64 {
+        true -> ((value >>(shift & 63u64)) & 255u64) as u8,
+        false -> 0u8
+    }
+}
+
+public machine literal(
+    value: @[u8],
+    at: u64
+) -> u8
+    reaches none
+{
+    transition at < value.length {
+        true -> value[at],
+        false -> 0u8
+    }
+}
+
+machine header(
+    signature: @[u8],
+    length: u64,
+    at: u64
+) -> u8
+    reaches none
+{
+    transition {
+        at < 4u64 -> literal(signature, at),
+        at < 8u64 -> little(length, at -% 4u64),
+        at == 8u64 -> 1u8,
+        at < 10u64 -> 0u8,
+        at < 24u64 -> literal("OSEMU OSEMU440", at -% 10u64),
+        at == 24u64 || at == 32u64 -> 1u8,
+        _ -> literal("OSMU", at -% 28u64)
+    }
+}
+
+machine dsdt(
+    at: u64
+) -> u8
+    reaches none
+{
+    // AML PkgLength includes its own encoding and excludes the opcode.
+    // The Processor ID matches the APIC entry. PCI0 has no programmable
+    // links or hotplug, and PM03 names device 1, function 3.
+    let aml: [u8; 79] = [
+        // Scope (\_PR_) { Processor (CPU0, 0, 0, 0) {} }
+        0x10u8,
+        0x13u8,
+        0x5Cu8,
+        0x5Fu8,
+        0x50u8,
+        0x52u8,
+        0x5Fu8,
+        0x5Bu8,
+        0x83u8,
+        0x0Bu8,
+        0x43u8,
+        0x50u8,
+        0x55u8,
+        0x30u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        // Scope (\_SB_) { Device (PCI0) {
+        0x10u8,
+        0x3Au8,
+        0x5Cu8,
+        0x5Fu8,
+        0x53u8,
+        0x42u8,
+        0x5Fu8,
+        0x5Bu8,
+        0x82u8,
+        0x32u8,
+        0x50u8,
+        0x43u8,
+        0x49u8,
+        0x30u8,
+        // Name (_HID, EisaId ("PNP0A03"))
+        0x08u8,
+        0x5Fu8,
+        0x48u8,
+        0x49u8,
+        0x44u8,
+        0x0Cu8,
+        0x41u8,
+        0xD0u8,
+        0x0Au8,
+        0x03u8,
+        // Name (_UID, Zero) Name (_BBN, Zero) Name (_SEG, Zero)
+        0x08u8,
+        0x5Fu8,
+        0x55u8,
+        0x49u8,
+        0x44u8,
+        0u8,
+        0x08u8,
+        0x5Fu8,
+        0x42u8,
+        0x42u8,
+        0x4Eu8,
+        0u8,
+        0x08u8,
+        0x5Fu8,
+        0x53u8,
+        0x45u8,
+        0x47u8,
+        0u8,
+        // Device (PM03) { Name (_ADR, 0x00010003) } } }
+        0x5Bu8,
+        0x82u8,
+        0x0Fu8,
+        0x50u8,
+        0x4Du8,
+        0x30u8,
+        0x33u8,
+        0x08u8,
+        0x5Fu8,
+        0x41u8,
+        0x44u8,
+        0x52u8,
+        0x0Cu8,
+        3u8,
+        0u8,
+        1u8,
+        0u8
+    ];
+    transition at < 36u64 {
+        true -> header("DSDT", DSDT_SIZE, at),
+        false -> literal(@aml[..], at -% 36u64)
+    }
+}
+
+machine fadt(
+    at: u64
+) -> u8
+    reaches none
+{
+    // OVMF programs the PIIX4 PMBA at 0xb000. No SMM command port,
+    // hardware sleep states, GPE blocks or extended-width timer.
+    transition {
+        at < 36u64 -> header("FACP", FADT_SIZE, at),
+        at < 40u64 -> little(FACS, at -% 36u64),
+        at < 44u64 -> little(DSDT, at -% 40u64),
+        at == 46u64 -> 9u8,
+        at >= 56u64 && at < 60u64 -> little(0xB000u64, at -% 56u64),
+        at >= 64u64 && at < 68u64 -> little(0xB004u64, at -% 64u64),
+        at >= 76u64 && at < 80u64 -> little(0xB008u64, at -% 76u64),
+        at == 88u64 || at == 91u64 -> 4u8,
+        at == 89u64 -> 2u8,
+        // C2/C3 latencies above the ACPI thresholds disable both.
+        at >= 96u64 && at < 100u64 -> 255u8,
+        // WBINVD, C1 and no fixed-feature sleep button.
+        at == 112u64 -> 0x25u8,
+        _ -> 0u8
+    }
+}
+
+machine madt(
+    at: u64
+) -> u8
+    reaches none
+{
+    transition {
+        at < 36u64 -> header("APIC", MADT_SIZE, at),
+        at < 40u64 -> little(0xFEE0_0000u64, at -% 36u64),
+        at == 40u64 -> 1u8, // PCAT_COMPAT (dual PIC)
+        // Processor 0, local APIC 0, enabled.
+        at == 45u64 -> 8u8,
+        at == 48u64 -> 1u8,
+        // I/O APIC ID 0, GSI base 0.
+        at == 52u64 -> 1u8,
+        at == 53u64 -> 12u8,
+        at >= 56u64 && at < 60u64 -> little(0xFEC0_0000u64, at -% 56u64),
+        // ISA IRQ0 -> GSI 2 (conforming high, edge).
+        at == 64u64 || at == 68u64 -> 2u8,
+        at == 65u64 -> 10u8,
+        // ISA IRQ9 -> GSI 9 (SCI, active high, level).
+        at == 74u64 -> 2u8,
+        at == 75u64 -> 10u8,
+        at == 77u64 || at == 78u64 -> 9u8,
+        at == 82u64 -> 0x0Du8,
+        _ -> 0u8
+    }
+}
+
+public machine tables(
+    at: u64
+) -> u8
+    reaches none
+{
+    transition {
+        at < 4u64 -> literal("FACS", at),
+        at < DSDT -> little(64u64, at -% 4u64),
+        at < FADT -> dsdt(at -% DSDT),
+        at < MADT -> fadt(at -% FADT),
+        at < RSDT -> madt(at -% MADT),
+        at < RSDT + 36u64 -> header("RSDT", RSDT_SIZE, at -% RSDT),
+        at < RSDT + 40u64 -> little(FADT, at -% (RSDT + 36u64)),
+        at < TABLES_SIZE -> little(MADT, at -% (RSDT + 40u64)),
+        _ -> 0u8
+    }
+}
+
+public machine rsdp(
+    at: u64
+) -> u8
+    reaches none
+{
+    transition {
+        at < 8u64 -> literal("RSD PTR ", at),
+        at < 16u64 -> literal("OSEMU ", at -% 9u64),
+        at < RSDP_SIZE -> little(RSDT, at -% 16u64),
+        _ -> 0u8
+    }
+}

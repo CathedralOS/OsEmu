@@ -1,9 +1,16 @@
 // Read-only x86 fw_cfg I/O protocol. Firmware fetches installed physical
 // RAM via etc/e820 and performs its own legacy hole and image reservations.
+use acpi.omg;
+use linker.omg;
+
 public const SELECTOR: u16 = 0x510u16;
 public const DATA: u16 = 0x511u16;
 public const DIRECTORY: u16 = 0x19u16;
 public const E820: u16 = 0x20u16;
+public const TABLES: u16 = 0x21u16;
+public const LOADER: u16 = 0x22u16;
+public const RSDP: u16 = 0x23u16;
+const DIRECTORY_BYTES: u64 = 4u64 + 4u64 * 64u64;
 const ROM_BASE: u64 = 0xFF80_0000u64;
 const ROM_SIZE: u64 = 0x0080_0000u64;
 const E820_BYTES: u64 = 40u64;
@@ -55,34 +62,45 @@ public machine write(
     accepted
 }
 
-machine little(
-    value: u64,
-    at: u64
-) -> u8
+machine size(
+    key: u16
+) -> u64
     reaches none
 {
-    let shift: u64 = (at & 7u64) <<% 3u64;
-    transition at < 8u64 {
-        true -> ((value >>(shift & 63u64)) & 255u64) as u8,
-        false -> 0u8
+    transition {
+        key == 0u16 || key == 1u16 -> 4u64,
+        key == 3u16 -> 8u64,
+        key == 4u16 || key == 5u16 || key == 15u16 -> 2u64,
+        key == DIRECTORY -> DIRECTORY_BYTES,
+        key == E820 -> E820_BYTES,
+        key == TABLES -> |acpi|::TABLES_SIZE,
+        key == LOADER -> |linker|::SIZE,
+        key == RSDP -> |acpi|::RSDP_SIZE,
+        _ -> 0u64
     }
 }
 
-// One big-endian count followed by a 64-byte record. The last 56 bytes
+// Big-endian count followed by 64-byte records. The last 56 bytes
 // are an ASCII name padded with zeroes, including its NUL terminator.
 machine directory(
     at: u64
 ) -> u8
     reaches none
 {
-    let name: @[u8] = "etc/e820";
-    let offset: u64 = at -% 12u64;
+    let index: u64 = at -% 4u64;
+    let key: u16 = E820 +% (((index >> 6u64) & 3u64) as u16);
+    let field: u64 = index & 63u64;
+    let length: u64 = size(key);
+    let name: u64 = field -% 8u64;
     transition {
-        at == 3u64 -> 1u8,
-        at >= 4u64 && at < 8u64 -> little(E820_BYTES, 7u64 -% at),
-        at == 8u64 || at == 9u64 -> little(E820 as u64, 9u64 -% at),
-        offset < name.length -> name[offset],
-        _ -> 0u8
+        at == 3u64 -> 4u8,
+        at < 4u64 || at >= DIRECTORY_BYTES -> 0u8,
+        field < 4u64 -> |acpi|::little(length, 3u64 -% field),
+        field < 6u64 -> |acpi|::little(key as u64, 5u64 -% field),
+        key == E820 -> |acpi|::literal("etc/e820", name),
+        key == TABLES -> |acpi|::literal("etc/acpi/tables", name),
+        key == LOADER -> |acpi|::literal("etc/table-loader", name),
+        _ -> |acpi|::literal("etc/acpi/rsdp", name)
     }
 }
 
@@ -96,11 +114,11 @@ machine e820(
 {
     transition {
         at < 8u64 -> 0u8,
-        at < 16u64 -> little(ram_bytes, at -% 8u64),
-        at < 20u64 -> little(1u64, at -% 16u64),
-        at < 28u64 -> little(ROM_BASE, at -% 20u64),
-        at < 36u64 -> little(ROM_SIZE, at -% 28u64),
-        at < E820_BYTES -> little(2u64, at -% 36u64),
+        at < 16u64 -> |acpi|::little(ram_bytes, at -% 8u64),
+        at < 20u64 -> |acpi|::little(1u64, at -% 16u64),
+        at < 28u64 -> |acpi|::little(ROM_BASE, at -% 20u64),
+        at < 36u64 -> |acpi|::little(ROM_SIZE, at -% 28u64),
+        at < E820_BYTES -> |acpi|::little(2u64, at -% 36u64),
         _ -> 0u8
     }
 }
@@ -113,13 +131,16 @@ machine item(
     let key: u16 = device.selector;
     let at: u64 = device.cursor;
     transition {
-        key == 0u16 -> little(0x554D_4551u64, at),
+        key == 0u16 -> |acpi|::little(0x554D_4551u64, at),
         // Revision 1 advertises traditional programmed I/O only.
-        key == 1u16 -> little(1u64, at),
-        key == 3u16 -> little(device.ram_bytes, at),
-        key == 4u16 || key == 5u16 || key == 15u16 -> little(1u64, at),
+        key == 1u16 -> |acpi|::little(1u64, at),
+        key == 3u16 -> |acpi|::little(device.ram_bytes, at),
+        key == 4u16 || key == 5u16 || key == 15u16 -> |acpi|::little(1u64, at),
         key == DIRECTORY -> directory(at),
         key == E820 -> e820(device.ram_bytes, at),
+        key == TABLES -> |acpi|::tables(at),
+        key == LOADER -> |linker|::byte(at),
+        key == RSDP -> |acpi|::rsdp(at),
         _ -> 0u8
     }
 }
@@ -134,9 +155,8 @@ public machine read(
     let result: Read = match device.valid && port == DATA && width == 1u8 {
         true -> {
             let value: u8 = item(device);
-            // The largest item is the 68-byte directory. Saturate at EOF
-            // so arbitrary over-reads always produce zero.
-            match device.cursor < 68u64 {
+            // Saturate at EOF so arbitrary over-reads always return zero.
+            match device.cursor < size(device.selector) {
                 true -> {
                     device.cursor = device.cursor + 1u64;
                 },

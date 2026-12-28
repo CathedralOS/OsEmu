@@ -1,0 +1,70 @@
+use pages.omg;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+
+public trait CheckpointTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine expect(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+data Bank {
+    bytes: [u8; 12288];
+    output: [u8; 8208];
+}
+
+machine test_sparse_ram()
+    satisfies CheckpointTests::run
+{
+    mutable bank: Bank = Bank { .. };
+    expect(|pages|::measure(@bank.bytes[..]) == 0u64);
+    bank.bytes[7] = 55u8;
+    bank.bytes[12287] = 2u8;
+    expect(|pages|::measure(@bank.bytes[..]) == 8208u64);
+    expect(!|pages|::save(@bank.bytes[..], @mutable bank.output[0..8207]));
+    expect(bank.output[15] == 0u8);
+    expect(|pages|::save(@bank.bytes[..], @mutable bank.output[..]));
+    expect(|bytes|::load_u64_le(@bank.output[..], 4104u64) == 8192u64);
+    |slice|::fill_bytes(@mutable bank.bytes[..], 0xAAu8);
+    expect(|pages|::restore(@mutable bank.bytes[..], @bank.output[..]));
+    expect(bank.bytes[7] == 55u8 && bank.bytes[12287] == 2u8);
+    expect(bank.bytes[0] == 0u8 && bank.bytes[4096] == 0u8 && bank.bytes[8191] == 0u8);
+    expect(|pages|::restore(@mutable bank.bytes[..], ""));
+    expect(|pages|::measure(@bank.bytes[..]) == 0u64);
+}
+
+machine test_reject_before_writing()
+    satisfies CheckpointTests::run
+{
+    mutable bank: Bank = Bank { .. };
+    bank.bytes[23] = 0x42u8;
+    bank.output[8] = 1u8;
+    bank.output[4112] = 2u8;
+    expect(!|pages|::restore(@mutable bank.bytes[..], @bank.output[..]));
+    |bytes|::store_u64_le(@mutable bank.output[..], 4104u64, 4097u64);
+    expect(!|pages|::restore(@mutable bank.bytes[..], @bank.output[..]));
+    |bytes|::store_u64_le(@mutable bank.output[..], 4104u64, 12288u64);
+    expect(!|pages|::restore(@mutable bank.bytes[..], @bank.output[..]));
+    |bytes|::store_u64_le(@mutable bank.output[..], 4104u64, 4096u64);
+    expect(!|pages|::restore(@mutable bank.bytes[..], @bank.output[0..8207]));
+    bank.output[4112] = 0u8;
+    expect(!|pages|::restore(@mutable bank.bytes[..], @bank.output[..]));
+    expect(bank.bytes[0] == 0u8 && bank.bytes[23] == 0x42u8);
+    expect(|pages|::measure(@bank.bytes[0..45]) == |pages|::INVALID);
+}

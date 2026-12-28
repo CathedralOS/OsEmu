@@ -1,0 +1,205 @@
+// Canonical sparse payload for a RAM bank. Each present page is an
+// aligned byte offset followed by 4096 bytes. Omitted pages restore to
+// zero. The caller's envelope identifies the bank base and exact size.
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+
+public const PAGE: u64 = 4096u64;
+public const RECORD: u64 = PAGE + 8u64;
+public const INVALID: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
+
+public machine supported(
+    size: u64
+) -> bool8
+    reaches none
+{
+    size != 0u64 && size <= 0x100000000u64 && size % PAGE == 0u64
+}
+
+machine present(
+    page: @[u8],
+    at: u64
+) -> bool8
+    requires page.length == PAGE && at <= PAGE
+    terminates by PAGE - at
+    reaches none
+{
+    transition at <= PAGE - 8u64 {
+        true -> word(page, at),
+        false -> false
+    }
+
+    machine word(
+        page: @[u8],
+        at: u64
+    ) -> bool8
+        requires page.length == PAGE && at <= PAGE - 8u64
+        terminates by PAGE - at
+        reaches none
+    {
+        let value: u64 = |bytes|::load_u64_le(page, at);
+        transition value != 0u64 {
+            true -> true,
+            false -> present(page, at + 8u64)
+        }
+    }
+}
+
+public machine measure(
+    ram: @[u8]
+) -> u64
+    reaches none
+{
+    let ok: bool8 = supported(ram.length);
+    transition ok {
+        true -> count(ram, 0u64, 0u64),
+        false -> INVALID
+    }
+
+    machine count(
+        ram: @[u8],
+        at: u64,
+        size: u64
+    ) -> u64
+        requires at <= ram.length
+        terminates by ram.length - at
+        reaches none
+    {
+        let used: bool8 = ram.length - at >= PAGE && present(@ram[at..at + PAGE], 0u64);
+        let next: u64 = match used {
+            true -> size +% RECORD,
+            false -> size
+        };
+        transition {
+            at == ram.length -> size,
+            ram.length - at >= PAGE -> count(ram, at + PAGE, next),
+            _ -> INVALID
+        }
+    }
+}
+
+// Accept exactly the size returned by measure. Do not touch a short
+// destination. The traversal emits records in increasing address order.
+public machine save(
+    ram: @[u8],
+    output: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let size: u64 = measure(ram);
+    transition size != INVALID && size == output.length {
+        true -> encode(ram, output, 0u64, 0u64),
+        false -> false
+    }
+
+    machine encode(
+        ram: @[u8],
+        output: @mutable [u8],
+        at: u64,
+        pos: u64
+    ) -> bool8
+        requires at <= ram.length && pos <= output.length
+        terminates by ram.length - at
+        reaches none
+    {
+        let used: bool8 = ram.length - at >= PAGE && present(@ram[at..at + PAGE], 0u64);
+        let copied: bool8 = match used && output.length - pos >= RECORD {
+            true -> {
+                |bytes|::store_u64_le(output, pos, at);
+                |slice|::copy_bytes_range(ram, output, at, pos +% 8u64, PAGE)
+            },
+            false -> false
+        };
+        transition {
+            at == ram.length -> pos == output.length,
+            ram.length - at < PAGE -> false,
+            !used -> encode(ram, output, at + PAGE, pos),
+            copied && output.length - pos >= RECORD -> encode(ram, output, at + PAGE, pos + RECORD),
+            _ -> false
+        }
+    }
+}
+
+machine nonzero(
+    record: @[u8]
+) -> bool8
+    requires record.length == RECORD
+    reaches none
+{
+    present(@record[8u64..RECORD], 0u64)
+}
+
+public machine validate(
+    size: u64,
+    input: @[u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = supported(size);
+    transition ok && input.length % RECORD == 0u64 && input.length / RECORD <= size / PAGE {
+        true -> check(size, input, 0u64, 0u64),
+        false -> false
+    }
+
+    machine check(
+        size: u64,
+        input: @[u8],
+        pos: u64,
+        floor: u64
+    ) -> bool8
+        requires pos <= input.length
+        terminates by input.length - pos
+        reaches none
+    {
+        let at: u64 = match input.length - pos >= RECORD {
+            true -> |bytes|::load_u64_le(input, pos),
+            false -> INVALID
+        };
+        let valid: bool8 = input.length - pos >= RECORD && at >= floor && at % PAGE == 0u64 && at < size && nonzero(@input[pos..pos + RECORD]);
+        transition {
+            pos == input.length -> true,
+            valid && input.length - pos >= RECORD -> check(size, input, pos + RECORD, at +% PAGE),
+            _ -> false
+        }
+    }
+}
+
+public machine restore(
+    ram: @mutable [u8],
+    input: @[u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = validate(ram.length, input);
+    match ok {
+        true -> |slice|::fill_bytes(ram, 0u8),
+        false -> {}
+    };
+    transition ok {
+        true -> copy(ram, input, 0u64),
+        false -> false
+    }
+
+    machine copy(
+        ram: @mutable [u8],
+        input: @[u8],
+        pos: u64
+    ) -> bool8
+        requires pos <= input.length
+        terminates by input.length - pos
+        reaches none
+    {
+        let copied: bool8 = match input.length - pos >= RECORD {
+            true -> {
+                let at: u64 = |bytes|::load_u64_le(input, pos);
+                |slice|::copy_bytes_range(input, ram, pos +% 8u64, at, PAGE)
+            },
+            false -> false
+        };
+        transition {
+            pos == input.length -> true,
+            copied && input.length - pos >= RECORD -> copy(ram, input, pos + RECORD),
+            _ -> false
+        }
+    }
+}

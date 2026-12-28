@@ -230,6 +230,10 @@ public machine main()
             |stderr|::ErrorConsole::write_line("--vars-out and --frame both require stdout");
             2i32
         },
+        action.send && !load -> {
+            |stderr|::ErrorConsole::write_line("--send and --save-send require --load");
+            2i32
+        },
         smp && (!dual || load || follow) -> {
             |stderr|::ErrorConsole::write_line("expected --smp=2 on a fresh boot without --reboot. --load restores the CPU count");
             2i32
@@ -630,9 +634,10 @@ machine boot_media(
         false -> ""
     };
     mutable session: |shell|::Session = |shell|::Session { command: command, .. };
-    let ready: bool8 = match dialog {
-        true -> |shell|::start_dialog(@mutable session),
-        false -> !serial || command.length != 0u64
+    let ready: bool8 = match {
+        action.send -> |shell|::start_send(@mutable session),
+        dialog -> |shell|::start_dialog(@mutable session),
+        _ -> !serial || command.length != 0u64
     };
     let capture: bool8 = !serial && !action.save && layout.flag_size != 0u64;
     mutable plan: |schedule|::Plan = |schedule|::Plan { limit: budget, .. };
@@ -646,6 +651,10 @@ machine boot_media(
     let valid: bool8 = budget > 0u64 && budget <= |choice|::MAX_STEPS && ready && scheduled;
     mutable empty: [u8; 1];
     let code_status: i32 = match {
+        action.send && !ready -> {
+            |stderr|::ErrorConsole::write_line("expected SEND LF WAIT followed by optional LF SEND LF WAIT pairs");
+            2i32
+        },
         action.timed && !valid -> {
             |stderr|::ErrorConsole::write_line("expected --save-at=1..1000000000000 with optional comma-separated PS/2 or serial events before the stop");
             2i32

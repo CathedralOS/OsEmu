@@ -187,6 +187,27 @@ Omit separate disk and VARS exports when saving.
 
 ## Stop on serial output
 
+To continue from a prompt or menu that is already on screen, use
+`--load` with `--send` or `--save-send`. The first line goes to COM1
+immediately, followed by a carriage return. An empty line presses
+Enter. The next line is a literal response to wait for. Optional
+additional pairs continue the conversation. End with a nonempty
+wait of up to 128 bytes. Choose a match that cannot occur in the
+command echo. The save form captures the machine at the final match.
+
+```
+build/reset/osemu_reset --ram=512 --load --steps=20000000 \
+  $'--save-send=echo $((6*7))\n~ # ' --cdrom build/apic.iso \
+  <build/prompt.osfc >build/sent.osfc 2>build/sent.log
+build/reset/osemu_reset --ram=512 --load --steps=20000000 \
+  $'--send=echo $((9*9))\n81' --cdrom build/apic.iso <build/sent.osfc
+```
+
+From the Alpine initramfs prompt this printed `42` and the prompt in
+the log. The second command printed `81` on stdout. A send without a
+wait returned 2 with zero checkpoint bytes. Use the step schedule
+for individual bytes without an automatic carriage return.
+
 `--save-dialog` waits for the last match in an ordinary serial dialog.
 `--save-shell` sends a command at the root prompt and saves when the
 prompt returns. Both accept a preceding `--steps` budget. On a timeout,

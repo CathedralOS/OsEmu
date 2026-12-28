@@ -2,8 +2,9 @@
 
 `fw_cfg.reset(memory_mib)` creates a read-only, single-CPU device for a
 headless PC. The caller supplies the same RAM size used by the board.
-The device refuses accesses for zero memory or a size above 4088 MiB,
-where RAM would overlap the reserved firmware aperture.
+The device refuses accesses for zero memory or a size above 4075 MiB
+to leave a PCI MMIO window below the I/O APIC. The cold machine caps
+low RAM at 3072 MiB.
 
 Write a 16-bit selector to port 510h and read successive bytes from 511h.
 Reselecting restarts the stream. Absent items and reads beyond the end
@@ -20,7 +21,7 @@ programmed I/O.
 | 0005h, 000Fh | Boot CPU count and APIC ID limit, both 1 |
 | 0019h | Big-endian count and four 64-byte file records |
 | 0020h | `etc/e820`, two packed little-endian address ranges |
-| 0021h | `etc/acpi/tables`, 460 bytes of relocatable ACPI data |
+| 0021h | `etc/acpi/tables`, 693 bytes of relocatable ACPI data |
 | 0022h | `etc/table-loader`, twelve 128-byte linker commands |
 | 0023h | `etc/acpi/rsdp`, 20-byte revision 0 root pointer |
 
@@ -33,7 +34,7 @@ and [OVMF low-memory detection](https://github.com/tianocore/edk2/blob/master/Ov
 
 ## Cold firmware ACPI
 
-The profile matches the single-processor, 256 MiB cold PC. The i440FX
+The profile matches the single-processor cold PC. The i440FX
 tables use 32-bit physical pointers. Each pointer starts as an offset in
 `etc/acpi/tables`. Firmware allocates that file on a 64-byte boundary below
 4 GiB and the root pointer on a 16-byte boundary in the F segment. The
@@ -46,10 +47,19 @@ OVMF discovers tables from the pointer targets and builds its own root tables.
 | Offset | Structure | Guest-visible contents |
 | --- | --- | --- |
 | 000h | FACS | 64-byte control structure without a checksum |
-| 040h | DSDT | Processor 0, PCI bus 0, PIIX4 PM at 00:01.3 |
 | 0C0h | FADT (`FACP`) | SCI 9, PM1 events at B000h, control at B004h, 24-bit timer at B008h |
 | 140h | MADT (`APIC`) | Local APIC 0 at FEE00000h, I/O APIC 0 at FEC00000h, legacy PIC pair |
 | 1A0h | RSDT | Pointers to FADT and MADT |
+| 1D0h | DSDT | Processor 0, PCI bus 0, PCI root windows, PIIX4 PM at 00:01.3 |
+
+PCI0.`_CRS` uses fixed [address descriptors](https://uefi.org/specs/ACPI/6.5/06_Device_Configuration.html#address-space-resource-descriptors)
+for buses 00–FF, the I/O space outside CF8–CFF, the legacy VGA window
+and a 32-bit PCI memory window. That last window starts at the larger
+of 2 GiB and the end of low RAM. It stops immediately below FEC00000h.
+Without these windows Linux refused the fixed IDE ports. With them the
+Alpine serial disc, 2048 MiB of RAM and a 64 GiB sparse disk booted
+without a `pci=nocrs` override. Linux discovered both IDE channels and
+read back a marker from LBA 134217727.
 
 The PIT uses GSI 2 for ISA IRQ0. IRQ9 uses GSI 9 with active-high level
 triggering. The PM ports assume the

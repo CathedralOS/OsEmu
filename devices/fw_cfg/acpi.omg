@@ -3,15 +3,15 @@
 // Each item is an immutable byte stream. Reading it needs no guest RAM,
 // host allocator or per-machine copy of the firmware data.
 public const FACS: u64 = 0u64;
-public const DSDT: u64 = 64u64;
-public const DSDT_SIZE: u64 = 36u64 + 79u64;
+public const DSDT: u64 = 464u64;
+public const DSDT_SIZE: u64 = 36u64 + 81u64 + 112u64;
 public const FADT: u64 = 192u64;
 public const FADT_SIZE: u64 = 116u64;
 public const MADT: u64 = 320u64;
 public const MADT_SIZE: u64 = 44u64 + 8u64 + 12u64 + 10u64 + 10u64;
 public const RSDT: u64 = 416u64;
 public const RSDT_SIZE: u64 = 36u64 + 8u64;
-public const TABLES_SIZE: u64 = RSDT + RSDT_SIZE;
+public const TABLES_SIZE: u64 = DSDT + DSDT_SIZE;
 public const RSDP_SIZE: u64 = 20u64;
 
 public machine little(
@@ -57,7 +57,66 @@ machine header(
     }
 }
 
+// ACPI 6.5 section 6.4.3.5. Fixed producer windows, positive decode,
+// identity translation. WordBusNumber, WordIO and DWordMemory.
+machine window(
+    kind: u8,
+    low: u64,
+    high: u64,
+    at: u64
+) -> u8
+    reaches none
+{
+    let width: u64 = match kind == 0u8 {
+        true -> 4u64,
+        false -> 2u64
+    };
+    let field: u64 = (at -% 6u64) / width;
+    let index: u64 = (at -% 6u64) % width;
+    transition {
+        at == 0u64 && kind == 0u8 -> 0x87u8,
+        at == 0u64 -> 0x88u8,
+        at == 1u64 && kind == 0u8 -> 23u8,
+        at == 1u64 -> 13u8,
+        at == 3u64 -> kind,
+        at == 4u64 -> 12u8,
+        at == 5u64 && kind == 0u8 -> 1u8,
+        at == 5u64 && kind == 1u8 -> 3u8,
+        at < 6u64 -> 0u8,
+        field == 1u64 -> little(low, index),
+        field == 2u64 -> little(high, index),
+        field == 4u64 -> little(high -% low +% 1u64, index),
+        _ -> 0u8
+    }
+}
+
+machine resources(
+    ram: u64,
+    at: u64
+) -> u8
+    reaches none
+{
+    // Name (_CRS, Buffer (0x66) { ... }). Exclude the CF8-CFF
+    // config ports, RAM, the APICs and the top firmware window.
+    let name: [u8; 10] = [8, 95, 67, 82, 83, 17, 0x4A, 6, 10, 102];
+    let first: u64 = match ram < 0x80000000u64 {
+        true -> 0x80000000u64,
+        false -> ram
+    };
+    transition {
+        at < 10u64 -> name[at],
+        at < 26u64 -> window(2u8, 0u64, 255u64, at -% 10u64),
+        at < 42u64 -> window(1u8, 0u64, 0xCF7u64, at -% 26u64),
+        at < 58u64 -> window(1u8, 0xD00u64, 0xFFFFu64, at -% 42u64),
+        at < 84u64 -> window(0u8, 0xA0000u64, 0xBFFFFu64, at -% 58u64),
+        at < 110u64 && first < 0xFEC00000u64 -> window(0u8, first, 0xFEBFFFFFu64, at -% 84u64),
+        at == 110u64 -> 0x79u8,
+        _ -> 0u8
+    }
+}
+
 machine dsdt(
+    ram: u64,
     at: u64
 ) -> u8
     reaches none
@@ -65,7 +124,7 @@ machine dsdt(
     // AML PkgLength includes its own encoding and excludes the opcode.
     // The Processor ID matches the APIC entry. PCI0 has no programmable
     // links or hotplug, and PM03 names device 1, function 3.
-    let aml: [u8; 79] = [
+    let aml: [u8; 81] = [
         // Scope (\_PR_) { Processor (CPU0, 0, 0, 0) {} }
         0x10u8,
         0x13u8,
@@ -89,7 +148,8 @@ machine dsdt(
         0u8,
         // Scope (\_SB_) { Device (PCI0) {
         0x10u8,
-        0x3Au8,
+        0x4Cu8,
+        0x0Au8,
         0x5Cu8,
         0x5Fu8,
         0x53u8,
@@ -97,7 +157,8 @@ machine dsdt(
         0x5Fu8,
         0x5Bu8,
         0x82u8,
-        0x32u8,
+        0x43u8,
+        0x0Au8,
         0x50u8,
         0x43u8,
         0x49u8,
@@ -132,7 +193,7 @@ machine dsdt(
         0x45u8,
         0x47u8,
         0u8,
-        // Device (PM03) { Name (_ADR, 0x00010003) } } }
+        // Device (PM03) { Name (_ADR, 0x00010003) }
         0x5Bu8,
         0x82u8,
         0x0Fu8,
@@ -151,9 +212,10 @@ machine dsdt(
         1u8,
         0u8
     ];
-    transition at < 36u64 {
-        true -> header("DSDT", DSDT_SIZE, at),
-        false -> literal(@aml[..], at -% 36u64)
+    transition {
+        at < 36u64 -> header("DSDT", DSDT_SIZE, at),
+        at < 117u64 -> literal(@aml[..], at -% 36u64),
+        _ -> resources(ram, at -% 117u64)
     }
 }
 
@@ -211,19 +273,20 @@ machine madt(
 }
 
 public machine tables(
+    ram: u64,
     at: u64
 ) -> u8
     reaches none
 {
     transition {
         at < 4u64 -> literal("FACS", at),
-        at < DSDT -> little(64u64, at -% 4u64),
-        at < FADT -> dsdt(at -% DSDT),
+        at < FADT -> little(64u64, at -% 4u64),
         at < MADT -> fadt(at -% FADT),
         at < RSDT -> madt(at -% MADT),
         at < RSDT + 36u64 -> header("RSDT", RSDT_SIZE, at -% RSDT),
         at < RSDT + 40u64 -> little(FADT, at -% (RSDT + 36u64)),
-        at < TABLES_SIZE -> little(MADT, at -% (RSDT + 40u64)),
+        at < DSDT -> little(MADT, at -% (RSDT + 40u64)),
+        at < TABLES_SIZE -> dsdt(ram, at -% DSDT),
         _ -> 0u8
     }
 }

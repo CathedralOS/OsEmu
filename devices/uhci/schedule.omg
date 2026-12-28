@@ -1,0 +1,262 @@
+// One UHCI frame. DMA addresses always refer to the contiguous, guest
+// physical low RAM bank provided by the caller. No guest pointers survive
+// the end of this synchronous walk.
+use tablet.omg;
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+
+public data Host [copy] {
+    command: u16;
+    status: u16;
+    causes: u16;
+    enable: u16;
+    number: u16;
+    base: u32;
+    sof: u8;
+    phase: u64;
+    first: u16;
+    second: u16;
+    tablet: |tablet|::Tablet;
+    // Diagnostic only. A legal reclaim loop can hit the per-frame cap.
+    limited: u64;
+}
+
+public machine initial(
+) -> Host
+    reaches none
+{
+    Host { status: 32u16, sof: 64u8, first: 0x83u16, second: 0x80u16, .. }
+}
+
+public machine fatal(
+    h: @mutable Host,
+    cause: u16
+)
+    reaches none
+{
+    h.status = h.status | cause | 32u16;
+    h.command = h.command & 0xFFFEu16;
+}
+
+const ACTIVE: u32 = 0x0080_0000u32;
+const IOC: u32 = 0x0100_0000u32;
+const SHORT: u32 = 0x2000_0000u32;
+
+machine signal(
+    h: @mutable Host,
+    cause: u16
+)
+    reaches none
+{
+    h.causes = h.causes | cause;
+    h.status = h.status | 1u16;
+}
+
+machine finish(
+    h: @mutable Host,
+    flags: u32,
+    n: u64,
+    short: bool8
+) -> u32
+    reaches none
+{
+    let base: u32 = flags & 0xFF00_F800u32;
+    let count: u32 = (flags >> 27u32) & 3u32;
+    let retry: bool8 = n == |tablet|::TIMEOUT && count != 1u32 && (flags & 0x0200_0000u32) == 0u32;
+    let next: u32 = match {
+        n == |tablet|::NAK -> base | ACTIVE | 0x0008_07FFu32,
+        n == |tablet|::TIMEOUT -> {
+            let left: u32 = match count == 0u32 {
+                true -> base,
+                false -> base -% 0x0800_0000u32
+            };
+            match retry {
+                true -> left | ACTIVE | 0x0004_07FFu32,
+                false -> left | 0x0044_07FFu32
+            }
+        },
+        n == |tablet|::BABBLE -> base | 0x0050_07FFu32,
+        n == |tablet|::STALL -> base | 0x0040_07FFu32,
+        _ -> base | ((n -% 1u64) & 2047u64) as u32
+    };
+    match (next & ACTIVE) == 0u32 {
+        true -> {
+            match n >= |tablet|::STALL {
+                true -> {
+                    h.status = h.status | 2u16;
+                },
+                false -> {}
+            };
+            match short {
+                true -> signal(h, 8u16),
+                false -> {}
+            };
+            match (flags & IOC) != 0u32 {
+                true -> signal(h, 4u16),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    next
+}
+
+// Return true only when the hardware should advance the queue head.
+machine transfer(
+    h: @mutable Host,
+    ram: @mutable [u8],
+    td: u64,
+    queued: bool8
+) -> bool8
+    requires td <= 0xFFFF_FFF0u64 && td + 16u64 <= ram.length
+    reaches none
+{
+    let flags: u32 = |b|::load_u32_le(@ram[..], td + 4u64);
+    let token: u32 = |b|::load_u32_le(@ram[..], td + 8u64);
+    let buffer: u64 = |b|::load_u32_le(@ram[..], td + 12u64) as u64;
+    let pid: u8 = (token & 255u32) as u8;
+    let address: u8 = ((token >> 8u32) & 127u32) as u8;
+    let ep: u8 = ((token >> 15u32) & 15u32) as u8;
+    let length: u64 = (((token >> 21u32) +% 1u32) & 2047u32) as u64;
+    mutable packet: [u8; 8];
+    mutable advance: bool8 = false;
+    match {
+        (flags & ACTIVE) == 0u32 -> {
+            match (flags & IOC) != 0u32 {
+                true -> signal(h, 4u16),
+                false -> {}
+            };
+        },
+        pid != |tablet|::IN && pid != |tablet|::OUT && pid != |tablet|::SETUP -> fatal(h, 16u16),
+        length > 1280u64 -> fatal(h, 16u16),
+        length > 0u64 && (buffer +% length > ram.length || buffer +% length > 0x100000000u64) -> fatal(h, 8u16),
+        _ -> {
+            let n: u64 = match {
+                (h.first & 0x1204u16) != 4u16 || (flags & 0x0600_0000u32) != 0u32 -> |tablet|::TIMEOUT,
+                pid != |tablet|::IN && length > 8u64 -> |tablet|::STALL,
+                pid != |tablet|::IN && length > 0u64 && !|slice|::copy_bytes_range(@ram[..], @mutable packet[..], buffer, 0u64, length) -> |tablet|::STALL,
+                _ -> |tablet|::transaction(@mutable h.tablet, address, ep, pid, @mutable packet, length)
+            };
+            let short: bool8 = queued && n < |tablet|::STALL && pid == |tablet|::IN && n < length && (flags & SHORT) != 0u32;
+            match pid == |tablet|::IN && n > 0u64 && n < |tablet|::STALL {
+                true -> {
+                    _ = |slice|::copy_bytes_range(@packet[..], ram, 0u64, buffer, n);
+                },
+                false -> {}
+            };
+            let next: u32 = finish(h, flags, n, short);
+            |b|::store_u32_le(ram, td + 4u64, next);
+            advance = n < |tablet|::STALL && !short;
+        }
+    };
+    advance
+}
+
+data Cursor [copy] {
+    link: u32;
+    queued: bool8;
+    at: u64;
+    horizontal: u32;
+}
+
+machine fetch(
+    ram: @[u8],
+    at: u64
+) -> u32
+    reaches none
+{
+    let word: u32 = match at <= 0xFFFF_FFFCu64 && at + 4u64 <= ram.length {
+        true -> |b|::load_u32_le(ram, at),
+        false -> 1u32
+    };
+    word
+}
+
+machine visit(
+    h: @mutable Host,
+    ram: @mutable [u8],
+    c: Cursor
+) -> Cursor
+    reaches none
+{
+    let at: u64 = (c.link & 0xFFFF_FFF0u32) as u64;
+    mutable result: Cursor = Cursor { link: 1u32, .. };
+    match {
+        (c.link & 2u32) != 0u32 && at <= 0xFFFF_FFF0u64 && at + 8u64 <= ram.length -> {
+            let horizontal: u32 = fetch(@$ram, at);
+            let vertical: u32 = fetch(@$ram, at + 4u64);
+            result = match (vertical & 1u32) != 0u32 {
+                true -> Cursor { link: horizontal, .. },
+                false -> Cursor { link: vertical, queued: true, at: at, horizontal: horizontal }
+            };
+        },
+        (c.link & 2u32) == 0u32 && at <= 0xFFFF_FFF0u64 && at + 16u64 <= ram.length -> {
+            let next: u32 = fetch(@$ram, at);
+            let advance: bool8 = transfer(h, ram, at, c.queued);
+            match {
+                !c.queued -> {
+                    result.link = next;
+                },
+                !advance -> {
+                    result.link = c.horizontal;
+                },
+                c.at <= 0xFFFF_FFF0u64 && c.at + 8u64 <= ram.length -> {
+                    |b|::store_u32_le(ram, c.at + 4u64, next);
+                    result = match (next & 5u32) == 4u32 {
+                        true -> Cursor { link: next, queued: true, at: c.at, horizontal: c.horizontal },
+                        false -> Cursor { link: c.horizontal, .. }
+                    };
+                },
+                _ -> fatal(h, 8u16)
+            };
+        },
+        _ -> fatal(h, 8u16)
+    };
+    result
+}
+
+public machine frame(
+    h: @mutable Host,
+    ram: @mutable [u8]
+)
+    reaches none
+{
+    let at: u64 = (h.base as u64) +% (((h.number & 1023u16) as u64) <<% 2u64);
+    match at <= 0xFFFF_FFFCu64 && at + 4u64 <= ram.length {
+        true -> {
+            |tablet|::frame(@mutable h.tablet);
+            let link: u32 = fetch(@$ram, at);
+            walk(h, ram, Cursor { link: link,.. }, 256u64);
+            h.number = (h.number +% 1u16) & 2047u16;
+        },
+        false -> fatal(h, 8u16)
+    };
+
+    machine walk(
+        h: @mutable Host,
+        ram: @mutable [u8],
+        c: Cursor,
+        left: u64
+    )
+        terminates by left
+        reaches none
+    {
+        let next: Cursor = match left > 0u64 && (c.link & 1u32) == 0u32 && (h.status & 32u16) == 0u16 {
+            true -> visit(h, ram, c),
+            false -> c
+        };
+        transition {
+            (c.link & 1u32) != 0u32 || (h.status & 32u16) != 0u16 -> {},
+            left == 0u64 -> limit(h),
+            _ -> walk(h, ram, next, left - 1u64)
+        }
+    }
+
+    machine limit(
+        h: @mutable Host
+    )
+        reaches none
+    {
+        h.limited = h.limited +% 1u64;
+    }
+}

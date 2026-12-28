@@ -1,0 +1,304 @@
+// PIIX4 UHCI, function 00:01.2. No SMI emulation or firmware input
+// traps. The caller drives this function with elapsed PIT clocks.
+use schedule.omg;
+use tablet.omg;
+
+public const CONFIG_ADDRESS: u32 = 0x8000_0A00u32;
+public const BASE: u16 = 0xC0A0u16;
+public const IRQ: u8 = 5u8;
+const PIT: u64 = 1193182u64;
+const USB: u64 = 12000000u64;
+
+public data Device [copy] {
+    command: u32;
+    bar: u32;
+    line: u8;
+    legacy: u16;
+    host: |schedule|::Host;
+}
+
+public machine cold(
+    attached: bool8
+) -> Device
+    reaches none
+{
+    let host: |schedule|::Host = |schedule|::initial();
+    transition attached {
+        true -> Device { bar: (BASE as u32) | 1u32, line: IRQ, host: host, .. },
+        false -> Device { .. }
+    }
+}
+
+public machine point(
+    d: @mutable Device,
+    x: u16,
+    y: u16,
+    buttons: u8,
+    wheel: i32
+) -> bool8
+    reaches none
+{
+    d.bar != 0u32 && |tablet|::point(@mutable d.host.tablet, x, y, buttons, wheel)
+}
+
+public machine interrupt(
+    d: @Device
+) -> bool8
+    reaches none
+{
+    let status: u16 = d.host.status;
+    let enable: u16 = d.host.enable;
+    (d.command & 0x400u32) == 0u32 && ((d.host.causes & enable) != 0u16 || (status & 24u16) != 0u16 || (status & (enable <<% 1u16) & 6u16) != 0u16)
+}
+
+machine mask(
+    width: u8
+) -> u32
+    reaches none
+{
+    transition width {
+        1u8 -> 255u32,
+        2u8 -> 65535u32,
+        _ -> 0xFFFF_FFFFu32
+    }
+}
+
+machine lane(
+    offset: u8,
+    width: u8
+) -> bool8
+    reaches none
+{
+    width == 1u8 || (width == 2u8 && (offset & 1u8) == 0u8) || (width == 4u8 && (offset & 3u8) == 0u8)
+}
+
+machine header(
+    d: @Device,
+    offset: u8
+) -> u32
+    reaches none
+{
+    let pending: u32 = match interrupt(d) {
+        true -> 0x0008_0000u32,
+        false -> 0u32
+    };
+    transition offset & 252u8 {
+        0u8 -> 0x7112_8086u32,
+        4u8 -> pending | d.command,
+        8u8 -> 0x0C03_0001u32,
+        32u8 -> d.bar,
+        60u8 -> 0x400u32 | (d.line as u32),
+        96u8 -> 0x10u32,
+        192u8 -> d.legacy as u32,
+        _ -> 0u32
+    }
+}
+
+public machine config_read(
+    d: @Device,
+    offset: u8,
+    width: u8
+) -> u32
+    reaches none
+{
+    let bits: u32 = mask(width);
+    let raw: u32 = header(d, offset);
+    let shift: u32 = ((offset as u32) & 3u32) <<% 3u32;
+    let valid: bool8 = d.bar != 0u32 && lane(offset, width);
+    transition valid {
+        true -> (raw >>(shift & 31u32)) & bits,
+        false -> bits
+    }
+}
+
+public machine config_write(
+    d: @mutable Device,
+    offset: u8,
+    width: u8,
+    value: u32
+) -> bool8
+    reaches none
+{
+    let valid: bool8 = d.bar != 0u32 && lane(offset, width);
+    let shift: u32 = ((offset as u32) & 3u32) <<% 3u32;
+    let bits: u32 = mask(width) <<% shift;
+    let next: u32 = (header(d, offset) & (bits ^ 0xFFFF_FFFFu32)) | ((value <<% shift) & bits);
+    let field: u8 = offset & 252u8;
+    match {
+        !valid -> {},
+        field == 4u8 -> {
+            d.command = next & 0x405u32;
+        },
+        field == 32u8 -> {
+            d.bar = (next & 0xFFFF_FFE0u32) | 1u32;
+        },
+        field == 60u8 -> {
+            d.line = (next & 255u32) as u8;
+        },
+        field == 192u8 -> {
+            d.legacy = (next & 0x2000u32) as u16;
+        },
+        _ -> {}
+    };
+    valid
+}
+
+public machine claims(
+    d: @Device,
+    port: u16,
+    width: u8
+) -> bool8
+    reaches none
+{
+    let base: u32 = d.bar & 0xFFFF_FFE0u32;
+    (d.command & 1u32) != 0u32 && base != 0u32 && base == ((port & 0xFFE0u16) as u32) && lane((port & 31u16) as u8, width)
+}
+
+public machine read(
+    d: @Device,
+    port: u16,
+    width: u8
+) -> u32
+    reaches none
+{
+    let offset: u16 = port & 31u16;
+    let bits: u32 = mask(width);
+    let valid: bool8 = claims(d, port, width);
+    transition {
+        !valid -> bits,
+        offset == 0u16 && width == 2u8 -> d.host.command as u32,
+        offset == 2u16 && width == 2u8 -> d.host.status as u32,
+        offset == 4u16 && width == 2u8 -> d.host.enable as u32,
+        offset == 6u16 && width == 2u8 -> d.host.number as u32,
+        offset == 8u16 && width == 4u8 -> d.host.base,
+        offset == 12u16 && width == 1u8 -> d.host.sof as u32,
+        offset == 16u16 && width == 2u8 -> d.host.first as u32,
+        offset == 18u16 && width == 2u8 -> d.host.second as u32,
+        _ -> bits
+    }
+}
+
+machine command(
+    d: @mutable Device,
+    v: u16
+)
+    reaches none
+{
+    match (v & 6u16) != 0u16 {
+        true -> {
+            let t: |tablet|::Tablet = |tablet|::reset(@d.host.tablet);
+            d.host = |schedule|::initial();
+            d.host.tablet = t;
+            d.host.command = v & 4u16;
+        },
+        false -> {
+            d.host.command = v & 0xF9u16;
+            d.host.status = match (v & 1u16) != 0u16 {
+                true -> d.host.status & 31u16,
+                false -> d.host.status | 32u16
+            };
+        }
+    };
+}
+
+public machine write(
+    d: @mutable Device,
+    port: u16,
+    width: u8,
+    value: u32
+) -> bool8
+    reaches none
+{
+    let valid: bool8 = claims(d, port, width);
+    let offset: u16 = port & 31u16;
+    let v: u16 = (value & 65535u32) as u16;
+    match {
+        !valid -> {},
+        offset == 0u16 && width == 2u8 -> command(d, v),
+        offset == 2u16 && width == 2u8 -> {
+            d.host.status = d.host.status & ((v & 31u16) ^ 65535u16);
+            match (v & 1u16) != 0u16 {
+                true -> {
+                    d.host.causes = 0u16;
+                },
+                false -> {}
+            };
+        },
+        offset == 4u16 && width == 2u8 -> {
+            d.host.enable = v & 15u16;
+        },
+        offset == 6u16 && width == 2u8 && (d.host.status & 32u16) != 0u16 -> {
+            d.host.number = v & 2047u16;
+        },
+        offset == 8u16 && width == 4u8 -> {
+            d.host.base = value & 0xFFFF_F000u32;
+        },
+        offset == 12u16 && width == 1u8 -> {
+            d.host.sof = (v & 127u16) as u8;
+        },
+        offset == 16u16 && width == 2u8 -> {
+            let kept: u16 = d.host.first & 10u16 & (v ^ 65535u16);
+            match (v & 512u16) != 0u16 {
+                true -> {
+                    d.host.tablet = |tablet|::reset(@d.host.tablet);
+                    d.host.first = 0x281u16 | kept;
+                },
+                false -> {
+                    d.host.first = 0x81u16 | kept | (v & 0x1044u16);
+                }
+            };
+        },
+        offset == 18u16 && width == 2u8 -> {
+            d.host.second = 0x80u16 | (v & 0x1240u16);
+        },
+        _ -> {}
+    };
+    valid
+}
+
+machine period(
+    d: @Device
+) -> u64
+    reaches none
+{
+    (11936u64 +% (d.host.sof as u64)) *% PIT
+}
+
+// The next frame boundary measured in PIT clocks, zero when stopped.
+// Keep the rational remainder so no host clock enters replay.
+public machine deadline(
+    d: @Device
+) -> u64
+    reaches none
+{
+    let duration: u64 = period(d);
+    transition {
+        (d.host.command & 13u16) != 1u16 -> 0u64,
+        d.host.phase >= duration -> 1u64,
+        _ -> (duration - d.host.phase +% 11999999u64) / USB
+    }
+}
+
+// A caller may batch up to the next frame. Refuse longer jumps, since
+// a DMA or an interrupt at the first boundary may affect the next one.
+public machine advance(
+    d: @mutable Device,
+    ram: @mutable [u8],
+    ticks: u64
+) -> bool8
+    reaches none
+{
+    let n: u64 = deadline(d);
+    match {
+        n == 0u64 || ticks > n -> {},
+        ticks < n -> {
+            d.host.phase = d.host.phase +% ticks *% USB;
+        },
+        (d.command & 4u32) == 0u32 -> |schedule|::fatal(@mutable d.host, 8u16),
+        _ -> {
+            d.host.phase = d.host.phase +% ticks *% USB -% period(d);
+            |schedule|::frame(@mutable d.host, ram);
+        }
+    };
+    n == 0u64 || ticks <= n
+}

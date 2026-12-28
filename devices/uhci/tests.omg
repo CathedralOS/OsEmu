@@ -1,0 +1,323 @@
+use tablet.omg as t;
+use uhci.omg as u;
+use checkpoint.omg as snap;
+use {omega}/language/core/collections/byte_observation.omg as b;
+
+public trait UhciTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine pci_and_clock()
+    satisfies UhciTests::run
+{
+    mutable d: |u|::Device = |u|::cold(true);
+    mutable ram: [u8; 4096];
+    check(|u|::config_read(@d, 0u8, 4u8) == 0x71128086u32 && |u|::config_read(@d, 61u8, 1u8) == 4u32);
+    check(!|u|::claims(@d, |u|::BASE, 2u8));
+    check(|u|::config_write(@mutable d, 4u8, 2u8, 5u32));
+    check(|u|::read(@d, |u|::BASE + 2u16, 2u8) == 32u32);
+    check(|u|::write(@mutable d, |u|::BASE, 2u8, 1u32));
+    check(|u|::deadline(@d) == 1194u64);
+    |b|::store_u32_le(@mutable ram[..], 0u64, 1u32);
+    check(!|u|::advance(@mutable d, @mutable ram[..], 1195u64));
+    check(|u|::advance(@mutable d, @mutable ram[..], 1193u64));
+    check(d.host.number == 0u16 && |u|::deadline(@d) == 1u64);
+    check(|u|::advance(@mutable d, @mutable ram[..], 1u64));
+    check(d.host.number == 1u16 && |u|::deadline(@d) == 1193u64);
+}
+
+machine issue(
+    d: @mutable |t|::Tablet,
+    setup: [u8; 8]
+)
+    crashes? Trap
+{
+    mutable packet: [u8; 8] = setup;
+    let address: u8 = d.address;
+    check(|t|::transaction(d, address, 0u8, |t|::SETUP, @mutable packet, 8u64) == 8u64);
+}
+
+machine event(
+    d: @mutable |t|::Tablet,
+    packet: @mutable [u8; 8]
+) -> u64
+    reaches none
+{
+    |t|::transaction(d, 7u8, 1u8, |t|::IN, packet, 8u64)
+}
+
+machine put(
+    d: @mutable |u|::Device,
+    offset: u16,
+    value: u32
+)
+    crashes? Trap
+{
+    check(|u|::write(d, |u|::BASE +% offset, 2u8, value));
+}
+
+machine start(
+    d: @mutable |u|::Device
+)
+    crashes? Trap
+{
+    check(|u|::config_write(d, 4u8, 2u8, 5u32));
+    put(d, 16u16, 0x202u32);
+    check(d.host.first == 0x281u16);
+    put(d, 16u16, 4u32);
+    put(d, 0u16, 0xC1u32);
+    check(|u|::read(d, |u|::BASE + 16u16, 2u8) == 0x85u32);
+}
+
+machine td(
+    ram: @mutable [u8],
+    at: u64,
+    next: u32,
+    flags: u32,
+    token: u32,
+    buffer: u32
+)
+    requires ram.length == 8192u64 && at <= 8176u64
+    reaches none
+{
+    |b|::store_u32_le(ram, at, next);
+    |b|::store_u32_le(ram, at + 4u64, flags);
+    |b|::store_u32_le(ram, at + 8u64, token);
+    |b|::store_u32_le(ram, at + 12u64, buffer);
+}
+
+machine frame(
+    d: @mutable |u|::Device,
+    ram: @mutable [u8]
+)
+    crashes? Trap
+{
+    let n: u64 = |u|::deadline(d);
+    check(n > 0u64 && |u|::advance(d, ram, n));
+}
+
+machine register_access()
+    satisfies UhciTests::run
+{
+    mutable d: |u|::Device = |u|::cold(false);
+    check(|u|::config_read(@d, 0u8, 4u8) == 0xFFFFFFFFu32 && !|u|::point(@mutable d, 1u16, 1u16, 0u8, 0i32));
+    d = |u|::cold(true);
+    check(!|u|::config_write(@mutable d, 1u8, 2u8, 0u32));
+    check(|u|::config_write(@mutable d, 32u8, 4u8, 0xFFFFFFFFu32));
+    check(|u|::config_read(@d, 32u8, 4u8) == 0xFFFFFFE1u32);
+    check(|u|::config_write(@mutable d, 32u8, 4u8, |u|::BASE as u32));
+    check(|u|::config_write(@mutable d, 4u8, 2u8, 5u32));
+    check(|u|::read(@d, |u|::BASE + 12u16, 1u8) == 64u32);
+    check(|u|::read(@d, |u|::BASE + 16u16, 2u8) == 0x83u32);
+    check(|u|::read(@d, |u|::BASE + 18u16, 2u8) == 0x80u32);
+    check(|u|::read(@d, |u|::BASE + 20u16, 2u8) == 0xFFFFu32);
+    check(|u|::write(@mutable d, |u|::BASE + 8u16, 4u8, 0x12345u32));
+    check(d.host.base == 0x12000u32);
+    put(@mutable d, 6u16, 65535u32);
+    start(@mutable d);
+    put(@mutable d, 6u16, 0u32);
+    check(d.host.number == 2047u16);
+    put(@mutable d, 0u16, 2u32);
+    check(d.host.number == 0u16 && d.host.status == 32u16 && d.host.command == 0u16 && d.host.first == 0x83u16);
+}
+
+machine queue_setup_and_status()
+    satisfies UhciTests::run
+{
+    mutable d: |u|::Device = |u|::cold(true);
+    mutable ram: [u8; 8192];
+    start(@mutable d);
+    // Setup at 1100h, status IN at 1110h. Transfer address changes
+    // only on status. The depth bit allows both TDs in the same frame.
+    |b|::store_u32_le(@mutable ram[..], 0u64, 0x1002u32);
+    |b|::store_u32_le(@mutable ram[..], 0x1000u64, 1u32);
+    |b|::store_u32_le(@mutable ram[..], 0x1004u64, 0x1100u32);
+    |b|::store_u32_le(@mutable ram[..], 0x1200u64, 0x00070500u32);
+    td(@mutable ram[..], 0x1100u64, 0x1114u32, 0x188007FFu32, 0x00E0002Du32, 0x1200u32);
+    td(@mutable ram[..], 0x1110u64, 1u32, 0x198007FFu32, 0xFFE80069u32, 0xFFFFFFFFu32);
+    frame(@mutable d, @mutable ram[..]);
+    check(d.host.tablet.address == 7u8 && d.host.status == 1u16);
+    check(|b|::load_u32_le(@ram[..], 0x1004u64) == 1u32);
+    check(|b|::load_u32_le(@ram[..], 0x1104u64) == 0x18000007u32);
+    check(|b|::load_u32_le(@ram[..], 0x1114u64) == 0x190007FFu32);
+    check(!|u|::interrupt(@d));
+    put(@mutable d, 4u16, 4u32);
+    check(|u|::interrupt(@d));
+    check(|u|::config_write(@mutable d, 5u8, 1u8, 4u32) && !|u|::interrupt(@d));
+    check(|u|::config_write(@mutable d, 5u8, 1u8, 0u32) && |u|::interrupt(@d));
+    put(@mutable d, 2u16, 1u32);
+    check(!|u|::interrupt(@d) && d.host.status == 0u16);
+}
+
+machine short_and_nak()
+    satisfies UhciTests::run
+{
+    mutable d: |u|::Device = |u|::cold(true);
+    mutable ram: [u8; 8192];
+    start(@mutable d);
+    d.host.tablet.configured = true;
+    d.host.tablet.address = 7u8;
+    |b|::store_u32_le(@mutable ram[..], 0u64, 0x1002u32);
+    |b|::store_u32_le(@mutable ram[..], 4u64, 0x1002u32);
+    |b|::store_u32_le(@mutable ram[..], 0x1000u64, 1u32);
+    |b|::store_u32_le(@mutable ram[..], 0x1004u64, 0x1100u32);
+    td(@mutable ram[..], 0x1100u64, 1u32, 0x388007FFu32, 0x00E08769u32, 0x1200u32);
+    put(@mutable d, 4u16, 8u32);
+    frame(@mutable d, @mutable ram[..]);
+    check(|b|::load_u32_le(@ram[..], 0x1104u64) == 0x388807FFu32 && !|u|::interrupt(@d));
+    check(|u|::point(@mutable d, 33u16, 513u16, 1u8, 2i32));
+    frame(@mutable d, @mutable ram[..]);
+    check(|b|::load_u32_le(@ram[..], 0x1200u64) == 0x01002101u32 && ram[0x1204] == 2u8 && ram[0x1205] == 2u8);
+    check(|b|::load_u32_le(@ram[..], 0x1104u64) == 0x38000005u32 && |u|::interrupt(@d));
+    check(|b|::load_u32_le(@ram[..], 0x1004u64) == 0x1100u32);
+    put(@mutable d, 4u16, 4u32);
+    check(!|u|::interrupt(@d) && d.host.status == 1u16);
+}
+
+machine dma_and_process_errors()
+    satisfies UhciTests::run
+{
+    mutable d: |u|::Device = |u|::cold(true);
+    mutable ram: [u8; 8192];
+    start(@mutable d);
+    check(|u|::config_write(@mutable d, 4u8, 2u8, 1u32));
+    frame(@mutable d, @mutable ram[..]);
+    check(d.host.status == 40u16 && |u|::interrupt(@d));
+    put(@mutable d, 2u16, 0xFFFFu32);
+    check(d.host.status == 32u16 && !|u|::interrupt(@d));
+    start(@mutable d);
+    |b|::store_u32_le(@mutable ram[..], 0u64, 0xFFFF0002u32);
+    frame(@mutable d, @mutable ram[..]);
+    check(d.host.status == 40u16 && |u|::interrupt(@d));
+    put(@mutable d, 0u16, 2u32);
+    start(@mutable d);
+    |b|::store_u32_le(@mutable ram[..], 0u64, 0x1100u32);
+    td(@mutable ram[..], 0x1100u64, 1u32, 0x188007FFu32, 0x00E0002Du32, 8185u32);
+    frame(@mutable d, @mutable ram[..]);
+    check(d.host.status == 40u16 && |b|::load_u32_le(@ram[..], 0x1104u64) == 0x188007FFu32);
+    put(@mutable d, 0u16, 2u32);
+    start(@mutable d);
+    td(@mutable ram[..], 0x1100u64, 1u32, 0x188007FFu32, 0xFFE00000u32, 0u32);
+    frame(@mutable d, @mutable ram[..]);
+    check(d.host.status == 48u16 && |u|::interrupt(@d));
+}
+
+machine bounded_reclaim_and_timeout()
+    satisfies UhciTests::run
+{
+    mutable d: |u|::Device = |u|::cold(true);
+    mutable ram: [u8; 8192];
+    start(@mutable d);
+    |b|::store_u32_le(@mutable ram[..], 0u64, 0x1002u32);
+    |b|::store_u32_le(@mutable ram[..], 4u64, 0x1100u32);
+    |b|::store_u32_le(@mutable ram[..], 8u64, 0x1100u32);
+    |b|::store_u32_le(@mutable ram[..], 0x1000u64, 0x1002u32);
+    |b|::store_u32_le(@mutable ram[..], 0x1004u64, 1u32);
+    frame(@mutable d, @mutable ram[..]);
+    check(d.host.limited == 1u64 && d.host.number == 1u16 && d.host.status == 0u16);
+    td(@mutable ram[..], 0x1100u64, 1u32, 0x108007FFu32, 0x00E08769u32, 0x1200u32);
+    put(@mutable d, 4u16, 1u32);
+    frame(@mutable d, @mutable ram[..]);
+    check(|b|::load_u32_le(@ram[..], 0x1104u64) == 0x088407FFu32 && !|u|::interrupt(@d));
+    frame(@mutable d, @mutable ram[..]);
+    check(|b|::load_u32_le(@ram[..], 0x1104u64) == 0x004407FFu32 && |u|::interrupt(@d) && d.host.status == 2u16);
+}
+
+machine resume_transfer()
+    satisfies UhciTests::run
+{
+    mutable a: |u|::Device = |u|::cold(true);
+    mutable d: |u|::Device = |u|::cold(true);
+    mutable absent: |u|::Device = |u|::cold(false);
+    mutable bytes: [u8; 80];
+    mutable data: [u8; 8];
+    mutable ram: [u8; 4096];
+    start(@mutable a);
+    check(|u|::advance(@mutable a, @mutable ram[..], 333u64));
+    check(|u|::point(@mutable a, 32767u16, 1u16, 7u8, -8i32));
+    issue(@mutable a.host.tablet, [129, 6, 0, 34, 0, 0, 63, 0]);
+    check(|t|::transaction(@mutable a.host.tablet, 0u8, 0u8, |t|::IN, @mutable data, 8u64) == 8u64 && data[0] == 5u8);
+    check(|snap|::save(@a, @mutable bytes[..]));
+    check(!|snap|::restore(@mutable absent, @bytes[..]) && |snap|::measure(@absent) == 0u64);
+    check(!|snap|::restore(@mutable d, @bytes[..79u64]));
+    bytes[59] = 1u8;
+    check(!|snap|::restore(@mutable d, @bytes[..]));
+    bytes[59] = 0u8;
+    bytes[64] = 65u8;
+    check(!|snap|::restore(@mutable d, @bytes[..]) && d.command == 0u32);
+    bytes[64] = 8u8;
+    check(|snap|::restore(@mutable d, @bytes[..]));
+    check(d.host.tablet.wheel == -8i32 && d.host.tablet.x == 32767u16 && d.host.tablet.pending);
+    check(|u|::deadline(@d) == 861u64 && d.host.tablet.active);
+    check(|t|::transaction(@mutable d.host.tablet, 0u8, 0u8, |t|::IN, @mutable data, 8u64) == 8u64 && data[0] == 0xA1u8);
+}
+
+machine enumeration()
+    satisfies UhciTests::run
+{
+    mutable d: |t|::Tablet = |t|::Tablet { .. };
+    mutable data: [u8; 8];
+    issue(@mutable d, [128, 6, 0, 1, 0, 0, 64, 0]);
+    check(|t|::transaction(@mutable d, 0u8, 0u8, |t|::IN, @mutable data, 8u64) == 8u64);
+    check(data[0] == 18u8 && data[1] == 1u8 && data[7] == 8u8);
+    check(|t|::transaction(@mutable d, 0u8, 0u8, |t|::IN, @mutable data, 8u64) == 8u64);
+    check(|t|::transaction(@mutable d, 0u8, 0u8, |t|::IN, @mutable data, 8u64) == 2u64);
+    check(|t|::transaction(@mutable d, 0u8, 0u8, |t|::OUT, @mutable data, 0u64) == 0u64);
+    issue(@mutable d, [0, 5, 7, 0, 0, 0, 0, 0]);
+    check(d.address == 0u8);
+    check(|t|::transaction(@mutable d, 7u8, 0u8, |t|::IN, @mutable data, 0u64) == |t|::TIMEOUT);
+    check(|t|::transaction(@mutable d, 0u8, 0u8, |t|::IN, @mutable data, 0u64) == 0u64);
+    check(d.address == 7u8 && !d.configured);
+    check(event(@mutable d, @mutable data) == |t|::STALL);
+    issue(@mutable d, [0, 9, 1, 0, 0, 0, 0, 0]);
+    check(|t|::transaction(@mutable d, 7u8, 0u8, |t|::IN, @mutable data, 0u64) == 0u64);
+    check(d.configured && event(@mutable d, @mutable data) == 6u64);
+    check(event(@mutable d, @mutable data) == |t|::NAK);
+}
+
+machine absolute_pointer()
+    satisfies UhciTests::run
+{
+    mutable d: |t|::Tablet = |t|::Tablet { address: 7u8, configured: true, .. };
+    mutable data: [u8; 8];
+    check(!|t|::point(@mutable d, 0x8000u16, 0u16, 0u8, 0i32));
+    check(!|t|::point(@mutable d, 0u16, 0u16, 8u8, 0i32));
+    check(!|t|::point(@mutable d, 0u16, 0u16, 0u8, -128i32));
+    check(event(@mutable d, @mutable data) == |t|::NAK);
+    check(|t|::point(@mutable d, 0x1234u16, 0x7FFFu16, 5u8, -2i32));
+    check(|t|::transaction(@mutable d, 7u8, 1u8, |t|::IN, @mutable data, 5u64) == |t|::BABBLE);
+    check(event(@mutable d, @mutable data) == 6u64);
+    check(data[0] == 5u8 && data[1] == 0x34u8 && data[2] == 0x12u8 && data[3] == 255u8 && data[4] == 127u8 && data[5] == 254u8);
+    issue(@mutable d, [33, 10, 0, 1, 0, 0, 0, 0]);
+    check(|t|::transaction(@mutable d, 7u8, 0u8, |t|::IN, @mutable data, 0u64) == 0u64);
+    |t|::frame(@mutable d);
+    |t|::frame(@mutable d);
+    |t|::frame(@mutable d);
+    check(event(@mutable d, @mutable data) == |t|::NAK);
+    |t|::frame(@mutable d);
+    check(event(@mutable d, @mutable data) == 6u64 && data[5] == 0u8);
+    issue(@mutable d, [2, 3, 0, 0, 129, 0, 0, 0]);
+    check(|t|::transaction(@mutable d, 7u8, 0u8, |t|::IN, @mutable data, 0u64) == 0u64);
+    check(event(@mutable d, @mutable data) == |t|::STALL);
+    issue(@mutable d, [2, 1, 0, 0, 129, 0, 0, 0]);
+    check(|t|::transaction(@mutable d, 7u8, 0u8, |t|::IN, @mutable data, 0u64) == 0u64);
+    check(event(@mutable d, @mutable data) == |t|::NAK);
+}

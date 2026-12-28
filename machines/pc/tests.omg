@@ -78,6 +78,29 @@ machine serial_poll_and_halt()
     expect(!|pc|::wake_on_irq(@mutable board));
 }
 
+machine active_code_backing()
+    satisfies PcTests::run
+{
+    // Unaligned MOV eax,imm32 and a backwards jump in a nonzero RAM bank.
+    mutable bytes: [u8; 17] = [
+        0, 0xB8, 1, 0, 0, 0, 0x90, 0xEB, 0xF8, 0, 0, 0, 0, 0, 0, 0, 0x90
+    ];
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0x200000u64, data_bytes: @mutable bytes[..] };
+    mutable board: |pc|::Pc = |pc|::start(0x200001u64);
+    board.processor.code_cache.enabled = true;
+    board.processor.code_cache.ram_start = ram.base;
+    board.processor.code_cache.ram_end = 0x200011u64;
+    let first: |pc|::Advance = |pc|::active_slice(@mutable board, @mutable ram, 3u64);
+    expect(first.steps == 3u64 && board.processor.rip == 0x200001u64 && board.processor.gpr[0] == 1u64);
+    ram.data_bytes[2] = 19u8;
+    let second: |pc|::Advance = |pc|::active_slice(@mutable board, @mutable ram, 3u64);
+    expect(second.steps == 3u64 && board.processor.rip == 0x200001u64 && board.processor.gpr[0] == 19u64);
+    board.processor.rip = 0x200010u64;
+    let edge: |pc|::Advance = |pc|::active_slice(@mutable board, @mutable ram, 3u64);
+    expect(edge.steps == 2u64 && edge.event in |pc|::Event::Stop && edge.event.reason in |cpu|::Exit::BusFault);
+    expect(board.processor.rip == 0x200011u64 && board.processor.retired == 7u64);
+}
+
 machine active_timer_edge()
     satisfies PcTests::run
 {

@@ -233,6 +233,24 @@ public machine write<'m>(
     result
 }
 
+Code<'m> satisfies |cpu|::CodeMemory<System<'m>> {
+    machine peek(
+        board: @System<'m>,
+        address: u64
+    ) -> |cpu|::Word
+        reaches none
+    {
+        let ram: u64 = address -% board.memory.ram.base;
+        let offset: u64 = address -% (TOP -% board.memory.rom.code.length);
+        let result: |cpu|::Word = match {
+            ordinary(board, address) && address >= board.memory.ram.base -> |pc|::fetch_word(@board.memory.ram.data_bytes[..], ram),
+            address >= TOP - |flash|::MAX_SIZE && address < TOP && address >= code_base(board) -> |pc|::fetch_word(board.memory.rom.code, offset),
+            _ -> |cpu|::Word { .. }
+        };
+        result
+    }
+}
+
 public SystemBus<'m> satisfies |bus|::HardwareBus64<System<'m>> {
     machine read64(
         system: @mutable System<'m>,
@@ -442,8 +460,8 @@ machine issue<'m>(
             };
             |cpu|::hardware_interrupt::<System<'m>, SystemBus::<'m>>(@mutable board.processor, system, vector)
         },
-        false -> |cpu|::run::<System<'m>,
-        SystemBus::<'m>>(@mutable board.processor, system, 1u64)
+        false -> |cpu|::step_with_code::<System<'m>,
+        SystemBus::<'m>, Code::<'m>>(@mutable board.processor, system)
     };
     let steps: u64 = done + 1u64;
     // EOI and route writes can make an IOAPIC vector deliverable. Return

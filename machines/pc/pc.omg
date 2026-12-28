@@ -1,6 +1,7 @@
 // Direct long-mode entry. The CPU and device state can be saved separately
 // from the caller's RAM. Host I/O is deliberately outside this package.
 use {osemu_core}/memory.omg as mem;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
 use {osemu_devices}/ports.omg;
 use {osemu_devices}/pci.omg;
 use {osemu_devices}/pic.omg;
@@ -157,6 +158,44 @@ public machine finish_slice<'m>(
     Advance { event: final_event, steps: steps }
 }
 
+RamCode<'m> satisfies |cpu|::CodeMemory<|mem|::Ram<'m>> {
+    machine peek(
+        board: @|mem|::Ram<'m>,
+        address: u64
+    ) -> |cpu|::Word
+        reaches none
+    {
+        let offset: u64 = address -% board.base;
+        transition {
+            address >= board.base && address <= 0xFFFFFFFFFFFFFFF8u64 -> fetch_word(@board.data_bytes[..], offset),
+            _ -> |cpu|::Word { .. }
+        }
+    }
+}
+
+public machine fetch_word(
+    data_bytes: @[u8],
+    offset: u64
+) -> |cpu|::Word
+    reaches none
+{
+    transition offset < data_bytes.length && data_bytes.length - offset >= 8u64 {
+        true -> get(data_bytes, offset),
+        false -> |cpu|::Word { .. }
+    }
+
+    machine get(
+        data_bytes: @[u8],
+        index: u64
+    ) -> |cpu|::Word
+        requires index < data_bytes.length && data_bytes.length - index >= 8u64
+        reaches none
+    {
+        let value: u64 = |bytes|::load_u64_le(data_bytes, index);
+        |cpu|::Word { valid: true, value: value }
+    }
+}
+
 // Only for this RAM bus. All CPU exits except Budget end the sequence.
 // Tick before issuing and stop before the next tick. Any pending PIC line
 // forces single steps even with IF clear or an interrupt shadow, since an
@@ -202,7 +241,7 @@ public machine active_issue<'m>(
     {
         // REP iterations and exceptions delivered through the IDT count as
         // attempts even when the guest retirement counter does not change.
-        let reason: |cpu|::Exit = |cpu|::run::<|mem|::Ram<'a>, |mem|::RamBus::<'a>>(@mutable pc.processor, ram, 1u64);
+        let reason: |cpu|::Exit = |cpu|::step_with_code::<|mem|::Ram<'a>, |mem|::RamBus::<'a>, RamCode::<'a>>(@mutable pc.processor, ram);
         let steps: u64 = done + 1u64;
         transition {
             reason in |cpu|::Exit::Budget && steps < budget -> batch(pc, ram, budget, steps),

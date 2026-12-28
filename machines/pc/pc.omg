@@ -17,15 +17,19 @@ public machine start(
 ) -> Pc
     reaches none
 {
+    mutable devices: |ports|::Devices = |ports|::reset();
+    // Direct entry starts in long mode with the A20 gate open.
+    _ = |ports|::write(@mutable devices, 0x64u16, 0xDFu8);
     Pc {
         processor: |cpu|::create(entry),
-        devices: |ports|::reset(),
+        devices: devices,
         pci: |pci|::Bus { .. }
     }
 }
 
 public data Event {
     case Continue;
+    case Reset;
     case Transmit(byte: u8);
     case Stop(reason: |cpu|::Exit);
 }
@@ -128,6 +132,7 @@ public machine step<'mem>(
             width == 1u8 -> {
                 let response: |ports|::Write = |ports|::write(@mutable pc.devices, port, (value & 255u32) as u8);
                 match {
+                    |ports|::take_reset(@mutable pc.devices) -> Event::Reset,
                     !response.handled -> Event::Stop {
                             reason: |cpu|::Exit::Out { port: port, width: width, value: value }
                         },

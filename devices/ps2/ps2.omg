@@ -1,0 +1,318 @@
+// Synchronous dual-port i8042. The board owns all IRQ edges, reset and
+// A20 effects. Guest commands and caller-supplied events are the only inputs.
+use fifo.omg;
+use keyboard.omg;
+use mouse.omg as pointer;
+
+public const DATA: u16 = 0x60u16;
+public const COMMAND: u16 = 0x64u16;
+
+public data Controller [copy] {
+    queue: |fifo|::Queue;
+    keyboard: |keyboard|::Keyboard;
+    pointer: |pointer|::Mouse;
+    configuration: u8;
+    output: u8;
+    pending: u8;
+    last_command: bool8;
+    reset_requested: bool8;
+}
+
+public data Read [copy] {
+    handled: bool8;
+    value: u8;
+}
+
+public machine reset(
+) -> Controller
+    reaches none
+{
+    let kbd: |keyboard|::Keyboard = |keyboard|::reset();
+    let mouse: |pointer|::Mouse = |pointer|::reset();
+    Controller {
+        keyboard: kbd,
+        pointer: mouse,
+        configuration: 0x30u8,
+        output: 1u8,
+        ..
+    }
+}
+
+public machine irq1(
+    ctl: @Controller
+) -> bool8
+    reaches none
+{
+    (ctl.configuration & 1u8) != 0u8 && ctl.queue.count != 0u64 && !|fifo|::aux(@ctl.queue)
+}
+
+public machine irq12(
+    ctl: @Controller
+) -> bool8
+    reaches none
+{
+    (ctl.configuration & 2u8) != 0u8 && |fifo|::aux(@ctl.queue)
+}
+
+public machine a20(
+    ctl: @Controller
+) -> bool8
+    reaches none
+{
+    (ctl.output & 2u8) != 0u8
+}
+
+public machine take_reset(
+    ctl: @mutable Controller
+) -> bool8
+    reaches none
+{
+    let requested: bool8 = ctl.reset_requested;
+    ctl.reset_requested = false;
+    requested
+}
+
+machine status(
+    ctl: @Controller
+) -> u8
+    reaches none
+{
+    let source: u8 = match {
+        ctl.queue.count == 0u64 -> 0u8,
+        |fifo|::aux(@ctl.queue) -> 0x21u8,
+        _ -> 1u8
+    };
+    let command: u8 = match ctl.last_command {
+        true -> 8u8,
+        false -> 0u8
+    };
+    source | command | (ctl.configuration & 4u8) | 0x10u8
+}
+
+public machine read(
+    ctl: @mutable Controller,
+    port: u16
+) -> Read
+    reaches none
+{
+    let value: u8 = match {
+        port == DATA -> |fifo|::pop(@mutable ctl.queue),
+        port == COMMAND -> status(ctl),
+        _ -> 0u8
+    };
+    Read { handled: port == DATA || port == COMMAND, value: value }
+}
+
+machine inject(
+    ctl: @mutable Controller,
+    aux: bool8,
+    value: u8
+) -> bool8
+    reaches none
+{
+    let reply: |fifo|::Packet = |fifo|::one(value);
+    |fifo|::push(@mutable ctl.queue, aux, reply)
+}
+
+machine command(
+    ctl: @mutable Controller,
+    value: u8
+) -> bool8
+    reaches none
+{
+    let config: u8 = ctl.configuration;
+    let first: u8 = match irq1(ctl) {
+        true -> 16u8,
+        false -> 0u8
+    };
+    let second: u8 = match irq12(ctl) {
+        true -> 32u8,
+        false -> 0u8
+    };
+    let output: u8 = (ctl.output & 0xCFu8) | first | second;
+    let argument: bool8 = value == 0x60u8 || (value >= 0xD1u8 && value <= 0xD4u8);
+    let handled: bool8 = match {
+        argument -> true,
+        value == 0x20u8 -> inject(ctl, false, config),
+        value == 0xA7u8 -> {
+            ctl.configuration = config | 0x20u8;
+            true
+        },
+        value == 0xA8u8 -> {
+            ctl.configuration = config & 0xDFu8;
+            true
+        },
+        value == 0xA9u8 || value == 0xABu8 -> inject(ctl, false, 0u8),
+        value == 0xAAu8 -> {
+            let ok: bool8 = inject(ctl, false, 0x55u8);
+            match ok {
+                true -> {
+                    ctl.configuration = config | 4u8;
+                },
+                false -> {}
+            };
+            ok
+        },
+        value == 0xADu8 -> {
+            ctl.configuration = config | 0x10u8;
+            true
+        },
+        value == 0xAEu8 -> {
+            ctl.configuration = config & 0xEFu8;
+            true
+        },
+        value == 0xC0u8 -> inject(ctl, false, 0xBFu8),
+        value == 0xD0u8 -> inject(ctl, false, output),
+        value == 0xDDu8 -> {
+            ctl.output = ctl.output & 0xFDu8;
+            true
+        },
+        value == 0xDFu8 -> {
+            ctl.output = ctl.output | 2u8;
+            true
+        },
+        value >= 0xF0u8 -> {
+            ctl.reset_requested = ctl.reset_requested || (value & 1u8) == 0u8;
+            true
+        },
+        _ -> false
+    };
+    match handled {
+        true -> {
+            ctl.last_command = true;
+            ctl.pending = match argument {
+                true -> value,
+                false -> 0u8
+            };
+        },
+        false -> {}
+    };
+    handled
+}
+
+machine keyboard_reply(
+    ctl: @mutable Controller,
+    next: |keyboard|::Keyboard,
+    reply: |fifo|::Packet
+) -> bool8
+    reaches none
+{
+    let accepted: bool8 = reply.count != 0u64 && |fifo|::push(@mutable ctl.queue, false, reply);
+    match accepted {
+        true -> {
+            ctl.keyboard = next;
+            ctl.keyboard.last = reply.bytes[(reply.count -% 1u64) & 3u64];
+        },
+        false -> {}
+    };
+    accepted
+}
+
+machine mouse_reply(
+    ctl: @mutable Controller,
+    next: |pointer|::Mouse,
+    reply: |fifo|::Packet
+) -> bool8
+    reaches none
+{
+    let accepted: bool8 = |fifo|::push(@mutable ctl.queue, true, reply);
+    match accepted {
+        true -> {
+            ctl.pointer = next;
+            match reply.count != 0u64 {
+                true -> {
+                    ctl.pointer.last = reply;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    accepted
+}
+
+machine data_write(
+    ctl: @mutable Controller,
+    value: u8
+) -> bool8
+    reaches none
+{
+    let handled: bool8 = match ctl.pending {
+        0x60u8 -> {
+            ctl.configuration = value & 0x77u8;
+            true
+        },
+        0xD1u8 -> {
+            ctl.output = value;
+            ctl.reset_requested = ctl.reset_requested || (value & 1u8) == 0u8;
+            true
+        },
+        0xD2u8 -> inject(ctl, false, value),
+        0xD3u8 -> inject(ctl, true, value),
+        0xD4u8 -> {
+            mutable next: |pointer|::Mouse = ctl.pointer;
+            let reply: |fifo|::Packet = |pointer|::request(@mutable next, value);
+            mouse_reply(ctl, next, reply)
+        },
+        _ -> {
+            mutable next: |keyboard|::Keyboard = ctl.keyboard;
+            let reply: |fifo|::Packet = |keyboard|::request(@mutable next, (ctl.configuration & 64u8) != 0u8, value);
+            keyboard_reply(ctl, next, reply)
+        }
+    };
+    match handled {
+        true -> {
+            ctl.last_command = false;
+            ctl.pending = 0u8;
+        },
+        false -> {}
+    };
+    handled
+}
+
+public machine write(
+    ctl: @mutable Controller,
+    port: u16,
+    value: u8
+) -> bool8
+    reaches none
+{
+    transition {
+        port == COMMAND -> command(ctl, value),
+        port == DATA -> data_write(ctl, value),
+        _ -> false
+    }
+}
+
+public machine key(
+    ctl: @mutable Controller,
+    code: u8,
+    extended: bool8,
+    pressed: bool8
+) -> bool8
+    reaches none
+{
+    let keyboard: |keyboard|::Keyboard = ctl.keyboard;
+    let packet: |fifo|::Packet = |keyboard|::key(@keyboard, (ctl.configuration & 64u8) != 0u8, code, extended, pressed);
+    transition (ctl.configuration & 0x10u8) == 0u8 {
+        true -> keyboard_reply(ctl, keyboard, packet),
+        false -> false
+    }
+}
+
+public machine mouse(
+    ctl: @mutable Controller,
+    dx: i32,
+    dy: i32,
+    buttons: u8
+) -> bool8
+    reaches none
+{
+    mutable dev: |pointer|::Mouse = ctl.pointer;
+    let enabled: bool8 = (ctl.configuration & 0x20u8) == 0u8 && !dev.wrap && (dev.reporting || dev.remote);
+    let packet: |fifo|::Packet = |pointer|::sample(@mutable dev, dx, dy, buttons);
+    transition enabled && buttons < 8u8 {
+        true -> mouse_reply(ctl, dev, packet),
+        false -> false
+    }
+}

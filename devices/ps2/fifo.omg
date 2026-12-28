@@ -1,0 +1,126 @@
+// The controller presents the first byte at port 60h. Bit 8 records the
+// source. A device reply or input packet enters this FIFO as a unit.
+public data Queue [copy] {
+    words: [u16; 64];
+    head: u64;
+    count: u64;
+}
+
+public data Packet [copy] {
+    bytes: [u8; 4];
+    count: u64;
+}
+
+public machine one(
+    a: u8
+) -> Packet
+    reaches none
+{
+    Packet { bytes: [a, 0u8, 0u8, 0u8], count: 1u64 }
+}
+
+public machine two(
+    a: u8,
+    b: u8
+) -> Packet
+    reaches none
+{
+    Packet { bytes: [a, b, 0u8, 0u8], count: 2u64 }
+}
+
+public machine three(
+    a: u8,
+    b: u8,
+    c: u8
+) -> Packet
+    reaches none
+{
+    Packet { bytes: [a, b, c, 0u8], count: 3u64 }
+}
+
+public machine four(
+    a: u8,
+    b: u8,
+    c: u8,
+    d: u8
+) -> Packet
+    reaches none
+{
+    Packet { bytes: [a, b, c, d], count: 4u64 }
+}
+
+public machine aux(
+    queue: @Queue
+) -> bool8
+    reaches none
+{
+    queue.count != 0u64 && (queue.words[queue.head & 63u64] & 256u16) != 0u16
+}
+
+public machine pop(
+    queue: @mutable Queue
+) -> u8
+    reaches none
+{
+    let byte: u8 = match queue.count == 0u64 {
+        true -> 0xFFu8,
+        false -> {
+            let index: u64 = queue.head & 63u64;
+            let value: u8 = (queue.words[index] & 255u16) as u8;
+            queue.words[index] = 0u16;
+            queue.head = (index +% 1u64) & 63u64;
+            queue.count = queue.count - 1u64;
+            value
+        }
+    };
+    byte
+}
+
+public machine push(
+    queue: @mutable Queue,
+    mouse: bool8,
+    packet: Packet
+) -> bool8
+    reaches none
+{
+    let tag: u16 = match mouse {
+        true -> 256u16,
+        false -> 0u16
+    };
+    transition packet.count <= 4u64 && queue.count <= 64u64 - packet.count {
+        true -> append(queue, tag, packet, 0u64),
+        false -> false
+    }
+
+    machine append(
+        queue: @mutable Queue,
+        tag: u16,
+        packet: Packet,
+        offset: u64
+    ) -> bool8
+        requires offset <= 4u64
+        terminates by 4u64 - offset
+        reaches none
+    {
+        transition offset < 4u64 && offset < packet.count {
+            true -> add(queue, tag, packet, offset),
+            false -> true
+        }
+    }
+
+    machine add(
+        queue: @mutable Queue,
+        tag: u16,
+        packet: Packet,
+        offset: u64
+    ) -> bool8
+        requires offset < 4u64
+        terminates by 4u64 - offset
+        reaches none
+    {
+        let slot: u64 = (queue.head +% queue.count) & 63u64;
+        queue.words[slot] = tag | (packet.bytes[offset] as u16);
+        queue.count = queue.count +% 1u64;
+        append(queue, tag, packet, offset + 1u64)
+    }
+}

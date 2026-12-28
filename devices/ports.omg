@@ -3,11 +3,13 @@
 use uart.omg;
 use pic.omg;
 use pit.omg;
+use {osemu_ps2}/ps2.omg;
 
 public data Devices [copy] {
     com1: |uart|::Uart;
     pic: |pic|::Pair;
     pit: |pit|::Timer;
+    input: |ps2|::Controller;
 }
 
 public data Read [copy] {
@@ -28,8 +30,54 @@ public machine reset(
     Devices {
         com1: |uart|::reset(),
         pic: |pic|::reset(),
+        input: |ps2|::reset(),
         pit: |pit|::reset()
     }
+}
+
+machine sync_input(
+    devices: @mutable Devices
+)
+    reaches none
+{
+    let keyboard: bool8 = |ps2|::irq1(@devices.input);
+    let pointer: bool8 = |ps2|::irq12(@devices.input);
+    _ = |pic|::set_irq(@mutable devices.pic, 1u8, keyboard);
+    _ = |pic|::set_irq(@mutable devices.pic, 12u8, pointer);
+}
+
+public machine key(
+    devices: @mutable Devices,
+    code: u8,
+    extended: bool8,
+    pressed: bool8
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = |ps2|::key(@mutable devices.input, code, extended, pressed);
+    sync_input(devices);
+    ok
+}
+
+public machine mouse(
+    devices: @mutable Devices,
+    dx: i32,
+    dy: i32,
+    buttons: u8
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = |ps2|::mouse(@mutable devices.input, dx, dy, buttons);
+    sync_input(devices);
+    ok
+}
+
+public machine take_reset(
+    devices: @mutable Devices
+) -> bool8
+    reaches none
+{
+    |ps2|::take_reset(@mutable devices.input)
 }
 
 machine sync_com1(
@@ -56,6 +104,20 @@ public machine read(
     reaches none
 {
     let result: Read = match {
+        port == |ps2|::DATA || port == |ps2|::COMMAND -> {
+            // A data read drains one output byte. A queued successor must
+            // produce its own edge even when it has the same source.
+            match port == |ps2|::DATA {
+                true -> {
+                    _ = |pic|::set_irq(@mutable devices.pic, 1u8, false);
+                    _ = |pic|::set_irq(@mutable devices.pic, 12u8, false);
+                },
+                false -> {}
+            };
+            let byte: |ps2|::Read = |ps2|::read(@mutable devices.input, port);
+            sync_input(devices);
+            Read { handled: byte.handled, value: byte.value }
+        },
         port >= 0x3F8u16 && port <= 0x3FFu16 -> {
             let value: u8 = |uart|::read(@mutable devices.com1, port & 7u16);
             sync_com1(devices);
@@ -79,6 +141,11 @@ public machine write(
     reaches none
 {
     let result: Write = match {
+        port == |ps2|::DATA || port == |ps2|::COMMAND -> {
+            let ok: bool8 = |ps2|::write(@mutable devices.input, port, value);
+            sync_input(devices);
+            Write { handled: ok, transmitted: false, value: value }
+        },
         port >= 0x3F8u16 && port <= 0x3FFu16 -> {
             let sent: bool8 = |uart|::write(@mutable devices.com1, port & 7u16, value);
             sync_com1(devices);

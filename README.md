@@ -35,6 +35,16 @@ The [8254](devices/pit.omg) runs on explicit 1,193,182 Hz input clocks.
 Its binary modes 0, 2 and 3 support counter latching and read-back. IRQ0
 feeds the primary PIC. Callers choose when to advance time with `ports.tick`.
 
+The [i8042](devices/ps2/) accepts scan set 2 key events and mouse movement
+through `ports.key` and `ports.mouse`. The board routes responses to IRQ1
+and IRQ12, reasserting the appropriate line as each queued byte advances.
+Direct entry starts with A20 enabled. A controller reset request produces
+an explicit machine event. The frontends stop and report the request.
+
+```
+omega build --compare-tests devices/ps2/build.omg
+```
+
 ## Run x86-64 code
 
 ```

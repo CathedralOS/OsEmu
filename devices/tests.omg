@@ -275,3 +275,48 @@ machine test_pit_square_wave_and_gate()
     check(!|ports|::write(@mutable pc, 0x43u16, 0x35u8).handled);
     check(!|ports|::write(@mutable pc, 0x43u16, 0x38u8).handled);
 }
+
+machine test_ps2_input_irq_edges()
+    satisfies DeviceTests::run
+{
+    mutable pc: |ports|::Devices = |ports|::reset();
+    remap(@mutable pc);
+    send(@mutable pc, 0x21u16, 0xF9u8);
+    send(@mutable pc, 0xA1u16, 0xEFu8);
+    send(@mutable pc, 0x64u16, 0x60u8);
+    send(@mutable pc, 0x60u16, 3u8);
+    check(|ports|::key(@mutable pc, 0x1Cu8, false, false));
+    check(|ports|::acknowledge(@mutable pc) == 0x21u8);
+    check(|ports|::read(@mutable pc, 0x60u16).value == 0xF0u8);
+    send(@mutable pc, 0x20u16, 0x20u8);
+    check(|ports|::interrupt(@pc));
+    check(|ports|::acknowledge(@mutable pc) == 0x21u8);
+    check(|ports|::read(@mutable pc, 0x60u16).value == 0x1Cu8);
+    send(@mutable pc, 0x20u16, 0x20u8);
+    check(!|ports|::interrupt(@pc));
+    // Enable reporting on the auxiliary device. Its ACK and each byte
+    // of the next packet must be separately visible on IRQ12.
+    send(@mutable pc, 0x64u16, 0xD4u8);
+    send(@mutable pc, 0x60u16, 0xF4u8);
+    aux(@mutable pc, 0xFAu8);
+    check(!|ports|::interrupt(@pc));
+    check(|ports|::mouse(@mutable pc, 2i32, 3i32, 1u8));
+    aux(@mutable pc, 9u8);
+    aux(@mutable pc, 2u8);
+    aux(@mutable pc, 3u8);
+    check(!|ports|::interrupt(@pc));
+
+    machine aux(
+        pc: @mutable |ports|::Devices,
+        expected: u8
+    )
+        crashes? Trap
+    {
+        check(|ports|::interrupt(pc));
+        check(|ports|::acknowledge(pc) == 0x2Cu8);
+        check((|ports|::read(pc, 0x64u16).value & 0x21u8) == 0x21u8);
+        check(|ports|::read(pc, 0x60u16).value == expected);
+        send(pc, 0xA0u16, 0x20u8);
+        send(pc, 0x20u16, 0x20u8);
+    }
+}

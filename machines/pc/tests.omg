@@ -237,3 +237,18 @@ machine empty_pci_bus()
     let stop: |pc|::Event = |pc|::run(@mutable board, @mutable ram, 3u64);
     expect(stop in |pc|::Event::Stop && stop.reason in |cpu|::Exit::In && stop.reason.port == 0xCFDu16 && stop.reason.width == 2u8);
 }
+
+machine keyboard_controller_reset()
+    satisfies PcTests::run
+{
+    // Inspect output lines, then pulse the reset pin. No guest HLT should retire.
+    mutable code: [u8; 11] = [
+        0xB0, 0xD0, 0xE6, 0x64, 0xE4, 0x60, 0xB0, 0xFE, 0xE6, 0x64, 0xF4
+    ];
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable code[..] };
+    mutable board: |pc|::Pc = |pc|::start(0u64);
+    _ = |pc|::run(@mutable board, @mutable ram, 3u64);
+    expect(board.processor.gpr[0] == 3u64);
+    let stop: |pc|::Event = |pc|::run(@mutable board, @mutable ram, 3u64);
+    expect(stop in |pc|::Event::Reset && board.processor.rip == 10u64 && !board.processor.halted);
+}

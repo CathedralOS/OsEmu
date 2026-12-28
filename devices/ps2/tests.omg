@@ -1,0 +1,359 @@
+use ps2.omg;
+
+public trait Ps2Tests {
+    machine run()
+        crashes? Trap;
+}
+
+machine expect(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine command(
+    ctl: @mutable |ps2|::Controller,
+    byte: u8
+)
+    crashes? Trap
+{
+    expect(|ps2|::write(ctl, 0x64u16, byte));
+}
+
+machine send(
+    ctl: @mutable |ps2|::Controller,
+    byte: u8
+)
+    crashes? Trap
+{
+    expect(|ps2|::write(ctl, 0x60u16, byte));
+}
+
+machine configure(
+    ctl: @mutable |ps2|::Controller,
+    mode: u8
+)
+    crashes? Trap
+{
+    command(ctl, 0x60u8);
+    send(ctl, mode);
+}
+
+machine status(
+    ctl: @mutable |ps2|::Controller
+) -> u8
+    crashes? Trap
+{
+    let response: |ps2|::Read = |ps2|::read(ctl, 0x64u16);
+    expect(response.handled && (response.value & 0xC2u8) == 0u8);
+    response.value
+}
+
+machine take(
+    ctl: @mutable |ps2|::Controller,
+    aux: bool8,
+    expected: u8
+)
+    crashes? Trap
+{
+    let flags: u8 = status(ctl);
+    expect((flags & 1u8) != 0u8 && ((flags & 32u8) != 0u8) == aux);
+    let response: |ps2|::Read = |ps2|::read(ctl, 0x60u16);
+    expect(response.handled && response.value == expected);
+}
+
+machine ack(
+    ctl: @mutable |ps2|::Controller,
+    aux: bool8,
+    byte: u8
+)
+    crashes? Trap
+{
+    match aux {
+        true -> command(ctl, 0xD4u8),
+        false -> {}
+    };
+    send(ctl, byte);
+    take(ctl, aux, 0xFAu8);
+}
+
+machine test_self_test()
+    satisfies Ps2Tests::run
+{
+    mutable ctl: |ps2|::Controller = |ps2|::reset();
+    expect((status(@mutable ctl) & 7u8) == 0u8);
+    command(@mutable ctl, 0xAAu8);
+    expect((status(@mutable ctl) & 15u8) == 13u8);
+    take(@mutable ctl, false, 0x55u8);
+    command(@mutable ctl, 0xABu8);
+    take(@mutable ctl, false, 0u8);
+    command(@mutable ctl, 0xA9u8);
+    take(@mutable ctl, false, 0u8);
+    command(@mutable ctl, 0x20u8);
+    take(@mutable ctl, false, 0x34u8);
+    command(@mutable ctl, 0xA8u8);
+    command(@mutable ctl, 0xAEu8);
+    command(@mutable ctl, 0x20u8);
+    take(@mutable ctl, false, 4u8);
+    expect(!|ps2|::write(@mutable ctl, 0x64u16, 0xACu8));
+    expect(!|ps2|::write(@mutable ctl, 0x61u16, 0xFFu8));
+    let other: |ps2|::Read = |ps2|::read(@mutable ctl, 0x61u16);
+    expect(!other.handled && (status(@mutable ctl) & 1u8) == 0u8);
+}
+
+machine test_reset_pulse_and_a20_output_port()
+    satisfies Ps2Tests::run
+{
+    mutable ctl: |ps2|::Controller = |ps2|::reset();
+    expect(!|ps2|::a20(@ctl) && !|ps2|::take_reset(@mutable ctl));
+    command(@mutable ctl, 0xD0u8);
+    take(@mutable ctl, false, 1u8);
+    command(@mutable ctl, 0xD1u8);
+    send(@mutable ctl, 3u8);
+    expect(|ps2|::a20(@ctl) && !|ps2|::take_reset(@mutable ctl));
+    command(@mutable ctl, 0xD0u8);
+    take(@mutable ctl, false, 3u8);
+    command(@mutable ctl, 0xDDu8);
+    expect(!|ps2|::a20(@ctl));
+    command(@mutable ctl, 0xDFu8);
+    expect(|ps2|::a20(@ctl));
+    command(@mutable ctl, 0xFFu8);
+    expect(!|ps2|::take_reset(@mutable ctl));
+    command(@mutable ctl, 0xFEu8);
+    expect(|ps2|::take_reset(@mutable ctl));
+    expect(!|ps2|::take_reset(@mutable ctl));
+    command(@mutable ctl, 0xD1u8);
+    send(@mutable ctl, 0u8);
+    expect(|ps2|::take_reset(@mutable ctl) && !|ps2|::a20(@ctl));
+}
+
+machine test_irq_source_tracks_fifo_front()
+    satisfies Ps2Tests::run
+{
+    mutable ctl: |ps2|::Controller = |ps2|::reset();
+    command(@mutable ctl, 0xD2u8);
+    send(@mutable ctl, 0xB6u8);
+    command(@mutable ctl, 0xD3u8);
+    send(@mutable ctl, 0x5Au8);
+    expect(!|ps2|::irq1(@ctl) && !|ps2|::irq12(@ctl));
+    configure(@mutable ctl, 3u8);
+    expect(|ps2|::irq1(@ctl) && !|ps2|::irq12(@ctl));
+    take(@mutable ctl, false, 0xB6u8);
+    expect(!|ps2|::irq1(@ctl) && |ps2|::irq12(@ctl));
+    configure(@mutable ctl, 1u8);
+    expect(!|ps2|::irq1(@ctl) && !|ps2|::irq12(@ctl));
+    take(@mutable ctl, true, 0x5Au8);
+    expect((status(@mutable ctl) & 0x21u8) == 0u8);
+}
+
+// Exercise the actual sequence in Cathedral's input/process/controller.omg.
+machine test_cathedral_keyboard_and_mouse_initialization()
+    satisfies Ps2Tests::run
+{
+    mutable ctl: |ps2|::Controller = |ps2|::reset();
+    command(@mutable ctl, 0xADu8);
+    command(@mutable ctl, 0xA7u8);
+    expect(!|ps2|::key(@mutable ctl, 0x1Cu8, false, true));
+    expect(!|ps2|::mouse(@mutable ctl, -3i32, 5i32, 1u8));
+    command(@mutable ctl, 0x20u8);
+    take(@mutable ctl, false, 0x30u8);
+    configure(@mutable ctl, 0x61u8);
+    command(@mutable ctl, 0xAEu8);
+    ack(@mutable ctl, false, 0xF5u8);
+    expect(!|ps2|::key(@mutable ctl, 0x1Cu8, false, true));
+    ack(@mutable ctl, false, 0xF0u8);
+    ack(@mutable ctl, false, 2u8);
+    command(@mutable ctl, 0xA8u8);
+    configure(@mutable ctl, 0x41u8);
+    ack(@mutable ctl, true, 0xF5u8);
+    ack(@mutable ctl, true, 0xF6u8);
+    ack(@mutable ctl, true, 0xE6u8);
+    ack(@mutable ctl, true, 0xEAu8);
+    ack(@mutable ctl, true, 0xF4u8);
+    ack(@mutable ctl, false, 0xF4u8);
+    expect(|ps2|::key(@mutable ctl, 0x1Cu8, false, true));
+    expect(|ps2|::key(@mutable ctl, 0x1Cu8, false, false));
+    expect(|ps2|::irq1(@ctl));
+    take(@mutable ctl, false, 0x1Eu8);
+    take(@mutable ctl, false, 0x9Eu8);
+    expect(|ps2|::mouse(@mutable ctl, -3i32, 5i32, 1u8));
+    expect(!|ps2|::irq1(@ctl) && !|ps2|::irq12(@ctl));
+    take(@mutable ctl, true, 0x19u8);
+    take(@mutable ctl, true, 0xFDu8);
+    take(@mutable ctl, true, 5u8);
+}
+
+machine test_keyboard_identify_leds_and_scan_sets()
+    satisfies Ps2Tests::run
+{
+    mutable ctl: |ps2|::Controller = |ps2|::reset();
+    configure(@mutable ctl, 1u8);
+    ack(@mutable ctl, false, 0xFFu8);
+    take(@mutable ctl, false, 0xAAu8);
+    ack(@mutable ctl, false, 0xF2u8);
+    take(@mutable ctl, false, 0xABu8);
+    take(@mutable ctl, false, 0x83u8);
+    ack(@mutable ctl, false, 0xEDu8);
+    ack(@mutable ctl, false, 5u8);
+    ack(@mutable ctl, false, 0xF3u8);
+    ack(@mutable ctl, false, 0x21u8);
+    expect(ctl.keyboard.leds == 5u8 && ctl.keyboard.typematic == 0x21u8);
+    ack(@mutable ctl, false, 0xF0u8);
+    ack(@mutable ctl, false, 0u8);
+    take(@mutable ctl, false, 2u8);
+    expect(|ps2|::key(@mutable ctl, 0x75u8, true, false));
+    take(@mutable ctl, false, 0xE0u8);
+    take(@mutable ctl, false, 0xF0u8);
+    take(@mutable ctl, false, 0x75u8);
+    ack(@mutable ctl, false, 0xF0u8);
+    send(@mutable ctl, 3u8);
+    take(@mutable ctl, false, 0xFEu8);
+    ack(@mutable ctl, false, 1u8);
+    expect(|ps2|::key(@mutable ctl, 0x75u8, true, false));
+    take(@mutable ctl, false, 0xE0u8);
+    take(@mutable ctl, false, 0xC8u8);
+    send(@mutable ctl, 0xFEu8);
+    take(@mutable ctl, false, 0xC8u8);
+    send(@mutable ctl, 0xEEu8);
+    take(@mutable ctl, false, 0xEEu8);
+    expect(!|ps2|::key(@mutable ctl, 0u8, false, true));
+}
+
+machine test_mouse_remote_mode_and_packet_status()
+    satisfies Ps2Tests::run
+{
+    mutable ctl: |ps2|::Controller = |ps2|::reset();
+    configure(@mutable ctl, 3u8);
+    ack(@mutable ctl, true, 0xFFu8);
+    take(@mutable ctl, true, 0xAAu8);
+    take(@mutable ctl, true, 0u8);
+    ack(@mutable ctl, true, 0xF2u8);
+    take(@mutable ctl, true, 0u8);
+    ack(@mutable ctl, true, 0xE8u8);
+    ack(@mutable ctl, true, 3u8);
+    ack(@mutable ctl, true, 0xF3u8);
+    ack(@mutable ctl, true, 200u8);
+    ack(@mutable ctl, true, 0xF0u8);
+    expect(|ps2|::mouse(@mutable ctl, 1i32, -4i32, 0u8));
+    expect(|ps2|::mouse(@mutable ctl, 2i32, 1i32, 1u8));
+    expect(!|ps2|::irq12(@ctl));
+    ack(@mutable ctl, true, 0xEBu8);
+    expect(|ps2|::irq12(@ctl));
+    take(@mutable ctl, true, 0x29u8);
+    take(@mutable ctl, true, 3u8);
+    take(@mutable ctl, true, 0xFDu8);
+    expect(!|ps2|::irq12(@ctl));
+    ack(@mutable ctl, true, 0xE9u8);
+    take(@mutable ctl, true, 0x44u8);
+    take(@mutable ctl, true, 3u8);
+    take(@mutable ctl, true, 200u8);
+}
+
+machine test_mouse_scaling_wrap_and_overflow()
+    satisfies Ps2Tests::run
+{
+    mutable ctl: |ps2|::Controller = |ps2|::reset();
+    configure(@mutable ctl, 3u8);
+    ack(@mutable ctl, true, 0xF4u8);
+    ack(@mutable ctl, true, 0xE7u8);
+    expect(|ps2|::mouse(@mutable ctl, -5i32, 4i32, 2u8));
+    take(@mutable ctl, true, 0x1Au8);
+    take(@mutable ctl, true, 0xF7u8);
+    take(@mutable ctl, true, 6u8);
+    expect(|ps2|::mouse(@mutable ctl, 1000000i32, -1000000i32, 0u8));
+    take(@mutable ctl, true, 0xE8u8);
+    take(@mutable ctl, true, 0xFFu8);
+    take(@mutable ctl, true, 1u8);
+    ack(@mutable ctl, true, 0xEEu8);
+    command(@mutable ctl, 0xD4u8);
+    send(@mutable ctl, 0x42u8);
+    take(@mutable ctl, true, 0x42u8);
+    expect(!|ps2|::mouse(@mutable ctl, 1i32, 2i32, 0u8));
+    ack(@mutable ctl, true, 0xECu8);
+    expect(!|ps2|::mouse(@mutable ctl, 0i32, 0i32, 8u8));
+}
+
+machine test_full_fifo_preserves_packet_and_pending_command()
+    satisfies Ps2Tests::run
+{
+    mutable ctl: |ps2|::Controller = |ps2|::reset();
+    configure(@mutable ctl, 3u8);
+    ack(@mutable ctl, true, 0xF4u8);
+    fill(@mutable ctl, 63u64);
+    expect(!|ps2|::key(@mutable ctl, 0x75u8, true, false));
+    expect(!|ps2|::mouse(@mutable ctl, 1i32, 2i32, 4u8));
+    expect(ctl.queue.count == 63u64 && ctl.pointer.buttons == 0u8);
+    command(@mutable ctl, 0xD4u8);
+    expect(!|ps2|::write(@mutable ctl, 0x60u16, 0xFFu8));
+    expect(ctl.pointer.reporting && ctl.pending == 0xD4u8);
+    take(@mutable ctl, false, 0x1Cu8);
+    take(@mutable ctl, false, 0x1Cu8);
+    send(@mutable ctl, 0xFFu8);
+    expect(ctl.queue.count == 64u64 && !ctl.pointer.reporting);
+    drain(@mutable ctl, 61u64);
+    take(@mutable ctl, true, 0xFAu8);
+    take(@mutable ctl, true, 0xAAu8);
+    take(@mutable ctl, true, 0u8);
+    expect(ctl.queue.count == 0u64);
+}
+
+machine fill(
+    ctl: @mutable |ps2|::Controller,
+    left: u64
+)
+    terminates by left
+    crashes? Trap
+{
+    transition left > 0u64 {
+        true -> next(ctl, left),
+        false -> {}
+    }
+
+    machine next(
+        ctl: @mutable |ps2|::Controller,
+        left: u64
+    )
+        requires left > 0u64
+        terminates by left
+        crashes? Trap
+    {
+        expect(|ps2|::key(ctl, 0x1Cu8, false, true));
+        fill(ctl, left - 1u64)
+    }
+}
+
+machine drain(
+    ctl: @mutable |ps2|::Controller,
+    left: u64
+)
+    terminates by left
+    crashes? Trap
+{
+    transition left > 0u64 {
+        true -> next(ctl, left),
+        false -> {}
+    }
+
+    machine next(
+        ctl: @mutable |ps2|::Controller,
+        left: u64
+    )
+        requires left > 0u64
+        terminates by left
+        crashes? Trap
+    {
+        take(ctl, false, 0x1Cu8);
+        drain(ctl, left - 1u64)
+    }
+}

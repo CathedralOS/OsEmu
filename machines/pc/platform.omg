@@ -494,9 +494,14 @@ public machine dispatch<'m>(
                 |piix|::selected(address, 0x80001000u32, port, width) -> |vga|::config_write(@mutable system.video, |piix|::offset(address, port), width, value),
                 _ -> |vga|::write(@mutable system.video, system.vram, port, width, value)
             };
-            match handled {
-                true -> |pc|::Event::Continue,
-                false -> |piix|::dispatch(board, @mutable system.disk, reason)
+            // PIIX has 32-bit descriptors. Exclude the packed high bank
+            // above the 3 GiB PCI hole from its DMA-visible address space.
+            let low: u64 = |physical|::low_size(system.memory.ram.data_bytes.length);
+            match {
+                handled -> |pc|::Event::Continue,
+                system.disk.master.present && system.memory.ram.base == 0u64 && low <= system.memory.ram.data_bytes.length ->
+                    |piix|::dispatch_with_ram(board, @mutable system.disk, @mutable system.memory.ram.data_bytes[..low], reason),
+                _ -> |piix|::dispatch(board, @mutable system.disk, reason)
             }
         },
         _ -> |pc|::dispatch(board, reason)

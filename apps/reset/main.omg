@@ -418,6 +418,7 @@ Cold satisfies |input|::Guest {
         let sata: bool8 = |choice|::sata(options);
         let optical: bool8 = |choice|::sata_cd(options);
         let msi: bool8 = |choice|::sata_msi(options);
+        let dma: bool8 = |choice|::piix_dma(options);
         let code: i32 = match |pages|::allocate_bytes(|vga|::DEFAULT_BYTES) {
             |pages|::ZeroedAllocation::<u8>::Failed -> {
                 |stderr|::ErrorConsole::write_line("cannot allocate video RAM");
@@ -432,8 +433,8 @@ Cold satisfies |input|::Guest {
                         2i32
                     },
                     secondary.length == 0u64 ->
-                        boot(primary, @mutable erased[..], ram, |pages|::as_mut_slice::<u8>(@mutable buffer), media, @options[4u64..], sata, optical, msi),
-                    _ -> boot(primary, secondary, ram, |pages|::as_mut_slice::<u8>(@mutable buffer), media, @options[4u64..], sata, optical, msi)
+                        boot(primary, @mutable erased[..], ram, |pages|::as_mut_slice::<u8>(@mutable buffer), media, @options[4u64..], sata, optical, msi, dma),
+                    _ -> boot(primary, secondary, ram, |pages|::as_mut_slice::<u8>(@mutable buffer), media, @options[4u64..], sata, optical, msi, dma)
                 };
                 |pages|::release_plain::<u8>(move buffer);
                 status
@@ -452,7 +453,8 @@ machine boot(
     options: @[u8],
     sata: bool8,
     optical: bool8,
-    msi: bool8
+    msi: bool8,
+    dma: bool8
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
@@ -461,6 +463,7 @@ machine boot(
         request.gib == 0u64 -> {
             mutable raw: |disk|::Profile = |disk|::Profile {
                 sata: sata && media.length != 0u64,
+                dma: dma,
                 msi: msi,
                 optical: optical,
                 vars_out: |choice|::settings(options).vars_out,
@@ -471,6 +474,7 @@ machine boot(
         media.length >= 8u64 && options.length >= |choice|::PROFILE -> {
             mutable sparse: |disk|::Profile = |disk|::Profile {
                 sata: sata,
+                dma: dma,
                 msi: msi,
                 optical: optical,
                 vars_out: |choice|::settings(@options[|choice|::PROFILE..]).vars_out,
@@ -691,6 +695,7 @@ machine resume_pair<'s>(
 {
     mutable profile: |disk|::Profile = |disk|::Profile {
         sata: layout.sata,
+        dma: layout.dma,
         optical: layout.sata_cd,
         msi: layout.msi,
         v2: v2,
@@ -778,6 +783,10 @@ machine start_system<'s>(
     // QEMU's PIIX profile wires legacy IDE directly to the ISA ports.
     // OVMF probes these before writing either IDETIM enable bit.
     memory.disk.fixed_ports = true;
+    match profile.dma {
+        true -> |ide|::offer_dma(@mutable memory.disk),
+        false -> {}
+    };
     let primary: |stream|::Status = |disk|::prepare(@mutable memory.disk, @$profile);
     mutable state: |reset|::State = |reset|::create();
     // A 40-bit bus leaves room for the high RAM bank without asking
@@ -854,6 +863,20 @@ machine start_system<'s>(
             let status: i32 = match session.command.length > 0u64 && !session.done && result == 0i32 {
                 true -> 1i32,
                 false -> result
+            };
+            match profile.dma {
+                true -> {
+                    |stderr|::ErrorConsole::write("PIIX DMA read bytes=");
+                    |diag|::number(memory.disk.master.first.reads +% memory.disk.master.second.reads);
+                    |stderr|::ErrorConsole::write(" written bytes=");
+                    |diag|::number(memory.disk.master.first.writes +% memory.disk.master.second.writes);
+                    |stderr|::ErrorConsole::write(" errors=");
+                    |diag|::number(memory.disk.master.first.errors +% memory.disk.master.second.errors);
+                    |stderr|::ErrorConsole::write(" timing=");
+                    |diag|::number(memory.disk.master.timing as u64);
+                    |stderr|::ErrorConsole::write_line("");
+                },
+                false -> {}
             };
             match profile.msi {
                 true -> {

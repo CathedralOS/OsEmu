@@ -32,7 +32,8 @@ through SeaBIOS and ISOLINUX. With a serial SYSLINUX configuration
 it reaches an Alpine root shell and resumes from a checkpoint.
 The same PC also runs [IA32 OVMF](docs/ia32.md) through the UEFI
 shell using 32-bit PAE paging. A restored shell accepts serial commands.
-The 32-bit Alpine CD reached Linux 6.12.51 and enabled its serial console.
+The 32-bit Alpine CD ran Linux 6.12.51, started `/init` in user mode
+and loaded the boot drivers.
 An [Alpine installation](docs/alpine-disk.md) on a 256 GiB sparse SATA
 disk booted without the CD to a login prompt in OsEmu and QEMU.
 Direct Linux boots also reached shells with Alpine and Ubuntu Base on

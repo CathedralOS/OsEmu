@@ -1,0 +1,102 @@
+use markers.omg;
+
+public trait BootCheckTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    condition: bool8
+)
+    crashes? Trap
+{
+    transition condition {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine test_full()
+    satisfies BootCheckTests::run
+{
+    let current: @[u8] = "Hello from Omega\nOwned 124 MiB\nBoot map ready\nKernel entered\nGOP ready\nFrames ready\nImage ready\nPolicy ready\nMemory split\nMemory checked\nMemory paired\nPage ready\nTables ready\nCPU checked\nRoot located\nRoot read\nTables retained\nMapping retired\nMapping checked\nW^X active\nGDT checked\nTSS checked\nSegments ready\nFX ready\n........Timer wakes 8\nRing-3 syscall ok\nRing-3 fault ok\n";
+    let pass: |markers|::Report = |markers|::verify(|markers|::Profile::Full, current);
+    check(pass.status == |markers|::Status::Passed && pass.matched == 27u64 && pass.offset == current.length);
+}
+
+machine test_archived_capture()
+    satisfies BootCheckTests::run
+{
+    let serial: @[u8] = "Hello from Omega\r\nOwned 214 MiB\r\nBoot map ready\r\nKernel entered\r\nMemory split\r\nMemory checked\r\nMemory paired\r\nPage ready\r\nTables ready\r\nCPU checked\r\nRoot located\r\nRoot read\r\nTables retained\r\nMapping retired\r\nMapping checked\r\n";
+    let pass: |markers|::Report = |markers|::verify(|markers|::Profile::Legacy, serial);
+    check(pass.status == |markers|::Status::Passed && pass.matched == 15u64 && pass.offset == serial.length);
+    let wrong: |markers|::Report = |markers|::verify(|markers|::Profile::Full, serial);
+    check(wrong.status == |markers|::Status::Mismatch && wrong.matched == 4u64 && wrong.offset == 65u64);
+    let cut: |markers|::Report = |markers|::verify(|markers|::Profile::Legacy, @serial[0u64..224u64]);
+    check(cut.status == |markers|::Status::Unterminated && cut.matched == 14u64);
+}
+
+machine expect_mismatch(
+    serial: @[u8],
+    stage: u64
+)
+    crashes? Trap
+{
+    let result: |markers|::Report = |markers|::verify(|markers|::Profile::Full, serial);
+    check(result.status == |markers|::Status::Mismatch && result.matched == stage);
+}
+
+machine test_strict_lines()
+    satisfies BootCheckTests::run
+{
+    expect_mismatch("xHello from Omega\n", 0u64);
+    expect_mismatch("Hello from Omega failed\n", 0u64);
+    expect_mismatch("Hello from Omega\r\r\n", 0u64);
+    expect_mismatch("Hello from Omega\nHello from Omega\n", 1u64);
+    expect_mismatch("Hello from Omega\nOwned 124 MiB\nKernel entered\nBoot map ready\n", 2u64);
+    expect_mismatch("Hello from Omega\nOwned 124 MiB\nBoot map ready\nBoot map ready\nKernel entered\n", 3u64);
+    let missing: |markers|::Report = |markers|::verify(|markers|::Profile::Full, "Hello from Omega\nOwned 124 MiB\n");
+    check(missing.status == |markers|::Status::Missing && missing.matched == 2u64 && missing.offset == 31u64);
+}
+
+machine test_ownership()
+    satisfies BootCheckTests::run
+{
+    expect_mismatch("Hello from Omega\nOwned \n", 1u64);
+    expect_mismatch("Hello from Omega\nOwned  MiB\n", 1u64);
+    expect_mismatch("Hello from Omega\nOwned 0 MiB\n", 1u64);
+    expect_mismatch("Hello from Omega\nOwned -3 MiB\n", 1u64);
+    expect_mismatch("Hello from Omega\nOwned 010 MiB\n", 1u64);
+    expect_mismatch("Hello from Omega\nOwned 1 MiB stale\n", 1u64);
+    expect_mismatch("Hello from Omega\nOwned 17592186044416 MiB\n", 1u64);
+    expect_mismatch("Hello from Omega\nOwned 123456789123456789123456789 MiB\n", 1u64);
+    let small: |markers|::Report = |markers|::verify(|markers|::Profile::Full, "Hello from Omega\nOwned 1 MiB\n");
+    check(small.matched == 2u64);
+}
+
+machine test_trailing_data()
+    satisfies BootCheckTests::run
+{
+    let serial: @[u8] = "Hello from Omega\nOwned 35 MiB\nBoot map ready\nKernel entered\nMemory split\nMemory checked\nMemory paired\nPage ready\nTables ready\nCPU checked\nRoot located\nRoot read\nTables retained\nMapping retired\nMapping checked\nHello from Omega\n";
+    let result: |markers|::Report = |markers|::verify(|markers|::Profile::Legacy, serial);
+    check(result.status == |markers|::Status::Trailing && result.matched == 15u64);
+}
+
+machine test_timer_and_ring3()
+    satisfies BootCheckTests::run
+{
+    expect_mismatch(
+        "Hello from Omega\nOwned 124 MiB\nBoot map ready\nKernel entered\nGOP ready\nFrames ready\nImage ready\nPolicy ready\nMemory split\nMemory checked\nMemory paired\nPage ready\nTables ready\nCPU checked\nRoot located\nRoot read\nTables retained\nMapping retired\nMapping checked\nW^X active\nGDT checked\nTSS checked\nSegments ready\nFX ready\n.......Timer wakes 8\nRing-3 syscall ok\nRing-3 fault ok\n",
+        24u64
+    );
+    expect_mismatch(
+        "Hello from Omega\nOwned 124 MiB\nBoot map ready\nKernel entered\nGOP ready\nFrames ready\nImage ready\nPolicy ready\nMemory split\nMemory checked\nMemory paired\nPage ready\nTables ready\nCPU checked\nRoot located\nRoot read\nTables retained\nMapping retired\nMapping checked\nW^X active\nGDT checked\nTSS checked\nSegments ready\nFX ready\n........Timer wakes 8\nRing-3 syscall ok\nRing-3 fault ok?\n",
+        26u64
+    );
+}

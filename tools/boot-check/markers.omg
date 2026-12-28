@@ -1,0 +1,186 @@
+// Cathedral fcfec051, tools/boot/qemu/stage.omg. This oracle accepts one
+// complete guest-only serial capture. No firmware preamble, marker fragments,
+// duplicates, reordered lines or extra bytes. Require LF or CRLF even for
+// the last line so a capture cut off in the middle of a write cannot pass.
+use {omega}/language/core/collections/slice.omg;
+
+public data Profile [copy] {
+    case Full;
+    case Legacy;
+}
+
+public data Status [copy] {
+    case Passed;
+    case Missing;
+    case Unterminated;
+    case Mismatch;
+    case Trailing;
+}
+
+public data Report [copy] {
+    status: Status;
+    matched: u64;
+    offset: u64;
+}
+
+public machine count(
+    profile: Profile
+) -> u64
+    reaches none
+{
+    transition profile {
+        Profile::Full -> 27u64,
+        Profile::Legacy -> 15u64
+    }
+}
+
+public machine expected(
+    profile: Profile,
+    index: u64
+) -> @[u8]
+    reaches none
+{
+    // The archived guest predates the four GOP and image checks and
+    // ends after validating the retired mapping.
+    let slot: u64 = match profile == Profile::Legacy && index >= 4u64 {
+        true -> index +| 4u64,
+        false -> index
+    };
+    let total: u64 = count(profile);
+    transition index >= total {
+        true -> "end of serial capture",
+        false -> marker(slot)
+    }
+
+    machine marker(
+        index: u64
+    ) -> @[u8]
+        reaches none
+    {
+        transition index {
+            0 -> "Hello from Omega",
+            1 -> "Owned <positive decimal> MiB",
+            2 -> "Boot map ready",
+            3 -> "Kernel entered",
+            4 -> "GOP ready",
+            5 -> "Frames ready",
+            6 -> "Image ready",
+            7 -> "Policy ready",
+            8 -> "Memory split",
+            9 -> "Memory checked",
+            10 -> "Memory paired",
+            11 -> "Page ready",
+            12 -> "Tables ready",
+            13 -> "CPU checked",
+            14 -> "Root located",
+            15 -> "Root read",
+            16 -> "Tables retained",
+            17 -> "Mapping retired",
+            18 -> "Mapping checked",
+            19 -> "W^X active",
+            20 -> "GDT checked",
+            21 -> "TSS checked",
+            22 -> "Segments ready",
+            23 -> "FX ready",
+            24 -> "........Timer wakes 8",
+            25 -> "Ring-3 syscall ok",
+            _ -> "Ring-3 fault ok"
+        }
+    }
+}
+
+// A 64-bit byte count can represent at most 2^44-1 whole MiB.
+machine owned(
+    line: @[u8]
+) -> bool8
+    reaches none
+{
+    let valid: bool8 = |slice|::bytes_starts_with(line, "Owned ") && |slice|::bytes_ends_with(line, " MiB");
+    transition valid && line.length >= 11u64 && line.length <= 24u64 && line[6u64] != 48u8 {
+        false -> false,
+        true -> digits(@line[6u64..line.length - 4u64], 0u64, 0u64)
+    }
+
+    machine digits(
+        text: @[u8],
+        pos: u64,
+        value: u64
+    ) -> bool8
+        requires pos <= text.length
+        terminates by text.length - pos
+        reaches none
+    {
+        transition {
+            pos == text.length -> value > 0u64 && value <= 0xFFF_FFFF_FFFFu64,
+            text[pos] < 48u8 || text[pos] > 57u8 -> false,
+            _ -> digits(text, pos + 1u64, value *% 10u64 +% ((text[pos] as u64) -% 48u64))
+        }
+    }
+}
+
+machine matches(
+    profile: Profile,
+    index: u64,
+    line: @[u8]
+) -> bool8
+    reaches none
+{
+    let text: @[u8] = expected(profile, index);
+    transition index == 1u64 {
+        true -> owned(line),
+        false -> |slice|::bytes_equal(line, text)
+    }
+}
+
+public machine verify(
+    profile: Profile,
+    serial: @[u8]
+) -> Report
+    reaches none
+{
+    let total: u64 = count(profile);
+    scan(profile, serial, total, 0u64, 0u64)
+
+    machine scan(
+        profile: Profile,
+        serial: @[u8],
+        total: u64,
+        index: u64,
+        pos: u64
+    ) -> Report
+        requires pos <= serial.length && index <= total
+        terminates by total - index
+        reaches none
+    {
+        transition {
+            index == total && pos == serial.length -> Report { status: Status::Passed, matched: index, offset: pos },
+            index == total -> Report { status: Status::Trailing, matched: index, offset: pos },
+            pos == serial.length -> Report { status: Status::Missing, matched: index, offset: pos },
+            _ -> line(profile, serial, total, index, pos)
+        }
+    }
+
+    machine line(
+        profile: Profile,
+        serial: @[u8],
+        total: u64,
+        index: u64,
+        pos: u64
+    ) -> Report
+        requires pos < serial.length && index < total
+        terminates by total - index
+        reaches none
+    {
+        let end: u64 = |slice|::find_byte(serial, 10u8, pos);
+        let trimmed: u64 = match end > pos && serial[end - 1u64] == 13u8 {
+            true -> end - 1u64,
+            false -> end
+        };
+        let ok: bool8 = trimmed >= pos && trimmed <= serial.length && matches(profile, index, @serial[pos..trimmed]);
+        transition {
+            end == serial.length -> Report { status: Status::Unterminated, matched: index, offset: pos },
+            !ok -> Report { status: Status::Mismatch, matched: index, offset: pos },
+            _ -> scan(profile, serial, total, index + 1u64, end + 1u64)
+        }
+    }
+}

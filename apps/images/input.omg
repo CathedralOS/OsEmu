@@ -423,13 +423,30 @@ machine run_and_save<const Engine: Guest>(
     reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
 {
     let status: i32 = blocks? primary::<Engine>(secondary, media, options, limit);
+    let ok: bool8 = match destination.length != 0u64 && (status == 0i32 || status == 1i32) {
+        true -> blocks? write_new(destination, @$secondary),
+        false -> true
+    };
+    transition ok {
+        true -> status,
+        false -> fail("could not create and write a complete secondary image at the new path")
+    }
+}
+
+public machine write_new(
+    destination: @[u8],
+    data: @[u8]
+) -> bool8
+    blocks?
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
     let clean: bool8 = |bytes|::no_nul(destination);
     let ok: bool8 = match {
-        destination.length == 0u64 || (status != 0i32 && status != 1i32) -> true,
+        destination.length == 0u64 || data.length == 0u64 -> false,
         clean ->
             match blocks? |fs|::Filesystem::create_new(destination as + |paths|::Path) {
                 |fs|::OpenResult::Ok { file } -> {
-                    let complete: bool8 = blocks? write(file, @$secondary, 0u64);
+                    let complete: bool8 = blocks? write(file, data, 0u64);
                     let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
                     complete && closed in |fs|::UnitResult::Ok
                 },
@@ -437,10 +454,7 @@ machine run_and_save<const Engine: Guest>(
             },
         _ -> false
     };
-    transition ok {
-        true -> status,
-        false -> fail("could not create and write a complete secondary image at the new path")
-    }
+    ok
 
     machine write(
         file: |fs|::File,

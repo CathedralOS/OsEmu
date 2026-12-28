@@ -194,6 +194,8 @@ data Mode {
     case Bnd;
     case BadRip;
     case Reset;
+    case Persist;
+    case Vars;
 }
 
 public machine main()
@@ -221,8 +223,12 @@ public machine main()
             emit(Mode::BadRip),
         kind in |args|::ArgumentRead::Ok && kind.length == 7u64 && |slice|::bytes_equal(@flag[..7], "--reset") && end in |args|::ArgumentRead::End ->
             emit(Mode::Reset),
+        kind in |args|::ArgumentRead::Ok && kind.length == 9u64 && |slice|::bytes_equal(@flag[..9], "--persist") && end in |args|::ArgumentRead::End ->
+            emit(Mode::Persist),
+        kind in |args|::ArgumentRead::Ok && kind.length == 6u64 && |slice|::bytes_equal(@flag[..6], "--vars") && end in |args|::ArgumentRead::End ->
+            emit(Mode::Vars),
         _ -> {
-            |stderr|::ErrorConsole::write_line("usage: smoke_rom [--ata-bulk|--high-ram|--high-cpu|--wide-cpu|--smbus|--bnd|--bad-rip|--reset]");
+            |stderr|::ErrorConsole::write_line("usage: smoke_rom [--ata-bulk|--high-ram|--high-cpu|--wide-cpu|--smbus|--bnd|--bad-rip|--reset|--persist|--vars]");
             2i32
         }
     };
@@ -738,6 +744,130 @@ machine resets(
     _ = |slice|::copy_bytes_range(@entry[..], rom, 0u64, 0xd200u64, entry.length);
 }
 
+// Only for disposable OsEmu images with synchronous PIO. Report the
+// old values, write sector 1 and the first flash byte, then enter S5.
+machine persist(
+    rom: @mutable [u8]
+)
+    requires rom.length == 65536u64
+    reaches none
+{
+    // Map 00200000..003FFFFF to the top 2 MiB of physical memory.
+    |bytes|::store_u64_le(rom, 0x9008u64, 0xffe00083u64);
+    let sector: [u8; 29] = [
+        0xba, 0xf6, 1, 0, 0, 0xb0, 0xe0, 0xee, 0xb2, 0xf2, 0xb0, 1, 0xee, 0xb2, 0xf3, 0xee, 0xb2, 0xf4, 0x31, 0xc0, 0xee, 0xb2, 0xf5, 0xee, 0xb2, 0xf7, 0xb0,
+        0x20, 0xee
+    ];
+    let read: [u8; 42] = [
+        // Read 256 words. Send the last byte as an ASCII digit.
+        0xb2,
+        0xf0,
+        0xb9,
+        0,
+        1,
+        0,
+        0,
+        0x66,
+        0xed,
+        0xff,
+        0xc9,
+        0x75,
+        0xfa,
+        0xba,
+        0xf8,
+        3,
+        0,
+        0,
+        4,
+        0x30,
+        0xee,
+        // 4 KiB VARS at FFFEF000. Report the complemented byte,
+        // program FE and switch back to array reads.
+        0xbf,
+        0,
+        0xf0,
+        0x3e,
+        0,
+        0x8a,
+        7,
+        0xf6,
+        0xd0,
+        4,
+        0x30,
+        0xee,
+        0xc6,
+        7,
+        0x40,
+        0xc6,
+        7,
+        0xfe,
+        0xc6,
+        7,
+        0xff
+    ];
+    let send: [u8; 23] = [
+        0xb2, 0xf0, 0xb8, 1, 0, 0, 0, 0xb9, 0, 1, 0, 0, 0x66, 0xef, 0xff, 0xc9, 0x75, 0xfa, 0xb2, 0xf7, 0xb0, 0xe7, 0xee
+    ];
+    let off: [u8; 45] = [
+        // Enable PIIX4 PM I/O at B400 and set SLP_EN in PM1_CNT.
+        0xba,
+        0xf8,
+        0x0c,
+        0,
+        0,
+        0xb8,
+        0x40,
+        0x0b,
+        0,
+        0x80,
+        0xef,
+        0xb2,
+        0xfc,
+        0xb8,
+        1,
+        0xb4,
+        0,
+        0,
+        0xef,
+        0xb2,
+        0xf8,
+        0xb8,
+        0x80,
+        0x0b,
+        0,
+        0x80,
+        0xef,
+        0xb2,
+        0xfc,
+        0xb0,
+        1,
+        0xee,
+        0xba,
+        4,
+        0xb4,
+        0,
+        0,
+        0xb8,
+        0,
+        0x20,
+        0,
+        0,
+        0x66,
+        0xef,
+        0xf4
+    ];
+    let start: u64 = |smoke|::ENTRY;
+    let again: u64 = start +% sector.length +% read.length;
+    let data: u64 = again +% sector.length;
+    _ = |slice|::copy_bytes_range(@sector[..], rom, 0u64, start, sector.length);
+    _ = |slice|::copy_bytes_range(@read[..], rom, 0u64, start +% sector.length, read.length);
+    _ = |slice|::copy_bytes_range(@sector[..], rom, 0u64, again, sector.length);
+    // Use WRITE SECTORS on the second visit to the same LBA.
+    rom[data -2u64] = 0x30u8;
+    _ = |slice|::copy_bytes_range(@send[..], rom, 0u64, data, send.length);
+    _ = |slice|::copy_bytes_range(@off[..], rom, 0u64, data +% send.length, off.length);
+}
+
 machine emit(
     mode: Mode
 ) -> i32
@@ -755,10 +885,16 @@ machine emit(
         Mode::Bnd -> linkage(@mutable rom.image[..], false),
         Mode::BadRip -> linkage(@mutable rom.image[..], true),
         Mode::Reset -> resets(@mutable rom.image[..]),
+        Mode::Persist -> persist(@mutable rom.image[..]),
+        Mode::Vars -> |slice|::fill_bytes(@mutable rom.image[..4096], 0xffu8),
         Mode::Default -> {}
     };
-    let result: |fs|::IoResult = |console|::Console::write_stdout_bytes(@rom.image[..]);
-    let status: i32 = match result in |fs|::IoResult::Ok && result.count == 65536u64 {
+    let count: u64 = match mode in Mode::Vars {
+        true -> 4096u64,
+        false -> 65536u64
+    };
+    let result: |fs|::IoResult = |console|::Console::write_stdout_bytes(@rom.image[..count]);
+    let status: i32 = match result in |fs|::IoResult::Ok && result.count == count {
         true -> 0i32,
         false -> 1i32
     };

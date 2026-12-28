@@ -1,0 +1,109 @@
+// An export belongs to the host session. Neither paths nor file handles
+// enter the machine. Check before boot and still use exclusive creation
+// on exit, since a session can run for hours.
+use {omega}/language/core/authority/filesystem_authority.omg as access;
+use {omega}/language/core/authority/process_authority.omg as streams;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+use {system}/arguments/arguments.omg as args;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+use {osemu_images}/input.omg;
+use {osemu_pc}/platform.omg as cold;
+use {osemu_pc_host}/disk.omg;
+use {osemu_ata}/sparse.omg;
+use {osemu_ide}/ide.omg;
+use config.omg;
+
+machine name(
+    file: |config|::File,
+    buf: @mutable [u8]
+) -> u64
+    reaches |streams|::ProcessArguments
+{
+    let arg: |args|::ArgumentRead = match file.index != 0u64 {
+        true -> |args|::ProcessArgumentReader::read_argument(file.index, buf),
+        false -> |args|::ArgumentRead::End
+    };
+    transition {
+        file.index == 0u64 -> 0u64,
+        arg in |args|::ArgumentRead::Ok && arg.length <= buf.length && file.offset < arg.length -> arg.length,
+        _ -> 4097u64
+    }
+}
+
+machine unused(
+    path: @[u8]
+) -> bool8
+    blocks?
+    reaches |access|::FilesystemMetadataQuery
+{
+    let valid: bool8 = match {
+        path.length == 0u64 -> true,
+        |bytes|::no_nul(path) ->
+            match blocks? |fs|::Filesystem::metadata_path(path as + |paths|::Path) {
+                |fs|::MetadataResult::Error { kind } -> kind in |fs|::ErrorKind::NotFound,
+                _ -> false
+            },
+        _ -> false
+    };
+    valid
+}
+
+public machine files<'m>(
+    run: |config|::Run,
+    system: @|cold|::System<'m>,
+    publish: bool8
+) -> bool8
+    blocks?
+    reaches |streams|::ProcessArguments + |streams|::StandardError + |streams|::StandardOutput + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    mutable a: [u8; 4096];
+    mutable b: [u8; 4096];
+    mutable c: [u8; 4096];
+    let x: u64 = name(run.disk_out, @mutable a[..]);
+    let y: u64 = name(run.secondary_out, @mutable b[..]);
+    let z: u64 = name(run.vars_out, @mutable c[..]);
+    let requested: bool8 = |config|::exports(run);
+    transition {
+        !requested -> true,
+        x > 4096u64 || y > 4096u64 || z > 4096u64 || run.disk_out.offset > x || run.secondary_out.offset > y || run.vars_out.offset > z -> false,
+        _ -> blocks? process(system, @a[run.disk_out.offset..x], @b[run.secondary_out.offset..y], @c[run.vars_out.offset..z], publish)
+    }
+}
+
+machine process<'m>(
+    system: @|cold|::System<'m>,
+    first: @[u8],
+    second: @[u8],
+    vars: @[u8],
+    publish: bool8
+) -> bool8
+    blocks?
+    reaches |streams|::StandardError + |streams|::StandardOutput + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    let distinct: bool8 = (first.length == 0u64 || (!|slice|::bytes_equal(first, second) && !|slice|::bytes_equal(first, vars))) && (second.length == 0u64
+        || !|slice|::bytes_equal(second, vars));
+    let present: bool8 = (first.length == 0u64 || system.disk.drive.media.length > 0u64) && (second.length == 0u64 || system.disk.second in |ide|::Secondary::Disk);
+    let a: bool8 = blocks? unused(first);
+    let b: bool8 = blocks? unused(second);
+    let c: bool8 = blocks? unused(vars);
+    let ready: bool8 = present && distinct && a && b && c;
+    let primary: bool8 = match {
+        !ready || !publish || first.length == 0u64 -> ready,
+        system.disk.drive.layout.mode in |sparse|::Mode::Sparse -> {
+            let status: i32 = blocks? |disk|::emit(@system.disk.drive.media[..], system.disk.drive.layout, first, 0i32);
+            status == 0i32
+        },
+        _ -> blocks? |input|::write_new(first, @system.disk.drive.media[..])
+    };
+    let secondary: bool8 = match {
+        !primary || !publish || second.length == 0u64 -> primary,
+        system.disk.second in |ide|::Secondary::Disk -> blocks? |input|::write_new(second, @system.disk.second.data.media[..]),
+        _ -> false
+    };
+    transition secondary && publish && vars.length > 0u64 {
+        true -> blocks? |input|::write_new(vars, @system.memory.rom.vars[..]),
+        false -> secondary
+    }
+}

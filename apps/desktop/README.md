@@ -82,8 +82,46 @@ Close the window to stop. `--steps=N` stops after N additional machine
 steps. `--save` writes a new OSFC to stdout on close or at that limit.
 Always redirect it to a **different** path. Keep the result only on exit
 status zero. Serial bytes and diagnostics go to stderr. A guest shutdown,
-unhandled operation or pending host release prevents saving. Without
-`--save`, all edits to disks and VARS end with the session.
+unhandled operation or pending host release prevents saving.
+
+## Keep disks and firmware after shutdown
+
+Use any combination of `--disk-out=NEW`, `--secondary-out=NEW` and
+`--vars-out=NEW` in place of `--save`. This works on cold boot and
+checkpoint resume. A sparse primary produces OSAD. A raw primary, secondary
+disk or variable store produces a byte-for-byte copy of the final device
+contents. Each output requires a distinct new path and the corresponding
+device. No output is created by default.
+
+Power down the guest normally to flush its filesystem. Closing the window,
+reaching a step limit or stopping at a reset also exports the bytes already
+committed to the devices. Pending guest writes can be lost. A status 1
+stop can produce diagnostic images. Check the log before reusing them.
+The program checks paths before starting the CPU and uses exclusive file
+creation on exit. The files are written separately. If an export fails,
+status 2 indicates that files may be incomplete.
+
+### Check persistence across two firmware boots
+
+This synthetic ROM writes sector 1 on a disposable PIIX disk, programs the
+first VARS byte and powers off through ACPI. Use fresh output names.
+
+```
+omega run tools/smoke-rom/build.omg -- --persist > build/persist.rom
+omega run tools/smoke-rom/build.omg -- --vars > build/blank.fd
+build/desktop/osemu_desktop --boot --hidden --steps=25000 --sparse=1,1 \
+  --disk-out=build/first.osad --vars-out=build/first.fd build/persist.rom build/blank.fd
+build/desktop/osemu_desktop --boot --hidden --steps=25000 --sparse=1,1 \
+  --osad=build/first.osad --disk-out=build/second.osad --vars-out=build/second.fd \
+  build/persist.rom build/first.fd
+cmp build/first.osad build/second.osad
+cmp build/first.fd build/second.fd
+```
+
+On macOS arm64 both sessions powered off at step `0x3e67`. COM1 changed
+from `00` to `11`, confirming the second guest read the new disk word
+and flash byte. Both comparisons passed. A headless first boot produced
+identical OSAD and VARS files.
 
 ## Display and input
 

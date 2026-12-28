@@ -1,0 +1,107 @@
+# Drive a stock installer menu under OVMF
+
+Use the [unmodified Ubuntu Server 24.04.4 amd64 ISO](ubuntu-iso.md)
+and the [Homebrew QEMU 11.0.2 firmware pair](reset-frame.md). This
+exercise boots the PC from reset, changes the GRUB selection with
+PS/2 keys and compares the resulting machine state across runners.
+It stops in GRUB before changing the guest disk.
+
+## Save the menu
+
+Run from the repository root. Reserve space for private copies of the
+ISO, guest RAM and the [sparse disk](../devices/ata_stream/). Here the
+guest sees 64 GiB of storage with a 1 GiB write budget. Keep the ISO
+unchanged and the checkpoints private.
+
+```
+omega build --build-dir build/reset apps/reset/build.omg
+omega build --build-dir build/desktop apps/desktop/build.omg
+FW=/opt/homebrew/share/qemu
+CODE="$FW/edk2-x86_64-code.fd"
+VARS="$FW/edk2-i386-vars.fd"
+ISO=build/ubuntu/ubuntu-24.04.4-live-server-amd64.iso
+build/reset/osemu_reset --ram=4096 --cpu=x86-64-v2 --ahci-cd-msi \
+  --boot=cd-once --rtc=2026-12-29 --save-at=8700000000 --sparse=64,1024 \
+  --cdrom "$ISO" "$VARS" < "$CODE" > build/menu.osfc 2> build/menu.log
+```
+
+Check for status 0 before resuming. The firmware loaded the SATA
+CD on port 1. The reference run reached GNU GRUB 2.12 with **Try or
+Install Ubuntu Server** selected and 12 seconds left. Steps depend on
+the firmware, media, clock and emulator build. If the menu has not
+appeared, advance a trusted checkpoint with `--ram=4096 --load
+--save-at=STEPS --cdrom "$ISO"` using a new output path. All times
+below start at the saved step.
+
+Open the [desktop](../apps/desktop/) for live interaction or use the
+frame tests below. With `--save`, close the window to save a new state.
+
+```
+build/desktop/osemu_desktop --save build/menu.osfc "$ISO" > build/interactive.osfc
+```
+
+## Check the guest screen
+
+The first command advances one step to capture the menu. The second
+presses and releases Down, set 2 scan code 114 with the extended flag.
+The highlight moves to **Ubuntu Server with the HWE kernel** and the
+countdown disappears.
+
+```
+build/reset/osemu_reset --ram=4096 --load --frame=1 --cdrom "$ISO" \
+  < build/menu.osfc > build/menu.ppm 2> build/menu-frame.log
+build/reset/osemu_reset --ram=4096 --load \
+  '--frame=100000000,10000000:key:114:1:1,14000000:key:114:1:0' --cdrom "$ISO" \
+  < build/menu.osfc > build/down.ppm 2> build/down.log
+```
+
+These [frame runs](reset-frame.md) return 1 with `budget exhausted`.
+Check the stop reason in each log. Replacing the ISO with the Alpine
+virt image on resume returned 2 and wrote no picture.
+
+## Record, replay and compare the editor state
+
+Add a press and release of **e** to the Down sequence. Use a new
+journal path. The desktop needs a graphical host session even with a
+hidden window.
+
+```
+PLAN='200000000,10000000:key:114:1:1,14000000:key:114:1:0,110000000:key:36:0:1,114000000:key:36:0:0'
+build/desktop/osemu_desktop --hidden --save --schedule="$PLAN" \
+  --record=build/hwe.osin build/menu.osfc "$ISO" > build/editor.osfc
+build/desktop/osemu_desktop --hidden --save --replay=build/hwe.osin \
+  build/menu.osfc "$ISO" > build/playback.osfc
+build/reset/osemu_reset --ram=4096 --load --save-at="$PLAN" \
+  --cdrom "$ISO" < build/menu.osfc > build/scheduled.osfc 2> build/scheduled.log
+cmp build/editor.osfc build/playback.osfc
+cmp build/editor.osfc build/scheduled.osfc
+build/reset/osemu_reset --ram=4096 --load --frame=1 --cdrom "$ISO" \
+  < build/editor.osfc > build/editor.ppm 2> build/editor.log
+```
+
+The guest editor displayed `/casper/hwe-vmlinuz` and `/casper/hwe-initrd`.
+The journal held four events in 184 bytes. All three 56,684,664-byte
+checkpoints at step 8,900,000,000 matched exactly on macOS arm64.
+Each 1280 × 800 P6 picture was 3,072,016 bytes.
+
+| Picture | SHA-256 of PPM |
+| --- | --- |
+| Initial menu | `496a47d41566b9f356c1a082f0f84d881b075c874e05ad6231c6b5d007d28b0a` |
+| After Down | `b31951ec039c20cfcf2fe8db553da83fd0117fe17efbc3533c6bf119d77c1b38` |
+| HWE editor | `b26a90e0b8116a55e184d068344a32ccf25fb00fd5bb46edada21c221e29f6e0` |
+
+## Other installers
+
+For a local x64 Windows ISO, try the [EFI media check](../tools/boot-media/)
+first. Measure new step counts with that image. If a prompt asks for a
+key, save there and send Return from that checkpoint. For example,
+`--frame=450000000,10000000:key:90:0:1,14000000:key:90:0:0` from the
+Ubuntu menu cleared the screen and increased the optical read count
+from `0x47ed2a` to `0x145f030` bytes with zero AHCI errors.
+
+Use `--reboot` to follow a guest reset. With `--boot=cd-once` the disk
+then takes priority and the ISO stays attached. Size the disk write
+budget for the installer, accounting for host memory and the
+[8 GiB checkpoint limit](../machines/cold_checkpoint/). This PC has
+one virtual CPU and no TPM. Windows media, installation and boot
+requirements remain unverified here.

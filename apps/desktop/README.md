@@ -23,6 +23,8 @@ For an installer, supply a local bootable ISO. This example gives the
 guest a blank 64 GiB disk and reserves space for 1024 MiB of writes.
 Choose the write budget to fit your workload. A full disk installation
 may require substantially more storage than this boot test.
+The [stock installer walkthrough](../../docs/installer-menu.md) uses
+this hardware to select Ubuntu's HWE kernel and open the GRUB editor.
 
 ```
 build/desktop/osemu_desktop --boot --ram=4096 --cpu=x86-64-v2 \

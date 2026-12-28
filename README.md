@@ -25,6 +25,8 @@ disk booted without the CD to a login prompt in OsEmu and QEMU.
 Direct Linux boots also reached shells with Alpine and Ubuntu Base on
 VirtIO root disks. A 64-bit Alpine kernel executed a
 [32-bit Linux program](tools/ia32-probe/) using INT 80h.
+[Ubuntu Server's GRUB menu](docs/installer-menu.md) accepts PS/2
+input and replays the resulting kernel selection across both runners.
 [Ubuntu Server 24.04.4](docs/ubuntu-iso.md) ran
 Casper from a stock amd64 ISO and opened a shell on its live overlay.
 
@@ -45,7 +47,7 @@ an x86 Linux guest against an in-memory ARP and ICMP peer.
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `34cdab4` or newer for the processors and checkpoints.
+directories. Use Silicon `63d67f9` or newer for the processors and checkpoints.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```

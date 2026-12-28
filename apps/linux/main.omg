@@ -19,6 +19,7 @@ use {osemu_virtio_blk}/virtio_blk.omg as blk;
 use {osemu_linux}/boot_options.omg as flags;
 use {osemu_checkpoint}/checkpoint.omg as snap;
 use {osemu_checkpoint}/pages.omg as sparse;
+use {osemu_inspect}/window.omg;
 use capture.omg;
 
 const BUDGET: u64 = |flags|::BUDGET;
@@ -308,10 +309,62 @@ machine execute<'a, 's, 'd, 'v>(
     let wake: bool8 = event in |pc|::Event::Stop && event.reason in |cpu|::Exit::Halted && |pc|::wake_on_irq(board);
     transition {
         event in |pc|::Event::Reset -> |diag|::reset(),
-        event in |pc|::Event::Stop && !wake -> |diag|::stopped(event.reason, @board.processor, board.processor.rip),
+        event in |pc|::Event::Stop && !wake -> stopped(event.reason, @board.processor, @$ram),
         console.done -> 0i32,
         plan.save && left > 0u64 && (console.active || plan.step == BUDGET - (left - 1u64)) -> |capture|::emit(board, ram, BUDGET - (left - 1u64)),
         left > 0u64 -> execute(board, ram, console, left - 1u64, plan, disk, drive),
         _ -> 1i32
     }
+}
+
+machine stopped<'a>(
+    reason: |cpu|::Exit,
+    state: @|cpu|::Cpu,
+    ram: @|mem|::Ram<'a>
+) -> i32
+    reaches |process|::StandardError
+{
+    match reason {
+        |cpu|::Exit::Halted -> {},
+        _ -> instruction(state, ram)
+    };
+    |diag|::stopped(reason, state, state.rip)
+}
+
+machine instruction<'a>(
+    state: @|cpu|::Cpu,
+    ram: @|mem|::Ram<'a>
+)
+    reaches |process|::StandardError
+{
+    let w: |window|::Window = |window|::instruction(state, ram);
+    mutable text: [u8; 44];
+    let n: u64 = |window|::hex(@w, @mutable text[..]);
+    |stderr|::ErrorConsole::write("instruction");
+    match n > 0u64 && n <= 44u64 {
+        true -> {
+            |stderr|::ErrorConsole::write(" physical=");
+            |diag|::number(w.physical);
+            |stderr|::ErrorConsole::write(" bytes=");
+            |stderr|::ErrorConsole::write(@text[0u64..n]);
+        },
+        false -> {}
+    };
+    match w.status {
+        |window|::Status::Complete -> {},
+        _ -> {
+            |stderr|::ErrorConsole::write(" unavailable: ");
+            |stderr|::ErrorConsole::write(|window|::message(w.status));
+            |stderr|::ErrorConsole::write(" at=");
+            |diag|::number(w.fault_address);
+            match w.status in |window|::Status::PageFault {
+                true -> {
+                    |stderr|::ErrorConsole::write(" error=");
+                    |diag|::number(w.error_code as u64);
+                },
+                false -> {}
+            };
+        }
+    };
+    |stderr|::ErrorConsole::write_line("");
 }

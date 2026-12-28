@@ -1,0 +1,146 @@
+use window.omg;
+use {osemu_core}/memory.omg as mem;
+use {silicon_x86}/cpu.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+
+public trait InspectTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine expect(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine test_flat_and_hex()
+    satisfies InspectTests::run
+{
+    mutable data_bytes: [u8; 17];
+    |slice|::fill_bytes(@mutable data_bytes[..], 0x90u8);
+    data_bytes[2] = 0x0Fu8;
+    data_bytes[3] = 0xE7u8;
+    let ram: |mem|::Ram = |mem|::Ram { base: 0x123400u64, data_bytes: @mutable data_bytes[..] };
+    mutable state: |cpu|::Cpu = |cpu|::create(0x123402u64);
+    let w: |window|::Window = |window|::instruction(@state, @ram);
+    expect(w.status in |window|::Status::Complete && w.count == 15u64 && w.physical == state.rip);
+    mutable text: [u8; 45];
+    text[0] = 1u8;
+    text[44] = 2u8;
+    expect(|window|::hex(@w, @mutable text[0..43]) == 0u64 && text[0] == 1u8);
+    expect(|window|::hex(@w, @mutable text[..]) == 44u64);
+    expect(text[0] == 48u8 && text[1] == 102u8 && text[2] == 32u8 && text[3] == 101u8 && text[4] == 55u8);
+    expect(text[42] == 57u8 && text[43] == 48u8 && text[44] == 2u8);
+    state.rip = 0x123410u64;
+    let tail: |window|::Window = |window|::instruction(@state, @ram);
+    expect(tail.count == 1u64 && tail.status in |window|::Status::OutsideRam && tail.fault_address == 0x123411u64);
+    expect(|window|::hex(@tail, @mutable text[..]) == 2u64);
+    state.rip = 0x1233FFu64;
+    let before: |window|::Window = |window|::instruction(@state, @ram);
+    expect(before.count == 0u64 && before.status in |window|::Status::OutsideRam);
+    expect(|window|::hex(@before, @mutable text[..]) == 0u64);
+}
+
+machine test_canonical_and_wrap()
+    satisfies InspectTests::run
+{
+    mutable data_bytes: [u8; 2];
+    data_bytes[0] = 13u8;
+    data_bytes[1] = 42u8;
+    mutable ram: |mem|::Ram = |mem|::Ram {
+        base: 0x00007FFFFFFFFFFFu64,
+        data_bytes: @mutable data_bytes[..]
+    };
+    mutable state: |cpu|::Cpu = |cpu|::create(ram.base);
+    let low: |window|::Window = |window|::instruction(@state, @ram);
+    expect(low.count == 1u64 && low.bytes[0] == 13u8 && low.status in |window|::Status::NonCanonical);
+    expect(low.fault_address == 0x0000800000000000u64);
+    ram.base = 0xFFFFFFFFFFFFFFFFu64;
+    state.rip = ram.base;
+    let high: |window|::Window = |window|::instruction(@state, @ram);
+    expect(high.count == 1u64 && high.status in |window|::Status::Wrapped && high.fault_address == 0u64);
+}
+
+machine test_high_half_disjoint_pages()
+    satisfies InspectTests::run
+{
+    mutable data_bytes: [u8; 28672];
+    |slice|::fill_bytes(@mutable data_bytes[..], 0u8);
+    |bytes|::store_u64_le(@mutable data_bytes[..], 0x1FF8u64, 0x2007u64);
+    |bytes|::store_u64_le(@mutable data_bytes[..], 0x2FF8u64, 0x3007u64);
+    |bytes|::store_u64_le(@mutable data_bytes[..], 0x3FF8u64, 0x4007u64);
+    |bytes|::store_u64_le(@mutable data_bytes[..], 0x4000u64, 0x6007u64);
+    |bytes|::store_u64_le(@mutable data_bytes[..], 0x4008u64, 0x5007u64);
+    data_bytes[0x6FFE] = 0x66u8;
+    data_bytes[0x6FFF] = 0x0Fu8;
+    data_bytes[0x5000] = 0xE7u8;
+    data_bytes[0x500C] = 0xAAu8;
+    mutable state: |cpu|::Cpu = |cpu|::create(0xFFFFFFFFFFE00FFEu64);
+    state.paged = true;
+    state.cache.enabled = true;
+    state.cr3 = 0x1018u64;
+    state.cr2 = 42u64;
+    state.retired = 11u64;
+    state.cpl = 3u8;
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable data_bytes[..] };
+    let w: |window|::Window = |window|::instruction(@state, @ram);
+    expect(w.status in |window|::Status::Complete && w.count == 15u64 && w.physical == 0x6FFEu64);
+    expect(w.bytes[0] == 0x66u8 && w.bytes[1] == 0x0Fu8 && w.bytes[2] == 0xE7u8 && w.bytes[14] == 0xAAu8);
+    expect(|bytes|::load_u64_le(@ram.data_bytes[..], 0x1FF8u64) == 0x2007u64);
+    expect(|bytes|::load_u64_le(@ram.data_bytes[..], 0x2FF8u64) == 0x3007u64);
+    expect(|bytes|::load_u64_le(@ram.data_bytes[..], 0x3FF8u64) == 0x4007u64);
+    expect(|bytes|::load_u64_le(@ram.data_bytes[..], 0x4000u64) == 0x6007u64);
+    expect(|bytes|::load_u64_le(@ram.data_bytes[..], 0x4008u64) == 0x5007u64);
+    |bytes|::store_u64_le(ram.data_bytes, 0x4008u64, 0x8000000000005007u64);
+    let nx: |window|::Window = |window|::instruction(@state, @ram);
+    expect(nx.count == 2u64 && nx.bytes[1] == 0x0Fu8 && nx.status in |window|::Status::PageFault);
+    expect(nx.fault_address == 0xFFFFFFFFFFE01000u64 && nx.error_code == 0x15u32);
+    |bytes|::store_u64_le(ram.data_bytes, 0x4008u64, 0u64);
+    let missing: |window|::Window = |window|::instruction(@state, @ram);
+    expect(missing.count == 2u64 && missing.status in |window|::Status::PageFault && missing.error_code == 0x14u32);
+    expect(state.cr2 == 42u64 && state.retired == 11u64 && state.cache.valid == 0u64 && state.rip == 0xFFFFFFFFFFE00FFEu64);
+}
+
+machine test_huge_pages_and_holes()
+    satisfies InspectTests::run
+{
+    mutable data_bytes: [u8; 16384];
+    |slice|::fill_bytes(@mutable data_bytes[..], 0u8);
+    |bytes|::store_u64_le(@mutable data_bytes[..], 0x1000u64, 0x2007u64);
+    |bytes|::store_u64_le(@mutable data_bytes[..], 0x2000u64, 0x3007u64);
+    |bytes|::store_u64_le(@mutable data_bytes[..], 0x3000u64, 0x1087u64);
+    data_bytes[32] = 0xEBu8;
+    mutable state: |cpu|::Cpu = |cpu|::create(32u64);
+    state.paged = true;
+    state.cr3 = 0x1000u64;
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable data_bytes[..] };
+    let first: |window|::Window = |window|::instruction(@state, @ram);
+    expect(first.status in |window|::Status::Complete && first.bytes[0] == 0xEBu8 && first.physical == 32u64);
+    |bytes|::store_u64_le(ram.data_bytes, 0x2000u64, 0x87u64);
+    let second: |window|::Window = |window|::instruction(@state, @ram);
+    expect(second.status in |window|::Status::Complete && second.bytes[0] == 0xEBu8);
+    |bytes|::store_u64_le(ram.data_bytes, 0x2000u64, 0x10000000087u64);
+    state.physical_40 = true;
+    let high: |window|::Window = |window|::instruction(@state, @ram);
+    expect(high.status in |window|::Status::PageFault && high.error_code == 25u32 && high.count == 0u64);
+    |bytes|::store_u64_le(ram.data_bytes, 0x2000u64, 0x3007u64);
+    |bytes|::store_u64_le(ram.data_bytes, 0x3000u64, 0xFEE00087u64);
+    let mmio: |window|::Window = |window|::instruction(@state, @ram);
+    expect(mmio.status in |window|::Status::OutsideRam && mmio.count == 0u64 && mmio.fault_address == 0xFEE00020u64);
+    |bytes|::store_u64_le(ram.data_bytes, 0x3000u64, 0xFEE00007u64);
+    let table: |window|::Window = |window|::instruction(@state, @ram);
+    expect(table.status in |window|::Status::TableOutsideRam && table.count == 0u64 && table.fault_address == 0xFEE00000u64);
+}

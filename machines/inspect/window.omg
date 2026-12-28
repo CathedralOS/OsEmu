@@ -1,0 +1,190 @@
+use {silicon_core}/bus.omg;
+use {silicon_x86}/cpu.omg;
+use {silicon_x86}/paging.omg;
+use {osemu_core}/memory.omg as mem;
+
+public data Status [copy] {
+    case Complete;
+    case NonCanonical;
+    case PageFault;
+    case TableOutsideRam;
+    case OutsideRam;
+    case Wrapped;
+}
+
+public machine message(
+    status: Status
+) -> @[u8]
+    reaches none
+{
+    transition status {
+        Status::Complete -> "complete",
+        Status::NonCanonical -> "noncanonical address",
+        Status::PageFault -> "page fault on fetch",
+        Status::TableOutsideRam -> "page table outside RAM",
+        Status::OutsideRam -> "instruction outside RAM",
+        Status::Wrapped -> "RIP wrapped"
+    }
+}
+
+public data Window [copy] {
+    bytes: [u8; 15];
+    count: u64;
+    physical: u64;
+    status: Status;
+    fault_address: u64;
+    error_code: u32;
+}
+
+// Reuse the architectural page walker, with a private view instead of
+// the machine's bus. No write can reach guest RAM, including A/D updates.
+data View<'a, 'm> {
+    memory: @'a |mem|::Ram<'m>;
+}
+
+ReadOnly<'a, 'm> satisfies |bus|::HardwareBus64<View<'a, 'm>> {
+    machine read64(
+        board: @mutable View<'a, 'm>,
+        access: |bus|::BusAccess64
+    ) -> |bus|::BusReadResult64
+        reaches none
+    {
+        |mem|::read(board.memory, access)
+    }
+
+    machine write64(
+        board: @mutable View<'a, 'm>,
+        access: |bus|::BusAccess64,
+        value: u64
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        |bus|::ok_write(0u32)
+    }
+}
+
+machine address<'a, 'm>(
+    state: @|cpu|::Cpu,
+    view: @mutable View<'a, 'm>,
+    linear: u64
+) -> |paging|::Translation
+    reaches none
+{
+    let canonical: bool8 = |paging|::is_canonical(linear);
+    transition {
+        !canonical -> |paging|::Translation { status: |paging|::TranslationStatus::NonCanonical, .. },
+        !state.paged -> |paging|::Translation {
+                status: |paging|::TranslationStatus::Mapped,
+                physical: linear,
+                ..
+            },
+        _ -> |paging|::translate_bus::<View<'a,
+        'm>, ReadOnly<'a, 'm>>(view, state.physical_40, state.cr3, linear, state.cpl == 3u8, false, true, state.write_protect, state.nxe, state.retired)
+    }
+}
+
+machine collect<'a, 'm>(
+    state: @|cpu|::Cpu,
+    view: @mutable View<'a, 'm>,
+    result: @mutable Window,
+    index: u64
+)
+    requires index < 15u64
+    terminates by 15u64 - index
+    reaches none
+{
+    let linear: u64 = state.rip +% index;
+    let t: |paging|::Translation = match linear < state.rip {
+        true -> |paging|::Translation { status: |paging|::TranslationStatus::NonCanonical, .. },
+        false -> address(state, view, linear)
+    };
+    let pos: u64 = t.physical -% view.memory.base;
+    let ok: bool8 = t.physical >= view.memory.base && pos < view.memory.data_bytes.length;
+    let status: Status = match {
+        linear < state.rip -> Status::Wrapped,
+        t.status in |paging|::TranslationStatus::NonCanonical -> Status::NonCanonical,
+        t.status in |paging|::TranslationStatus::PageFault -> Status::PageFault,
+        t.status in |paging|::TranslationStatus::BusFault -> Status::TableOutsideRam,
+        !ok -> Status::OutsideRam,
+        _ -> Status::Complete
+    };
+    result.status = status;
+    match status in Status::Complete && pos < view.memory.data_bytes.length {
+        true -> {
+            result.bytes[index] = view.memory.data_bytes[pos];
+            result.count = index + 1u64;
+            result.physical = match index == 0u64 {
+                true -> t.physical,
+                false -> result.physical
+            };
+        },
+        false -> {
+            result.fault_address = match status in Status::TableOutsideRam || status in Status::OutsideRam {
+                true -> t.physical,
+                false -> linear
+            };
+            result.error_code = match status in Status::PageFault {
+                true -> t.error_code,
+                false -> 0u32
+            };
+        }
+    };
+    transition status in Status::Complete && index < 14u64 {
+        true -> collect(state, view, result, index + 1u64),
+        false -> {}
+    }
+}
+
+// Inspect up to one maximum-length instruction from RIP, preserving
+// any readable prefix before the first failure. The guest TLB and code
+// cache are deliberately bypassed in favor of the current RAM contents.
+public machine instruction<'m>(
+    state: @|cpu|::Cpu,
+    ram: @|mem|::Ram<'m>
+) -> Window
+    reaches none
+{
+    mutable view: View = View { memory: ram };
+    mutable result: Window = Window { status: Status::Complete, .. };
+    collect(state, @mutable view, @mutable result, 0u64);
+    result
+}
+
+// The caller supplies the maximum 44 bytes. No newline or NUL is written.
+public machine hex(
+    window: @Window,
+    dst: @mutable [u8]
+) -> u64
+    reaches none
+{
+    transition window.count > 0u64 && window.count <= 15u64 && dst.length >= 44u64 {
+        true -> encode(window, dst, "0123456789abcdef", 0u64),
+        false -> 0u64
+    }
+
+    machine encode(
+        window: @Window,
+        dst: @mutable [u8],
+        digits: @[u8],
+        i: u64
+    ) -> u64
+        requires digits.length == 16u64 && i < window.count && window.count <= 15u64 && dst.length >= 44u64
+        terminates by 15u64 - i
+        reaches none
+    {
+        let value: u64 = window.bytes[i] as u64;
+        let at: u64 = i * 3u64;
+        match at > 0u64 {
+            true -> {
+                dst[at - 1u64] = 32u8;
+            },
+            false -> {}
+        };
+        dst[at] = digits[(value >> 4u64) & 15u64];
+        dst[at + 1u64] = digits[value & 15u64];
+        transition i + 1u64 < window.count {
+            true -> encode(window, dst, digits, i + 1u64),
+            false -> at + 2u64
+        }
+    }
+}

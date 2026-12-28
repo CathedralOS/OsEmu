@@ -309,6 +309,57 @@ The runner reported 67 delivered, zero refused, 55 SATA commands,
 12 optical commands and zero errors after controller reset. The
 counts describe that run. Filesystem allocation can vary per boot.
 
+### Move MSI delivery between CPUs
+
+Use the [two-core Alpine test image](../fw_cfg/#verify-both-cores-under-alpine-linux)
+and its matching firmware pair. This test reads two disjoint 4 MiB
+regions of a blank disk. The guest requests CPU1 for the first read
+and CPU0 for the second. Linux assigned IRQ24 on this hardware. If
+the number under `msi_irqs` changes, adjust the guest paths.
+
+```
+build/reset/osemu_reset --ram=4096 --cpu=x86-64-v2 --ahci-cd-msi \
+  --smp=2 --progress --steps=14000000000 \
+  '--shell=b=/bin/busybox; $b mkdir -p /proc /sys /dev; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b mount -t devtmpfs devtmpfs /dev; $b modprobe sd_mod; $b ls /sys/bus/pci/devices/0000:00:03.0/msi_irqs; $b grep -E "CPU0|ahci" /proc/interrupts; echo 1 > /proc/irq/24/smp_affinity_list; $b dd if=/dev/sda of=/dev/null bs=1M count=4; $b cat /proc/irq/24/effective_affinity_list; $b grep ahci /proc/interrupts; echo 0 > /proc/irq/24/smp_affinity_list; $b dd if=/dev/sda of=/dev/null bs=1M count=4 skip=8; $b cat /proc/irq/24/effective_affinity_list; $b grep ahci /proc/interrupts; echo IRQ-$((7*6))' \
+  --sparse=64,8 --cdrom build/apic.iso "$VARS" < "$CODE" \
+  > build/msi.serial 2> build/msi.log
+```
+
+For the QEMU comparison, start a private blank disk with zero-filled
+reads, then enter the same guest commands at the serial prompt.
+
+```
+cp "$VARS" build/msi-vars.fd
+qemu-system-x86_64 -machine pc -cpu Haswell -accel tcg,thread=single \
+  -m 4096M -smp 2,sockets=1,cores=2,threads=1 -display none -net none \
+  -no-reboot -monitor none -serial stdio \
+  -drive if=pflash,format=raw,readonly=on,file="$CODE" \
+  -drive if=pflash,format=raw,file=build/msi-vars.fd \
+  -device ich9-ahci,id=sata,bus=pci.0,addr=0x3 \
+  -blockdev driver=null-co,node-name=blank,size=68719476736,read-zeroes=on \
+  -device ide-hd,bus=sata.0,drive=blank \
+  -drive media=cdrom,format=raw,file=build/apic.iso,if=none,id=cd \
+  -device ide-cd,bus=sata.1,drive=cd
+```
+
+Both guests reported effective CPU 1 after the first read and CPU 0
+after the second. Each read returned 4,194,304 bytes. These are the
+cumulative IRQ24 counts from the reference runs on macOS arm64.
+
+| Point | OsEmu CPU0 | OsEmu CPU1 | QEMU 11.0.2 CPU0 | QEMU 11.0.2 CPU1 |
+| --- | ---: | ---: | ---: | ---: |
+| Before the reads | 16 | 0 | 16 | 0 |
+| After reading on IRQ target 1 | 17 | 4 | 17 | 32 |
+| After reading on IRQ target 0 | 25 | 5 | 49 | 33 |
+
+In both runs the previous target counted one more interrupt after
+each request. Check the effective target **after** disk activity.
+An earlier probe reading it immediately after each affinity write
+still saw the old target. Exact command and interrupt counts vary.
+OsEmu reported 30 deliveries, zero refusals, 18 SATA commands and
+12 optical commands with no errors. Fifteen disk and eight optical
+transfers used high memory. No sparse disk pages were allocated.
+
 ## Optical port
 
 Use `--ahci-cd` after any `--ram=MIB` and before `--vars-out`,

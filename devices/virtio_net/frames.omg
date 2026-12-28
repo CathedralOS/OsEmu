@@ -9,7 +9,7 @@ public const MIN: u64 = 14u64;
 public const MAX: u64 = 1518u64;
 
 public data Chain [copy] {
-    base: u64;
+    window: |ring|::Window;
     head: u64;
     total: u64;
     count: u64;
@@ -30,7 +30,7 @@ machine outside(
 // Reject overlapping writable buffers even when only a prefix is used.
 machine separate(
     ram: @[u8],
-    base: u64,
+    base: |ring|::Window,
     index: u64,
     left: u64,
     current: |ring|::Descriptor
@@ -38,7 +38,7 @@ machine separate(
     terminates by left
     reaches none
 {
-    let prev: |ring|::Descriptor = |ring|::descriptor(ram, base, index);
+    let prev: |ring|::Descriptor = |ring|::mapped(ram, base, index);
     let distinct: bool8 = outside(current, prev.address, prev.length);
     transition {
         left == 0u64 -> true,
@@ -57,9 +57,24 @@ public machine inspect(
 ) -> Chain
     reaches none
 {
+    inspect_mapped(ram, |ring|::Banks { .. }, base, other, seq, receive, seen)
+}
+
+public machine inspect_mapped(
+    ram: @[u8],
+    banks: |ring|::Banks,
+    base: u64,
+    other: u64,
+    seq: u16,
+    receive: bool8,
+    seen: @mutable [u8; 128]
+) -> Chain
+    reaches none
+{
     let slot: u64 = ((seq as u64) & 127u64) <<% 1u64;
     let head: u64 = |ring|::word(ram, base +% |ring|::AVAIL +% 4u64 +% slot);
-    mutable chain: Chain = Chain { base: base, head: head, receive: receive, .. };
+    let window: |ring|::Window = |ring|::Window { banks: banks, offset: base, .. };
+    mutable chain: Chain = Chain { window: window, head: head, receive: receive, .. };
     walk(ram, @mutable chain, other, head, |ring|::SIZE, seen);
     chain
 
@@ -93,10 +108,13 @@ public machine inspect(
         reaches none
     {
         seen[index] = 1u8;
-        let d: |ring|::Descriptor = |ring|::descriptor(ram, chain.base, index);
+        let d: |ring|::Descriptor = |ring|::mapped(ram, chain.window, index);
         let valid: bool8 = d.flags <= 3u64 && ((d.flags & 2u64) != 0u64) == chain.receive && d.length > 0u64 && d.length <= |ring|::SEGMENT_MAX_BYTES
-            && |ring|::contains (ram.length, d.address, d.length) && outside(d, chain.base, |ring|::BYTES) && (other == 0u64 || outside(d, other, |ring|::BYTES))
-            && (!chain.receive || separate(ram, chain.base, chain.head, chain.count, d));
+            && |ring|::contains (ram.length, d.address, d.length) && outside(d, chain.window.offset, |ring|::BYTES) && (other == 0u64 || outside(
+            d,
+            other,
+            |ring|::BYTES
+        )) && (!chain.receive || separate(ram, chain.window, chain.head, chain.count, d));
         chain.count = chain.count +% 1u64;
         chain.total = chain.total +% d.length;
         let last: bool8 = (d.flags & 1u64) == 0u64;
@@ -133,7 +151,7 @@ public machine transfer(
         terminates by left
         reaches none
     {
-        let d: |ring|::Descriptor = |ring|::descriptor(ram, chain.base, index);
+        let d: |ring|::Descriptor = |ring|::mapped(ram, chain.window, index);
         let remain: u64 = packet.length -% offset;
         let size: u64 = match d.length < remain {
             true -> d.length,
@@ -160,10 +178,10 @@ public machine complete(
 ) -> bool8
     reaches none
 {
-    let pos: u64 = chain.base +% |ring|::USED +% 4u64 +% (((seq as u64) & 127u64) <<% 3u64);
-    let index: u64 = chain.base +% |ring|::USED +% 2u64;
+    let pos: u64 = chain.window.offset +% |ring|::USED +% 4u64 +% (((seq as u64) & 127u64) <<% 3u64);
+    let index: u64 = chain.window.offset +% |ring|::USED +% 2u64;
     let next: u16 = seq +% 1u16;
-    let notify: bool8 = (|ring|::word(ram, chain.base +% |ring|::AVAIL) & 1u64) == 0u64;
+    let notify: bool8 = (|ring|::word(ram, chain.window.offset +% |ring|::AVAIL) & 1u64) == 0u64;
     mutable entry: [u8; 10];
     |bytes|::store_u32_le(@mutable entry[..], 0u64, (chain.head & 127u64) as u32);
     |bytes|::store_u32_le(@mutable entry[..], 4u64, written);

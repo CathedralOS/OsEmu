@@ -7,6 +7,18 @@ use {osemu_hpet}/hpet.omg;
 public const FACS: u64 = 0u64;
 public const DSDT: u64 = 464u64;
 public const DSDT_SIZE: u64 = 36u64 + 81u64 + 112u64 + 20u64 + 174u64 + 12u64;
+
+public machine dsdt_size(
+    network: bool8
+) -> u64
+    reaches none
+{
+    transition network {
+        true -> DSDT_SIZE + 12u64,
+        false -> DSDT_SIZE
+    }
+}
+
 public const FADT: u64 = 64u64;
 public const FADT_SIZE: u64 = 244u64;
 public const MADT: u64 = 320u64;
@@ -183,6 +195,7 @@ machine isa(
 
 machine dsdt(
     ram: u64,
+    network: bool8,
     at: u64
 ) -> u8
     reaches none
@@ -286,13 +299,27 @@ machine dsdt(
     // At the root, outside the PCI scope. Name (_S5_, Package (4)
     // { Zero, Zero, Zero, Zero }). PIIX soft-off uses SLP_TYP zero.
     let off: [u8; 12] = [8, 95, 83, 53, 95, 0x12, 6, 4, 0, 0, 0, 0];
+    // Slot 4 INTA goes to GSI 10. The extra package fits in the
+    // existing DSDT-to-HPET gap and changes no other table addresses.
+    let nic: [u8; 12] = [0x12, 11, 4, 0x0C, 0xFF, 0xFF, 4, 0, 0, 0, 0x0A, 10];
+    let start: u64 = match network {
+        true -> 261u64,
+        false -> 249u64
+    };
+    let size: u64 = dsdt_size(network);
     transition {
-        at < 36u64 -> header("DSDT", DSDT_SIZE, at),
+        at < 36u64 -> header("DSDT", size, at),
+        network && at == 57u64 -> 0x4Au8, // Scope (_SB_) package length 378
+        network && at == 66u64 -> 0x41u8, // Device (PCI0) length 369
+        network && (at == 58u64 || at == 67u64) -> 0x17u8,
         at < 117u64 -> literal(@aml[..], at -% 36u64),
         at < 229u64 -> resources(ram, at -% 117u64),
+        network && at == 235u64 -> 26u8,
+        network && at == 236u64 -> 2u8,
         at < 249u64 -> literal(@routes[..], at -% 229u64),
-        at < 423u64 -> isa(at -% 249u64),
-        _ -> literal(@off[..], at -% 423u64)
+        at < start -> literal(@nic[..], at -% 249u64),
+        at < start +% 174u64 -> isa(at -% start),
+        _ -> literal(@off[..], at -% start -% 174u64)
     }
 }
 
@@ -397,6 +424,17 @@ public machine tables(
 ) -> u8
     reaches none
 {
+    profile(ram, at, false)
+}
+
+public machine profile(
+    ram: u64,
+    at: u64,
+    network: bool8
+) -> u8
+    reaches none
+{
+    let size: u64 = dsdt_size(network);
     transition {
         at < 4u64 -> literal("FACS", at),
         at < FADT -> little(64u64, at -% 4u64),
@@ -406,7 +444,7 @@ public machine tables(
         at < RSDT + 40u64 -> little(FADT, at -% (RSDT + 36u64)),
         at < RSDT + 44u64 -> little(MADT, at -% (RSDT + 40u64)),
         at < DSDT -> little(HPET, at -% (RSDT + 44u64)),
-        at < DSDT + DSDT_SIZE -> dsdt(ram, at -% DSDT),
+        at < DSDT +% size -> dsdt(ram, network, at -% DSDT),
         at >= HPET && at < TABLES_SIZE -> event_timer(at -% HPET),
         _ -> 0u8
     }

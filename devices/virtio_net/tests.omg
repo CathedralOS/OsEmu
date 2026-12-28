@@ -170,6 +170,39 @@ machine packet_roundtrip()
     check(get(@mutable d, 19u16, 1u8) == 1u32 && !|net|::interrupt(@d));
 }
 
+machine bank_gap()
+    satisfies VirtioNetTests::run
+{
+    mutable d: |net|::Device = |net|::attach();
+    mutable ram: [u8; 32768];
+    mutable out: [u8; 60];
+    d.pair.banks.low_end = 0x5000u64;
+    d.pair.banks.high = 0x100000000u64;
+    setup(@mutable d, @mutable ram[..]);
+    // RX queue above the PCI hole at packed offset 0x5000.
+    put(@mutable d, @mutable ram[..], 14u16, 2u8, 0u32);
+    put(@mutable d, @mutable ram[..], 8u16, 4u8, 0x100000u32);
+    check(!d.pair.broken && d.pair.banks.high == 0x100000000u64);
+    descriptor(@mutable ram[..], 0x3000u64, 0x100002000u64, 70u32, 0u32);
+    ram[0x700A] = 0x42u8;
+    ram[0x3802] = 1u8;
+    put(@mutable d, @mutable ram[..], 16u16, 2u8, 1u32);
+    check(|net|::drain(@mutable d, @mutable ram[..], @mutable out[..]) in |queues|::Result::Packet && out[0] == 0x42u8);
+    |b|::store_u64_le(@mutable ram[..], 0x5000u64, 0x100u64);
+    |b|::store_u32_le(@mutable ram[..], 0x5008u64, 70u32);
+    |b|::store_u32_le(@mutable ram[..], 0x500cu64, 2u32);
+    ram[0x5802] = 1u8;
+    check(|net|::inject(@mutable d, @mutable ram[..], @out[..]) in |queues|::Delivery::Delivered);
+    check(ram[0x10a] == 0x42u8 && ram[0x6002] == 1u8);
+    |b|::store_u64_le(@mutable ram[..], 0x5000u64, 0x4fffu64);
+    ram[0x5802] = 2u8;
+    ram[0x4fff] = 0xaau8;
+    check(|net|::inject(@mutable d, @mutable ram[..], @out[..]) in |queues|::Delivery::Broken && ram[0x4fff] == 0xaau8 && ram[0x6002] == 1u8);
+    setup(@mutable d, @mutable ram[..]);
+    put(@mutable d, @mutable ram[..], 8u16, 4u8, 4u32);
+    check(d.pair.broken);
+}
+
 machine malformed_receive()
     satisfies VirtioNetTests::run
 {

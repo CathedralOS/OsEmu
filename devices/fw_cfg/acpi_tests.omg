@@ -207,7 +207,18 @@ machine load(
 )
     crashes? Trap
 {
+    routing(image, base, false)
+}
+
+machine routing(
+    image: @mutable Image,
+    base: u32,
+    network: bool8
+)
+    crashes? Trap
+{
     mutable d: |cfg|::Device = |cfg|::reset(256u64);
+    d.network = network;
     |util|::select_item(@mutable d, 0x21u32);
     fetch(@mutable d, @mutable image.tables[..], 0u64);
     eof(@mutable d, 968u64);
@@ -366,6 +377,19 @@ machine test_slot_three_inta_hardwired_irq()
     mutable image: Image = Image { .. };
     load(@mutable image, 0xBFFF_F000u32);
     inspect_routes(@image.tables[693..713])
+}
+
+machine test_nic_route()
+    satisfies AcpiTests::run
+{
+    mutable image: Image = Image { .. };
+    routing(@mutable image, 0xBFFF_F000u32, true);
+    expect(|bytes|::load_u32_le(@image.tables[..], 468u64) == 447u32 && sum(@image.tables[464..911], 447u64, 0u8) == 0u8);
+    expect(image.tables[521] == 0x4Au8 && image.tables[522] == 0x17u8 && image.tables[530] == 0x41u8 && image.tables[531] == 0x17u8);
+    expect(image.tables[699] == 26u8 && image.tables[700] == 2u8 && image.tables[712] == 11u8);
+    expect(|bytes|::load_u32_le(@image.tables[..], 717u64) == 0x0004ffffu32 && image.tables[724] == 10u8);
+    child_resources(@image.tables[743..790], "KBD_", 0x0303D041u32, 2u16);
+    expect(|slice|::bytes_equal(@image.tables[900..904], "_S5_") && |slice|::bytes_equal(@image.tables[912..916], "HPET"));
 }
 
 machine inspect_routes(

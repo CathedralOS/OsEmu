@@ -312,3 +312,42 @@ build/reset/osemu_reset --ram=512 --load --steps=100000000 \
 The first continuation printed `RAW-42`. The second printed
 `RAW-42-LITERAL`, confirming the shell still had the whole line pending.
 An empty raw send returned status 2 and zero stdout bytes.
+
+### Save a pending serial wait
+
+Place `--save-on-budget` after the optional `--steps=N` and before
+`--save-dialog`, `--save-send` or their raw forms. When a long-mode
+guest is waiting for a match at the step limit, the runner saves an
+OSFC with status 0. Check stderr for `serial dialog matched` or
+`serial dialog pending --save-on-budget=OFFSET,PREFIX`.
+
+For a pending wait, use `--load`, the printed option and the **same**
+dialog argument. OFFSET is the zero-based byte position of the wait in
+the plan, excluding the option and equals sign. PREFIX counts the bytes
+already matched at the start of that wait. Inputs preceding it are
+skipped. The OSFC stores guest state only. It does not bind the plan
+or the two numbers, so keep the diagnostic with its checkpoint. Changing
+the plan can change the result even if the offsets still fit.
+
+From the pending Alpine line above, stop four bytes into `RAW-42`.
+
+```
+build/reset/osemu_reset --ram=512 --load --steps=407558 --save-on-budget \
+  $'--save-send-raw=\r\nRAW-42' --map-iso build/apic.iso \
+  <build/pending.osfc >build/mid.osfc 2>build/mid.log
+build/reset/osemu_reset --ram=512 --load --steps=100000000 --save-on-budget=2,4 \
+  $'--save-send-raw=\r\nRAW-42' --map-iso build/apic.iso \
+  <build/mid.osfc >build/end.osfc 2>build/end.log
+build/reset/osemu_reset --ram=512 --load --steps=100000000 --save-on-budget \
+  $'--save-send-raw=\r\nRAW-42' --map-iso build/apic.iso \
+  <build/pending.osfc >build/control.osfc 2>build/control.log
+cmp build/end.osfc build/control.osfc
+```
+
+On the tested image the first run received `RAW-` and reported `2,4`.
+The second received only `42`. Both final checkpoints were identical.
+Timings can vary across builds. Use the actual printed values.
+The runner refuses a pause midway through transmitting a send. Retry
+from the previous checkpoint with more steps. A full-length prefix,
+a position outside a wait or the original strict mode reaching the
+limit without a match returned status 2 and zero checkpoint bytes.

@@ -37,6 +37,7 @@ use attachment.omg;
 use frame.omg;
 use {osemu_timeline}/schedule.omg;
 use {osemu_serial}/shell.omg;
+use {osemu_serial}/dialog.omg as waits;
 use {osemu_reset_scanout}/options.omg as choice;
 use {osemu_reset_scanout}/disk_target.omg;
 
@@ -206,12 +207,24 @@ public machine main()
         true -> |choice|::steps(@limit[..supplied.length]),
         false -> |choice|::DEFAULT_STEPS
     };
-    let first: u64 = match timed {
+    let checkpoint_index: u64 = match timed {
         true -> control +% 1u64,
         false -> control
     };
-    // Keep the full 4096-byte argument space for serial and frame input.
-    mutable flag: [u8; 4106];
+    mutable checkpoint_flag: [u8; 4096];
+    let checkpoint_arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(checkpoint_index, @mutable checkpoint_flag[..]);
+    let pause: |choice|::Pause = match checkpoint_arg in |args|::ArgumentRead::Ok && checkpoint_arg.length <= 4096u64 {
+        true -> |choice|::pause(@checkpoint_flag[..checkpoint_arg.length]),
+        false -> |choice|::Pause { .. }
+    };
+    let first: u64 = match pause.enabled {
+        true -> checkpoint_index +% 1u64,
+        false -> checkpoint_index
+    };
+    // Private prefix: control word, device flags, firmware options,
+    // pause mode, wait offset (LE16) and prefix size. Leave all 4096
+    // argument bytes available to the serial dialog or frame schedule.
+    mutable flag: [u8; 4110];
     |bytes|::store_u64_le(
         @mutable flag[..],
         0u64,
@@ -234,10 +247,18 @@ public machine main()
         true -> 1u8,
         false -> 0u8
     };
-    let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(first, @mutable flag[10..]);
-    let frame: bool8 = arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && |slice|::bytes_starts_with(@flag[10..10u64 + arg.length], "--frame=");
+    flag[10] = match {
+        pause.resume -> 2u8,
+        pause.enabled -> 1u8,
+        _ -> 0u8
+    };
+    flag[11] = (pause.offset & 255u64) as u8;
+    flag[12] = ((pause.offset >> 8u64) & 15u64) as u8;
+    flag[13] = (pause.prefix & 127u64) as u8;
+    let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(first, @mutable flag[14..]);
+    let frame: bool8 = arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && |slice|::bytes_starts_with(@flag[14..14u64 + arg.length], "--frame=");
     let action: |choice|::Action = match arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 {
-        true -> |choice|::action(@flag[10..10u64 + arg.length]),
+        true -> |choice|::action(@flag[14..14u64 + arg.length]),
         false -> |choice|::Action { .. }
     };
     let selected: bool8 = frame || action.save || action.skip != 0u64;
@@ -264,6 +285,10 @@ public machine main()
         },
         vars_out && frame -> {
             |stderr|::ErrorConsole::write_line("--vars-out and --frame both require stdout");
+            2i32
+        },
+        pause.invalid || (pause.resume && !load) || (pause.enabled && (!action.save || !(action.dialog || action.send))) -> {
+            |stderr|::ErrorConsole::write_line("use --save-on-budget before a saving serial dialog. OFFSET,PREFIX require --load");
             2i32
         },
         action.send && !load -> {
@@ -310,11 +335,11 @@ public machine main()
             |stderr|::ErrorConsole::write_line("omit VARS export when saving, omit --steps with --save-at and let --load restore the controller");
             2i32
         },
-        load && selected && arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 -> blocks? resume_source(first +% 1u64, @flag[..10u64 + arg.length], mib),
-        load -> blocks? resume_source(first, @flag[..10], mib),
+        load && selected && arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 -> blocks? resume_source(first +% 1u64, @flag[..14u64 + arg.length], mib),
+        load -> blocks? resume_source(first, @flag[..14], mib),
         selected && arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 ->
-            blocks? select_media(first +% 1u64, @flag[..10u64 + arg.length], mib, controller, destination),
-        _ -> blocks? select_media(first, @flag[..10], mib, controller, destination)
+            blocks? select_media(first +% 1u64, @flag[..14u64 + arg.length], mib, controller, destination),
+        _ -> blocks? select_media(first, @flag[..14], mib, controller, destination)
     };
     |exit|::ProcessExit::exit_process(code);
 }
@@ -331,7 +356,7 @@ machine select_media(
     reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
 {
     mutable arg: [u8; 4096];
-    mutable profile: [u8; 4114];
+    mutable profile: [u8; 4118];
     let a: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(first, @mutable arg[..]);
     let output: bool8 = a in |args|::ArgumentRead::Ok && a.length <= 4096u64 && |slice|::bytes_starts_with(@arg[..a.length], "--sparse-out=");
     let sparse: bool8 = output || (a in |args|::ArgumentRead::Ok && a.length <= 4096u64 && |slice|::bytes_starts_with(@arg[..a.length], "--sparse="));
@@ -363,7 +388,7 @@ machine select_media(
         detached: kind.detached,
         limit: 0u64
     };
-    let saving: bool8 = flag.length >= 10u64 && |choice|::action(@flag[10..]).save;
+    let saving: bool8 = flag.length >= 14u64 && |choice|::action(@flag[14..]).save;
     let valid: bool8 = match named && sparse && !output && disk_path.length > 0u64 && !|slice|::bytes_equal(disk_path, destination) {
         true -> blocks? unused_path(disk_path),
         false -> !named
@@ -386,7 +411,7 @@ machine select_media(
             2i32
         },
         !sparse -> blocks? select_attachment(first, flag, mib, controller, @paths),
-        end > 0u64 && end <= 4114u64 -> {
+        end > 0u64 && end <= 4118u64 -> {
             blocks? select_attachment(media, @profile[..end], mib, controller, @paths)
         },
         _ -> {
@@ -408,9 +433,9 @@ machine select_attachment(
     terminates?
     reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
 {
-    mutable header: [u8; 4120];
+    mutable header: [u8; 4122];
     let end: u64 = |choice|::storage_header(@mutable header[..], options, mib, controller);
-    let flag: @[u8] = match end <= 4120u64 {
+    let flag: @[u8] = match end <= 4122u64 {
         true -> @header[..end],
         false -> ""
     };
@@ -459,18 +484,18 @@ machine resume_source(
     terminates?
     reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
 {
-    mutable options: [u8; 4110];
+    mutable options: [u8; 4114];
     let end: u64 = |choice|::board_header(@mutable options[..], flag, mib, false);
     mutable name: [u8; 4096];
     let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(first, @mutable name[..]);
     let bound: u64 = |snapshot|::MAX_IMAGE;
-    let saving: bool8 = flag.length >= 10u64 && |choice|::action(@flag[10..]).save;
+    let saving: bool8 = flag.length >= 14u64 && |choice|::action(@flag[14..]).save;
     let budget: |choice|::Budget = match arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 {
         true -> |choice|::budget(@name[..arg.length]),
         false -> |choice|::Budget { .. }
     };
     let result: i32 = match {
-        end < 14u64 || end > 4110u64 -> 2i32,
+        end < 18u64 || end > 4114u64 -> 2i32,
         arg in |args|::ArgumentRead::End -> blocks? |input|::checkpoint::<Resume>(@options[..end], bound),
         arg in |args|::ArgumentRead::Ok && arg.length > 12u64 && arg.length <= 4096u64 && |slice|::bytes_starts_with(@name[..arg.length], "--load-osad=") ->
             blocks? resume_external(first +% 1u64, @name[12..arg.length], budget, @options[..end], saving),
@@ -810,8 +835,8 @@ machine boot_media(
     profile.pit_shift = run.pit_shift;
     profile.days = run.days;
     profile.v2 = run.v2;
-    let options: @[u8] = match payload.length >= 10u64 {
-        true -> @payload[10..],
+    let options: @[u8] = match payload.length >= 14u64 {
+        true -> @payload[14..],
         false -> ""
     };
     let layout: |choice|::Layout = |choice|::split(options);
@@ -820,6 +845,7 @@ machine boot_media(
         false -> |choice|::Action { .. }
     };
     action.reboot = run.reboot;
+    action.on_budget = payload.length >= 14u64 && payload[10] != 0u8;
     action.spcr = payload.length >= 10u64 && (payload[9] & 1u8) != 0u8;
     action.dual = payload.length >= 9u64 && (payload[8] & 128u8) != 0u8;
     action.tablet = (payload.length >= 9u64 && (payload[8] & 64u8) != 0u8) || |snapshot|::header(image).tablet;
@@ -845,13 +871,18 @@ machine boot_media(
         false -> ""
     };
     mutable session: |shell|::Session = |shell|::Session { command: command, .. };
-    let ready: bool8 = match {
+    let initialized: bool8 = match {
         action.send && action.raw -> |shell|::start_send_raw(@mutable session),
         dialog && action.raw -> |shell|::start_dialog_raw(@mutable session),
         action.send -> |shell|::start_send(@mutable session),
         dialog -> |shell|::start_dialog(@mutable session),
         _ -> !serial || command.length != 0u64
     };
+    let ready: bool8 = initialized && payload.length >= 14u64 && (payload[10] != 2u8 || |shell|::resume_wait(
+        @mutable session,
+        (payload[11] as u64) | ((payload[12] as u64) << 8u64),
+        payload[13] as u64
+    ));
     let capture: bool8 = !serial && !action.save && layout.flag_size != 0u64;
     mutable plan: |schedule|::Plan = |schedule|::Plan { limit: budget, .. };
     let scheduled: bool8 = match {
@@ -864,6 +895,10 @@ machine boot_media(
     let valid: bool8 = budget > 0u64 && budget <= |choice|::MAX_STEPS && ready && scheduled;
     mutable empty: [u8; 1];
     let code_status: i32 = match {
+        initialized && !ready -> {
+            |stderr|::ErrorConsole::write_line("expected a wait start and an incomplete matching prefix in the original dialog");
+            2i32
+        },
         action.raw && !ready -> {
             |stderr|::ErrorConsole::write_line("expected nonempty LF-separated raw sends and waits ending with a wait. Supply CR explicitly for Enter");
             2i32
@@ -1172,6 +1207,7 @@ machine start_system<'s>(
                 dual: action.dual || saved.dual,
                 saving: saving,
                 on_stop: action.on_stop,
+                on_budget: action.on_budget,
                 follow: action.reboot,
                 base: base,
                 period: action.progress,
@@ -1353,10 +1389,15 @@ machine start_system<'s>(
             match {
                 saving && result == 3i32 && !memory.disk.drive.layout.exhausted -> {
                     mutable check: |savepoint|::Verification = |savepoint|::Verification { publish: true, detached: profile.detached, .. };
-                    match stop.dual {
+                    let rc: i32 = match stop.dual {
                         true -> |savepoint|::finish_pair(@board, @memory, @pair, base +% stop.elapsed, session.recent, @mutable check),
                         false -> |savepoint|::finish(@board, @memory, base +% stop.elapsed, session.recent, @mutable check)
-                    }
+                    };
+                    match rc == 0i32 && action.on_budget {
+                        true -> report_wait(session),
+                        false -> {}
+                    };
+                    rc
                 },
                 saving -> {
                     |stderr|::ErrorConsole::write_line("guest did not reach the requested long-mode checkpoint");
@@ -1401,6 +1442,41 @@ machine emit_vars(
     code
 }
 
+machine report_wait<'s>(
+    session: @|shell|::Session<'s>
+)
+    reaches |process|::StandardError
+{
+    match session.done {
+        true -> |stderr|::ErrorConsole::write_line("serial dialog matched"),
+        false -> {
+            |stderr|::ErrorConsole::write("serial dialog pending --save-on-budget=");
+            decimal(session.dialog.start, 1000u64);
+            |stderr|::ErrorConsole::write(",");
+            decimal(|waits|::matched_prefix(@session.dialog, session.command), 100u64);
+            |stderr|::ErrorConsole::write_line("");
+        }
+    };
+
+    machine decimal(
+        n: u64,
+        unit: u64
+    )
+        requires unit > 0u64
+        terminates by unit
+        reaches |process|::StandardError
+    {
+        match unit == 1u64 || n >= unit {
+            true -> |stderr|::ErrorConsole::write_byte(48i32 + ((n / unit) % 10u64) as i32),
+            false -> {}
+        };
+        transition unit >= 10u64 {
+            true -> decimal(n, unit / 10u64),
+            false -> {}
+        }
+    }
+}
+
 data Stop {
     dual: bool8;
     base: u64;
@@ -1408,6 +1484,7 @@ data Stop {
     next: u64;
     saving: bool8;
     on_stop: bool8;
+    on_budget: bool8;
     follow: bool8;
     elapsed: u64;
 }
@@ -1588,7 +1665,7 @@ machine execute<'m, 's>(
         |pc|::Event::Debug { debug_byte } -> |stderr|::ErrorConsole::write_byte(debug_byte as i32),
         _ -> {}
     };
-    match session.active {
+    match session.active && left != 0u64 {
         true -> |shell|::feed(session, @mutable board.devices),
         false -> {}
     };
@@ -1609,6 +1686,8 @@ machine execute<'m, 's>(
     transition {
         failed -> frame_failure(),
         missed -> refused(plan.limit -% left),
+        left == 0u64 && stop.on_budget && session.active -> incomplete_send(),
+        left == 0u64 && stop.saving && stop.on_budget && state.long_mode && session.dialog.enabled -> 3i32,
         left == 0u64 && stop.saving && session.command.length == 0u64 && state.long_mode -> 3i32,
         event in |pc|::Event::Reset && !restarted -> |diag|::reset(),
         event in |pc|::Event::PowerOff -> power_off(board.processor.retired, session),
@@ -1633,6 +1712,14 @@ machine execute<'m, 's>(
     {
         _ = |firmware|::stopped(state, board, reason, ram);
         3i32
+    }
+
+    machine incomplete_send(
+    ) -> i32
+        reaches |process|::StandardError
+    {
+        |stderr|::ErrorConsole::write_line("serial send still in progress at the budget boundary. Retry with more steps");
+        2i32
     }
 
     machine power_off<'c>(

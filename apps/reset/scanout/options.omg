@@ -130,6 +130,7 @@ public machine save_at(
 
 public data Action [copy] {
     dual: bool8;
+    on_budget: bool8;
     spcr: bool8;
     tablet: bool8;
     keyboard: bool8;
@@ -144,6 +145,54 @@ public data Action [copy] {
     send: bool8;
     raw: bool8;
     skip: u64;
+}
+
+public data Pause [copy] {
+    enabled: bool8;
+    resume: bool8;
+    invalid: bool8;
+    offset: u64;
+    prefix: u64;
+}
+
+public machine pause(
+    text: @[u8]
+) -> Pause
+    reaches none
+{
+    let exact: bool8 = |slice|::bytes_equal(text, "--save-on-budget");
+    let flag: bool8 = |slice|::bytes_starts_with(text, "--save-on-budget=");
+    let split: u64 = |slice|::find_byte(text, 44u8, 0u64);
+    let result: Pause = match {
+        exact -> Pause { enabled: true, .. },
+        !flag -> Pause { .. },
+        split > 17u64 && split < text.length && split + 1u64 < text.length -> {
+            let offset: u64 = decimal(@text[17..split]);
+            let prefix: u64 = decimal(@text[split + 1u64..]);
+            Pause {
+                enabled: true,
+                resume: true,
+                offset: offset,
+                prefix: prefix,
+                invalid: offset >= 4096u64 || prefix >= 128u64
+            }
+        },
+        _ -> Pause { invalid: true, .. }
+    };
+    result
+
+    machine decimal(
+        digits: @[u8]
+    ) -> u64
+        reaches none
+    {
+        let n: u64 = count(digits, "");
+        let valid: bool8 = n != 0u64 || |slice|::bytes_equal(digits, "0");
+        transition valid {
+            true -> n,
+            false -> 4096u64
+        }
+    }
 }
 
 // Bits 2..4 sit above the boot order and below the keyboard, tablet and SMP flags.

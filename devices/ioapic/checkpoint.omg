@@ -5,6 +5,7 @@ use {osemu_lapic}/lapic.omg;
 use ioapic.omg;
 
 public const SIZE: u64 = 304u64;
+public const LOCAL: u64 = 160u64;
 
 public machine save(
     local: @|lapic|::Local,
@@ -13,18 +14,48 @@ public machine save(
 ) -> bool8
     reaches none
 {
-    let ok: bool8 = out.length == SIZE && |lapic|::valid(local) && |ioapic|::valid(io);
+    let ok: bool8 = out.length == SIZE && |ioapic|::valid(io) && save_local(local, @mutable out[..LOCAL]);
     transition ok {
-        true -> encode(local, io, out),
+        true -> encode(io, out),
         false -> false
     }
 
     machine encode(
-        local: @|lapic|::Local,
         io: @|ioapic|::Controller,
         out: @mutable [u8]
     ) -> bool8
         requires out.length == SIZE
+        reaches none
+    {
+        |b|::store_u32_le(out, 160u64, io.id);
+        |b|::store_u32_le(out, 164u64, io.select as u32);
+        |b|::store_u32_le(out, 168u64, io.asserted);
+        |b|::store_u32_le(out, 172u64, io.electrical);
+        |b|::store_u32_le(out, 176u64, io.ready);
+        |b|::store_u32_le(out, 180u64, 0u32);
+        write_words(@io.route[..], @mutable out[184..280], 0u64);
+        copy_pins(@io.destination[..], @mutable out[280..304], 0u64);
+        true
+    }
+}
+
+public machine save_local(
+    local: @|lapic|::Local,
+    out: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let valid: bool8 = |lapic|::valid(local);
+    transition out.length == LOCAL && valid {
+        false -> false,
+        true -> store(local, out)
+    }
+
+    machine store(
+        local: @|lapic|::Local,
+        out: @mutable [u8]
+    ) -> bool8
+        requires out.length == LOCAL
         reaches none
     {
         out[0] = local.tpr;
@@ -44,14 +75,6 @@ public machine save(
         write_words(@local.irr[..], @mutable out[64..96], 0u64);
         write_words(@local.isr[..], @mutable out[96..128], 0u64);
         write_words(@local.tmr[..], @mutable out[128..160], 0u64);
-        |b|::store_u32_le(out, 160u64, io.id);
-        |b|::store_u32_le(out, 164u64, io.select as u32);
-        |b|::store_u32_le(out, 168u64, io.asserted);
-        |b|::store_u32_le(out, 172u64, io.electrical);
-        |b|::store_u32_le(out, 176u64, io.ready);
-        |b|::store_u32_le(out, 180u64, 0u32);
-        write_words(@io.route[..], @mutable out[184..280], 0u64);
-        copy_pins(@io.destination[..], @mutable out[280..304], 0u64);
         true
     }
 }
@@ -116,26 +139,22 @@ machine read_words(
     }
 }
 
-// Load the two halves together. Replaying the register writes here
-// would deliver interrupts, reset timer phase or lose remote IRR.
-public machine restore(
+public machine restore_local(
     local: @mutable |lapic|::Local,
-    io: @mutable |ioapic|::Controller,
     src: @[u8]
 ) -> bool8
     reaches none
 {
-    transition src.length == SIZE {
-        true -> decode(local, io, src),
-        false -> false
+    transition src.length == LOCAL {
+        false -> false,
+        true -> decode(local, src)
     }
 
     machine decode(
         local: @mutable |lapic|::Local,
-        io: @mutable |ioapic|::Controller,
         src: @[u8]
     ) -> bool8
-        requires src.length == SIZE
+        requires src.length == LOCAL
         reaches none
     {
         mutable a: |lapic|::Local = |lapic|::Local {
@@ -158,6 +177,39 @@ public machine restore(
         read_words(@mutable a.irr[..], @src[64..96], 0u64);
         read_words(@mutable a.isr[..], @src[96..128], 0u64);
         read_words(@mutable a.tmr[..], @src[128..160], 0u64);
+        let ok: bool8 = |lapic|::valid(@a);
+        match ok {
+            true -> {
+                $local = a;
+            },
+            false -> {}
+        };
+        ok
+    }
+}
+
+// Load the two halves together. Replaying the register writes here
+// would deliver interrupts, reset timer phase or lose remote IRR.
+public machine restore(
+    local: @mutable |lapic|::Local,
+    io: @mutable |ioapic|::Controller,
+    src: @[u8]
+) -> bool8
+    reaches none
+{
+    transition src.length == SIZE {
+        false -> false,
+        true -> decode(local, io, src)
+    }
+
+    machine decode(
+        local: @mutable |lapic|::Local,
+        io: @mutable |ioapic|::Controller,
+        src: @[u8]
+    ) -> bool8
+        requires src.length == SIZE
+        reaches none
+    {
         mutable c: |ioapic|::Controller = |ioapic|::Controller {
             id: |b|::load_u32_le(src, 160u64),
             select: src[164],
@@ -168,10 +220,12 @@ public machine restore(
         };
         read_words(@mutable c.route[..], @src[184..280], 0u64);
         copy_pins(@src[280..304], @mutable c.destination[..], 0u64);
-        let ok: bool8 = |b|::load_u32_le(src, 164u64) <= 255u32 && |b|::load_u32_le(src, 180u64) == 0u32 && |lapic|::valid(@a) && |ioapic|::valid(@c);
+        let ok: bool8 = |b|::load_u32_le(src, 164u64) <= 255u32 && |b|::load_u32_le(src, 180u64) == 0u32 && |ioapic|::valid(@c) && restore_local(
+            local,
+            @src[..LOCAL]
+        );
         match ok {
             true -> {
-                $local = a;
                 $io = c;
             },
             false -> {}

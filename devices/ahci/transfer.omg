@@ -7,12 +7,27 @@ use {omega}/language/core/collections/slice.omg;
 use {omega}/language/core/collections/byte_observation.omg as b;
 
 public const MAX_PRD: u64 = 256u64;
+public const INVALID: u64 = 0xffff_ffff_ffff_ffffu64;
+
+// A board translates complete physical spans into its packed RAM
+// storage. The callback must be stable and return INVALID for MMIO.
+public data Translate = machine(address: u64, bytes: u64) -> u64;
+
+public machine flat(
+    address: u64,
+    bytes: u64
+) -> u64
+    reaches none
+{
+    address
+}
 
 public data List [copy] {
     clb: u64;
     fb: u64;
     table: u64;
     count: u64;
+    wide: bool8;
 }
 
 public machine fits(
@@ -23,7 +38,27 @@ public machine fits(
     reaches none
 {
     let end: u64 = at +% amount;
-    end > at && end <= data.length && end <= 0x1_0000_0000u64
+    end > at && end <= data.length
+}
+
+public machine location<const Map: Translate>(
+    data: @[u8],
+    address: u64,
+    bytes: u64,
+    wide: bool8
+) -> u64
+    reaches none
+{
+    let end: u64 = address +% bytes;
+    let at: u64 = match end > address && (wide || end <= 0x1_0000_0000u64) {
+        true -> Map(address, bytes),
+        false -> INVALID
+    };
+    let ok: bool8 = fits(data, at, bytes);
+    transition ok {
+        true -> at,
+        false -> INVALID
+    }
 }
 
 public machine get(
@@ -67,9 +102,10 @@ data Entry [copy] {
     addr: u64;
     size: u64;
     ioc: bool8;
+    high: bool8;
 }
 
-machine entry(
+machine entry<const Map: Translate>(
     ram: @[u8],
     list: List,
     index: u64
@@ -77,14 +113,21 @@ machine entry(
     reaches none
 {
     let pos: u64 = list.table +% 128u64 +% index *% 16u64;
-    let addr: u64 = get(ram, pos) as u64;
+    let high: u32 = get(ram, pos +% 4u64);
+    let physical: u64 = (get(ram, pos) as u64) | ((high as u64) <<% 32u64);
     let flags: u32 = get(ram, pos +% 12u64);
     let n: u64 = ((flags & 0x3f_ffffu32) as u64) + 1u64;
     let range: u64 = 128u64 +% list.count *% 16u64;
-    let valid: bool8 = index < list.count && get(ram, pos +% 4u64) == 0u32 && (addr & 1u64) == 0u64 && (n & 1u64) == 0u64 && fits(ram, addr, n)
-        && apart(addr, n, list.clb, 1024u64) && apart(addr, n, list.fb, 256u64) && apart(addr, n, list.table, range);
+    let addr: u64 = location::<Map>(ram, physical, n, list.wide);
+    let valid: bool8 = index < list.count && (physical & 1u64) == 0u64 && (n & 1u64) == 0u64 && addr != INVALID && apart(addr, n, list.clb, 1024u64)
+        && apart(addr, n, list.fb, 256u64) && apart(addr, n, list.table, range);
     transition valid {
-        true -> Entry { addr: addr, size: n, ioc: (flags & 0x8000_0000u32) != 0u32 },
+        true -> Entry {
+                addr: addr,
+                size: n,
+                ioc: (flags & 0x8000_0000u32) != 0u32,
+                high: high != 0u32
+            },
         false -> Entry { .. }
     }
 }
@@ -92,9 +135,10 @@ machine entry(
 public data Check [copy] {
     valid: bool8;
     ioc: bool8;
+    high: bool8;
 }
 
-public machine validate(
+public machine validate<const Map: Translate>(
     ram: @[u8],
     list: List,
     amount: u64
@@ -102,7 +146,7 @@ public machine validate(
     reaches none
 {
     transition list.count <= MAX_PRD {
-        true -> walk(ram, list, list.count, amount, false),
+        true -> walk(ram, list, list.count, amount, false, false),
         false -> Check { .. }
     }
 
@@ -111,16 +155,17 @@ public machine validate(
         list: List,
         left: u64,
         bytes: u64,
-        ioc: bool8
+        ioc: bool8,
+        high: bool8
     ) -> Check
         terminates by left
         reaches none
     {
-        let e: Entry = entry(ram, list, list.count -% left);
+        let e: Entry = entry::<Map>(ram, list, list.count -% left);
         transition {
-            left == 0u64 -> Check { valid: bytes == 0u64, ioc: ioc },
+            left == 0u64 -> Check { valid: bytes == 0u64, ioc: ioc, high: high },
             e.size == 0u64 || e.size > bytes -> Check { .. },
-            _ -> walk(ram, list, left - 1u64, bytes - e.size, ioc || e.ioc)
+            _ -> walk(ram, list, left - 1u64, bytes - e.size, ioc || e.ioc, high || e.high)
         }
     }
 }
@@ -232,7 +277,7 @@ data Cursor [copy] {
     offset: u64;
 }
 
-machine move_sector(
+machine move_sector<const Map: Translate>(
     ram: @mutable [u8],
     list: List,
     p: @mutable Cursor,
@@ -244,7 +289,7 @@ machine move_sector(
     terminates by left
     reaches none
 {
-    let e: Entry = entry(@ram[..], list, p.index);
+    let e: Entry = entry::<Map>(@ram[..], list, p.index);
     let room: u64 = e.size -% p.offset;
     let n: u64 = match room < left {
         true -> room,
@@ -274,11 +319,11 @@ machine move_sector(
     transition {
         !ok || n == 0u64 || n > left -> false,
         n == left -> true,
-        _ -> move_sector(ram, list, p, data, write, left - n)
+        _ -> move_sector::<Map>(ram, list, p, data, write, left - n)
     }
 }
 
-public machine execute<'d>(
+public machine execute<'d, const Map: Translate>(
     disk: @mutable |ata|::Drive<'d>,
     ram: @mutable [u8],
     list: List,
@@ -324,7 +369,7 @@ public machine execute<'d>(
             sparse -> |sparse|::read(@disk.media[..], disk.layout, lba, data),
             _ -> |slice|::copy_bytes_range(@disk.media[..], data, offset, 0u64, 512u64)
         };
-        let moved: bool8 = ready && move_sector(ram, list, p, data, write, 512u64);
+        let moved: bool8 = ready && move_sector::<Map>(ram, list, p, data, write, 512u64);
         let ok: bool8 = match {
             !moved || !write -> moved,
             sparse -> |sparse|::write(disk.media, @mutable disk.layout, lba, @data[..]),

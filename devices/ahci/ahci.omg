@@ -1,4 +1,4 @@
-// Single implemented SATA port, 32-bit ABAR and DMA, legacy INTx.
+// Single implemented SATA port, 32-bit ABAR, 32/64-bit DMA, legacy INTx.
 // Both RAM and drive storage belong to the caller. Commands complete at
 // the deterministic issue boundary. Unavailable features are not offered.
 use {osemu_ata}/ata.omg;
@@ -17,7 +17,9 @@ public data Controller [copy] {
     ghc: u32;
     pending: u32;
     clb: u32;
+    clbu: u32;
     fb: u32;
+    fbu: u32;
     status: u32;
     enable: u32;
     cmd: u32;
@@ -27,6 +29,8 @@ public data Controller [copy] {
     present: bool8;
     initial: bool8;
     failed: bool8;
+    wide: bool8;
+    high_transfers: u64;
     last: u8;
     issued: u64;
     errors: u64;
@@ -60,6 +64,16 @@ public machine interrupt(
     reaches none
 {
     c.pending != 0u32 && (c.ghc & 2u32) != 0u32 && (c.command & 0x400u32) == 0u32
+}
+
+public machine reset64(
+    present: bool8
+) -> Controller
+    reaches none
+{
+    mutable c: Controller = reset(present);
+    c.wide = true;
+    c
 }
 
 machine mask(
@@ -162,13 +176,16 @@ public machine read(
 {
     let up: bool8 = linked(c);
     transition {
+        offset == 0u32 && c.wide -> 0x8020_1f00u32,
         offset == 0u32 -> 0x0020_1f00u32,
         offset == 4u32 -> c.ghc,
         offset == 8u32 -> c.pending,
         offset == 12u32 -> 1u32,
         offset == 16u32 -> 0x0001_0301u32,
         offset == 0x100u32 -> c.clb,
+        offset == 0x104u32 -> c.clbu,
         offset == 0x108u32 -> c.fb,
+        offset == 0x10cu32 -> c.fbu,
         offset == 0x110u32 -> c.status,
         offset == 0x114u32 -> c.enable,
         offset == 0x118u32 -> c.cmd,
@@ -182,7 +199,7 @@ public machine read(
     }
 }
 
-machine receive(
+machine receive<const Map: |dma|::Translate>(
     c: @mutable Controller,
     ram: @mutable [u8],
     signature: bool8,
@@ -191,8 +208,9 @@ machine receive(
 )
     reaches none
 {
-    let base: u64 = c.fb as u64;
-    let ready: bool8 = (c.command & 4u32) != 0u32 && (c.cmd & 16u32) != 0u32 && |dma|::fits(@ram[..], base, 256u64);
+    let address: u64 = (c.fb as u64) | ((c.fbu as u64) <<% 32u64);
+    let base: u64 = |dma|::location::<Map>(@ram[..], address, 256u64, c.wide);
+    let ready: bool8 = (c.command & 4u32) != 0u32 && (c.cmd & 16u32) != 0u32 && base != |dma|::INVALID;
     let flag: u32 = match signature {
         true -> 0x34u32,
         false -> 0x4034u32
@@ -232,7 +250,7 @@ machine receive(
     };
 }
 
-machine issue<'d>(
+machine issue<'d, const Map: |dma|::Translate>(
     c: @mutable Controller,
     ram: @mutable [u8],
     disk: @mutable |ata|::Drive<'d>,
@@ -248,13 +266,15 @@ machine issue<'d>(
     let run: bool8 = left > 0u64 && (bits & bit) != 0u32;
     match run {
         true -> {
-            let result: |command|::Result = |command|::execute(disk, ram, c.clb as u64, c.fb as u64, slot);
+            let list: u64 = (c.clb as u64) | ((c.clbu as u64) <<% 32u64);
+            let fis: u64 = (c.fb as u64) | ((c.fbu as u64) <<% 32u64);
+            let result: |command|::Result = |command|::execute::<Map>(disk, ram, list, fis, slot, c.wide);
             c.issued = c.issued +% 1u64;
             c.last = result.opcode;
             c.tfd = result.tfd;
             c.status = c.status | result.cause;
             match (result.cause & |command|::HBFS) == 0u32 {
-                true -> receive(c, ram, result.reset, (result.cause & |command|::PSS) != 0u32, result.power),
+                true -> receive::<Map>(c, ram, result.reset, (result.cause & |command|::PSS) != 0u32, result.power),
                 false -> {}
             };
             match (result.cause & (|command|::HBFS | |command|::TFES)) != 0u32 {
@@ -264,6 +284,12 @@ machine issue<'d>(
                 },
                 false -> {
                     c.ci = c.ci & (bit ^ 0xffff_ffffu32);
+                    match result.high && result.opcode != 0xecu8 {
+                        true -> {
+                            c.high_transfers = c.high_transfers +% 1u64;
+                        },
+                        false -> {}
+                    };
                     match {
                         result.write -> {
                             c.written_bytes = c.written_bytes +% result.bytes;
@@ -280,11 +306,23 @@ machine issue<'d>(
     };
     transition {
         left == 0u64 || c.ci == 0u32 || (c.status & 0x6000_0000u32) != 0u32 -> {},
-        _ -> issue(c, ram, disk, bits, left - 1u64)
+        _ -> issue::<Map>(c, ram, disk, bits, left - 1u64)
     }
 }
 
 public machine write<'d>(
+    c: @mutable Controller,
+    ram: @mutable [u8],
+    disk: @mutable |ata|::Drive<'d>,
+    offset: u32,
+    value: u32
+)
+    reaches none
+{
+    write_mapped::<|dma|::flat>(c, ram, disk, offset, value)
+}
+
+public machine write_mapped<'d, const Map: |dma|::Translate>(
     c: @mutable Controller,
     ram: @mutable [u8],
     disk: @mutable |ata|::Drive<'d>,
@@ -301,7 +339,9 @@ public machine write<'d>(
                     let bar: u32 = c.bar;
                     let line: u8 = c.line;
                     let present: bool8 = c.present;
+                    let wide: bool8 = c.wide;
                     $c = reset(present);
+                    c.wide = wide;
                     c.command = cmd;
                     c.bar = bar;
                     c.line = line;
@@ -317,8 +357,20 @@ public machine write<'d>(
         0x100u32 -> {
             c.clb = value & 0xffff_fc00u32;
         },
+        0x104u32 -> {
+            c.clbu = match c.wide {
+                true -> value,
+                false -> 0u32
+            };
+        },
         0x108u32 -> {
             c.fb = value & 0xffff_ff00u32;
+        },
+        0x10cu32 -> {
+            c.fbu = match c.wide {
+                true -> value,
+                false -> 0u32
+            };
         },
         0x110u32 -> {
             c.status = c.status & (value ^ 0xffff_ffffu32);
@@ -367,14 +419,14 @@ public machine write<'d>(
     };
     let ready: bool8 = linked(@$c) && (c.cmd & 16u32) != 0u32;
     match ready && c.initial && (c.command & 4u32) != 0u32 {
-        true -> receive(c, ram, true, false, false),
+        true -> receive::<Map>(c, ram, true, false, false),
         false -> {}
     };
     match ready && !c.failed && (c.cmd & 1u32) != 0u32 && c.ci != 0u32 && (c.status & 0x6000_0000u32) == 0u32 {
         true -> {
             let bits: u32 = c.ci;
             match (c.command & 4u32) != 0u32 {
-                true -> issue(c, ram, disk, bits, 32u64),
+                true -> issue::<Map>(c, ram, disk, bits, 32u64),
                 false -> {
                     c.status = c.status | |command|::HBFS;
                     c.failed = true;

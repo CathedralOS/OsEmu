@@ -78,6 +78,29 @@ The exported disk contained one allocated page and measured 68,096
 bytes. SHA-256 was
 `33a2ffcfdb5c3c79ac67539621fe212da00cb3dcc19b7d90d0e1fb3b5b132e00`.
 
+## Restore with 64-bit DMA
+
+On cold boots with more than 3 GiB of RAM, the controller advertises
+64-bit DMA. Reboot the exported disk with 4 GiB installed.
+
+```
+build/reset/osemu_reset --ram=4096 --ahci \
+  '--shell=b=/bin/busybox; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b mount -t devtmpfs devtmpfs /dev; $b modprobe sd_mod; $b dd if=/dev/sda bs=512 skip=134217727 count=1 | $b hexdump -C' \
+  --sparse=64,256 --cdrom build/bridge.iso "$VARS" build/sata.osad \
+  < "$CODE" > build/sata-reload.serial 2> build/sata-reload.log
+```
+
+The Alpine kernel saw a high RAM bank at `0x100000000–0x13fffffff`
+and reported the `64bit` flag. The guest read back `SATA-COLD` from
+sector 134,217,727. The log showed two successful disk commands with
+payloads above 4 GiB, 8,192 bytes read and zero errors. The
+`high transfers` counter excludes IDENTIFY and counts each successful
+read or write once if any of its payload descriptors used a nonzero
+upper address. A second 4 GiB boot wrote 512 KiB starting at sector
+8192, replaced the first nine bytes with `HIGH-DMA` and LF, dropped
+the page cache and read the marker back. It recorded five high
+transfers with zero errors.
+
 ## Device model
 
 The [PCI and MMIO model](ahci.omg) implements the register layout
@@ -98,7 +121,12 @@ FIS area. A failed command latches a task file or host bus error.
 Stop the engine and clear the error before reusing the slot.
 
 The [transfer engine](transfer.omg) accepts up to 256 physical region
-descriptors with 32-bit DMA addresses. It checks all descriptors and
+descriptors. Direct Linux and low-memory cold boots use 32-bit DMA.
+Cold high-memory boots use 64-bit command lists, received FIS areas,
+command tables and payload buffers. The board translates each whole
+span through [the PC RAM map](../../machines/pc/physical.omg). A
+single span cannot cross the PCI hole, though one scatter/gather
+list can mix low and high buffers. It checks all descriptors and
 the complete disk range before moving any payload. Each segment must
 be word aligned and even in length. The combined byte count must
 match the requested transfer. Buffers overlapping the command list,
@@ -109,10 +137,8 @@ existing drive geometry. Sparse writes check the whole page budget
 before committing the first sector.
 
 The profile omits NCQ, SATA optical drives, MSI, power transitions,
-hotplug, port multipliers and 64-bit DMA. The cold PC limits DMA to
-the low RAM bank and never exposes packed high memory through the
-PCI hole. Linux can log a link power management warning and keep the
-port at full power. Windows remains unverified.
+hotplug and port multipliers. Linux can log a link power management
+warning and keep the port at full power. Windows remains unverified.
 
 ```
 omega build --compare-tests devices/ahci/build.omg

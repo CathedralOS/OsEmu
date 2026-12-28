@@ -425,6 +425,43 @@ machine test_cold_sata_pci_dma_irq()
     expect((system.io.asserted & 0x800u32) == 0u32 && !|ahci|::interrupt(@system.sata));
 }
 
+machine test_cold_sata_high_addresses()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    storage.disk[0] = 0x7fu8;
+    mutable system: |cold|::System = fixture(@mutable storage);
+    system.sata = |ahci|::reset64(true);
+    system.sata.command = 6u32;
+    let base: u64 = |ahci|::BASE as u64;
+    mutable read: |bus|::BusAccess64 = transaction(base, |bus|::BusWidth::Word32);
+    read.kind = |bus|::BusAccessKind::DataRead;
+    expect((|cold|::read(@mutable system, read).value & 0x80000000u64) != 0u64);
+    write_mmio(@mutable system, base +% 0x100u64, 0x400u64);
+    write_mmio(@mutable system, base +% 0x108u64, 0x800u64);
+    write_mmio(@mutable system, base +% 0x118u64, 0x11u64);
+    write_mmio(@mutable system, 0x400u64, 0x10005u64);
+    write_mmio(@mutable system, 0x408u64, 0x1000u64);
+    write_mmio(@mutable system, 0x1000u64, 0x00c88027u64);
+    write_mmio(@mutable system, 0x1004u64, 0x40000000u64);
+    write_mmio(@mutable system, 0x100cu64, 1u64);
+    write_mmio(@mutable system, 0x1080u64, 0x1800u64);
+    write_mmio(@mutable system, 0x1084u64, 1u64);
+    write_mmio(@mutable system, 0x108cu64, 511u64);
+    // A high physical page outside installed RAM must hit a bus fault.
+    // Truncation would silently overwrite the low page at 0x1800.
+    write_mmio(@mutable system, base +% 0x138u64, 1u64);
+    expect(system.sata.failed && system.sata.status == 0x20000000u32 && system.sata.high_transfers == 0u64);
+    expect(|cold|::read(@mutable system, transaction(0x1800u64, |bus|::BusWidth::Byte8)).value == 0u64);
+    write_mmio(@mutable system, base +% 0x118u64, 0x10u64);
+    write_mmio(@mutable system, base +% 0x110u64, 0x20000000u64);
+    write_mmio(@mutable system, base +% 0x118u64, 0x11u64);
+    write_mmio(@mutable system, 0x1080u64, 0xbfffff00u64);
+    write_mmio(@mutable system, 0x1084u64, 0u64);
+    write_mmio(@mutable system, base +% 0x138u64, 1u64);
+    expect(system.sata.failed && system.sata.errors == 2u64 && system.sata.read_bytes == 0u64);
+}
+
 machine write_mmio<'m>(
     system: @mutable |cold|::System<'m>,
     address: u64,

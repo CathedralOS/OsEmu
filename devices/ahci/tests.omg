@@ -276,3 +276,82 @@ machine invalid_descriptors()
     |ahci|::write(@mutable c, @mutable ram[..], @mutable d, 0x138u32, 1u32);
     check(c.status == 0x20000000u32 && c.failed);
 }
+
+// Keep the real 4 GiB high base but shrink the low bank to one page
+// so both test engines can exercise non-contiguous physical memory.
+machine bank(
+    address: u64,
+    bytes: u64
+) -> u64
+    reaches none
+{
+    transition {
+        address >= 0x100000000u64 -> address - 0xfffff000u64,
+        address < 4096u64 && bytes <= 4096u64 - address -> address,
+        _ -> |transfer|::INVALID
+    }
+}
+
+machine high_dma()
+    satisfies AhciTests::run
+{
+    mutable ram: [u8; 16384];
+    mutable media: [u8; 4096];
+    mutable d: |ata|::Drive = |ata|::attach(@mutable media[..]);
+    mutable c: |ahci|::Controller = |ahci|::reset64(true);
+    check((|ahci|::read(@c, 0u32) & 0x80000000u32) != 0u32);
+    check(|ahci|::config_write(@mutable c, 4u8, 2u8, 6u32));
+    |ahci|::write_mapped::<bank>(@mutable c, @mutable ram[..], @mutable d, 0x100u32, 0x400u32);
+    |ahci|::write_mapped::<bank>(@mutable c, @mutable ram[..], @mutable d, 0x104u32, 1u32);
+    |ahci|::write_mapped::<bank>(@mutable c, @mutable ram[..], @mutable d, 0x108u32, 0x800u32);
+    |ahci|::write_mapped::<bank>(@mutable c, @mutable ram[..], @mutable d, 0x10cu32, 1u32);
+    |ahci|::write_mapped::<bank>(@mutable c, @mutable ram[..], @mutable d, 0x118u32, 0x11u32);
+    check(|transfer|::get(@ram[..], 0x1840u64) == 0x00500034u32 && ram[0x840] == 0u8);
+    // Command list, received FIS and command table all live above 4 GiB.
+    // A two-entry list gathers the first 256 bytes from low memory and
+    // the other 256 from above 4 GiB into one disk sector.
+    |transfer|::put(@mutable ram[..], 0x1400u64, 0x20045u32);
+    |transfer|::put(@mutable ram[..], 0x1408u64, 0x1000u32);
+    |transfer|::put(@mutable ram[..], 0x140cu64, 1u32);
+    |transfer|::put(@mutable ram[..], 0x2000u64, 0x358027u32);
+    |transfer|::put(@mutable ram[..], 0x2004u64, 0x40000001u32);
+    |transfer|::put(@mutable ram[..], 0x200cu64, 1u32);
+    |transfer|::put(@mutable ram[..], 0x2080u64, 0x600u32);
+    |transfer|::put(@mutable ram[..], 0x208cu64, 255u32);
+    |transfer|::put(@mutable ram[..], 0x2090u64, 0x2000u32);
+    |transfer|::put(@mutable ram[..], 0x2094u64, 1u32);
+    |transfer|::put(@mutable ram[..], 0x209cu64, 255u32);
+    ram[0x600] = 0x35u8;
+    ram[0x30ff] = 0x88u8;
+    |ahci|::write_mapped::<bank>(@mutable c, @mutable ram[..], @mutable d, 0x138u32, 1u32);
+    check(c.tfd == 0x50u32 && c.high_transfers == 1u64 && c.written_bytes == 512u64);
+    check(|transfer|::get(@ram[..], 0x1404u64) == 512u32 && ram[0x404] == 0u8);
+    check(|transfer|::get(@ram[..], 0x1840u64) == 0x00504034u32 && ram[0x840] == 0u8);
+    |transfer|::put(@mutable ram[..], 0x1400u64, 0x20005u32);
+    |transfer|::put(@mutable ram[..], 0x2000u64, 0x258027u32);
+    ram[0x600] = 0u8;
+    ram[0x30ff] = 0u8;
+    |ahci|::write_mapped::<bank>(@mutable c, @mutable ram[..], @mutable d, 0x138u32, 1u32);
+    check(c.read_bytes == 512u64 && c.high_transfers == 2u64 && ram[0x600] == 0x35u8 && ram[0x30ff] == 0x88u8);
+    // An address in the hole must not alias the packed high bank.
+    |transfer|::put(@mutable ram[..], 0x2094u64, 0u32);
+    ram[0x600] = 0x11u8;
+    |ahci|::write_mapped::<bank>(@mutable c, @mutable ram[..], @mutable d, 0x138u32, 1u32);
+    check(c.failed && c.errors == 1u64 && ram[0x600] == 0x11u8 && c.high_transfers == 2u64);
+    |ahci|::write_mapped::<bank>(@mutable c, @mutable ram[..], @mutable d, 4u32, 1u32);
+    check(c.wide && c.fbu == 0u32 && c.clbu == 0u32 && !c.failed);
+}
+
+machine high_ranges()
+    satisfies AhciTests::run
+{
+    mutable ram: [u8; 16384];
+    check(|transfer|::location::<bank>(@ram[..], 0xf00u64, 256u64, true) == 0xf00u64);
+    check(|transfer|::location::<bank>(@ram[..], 0xf00u64, 258u64, true) == |transfer|::INVALID);
+    check(|transfer|::location::<bank>(@ram[..], 0x100000000u64, 512u64, true) == 4096u64);
+    check(|transfer|::location::<bank>(@ram[..], 0x100000000u64, 512u64, false) == |transfer|::INVALID);
+    check(|transfer|::location::<bank>(@ram[..], 0x100002e00u64, 512u64, true) == 0x3e00u64);
+    check(|transfer|::location::<bank>(@ram[..], 0x100002e02u64, 512u64, true) == |transfer|::INVALID);
+    check(|transfer|::location::<bank>(@ram[..], 0xffffffffffffff00u64, 512u64, true) == |transfer|::INVALID);
+    check(|transfer|::location::<bank>(@ram[..], 0x100000000u64, 0u64, true) == |transfer|::INVALID);
+}

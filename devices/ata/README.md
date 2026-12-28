@@ -20,7 +20,7 @@ and [PIO transfer contract](https://github.com/CathedralOS/Cathedral/blob/fcfec0
 The board feeds the interrupt pin to IRQ15 after each handled transfer.
 The controller implements IDENTIFY DEVICE, READ SECTORS, WRITE SECTORS
 and FLUSH CACHE. The count byte encodes 1–256 sectors, with zero selecting
-256. The complete LBA range must fit before the first transfer. A write
+256. The complete sector range must fit before the first transfer. A write
 updates the image only after word 256. Reset or an interrupted command
 discards the unfinished sector and preserves earlier complete sectors.
 
@@ -39,6 +39,34 @@ zero) or an accepted media transfer wakes it. CHECK POWER MODE (E5h)
 reports 00h in the sector count while parked and FFh otherwise.
 IDENTIFY, flush, software reset and a rejected range or capacity
 check preserve the power state. There is no synthetic spin-up delay.
+
+## Cylinder, head and sector addressing
+
+Clear drive/head bit 6 to use [CHS](geometry.omg) on the ISA master
+or either PIIX disk. READ SECTORS (20h or 21h), WRITE SECTORS (30h
+or 31h), READ VERIFY and the optional PIIX DMA commands accept this
+form. Extended commands require LBA. The controller checks the cylinder,
+zero-based head, one-based sector and full transfer span before starting.
+Crossing a track advances the head, then the cylinder after the last head.
+
+IDENTIFY words 1, 3 and 6 report the nominal geometry. A disk of at
+least 1,008 sectors uses 16 heads and 63 sectors per track. Smaller
+images use as many full 63-sector tracks as fit, or one shorter track.
+The CHS region covers whole cylinders within the first 16,514,064
+sectors, up to 65,535 cylinders. LBA retains access to any tail.
+No partition table or host disk geometry enters this calculation.
+
+INITIALIZE DEVICE PARAMETERS (91h) selects 1–16 heads via the low
+drive/head nibble plus one and 1–255 sectors per track via the count
+register. Word 53 bit 0 validates the current geometry in words 54–56
+and its capacity in words 57–58. A zero count or a geometry without
+a full cylinder fails with ABRT and clears this validity bit. Media
+access then returns IDNF, including LBA requests, until a supported
+translation or reset restores access. These rules follow
+[ATA/ATAPI-4 §8.16](https://1-2-8.net/mwva/karas/ATAPI.PDF#page=125).
+
+The [boot-sector probe](../../tools/chs-probe/) checks a read through
+a cylinder boundary and changes translation before the next read.
 
 ## SMART health data
 
@@ -128,7 +156,7 @@ and cold boot examples.
 
 Operations complete synchronously. FLUSH CACHE acknowledges completion
 to the supplied in-memory image. Persistence across host failure requires
-a separate storage provider. The ISA profile omits CHS, DMA,
+a separate storage provider. The ISA profile omits DMA,
 ATAPI, a second device, media latency and write caching. Unsupported
 commands set the guest error register. Unsupported access widths and
 ports propagate to the caller.

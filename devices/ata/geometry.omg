@@ -1,0 +1,153 @@
+// ATA-4 CHS translation. Store heads in the upper byte and sectors per
+// track in the lower byte. Zero is the reset state, including old saves.
+public const FAILED: u16 = 0xffffu16;
+const LIMIT: u64 = 16514064u64;
+
+machine heads(
+    g: u16
+) -> u64
+    reaches none
+{
+    (g >> 8u16) as u64
+}
+
+machine track(
+    g: u16
+) -> u64
+    reaches none
+{
+    (g & 255u16) as u64
+}
+
+public machine nominal(
+    total: u64
+) -> u16
+    reaches none
+{
+    transition {
+        total == 0u64 -> FAILED,
+        total < 63u64 -> 0x100u16 | ((total & 255u64) as u16),
+        total < 1008u64 -> ((((total / 63u64) & 255u64) as u16) <<% 8u16) | 63u16,
+        _ -> 0x103fu16
+    }
+}
+
+machine cylinders(
+    total: u64,
+    g: u16
+) -> u64
+    reaches none
+{
+    let sectors: u64 = match total > LIMIT {
+        true -> LIMIT,
+        false -> total
+    };
+    let width: u64 = heads(g) *% track(g);
+    let count: u64 = match width == 0u64 || heads(g) > 16u64 {
+        true -> 0u64,
+        false -> sectors / width
+    };
+    transition {
+        count > 65535u64 -> 65535u64,
+        _ -> count
+    }
+}
+
+public machine capacity(
+    total: u64,
+    g: u16
+) -> u64
+    reaches none
+{
+    cylinders(total, g) *% heads(g) *% track(g)
+}
+
+public machine valid(
+    total: u64,
+    g: u16
+) -> bool8
+    reaches none
+{
+    g == 0u16 || g == FAILED || cylinders(total, g) > 0u64
+}
+
+public machine select(
+    total: u64,
+    raw: u64,
+    count: u8
+) -> u16
+    reaches none
+{
+    let number: u16 = (((raw >> 24u64) & 15u64) as u16) +% 1u16;
+    let g: u16 = (number <<% 8u16) | (count as u16);
+    let possible: bool8 = cylinders(total, g) != 0u64;
+    transition possible {
+        true -> g,
+        false -> FAILED
+    }
+}
+
+// The enclosing span check rejects invalid sectors, heads and cylinders.
+// Reject out-of-range fields before linearizing, so none can alias a
+// valid sector of the next track.
+public machine decode(
+    g: u16,
+    raw: u64
+) -> u64
+    reaches none
+{
+    let sector: u64 = raw & 255u64;
+    let head: u64 = (raw >> 24u64) & 15u64;
+    let cylinder: u64 = (raw >> 8u64) & 65535u64;
+    let count: u64 = heads(g);
+    let width: u64 = track(g);
+    transition {
+        sector == 0u64 || sector > width || head >= count || count > 16u64 -> 0xffffffffffffffffu64,
+        _ -> (cylinder *% count +% head) *% width +% (sector -% 1u64)
+    }
+}
+
+public machine encode(
+    g: u16,
+    next: u64
+) -> u64
+    reaches none
+{
+    let width: u64 = track(g);
+    let count: u64 = heads(g);
+    let result: u64 = match {
+        width == 0u64 || count == 0u64 || count > 16u64 -> 0u64,
+        _ -> {
+            let row: u64 = next / width;
+            ((row % count) <<% 24u64) | (((row / count) & 65535u64) <<% 8u64) | ((next % width) +% 1u64)
+        }
+    };
+    result
+}
+
+// Preserve a pre-CHS checkpoint taken partway through IDENTIFY. The next
+// command latches the nominal geometry.
+public machine identify(
+    g: u16,
+    index: u64,
+    total: u64,
+    original: u16
+) -> u16
+    reaches none
+{
+    let result: u16 = match {
+        g == 0u16 -> original,
+        index == 1u64 -> (cylinders(total, nominal(total)) & 65535u64) as u16,
+        index == 3u64 -> nominal(total) >> 8u16,
+        index == 6u64 -> nominal(total) & 255u16,
+        g == FAILED -> original,
+        index == 53u64 -> original | 1u16,
+        index == 54u64 -> (cylinders(total, g) & 65535u64) as u16,
+        index == 55u64 -> g >> 8u16,
+        index == 56u64 -> g & 255u16,
+        index == 57u64 -> (capacity(total, g) & 65535u64) as u16,
+        index == 58u64 -> ((capacity(total, g) >> 16u64) & 65535u64) as u16,
+        _ -> original
+    };
+    result
+}

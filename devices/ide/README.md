@@ -81,7 +81,7 @@ occupies the last eight. The channel registers are as follows.
 | 4 | Dword-aligned physical region descriptor table pointer |
 
 The [engine](bus_master.omg) accepts either order of START and the
-ATA command. It processes READ DMA (C8h), WRITE DMA (CAh), READ DMA
+ATA command. It processes READ DMA (C8h or C9h), WRITE DMA (CAh or CBh), READ DMA
 EXT (25h) and WRITE DMA EXT (35h). The [descriptor walk](prd.omg)
 checks the complete transfer before copying. Each descriptor holds a
 32-bit address, a 16-bit even byte count with zero meaning 64 KiB,
@@ -159,8 +159,10 @@ firmware setup and checkpoint check.
 
 The default PIO-only profile leaves programming-interface bit 7 clear and exposes
 no bus-master BAR, DMA or UDMA controls. IDETIM and SIDETIM retain writable
-timing bits without introducing transfer latency. Native PCI IDE mode,
-CHS and host persistence are outside this implementation. See the
+timing bits without introducing transfer latency. Both PIO and DMA
+disk transfers use the [ATA CHS translator](../ata/#cylinder-head-and-sector-addressing)
+when drive/head bit 6 is clear. Native PCI IDE mode and host persistence
+are outside this implementation. See the
 [Intel PIIX4 data sheet](https://0x04.net/~mwk/doc/intel/82371ab.pdf#page=89)
 for function 1 register definitions.
 

@@ -87,6 +87,48 @@ machine begin<'d>(
     check(|ide|::write(ctl, base +% 7u16, 1u8, opcode));
 }
 
+machine chs_resume()
+    satisfies StorageStateTests::run
+{
+    mutable a: [u8; 4096];
+    a[1538] = 0x33u8;
+    mutable disk: |ide|::Controller = |ide|::attach(@mutable a[..]);
+    disk.fixed_ports = true;
+    mutable sata: |ahci|::Controller = |ahci|::reset(false);
+    mutable optical: |ahci|::Controller = |pair|::optical(false);
+    mutable saved: [u8; 2048];
+    check(|ide|::write(@mutable disk, 0x1f6u16, 1u8, 0xa1u32));
+    check(|ide|::write(@mutable disk, 0x1f2u16, 1u8, 2u32));
+    check(|ide|::write(@mutable disk, 0x1f7u16, 1u8, 0x91u32));
+    check(|ide|::write(@mutable disk, 0x1f3u16, 1u8, 2u32));
+    check(|ide|::write(@mutable disk, 0x1f7u16, 1u8, 0x20u32));
+    _ = |ide|::read(@mutable disk, 0x1f0u16, 2u8);
+    check(|record|::save(@disk, @sata, @optical, 0u64, @mutable saved[..]));
+    check(saved[315] == 2u8 && saved[316] == 2u8);
+    check(|ide|::write(@mutable disk, 0x3f6u16, 1u8, 4u32));
+    saved[316] = 1u8;
+    check(!|record|::restore(@mutable disk, @mutable sata, @mutable optical, 0u64, @saved[..]));
+    saved[316] = 17u8;
+    check(!|record|::restore(@mutable disk, @mutable sata, @mutable optical, 0u64, @saved[..]));
+    saved[316] = 2u8;
+    saved[315] = 0u8;
+    check(!|record|::restore(@mutable disk, @mutable sata, @mutable optical, 0u64, @saved[..]));
+    check(disk.drive.controller.geometry == 0u16 && disk.drive.controller.status == 0x80u8);
+    saved[315] = 2u8;
+    check(|record|::restore(@mutable disk, @mutable sata, @mutable optical, 0u64, @saved[..]));
+    check(disk.drive.controller.geometry == 0x202u16 && |ide|::read(@mutable disk, 0x1f0u16, 2u8).value == 0x33u32);
+    check(|ide|::write(@mutable disk, 0x3f6u16, 1u8, 4u32));
+    check(|ide|::write(@mutable disk, 0x3f6u16, 1u8, 0u32));
+    // An old in-flight identity must complete with the original geometry words.
+    check(|ide|::write(@mutable disk, 0x1f7u16, 1u8, 0xecu32));
+    _ = |ide|::read(@mutable disk, 0x1f0u16, 2u8);
+    check(|record|::save(@disk, @sata, @optical, 0u64, @mutable saved[..]));
+    saved[315] = 0u8;
+    saved[316] = 0u8;
+    check(|record|::restore(@mutable disk, @mutable sata, @mutable optical, 0u64, @saved[..]));
+    check(|ide|::read(@mutable disk, 0x1f0u16, 2u8).value == 0u32);
+}
+
 machine raw_pair()
     satisfies StorageStateTests::run
 {

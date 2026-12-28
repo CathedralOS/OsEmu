@@ -101,7 +101,7 @@ binding rules apply.
   of that image as `disc_bytes`.
 
 The task file includes the command phase, interrupt latch, current
-LBA, count and word cursor. Only a pending PIO write serializes data,
+LBA or CHS address, count and word cursor. Only a pending PIO write serializes data,
 and only the words received so far. A partial sparse read rebuilds
 its sector from the restored medium. The [tests](tests.omg) resume
 both channels during transfers, finish a sector after 255 words,
@@ -122,6 +122,14 @@ Zero preserves the original disk profile in older records. Phase 4
 represents a partial SMART page read. Restore checks the signature,
 feature, cursor and enable state before regenerating the exact page.
 The raw image and OSAD format are unchanged.
+
+ATA slot bytes 59 and 60 hold the current sectors per track and head
+count, respectively. Both zero means reset state, including a legacy
+save in the middle of IDENTIFY. Two FFh bytes preserve a failed
+INITIALIZE DEVICE PARAMETERS command. Restore rejects invalid
+geometry, an active CHS request without a usable translation and a
+remaining span past the last full cylinder. The unused PIIX task file
+of an AHCI disk must retain zeroes in these fields.
 
 ## SATA recovery
 

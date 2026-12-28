@@ -2,6 +2,7 @@
 // or sparse arena. PIO transfers are synchronous and publish one complete sector
 // at a time. There is no write cache between this controller and its image.
 use {omega}/language/core/collections/slice.omg;
+use geometry.omg;
 use identify.omg;
 use smart.omg;
 use sparse.omg;
@@ -29,6 +30,7 @@ public data Controller [copy] {
     head: u8;
     count: u8;
     lba: u64;
+    geometry: u16;
     // Every write to a count or address register shifts its old byte
     // into the high bank. Extended commands ignore the head nibble.
     count_high: u8;
@@ -83,6 +85,7 @@ public machine reset(
         head: 0xA0u8,
         count: 1u8,
         lba: 1u64,
+        geometry: 0u16,
         count_high: 0u8,
         lba_high: 0u32,
         extended: false,
@@ -160,9 +163,10 @@ public machine address(
 ) -> u64
     reaches none
 {
-    transition task.extended {
-        true -> ((task.lba_high as u64) <<% 24u64) | (task.lba & 0x00ff_ffffu64),
-        false -> task.lba
+    transition {
+        task.extended -> ((task.lba_high as u64) <<% 24u64) | (task.lba & 0x00ff_ffffu64),
+        (task.head & 64u8) != 0u8 -> task.lba,
+        _ -> |geometry|::decode(task.geometry, task.lba)
     }
 }
 
@@ -189,6 +193,20 @@ public machine in_range(
     reaches none
 {
     first < total && count != 0u64 && count <= total - first && (extended || (first <= |sparse|::LBA28_SECTORS && count - 1u64 <= |sparse|::LBA28_SECTORS - first))
+}
+
+public machine valid_range(
+    task: @Controller,
+    total: u64
+) -> bool8
+    reaches none
+{
+    let lba: bool8 = (task.head & 64u8) != 0u8;
+    let capacity: u64 = match lba {
+        true -> total,
+        false -> |geometry|::capacity(total, task.geometry)
+    };
+    task.geometry != |geometry|::FAILED && (!task.extended || lba) && in_range(capacity, address(task), remaining(task), task.extended)
 }
 
 machine abort(
@@ -246,18 +264,33 @@ machine begin(
 )
     reaches none
 {
-    let dma_read: bool8 = bus_master && (command == 0xc8u8 || command == 0x25u8);
-    let dma_write: bool8 = bus_master && (command == 0xcau8 || command == 0x35u8);
+    let dma_read: bool8 = bus_master && (command == 0xc8u8 || command == 0xc9u8 || command == 0x25u8);
+    let dma_write: bool8 = bus_master && (command == 0xcau8 || command == 0xcbu8 || command == 0x35u8);
     task.dma = dma_read || dma_write;
     task.extended = command == 0x24u8 || command == 0x34u8 || command == 0x25u8 || command == 0x35u8 || command == 0x42u8;
     let verify: bool8 = verify_opcode(command);
-    let read: bool8 = dma_read || command == 0x20u8 || command == 0x24u8;
-    let write: bool8 = dma_write || command == 0x30u8 || command == 0x34u8;
-    let valid: bool8 = in_range(sectors, address(task), remaining(task), task.extended);
+    let read: bool8 = dma_read || command == 0x20u8 || command == 0x21u8 || command == 0x24u8;
+    let write: bool8 = dma_write || command == 0x30u8 || command == 0x31u8 || command == 0x34u8;
+    let chs: bool8 = (task.head & 64u8) == 0u8;
+    match task.geometry == 0u16 && (command == 0xecu8 || (chs && !task.extended && (read || write || verify))) {
+        true -> {
+            task.geometry = |geometry|::nominal(sectors);
+        },
+        false -> {}
+    };
     task.error = 0u8;
     task.cursor = 0u64;
     task.irq = true;
     match {
+        command == 0x91u8 -> {
+            task.geometry = |geometry|::select(sectors, task.lba, task.count);
+            match task.geometry == |geometry|::FAILED {
+                true -> abort(task, ABORT),
+                false -> {
+                    task.status = READY;
+                }
+            };
+        },
         command == 0xECu8 -> {
             task.phase = Phase::Identify;
             task.status = DATA_READY;
@@ -299,8 +332,8 @@ machine begin(
             task.phase = Phase::Idle;
             task.status = READY;
         },
-        !(read || write || verify) || (task.head & 0x40u8) == 0u8 -> abort(task, ABORT),
-        !valid -> abort(task, NO_SECTOR),
+        !(read || write || verify) || (task.extended && chs) -> abort(task, ABORT),
+        !valid_range(task, sectors) -> abort(task, NO_SECTOR),
         verify && !mapped(media, layout, address(task), remaining(task)) -> abort(task, NO_SECTOR),
         verify -> {
             task.standby = false;
@@ -325,12 +358,15 @@ machine move_address(
 )
     reaches none
 {
-    match task.extended {
-        true -> {
+    match {
+        task.extended -> {
             task.lba = (task.lba & 0x0f00_0000u64) | (next & 0xffffffu64);
             task.lba_high = ((next >> 24u64) & 0xffffffu64) as u32;
         },
-        false -> {
+        (task.head & 64u8) == 0u8 -> {
+            task.lba = |geometry|::encode(task.geometry, next);
+        },
+        _ -> {
             task.lba = next & |sparse|::LBA28_SECTORS;
         }
     };
@@ -432,7 +468,7 @@ machine receive_word<'disk>(
                 false -> |identify|::word(cursor, total)
             };
             advance(@mutable drive.controller);
-            |smart|::identify(cursor, result, drive.controller.smart)
+            |smart|::identify(cursor, |geometry|::identify(drive.controller.geometry, cursor, total, result), drive.controller.smart)
         },
         drive.controller.phase == Phase::Smart -> {
             let pos: u64 = cursor * 2u64;

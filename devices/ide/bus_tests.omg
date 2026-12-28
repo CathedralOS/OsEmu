@@ -98,6 +98,35 @@ machine dma_pci()
     check(|ide|::read(@mutable d, 0x801cu16, 4u8).value == 0u32);
 }
 
+machine dma_chs()
+    satisfies DmaTests::run
+{
+    mutable a: [u8; 4096];
+    mutable ram: [u8; 4096];
+    a[1536] = 0x42u8;
+    a[2559] = 0x71u8;
+    mutable d: |ide|::Controller = |ide|::attach(@mutable a[..]);
+    configure(@mutable d);
+    |b|::store_u32_le(@mutable ram[..], 64u64, 2048u32);
+    |b|::store_u32_le(@mutable ram[..], 68u64, 0x80000400u32);
+    put(@mutable d, @mutable ram[..], 0xc084u16, 64u32);
+    put(@mutable d, @mutable ram[..], 0x1f6u16, 0xa1u32);
+    put(@mutable d, @mutable ram[..], 0x1f2u16, 2u32);
+    put(@mutable d, @mutable ram[..], 0x1f7u16, 0x91u32);
+    put(@mutable d, @mutable ram[..], 0x1f3u16, 2u32);
+    put(@mutable d, @mutable ram[..], 0x1f7u16, 0xc9u32);
+    check(d.drive.controller.dma);
+    put(@mutable d, @mutable ram[..], 0xc080u16, 9u32);
+    check(ram[2048] == 0x42u8 && ram[3071] == 0x71u8 && d.master.first.reads == 1024u64);
+    check(d.drive.controller.lba == 0x102u64 && |ide|::interrupt(@d));
+    put(@mutable d, @mutable ram[..], 0xc080u16, 0u32);
+    put(@mutable d, @mutable ram[..], 0x1f2u16, 2u32);
+    put(@mutable d, @mutable ram[..], 0x1f7u16, 0xcbu32);
+    put(@mutable d, @mutable ram[..], 0xc080u16, 1u32);
+    check(d.drive.media.length == 4096u64 && d.drive.media[2560] == 0x42u8 && d.drive.media[3583] == 0x71u8);
+    check(d.drive.controller.lba == 0x01000102u64 && d.master.first.writes == 1024u64);
+}
+
 machine dma_two_masters()
     satisfies DmaTests::run
 {
@@ -198,7 +227,7 @@ machine dma_identify()
         let value: u32 = |ide|::read(d, 0x1f0u16, 2u8).value;
         match 256u64 - left {
             49u64 -> check(value == 0xb00u32),
-            53u64 -> check(value == 6u32),
+            53u64 -> check(value == 7u32),
             63u64 -> check(value == 7u32),
             88u64 -> check(value == 0x407u32),
             _ -> {}

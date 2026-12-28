@@ -1,6 +1,7 @@
 // ATA PIO commands resume at a word boundary. Only a write in progress
 // owns data that cannot be recovered from the bound medium.
 use {osemu_ata}/ata.omg;
+use {osemu_ata}/geometry.omg as chs;
 use {osemu_ata}/smart.omg;
 use {osemu_ata}/sparse.omg;
 use {omega}/language/core/collections/byte_observation.omg as b;
@@ -44,7 +45,7 @@ machine ready(
         false -> 0x50u8
     };
     !t.extended && t.count_high == 0u8 && t.lba_high == 0u32 && t.features == 0u8 && t.transfer == 0u8 && t.head == 0xa0u8 && t.count == 1u8 && t.lba == 1u64
-        && t.status == status && t.error == 1u8 && !t.irq && t.phase == |ata|::Phase::Idle && t.cursor == 0u64
+        && t.status == status && t.error == 1u8 && !t.irq && t.phase == |ata|::Phase::Idle && t.cursor == 0u64 && t.geometry == 0u16
 }
 
 machine transfer<'d>(
@@ -57,7 +58,7 @@ machine transfer<'d>(
     let count: u64 = |ata|::remaining(t);
     let lba: u64 = |ata|::address(t);
     let active: bool8 = (t.head & 16u8) == 0u8 && t.error == 0u8 && t.status == 0x58u8 && t.cursor < 256u64;
-    let pio: bool8 = (t.head & 64u8) != 0u8 && |ata|::in_range(total, lba, count, t.extended);
+    let pio: bool8 = |ata|::valid_range(t, total);
     let paged: bool8 = d.layout.mode in |sparse|::Mode::Sparse;
     mutable bytes: [u8; 512];
     let ok: bool8 = match {
@@ -100,7 +101,7 @@ machine valid<'d>(
     let mode: bool8 = |ata|::mode(t.transfer, d.bus_master) && (!t.dma || (media && d.bus_master && !t.irq && t.cursor == 0u64));
     let banks: bool8 = t.lba <= |sparse|::LBA28_SECTORS && t.lba_high <= 0xffffffu32 && (!t.extended || media);
     state.valid && geometry && total > 0u64 && banks && |smart|::valid(t.smart) && (t.head & 15u8) == 0u8 && mode && (!attached_to_sata || (ready(@t)
-        && !t.standby && t.control == 0u8)) && transfer(d, @t, total)
+        && !t.standby && t.control == 0u8)) && |chs|::valid(total, t.geometry) && transfer(d, @t, total)
 }
 
 public machine encode<'d>(
@@ -167,6 +168,8 @@ public machine encode<'d>(
         false -> 0u8
     };
     out[58] = t.smart;
+    out[59] = (t.geometry & 255u16) as u8;
+    out[60] = ((t.geometry >> 8u16) & 255u16) as u8;
     valid(d, state, attached_to_sata) && (n == 0u64 || |slice|::copy_bytes_range(@t.staging[..], out, 0u64, 64u64, n))
 }
 
@@ -198,6 +201,7 @@ public machine decode<'d>(
         standby: src[56] == 1u8,
         dma: src[57] == 1u8,
         smart: src[58],
+        geometry: (src[59] as u16) | ((src[60] as u16) <<% 8u16),
         count_high: src[12],
         lba_high: (src[13] as u32) | ((src[14] as u32) <<% 8u32) | ((src[15] as u32) <<% 16u32),
         lba: |b|::load_u64_le(src, 16u64),

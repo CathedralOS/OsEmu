@@ -1,0 +1,168 @@
+// Boot-sector x86 code runs with no firmware calls after entry. Buffer each
+// 128 sectors separately to bound storage while writing a 2 MiB raw image.
+use {omega}/language/core/collections/slice.omg;
+
+machine command(
+    image: @mutable [u8],
+    offset: u64,
+    head: u8,
+    cylinder: u8,
+    sector: u8,
+    count: u8,
+    opcode: u8
+) -> u64
+    reaches none
+{
+    let task: [u8; 30] = [
+        // Select the primary master with LBA clear.
+        0xba,
+        0xf6,
+        1,
+        0xb0,
+        0xa0u8 | head,
+        0xee,
+        // Count, sector number, cylinder low, cylinder high.
+        0xba,
+        0xf2,
+        1,
+        0xb0,
+        count,
+        0xee,
+        0x42,
+        0xb0,
+        sector,
+        0xee,
+        0x42,
+        0xb0,
+        cylinder,
+        0xee,
+        0x42,
+        0xb0,
+        0,
+        0xee,
+        // Issue the command via 1f7h.
+        0xba,
+        0xf7,
+        1,
+        0xb0,
+        opcode,
+        0xee
+    ];
+    _ = |slice|::copy_bytes_range(@task[..], image, 0u64, offset, task.length);
+    offset +% task.length
+}
+
+machine poll(
+    image: @mutable [u8],
+    offset: u64,
+    wanted: u8
+) -> u64
+    reaches none
+{
+    let wait: [u8; 20] = [
+        // DX = status, CX = bounded retry count.
+        0xba,
+        0xf7,
+        1,
+        0xb9,
+        0xff,
+        0xff,
+        // in al,dx / and al,BSY|DF|DRQ|ERR / cmp al,wanted / je ready / loop
+        0xec,
+        0x24,
+        0xa9,
+        0x3c,
+        wanted,
+        0x74,
+        7,
+        0xe2,
+        0xf7,
+        // Timeout or device error.
+        0xb0,
+        0x11,
+        0xe6,
+        0xf4,
+        0xf4
+    ];
+    _ = |slice|::copy_bytes_range(@wait[..], image, 0u64, offset, wait.length);
+    offset +% wait.length
+}
+
+machine receive(
+    image: @mutable [u8],
+    offset: u64,
+    marker: u8
+) -> u64
+    reaches none
+{
+    let ready: u64 = poll(image, offset, 8u8);
+    let data: [u8; 27] = [
+        // Compare the first word before printing its low byte to COM1.
+        0xba,
+        0xf0,
+        1,
+        0xed,
+        0x3d,
+        marker,
+        0,
+        0x74,
+        5,
+        0xb0,
+        0x12,
+        0xe6,
+        0xf4,
+        0xf4,
+        0xba,
+        0xf8,
+        3,
+        0xee,
+        // Drain exactly 255 words from the same sector.
+        0xba,
+        0xf0,
+        1,
+        0xb9,
+        0xff,
+        0,
+        0xed,
+        0xe2,
+        0xfd
+    ];
+    _ = |slice|::copy_bytes_range(@data[..], image, 0u64, ready, data.length);
+    ready +% data.length
+}
+
+public machine chunk(
+    bytes: @mutable [u8],
+    index: u64
+)
+    requires bytes.length == 65536u64
+    reaches none
+{
+    |slice|::fill_bytes(bytes, 0u8);
+    match index {
+        0u64 -> {
+            // CLI, disable ATA interrupts. The probe polls status explicitly.
+            let start: [u8; 7] = [0xfa, 0xba, 0xf6, 3, 0xb0, 2, 0xee];
+            _ = |slice|::copy_bytes_range(@start[..], bytes, 0u64, 0u64, start.length);
+            // Nominal 16 heads and 63 sectors per track. Read LBAs 1007 and 1008.
+            let first: u64 = command(bytes, start.length, 15u8, 0u8, 63u8, 2u8, 0x20u8);
+            let second: u64 = receive(bytes, first, 0x43u8);
+            let change: u64 = receive(bytes, second, 0x48u8);
+            // Select two heads and 17 sectors per track, then read LBA 35.
+            let configured: u64 = command(bytes, change, 1u8, 0u8, 0u8, 17u8, 0x91u8);
+            let ready: u64 = poll(bytes, configured, 0u8);
+            let third: u64 = command(bytes, ready, 0u8, 1u8, 2u8, 1u8, 0x20u8);
+            let finish: u64 = receive(bytes, third, 0x53u8);
+            let done: [u8; 5] = [0xb0, 0x10, 0xe6, 0xf4, 0xf4];
+            _ = |slice|::copy_bytes_range(@done[..], bytes, 0u64, finish, done.length);
+            bytes[510] = 0x55u8;
+            bytes[511] = 0xaau8;
+            bytes[17920] = 0x53u8;
+        },
+        7u64 -> {
+            bytes[56832] = 0x43u8;
+            bytes[57344] = 0x48u8;
+        },
+        _ -> {}
+    };
+}

@@ -1,0 +1,30 @@
+use image.omg;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {system}/console/console.omg;
+use {system}/filesystem/filesystem.omg as fs;
+
+public machine main()
+    reaches |process|::StandardOutput + |exit|::ProcessExit
+{
+    mutable data: [u8; 65536];
+    let result: i32 = emit(@mutable data[..], 32u64);
+    |exit|::ProcessExit::exit_process(result);
+}
+
+machine emit(
+    bytes: @mutable [u8],
+    left: u64
+) -> i32
+    requires bytes.length == 65536u64 && left > 0u64 && left <= 32u64
+    terminates by left
+    reaches |process|::StandardOutput
+{
+    |image|::chunk(bytes, 32u64 - left);
+    let result: |fs|::IoResult = |console|::Console::write_stdout_bytes(@bytes[..]);
+    transition {
+        !(result in |fs|::IoResult::Ok) || result.count != 65536u64 -> 1i32,
+        left == 1u64 -> 0i32,
+        _ -> emit(bytes, left - 1u64)
+    }
+}

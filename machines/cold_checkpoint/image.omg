@@ -290,9 +290,12 @@ public machine save_serial<'m>(
     let transport: u64 = timers +% |hp|::measure(@system.timer);
     let nic: u64 = transport +% |virtio|::measure(@system.virtio);
     let start: u64 = nic +% |ethernet|::measure(@system.network);
-    let split: u64 = start +% |pages|::measure_bank(@system.memory.ram.data_bytes[..]);
     let disks: u64 = |payload|::measure(@system.disk);
     let last: u64 = out.length -% disks;
+    // The caller reserved the complete image. Size the smaller video
+    // bank from the end and stream RAM into the remainder. The encoder
+    // checks the exact record count before we seal the envelope.
+    let split: u64 = last -% |pages|::measure(@system.vram[..]);
     let flash_ok: bool8 = valid_flash(
         system.memory.rom.vars.length,
         system.memory.rom.target,
@@ -328,8 +331,10 @@ public machine save_serial<'m>(
                 @system.network,
                 system.memory.ram.data_bytes.length,
                 @mutable out[nic..start]
-            ) && |pages|::save_bank(@system.memory.ram.data_bytes[..], @mutable out[start..split]) && |pages|::save(@system.vram[..], @mutable out[split..last])
-                && |payload|::save(@system.disk, @mutable out[last..]);
+            ) && |pages|::write_bank(@system.memory.ram.data_bytes[..], @mutable out[start..split]) && |pages|::save(
+                @system.vram[..],
+                @mutable out[split..last]
+            ) && |payload|::save(@system.disk, @mutable out[last..]);
             match ok {
                 true -> seal(board, system, step, split - start, recent, out),
                 false -> Status::Pages

@@ -34,23 +34,28 @@ machine present(
     terminates by PAGE - at
     reaches none
 {
-    transition at <= PAGE - 8u64 {
-        true -> word(page, at),
+    transition at <= PAGE - 64u64 {
+        true -> line(page, at),
         false -> false
     }
 
-    machine word(
+    // Every caller starts at zero. A full page contains exactly 64
+    // lines. Read all eight words before branching on an empty line.
+    machine line(
         page: @[u8],
         at: u64
     ) -> bool8
-        requires page.length == PAGE && at <= PAGE - 8u64
+        requires page.length == PAGE && at <= PAGE - 64u64
         terminates by PAGE - at
         reaches none
     {
-        let value: u64 = |bytes|::load_u64_le(page, at);
-        transition value != 0u64 {
+        let a: u64 = |bytes|::load_u64_le(page, at) | |bytes|::load_u64_le(page, at + 8u64);
+        let b: u64 = |bytes|::load_u64_le(page, at + 16u64) | |bytes|::load_u64_le(page, at + 24u64);
+        let c: u64 = |bytes|::load_u64_le(page, at + 32u64) | |bytes|::load_u64_le(page, at + 40u64);
+        let d: u64 = |bytes|::load_u64_le(page, at + 48u64) | |bytes|::load_u64_le(page, at + 56u64);
+        transition (a | b | c | d) != 0u64 {
             true -> true,
-            false -> present(page, at + 8u64)
+            false -> present(page, at + 64u64)
         }
     }
 }
@@ -121,6 +126,22 @@ public machine save_bank(
 {
     let size: u64 = measure_bank(ram);
     transition size != INVALID && size == output.length {
+        true -> write_bank(ram, output),
+        false -> false
+    }
+}
+
+// For an envelope with its own scratch allocation, emit records in
+// one pass. A wrong length fails and can leave a partial output.
+// Call save_bank when the destination must stay intact on failure.
+public machine write_bank(
+    ram: @[u8],
+    output: @mutable [u8]
+) -> bool8
+    reaches none
+{
+    let valid: bool8 = large_bank(ram.length) && output.length % RECORD == 0u64 && output.length / RECORD <= ram.length / PAGE;
+    transition valid {
         true -> encode(ram, output, 0u64, 0u64),
         false -> false
     }

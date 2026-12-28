@@ -145,8 +145,19 @@ public machine validate<const Map: Translate>(
 ) -> Check
     reaches none
 {
+    bounded::<Map>(ram, list, amount, true)
+}
+
+machine bounded<const Map: Translate>(
+    ram: @[u8],
+    list: List,
+    amount: u64,
+    exact: bool8
+) -> Check
+    reaches none
+{
     transition list.count <= MAX_PRD {
-        true -> walk(ram, list, list.count, amount, false, false),
+        true -> walk(ram, list, list.count, amount, exact, false, false),
         false -> Check { .. }
     }
 
@@ -155,6 +166,7 @@ public machine validate<const Map: Translate>(
         list: List,
         left: u64,
         bytes: u64,
+        exact: bool8,
         ioc: bool8,
         high: bool8
     ) -> Check
@@ -162,10 +174,57 @@ public machine validate<const Map: Translate>(
         reaches none
     {
         let e: Entry = entry::<Map>(ram, list, list.count -% left);
+        let used: u64 = match e.size > bytes {
+            true -> bytes,
+            false -> e.size
+        };
         transition {
             left == 0u64 -> Check { valid: bytes == 0u64, ioc: ioc, high: high },
-            e.size == 0u64 || e.size > bytes -> Check { .. },
-            _ -> walk(ram, list, left - 1u64, bytes - e.size, ioc || e.ioc, high || e.high)
+            e.size == 0u64 || (exact && e.size > bytes) || used > bytes -> Check { .. },
+            _ -> walk(ram, list, left - 1u64, bytes - used, exact, ioc || (used == e.size && e.ioc), high || (used > 0u64 && e.high))
+        }
+    }
+}
+
+// MMC allocation lengths can exceed the returned payload. Check every
+// descriptor first, including unused tail entries. Copy only the response.
+public machine packet_input<const Map: Translate>(
+    ram: @mutable [u8],
+    list: List,
+    source: @[u8],
+    start: u64,
+    size: u64
+) -> Check
+    reaches none
+{
+    let bounds: Check = bounded::<Map>(@ram[..], list, size, false);
+    let ok: bool8 = bounds.valid && start <= source.length && size <= source.length - start && copy(ram, list, source, start, size, list.count);
+    transition ok {
+        true -> bounds,
+        false -> Check { .. }
+    }
+
+    machine copy(
+        ram: @mutable [u8],
+        list: List,
+        data: @[u8],
+        at: u64,
+        remaining: u64,
+        left: u64
+    ) -> bool8
+        terminates by left
+        reaches none
+    {
+        let e: Entry = entry::<Map>(@ram[..], list, list.count -% left);
+        let n: u64 = match e.size < remaining {
+            true -> e.size,
+            false -> remaining
+        };
+        let copied: bool8 = left > 0u64 && n > 0u64 && |slice|::copy_bytes_range(data, ram, at, e.addr, n);
+        transition {
+            remaining == 0u64 -> true,
+            !copied || left == 0u64 || n == 0u64 || n > remaining -> false,
+            _ -> copy(ram, list, data, at +% n, remaining - n, left - 1u64)
         }
     }
 }

@@ -1,0 +1,204 @@
+// ATAPI over SATA. Reuse the PIIX CD-ROM's MMC parser and immutable media.
+use {osemu_atapi}/atapi.omg;
+use {osemu_atapi}/mmc.omg;
+use {osemu_atapi}/identify.omg;
+use {omega}/language/core/collections/slice.omg;
+use transfer.omg as dma;
+use command.omg as cmd;
+
+public data Device [copy] {
+    enabled: bool8;
+    medium: |mmc|::Medium;
+    last: u8;
+}
+
+machine identify_page(
+    data: @mutable [u8],
+    i: u64
+)
+    requires i <= 256u64 && data.length == 512u64
+    terminates by 256u64 - i
+    reaches none
+{
+    let word: u16 = match i {
+        49u64 -> 0x0b00u16,
+        53u64 -> 6u16,
+        63u64 -> 7u16,
+        65u64 -> 120u16,
+        66u64 -> 120u16,
+        76u64 -> 6u16,
+        80u64 -> 0x01f0u16,
+        88u64 -> 0x203fu16,
+        _ -> |identify|::word(i)
+    };
+    let at: u64 = i *% 2u64;
+    let next: u64 = at +% 1u64;
+    match at < 512u64 && next < 512u64 {
+        true -> {
+            data[at] = (word & 255u16) as u8;
+            data[next] = (word >> 8u16) as u8;
+        },
+        false -> {}
+    };
+    transition i < 256u64 {
+        true -> identify_page(data, i + 1u64),
+        false -> {}
+    }
+}
+
+machine complete(
+    opcode: u8,
+    io: |dma|::Check,
+    bytes: u64
+) -> |cmd|::Result
+    reaches none
+{
+    let pio: u32 = match opcode == 0xa1u8 {
+        true -> |cmd|::PSS,
+        false -> 0u32
+    };
+    let progress: u32 = match io.ioc {
+        true -> |cmd|::DPS,
+        false -> 0u32
+    };
+    transition io.valid {
+        true -> |cmd|::Result {
+                tfd: 0x50u32,
+                opcode: opcode,
+                bytes: bytes,
+                cause: |cmd|::DHRS | pio | progress,
+                high: io.high,
+                ..
+            },
+        false -> |cmd|::failure(opcode, 4u32, |cmd|::HBFS)
+    }
+}
+
+machine identify_command<const Map: |dma|::Translate>(
+    ram: @mutable [u8],
+    list: |dma|::List
+) -> |cmd|::Result
+    reaches none
+{
+    mutable page: [u8; 512];
+    identify_page(@mutable page[..], 0u64);
+    let io: |dma|::Check = |dma|::packet_input::<Map>(ram, list, @page[..], 0u64, 512u64);
+    complete(0xa1u8, io, 512u64)
+}
+
+machine packet<const Map: |dma|::Translate>(
+    device: @mutable Device,
+    disc: @[u8],
+    ram: @mutable [u8],
+    list: |dma|::List,
+    writing: bool8
+) -> |cmd|::Result
+    reaches none
+{
+    mutable cdb: [u8; 12];
+    let copied: bool8 = |slice|::copy_bytes_range(@ram[..], @mutable cdb[..], list.table +% 64u64, 0u64, 12u64);
+    let blocks: u64 = match |atapi|::valid_media(disc.length) {
+        true -> disc.length >> 11u64,
+        false -> 0u64
+    };
+    // A malformed DMA list must not consume saved sense or move the tray.
+    mutable next: |mmc|::Medium = device.medium;
+    let reply: |mmc|::Reply = |mmc|::execute(@mutable next, @cdb, blocks);
+    device.last = cdb[0];
+    let result: |cmd|::Result = match {
+        !copied -> |cmd|::failure(0xa0u8, 4u32, |cmd|::HBFS),
+        reply.sense != 0u8 -> {
+            next.sense = reply.sense;
+            next.asc = reply.asc;
+            device.medium = next;
+            |cmd|::failure(0xa0u8, (reply.sense as u32) <<% 4u32, |cmd|::TFES)
+        },
+        writing && reply.length != 0u64 -> |cmd|::failure(0xa0u8, 4u32, |cmd|::TFES),
+        _ -> {
+            let io: |dma|::Check = match reply.disc {
+                true -> |dma|::packet_input::<Map>(ram, list, disc, reply.start, reply.length),
+                false -> |dma|::packet_input::<Map>(ram, list, @reply.bytes[..], 0u64, reply.length)
+            };
+            match io.valid {
+                true -> {
+                    match cdb[0] == 3u8 {
+                        true -> {
+                            next.sense = 0u8;
+                            next.asc = 0u8;
+                        },
+                        false -> {}
+                    };
+                    device.medium = next;
+                },
+                false -> {}
+            };
+            complete(0xa0u8, io, reply.length)
+        }
+    };
+    result
+}
+
+public machine execute<const Map: |dma|::Translate>(
+    device: @mutable Device,
+    disc: @[u8],
+    ram: @mutable [u8],
+    list_address: u64,
+    fis_address: u64,
+    slot: u64,
+    wide: bool8
+) -> |cmd|::Result
+    reaches none
+{
+    let h: |cmd|::Header = |cmd|::inspect::<Map>(@ram[..], list_address, fis_address, slot, wide);
+    transition h.valid {
+        true -> dispatch::<Map>(device, disc, ram, h),
+        false -> |cmd|::failure(0u8, 4u32, |cmd|::HBFS)
+    }
+}
+
+machine dispatch<const Map: |dma|::Translate>(
+    device: @mutable Device,
+    disc: @[u8],
+    ram: @mutable [u8],
+    h: |cmd|::Header
+) -> |cmd|::Result
+    reaches none
+{
+    let first: u32 = |dma|::get(@ram[..], h.list.table);
+    let end: u32 = |dma|::get(@ram[..], h.list.table +% 12u64);
+    let opcode: u8 = ((first >> 16u32) & 255u32) as u8;
+    let writing: bool8 = (h.flags & 64u32) != 0u32;
+    let atapi: bool8 = (h.flags & 32u32) != 0u32;
+    let cfl: u32 = h.flags & 31u32;
+    let valid: bool8 = cfl >= 5u32 && cfl <= 16u32 && (h.flags & 0xf000u32) == 0u32 && (first & 0xfffu32) == 0x27u32;
+    let control: bool8 = (first & 0x8000u32) == 0u32;
+    let mode: u32 = end & 255u32;
+    let supported: bool8 = mode <= 1u32 || (mode >= 8u32 && mode <= 12u32) || (mode >= 32u32 && mode <= 34u32) || (mode >= 64u32 && mode <= 69u32);
+    let set: bool8 = opcode == 0xefu8 && (first >> 24u32) == 3u32 && supported;
+    let result: |cmd|::Result = match {
+        !valid -> |cmd|::failure(opcode, 4u32, |cmd|::TFES),
+        control && !atapi && h.list.count == 0u64 -> {
+            let state: u32 = match (end & 0x0400_0000u32) != 0u32 {
+                true -> 0x80u32,
+                false -> 0x50u32
+            };
+            |cmd|::Result { tfd: state, reset: true, .. }
+        },
+        control -> |cmd|::failure(opcode, 4u32, |cmd|::TFES),
+        opcode == 0xa0u8 && atapi -> packet::<Map>(device, disc, ram, h.list, writing),
+        atapi || writing -> |cmd|::failure(opcode, 4u32, |cmd|::TFES),
+        opcode == 0xa1u8 -> identify_command::<Map>(ram, h.list),
+        h.list.count == 0u64 && (set || opcode == 0xe5u8 || opcode == 8u8) ->
+            |cmd|::Result {
+                tfd: 0x50u32,
+                opcode: opcode,
+                cause: |cmd|::DHRS,
+                power: opcode == 0xe5u8,
+                reset: opcode == 8u8,
+                ..
+            },
+        _ -> |cmd|::failure(opcode, 4u32, |cmd|::TFES)
+    };
+    |dma|::put(ram, h.counter, (result.bytes & 0xffff_ffffu64) as u32);
+    result
+}

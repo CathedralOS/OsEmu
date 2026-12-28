@@ -1,0 +1,64 @@
+// Two ports share one ABAR and PCI interrupt line. Port zero owns
+// the PCI registers and the aggregate global interrupt status.
+use {osemu_ata}/ata.omg;
+use transfer.omg as dma;
+use ahci.omg;
+
+public machine optical(
+    enabled: bool8
+) -> |ahci|::Controller
+    reaches none
+{
+    mutable c: |ahci|::Controller = |ahci|::reset(enabled);
+    c.optical.enabled = enabled;
+    c
+}
+
+public machine read(
+    disk: @|ahci|::Controller,
+    cd: @|ahci|::Controller,
+    offset: u32
+) -> u32
+    reaches none
+{
+    let base: u32 = |ahci|::read(disk, offset);
+    transition {
+        !cd.present -> base,
+        offset == 0u32 -> base | 1u32,
+        offset == 12u32 -> 3u32,
+        offset >= 0x180u32 && offset < 0x200u32 -> |ahci|::read(cd, offset - 0x80u32),
+        _ -> base
+    }
+}
+
+public machine write<'d, const Map: |dma|::Translate>(
+    disk: @mutable |ahci|::Controller,
+    cd: @mutable |ahci|::Controller,
+    ram: @mutable [u8],
+    media: @mutable |ata|::Drive<'d>,
+    disc: @[u8],
+    offset: u32,
+    value: u32
+)
+    reaches none
+{
+    let second: bool8 = cd.present && offset >= 0x180u32 && offset < 0x200u32;
+    match !second {
+        true -> |ahci|::write_mapped::<Map>(disk, ram, media, offset, value),
+        false -> {}
+    };
+    match cd.present {
+        true -> {
+            cd.command = disk.command;
+            cd.wide = disk.wide;
+            match {
+                second -> |ahci|::write_port::<Map>(cd, ram, media, disc, offset -% 0x80u32, value),
+                offset == 4u32 -> |ahci|::write_port::<Map>(cd, ram, media, disc, offset, value),
+                offset == 8u32 -> |ahci|::write_port::<Map>(cd, ram, media, disc, offset, value >> 1u32),
+                _ -> {}
+            };
+            disk.pending = (disk.pending & 1u32) | ((cd.pending & 1u32) <<% 1u32);
+        },
+        false -> {}
+    };
+}

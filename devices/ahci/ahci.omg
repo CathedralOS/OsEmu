@@ -1,9 +1,11 @@
-// Single implemented SATA port, 32-bit ABAR, 32/64-bit DMA, legacy INTx.
+// SATA port engine, 32-bit ABAR, 32/64-bit DMA, legacy INTx.
+// pair.omg wires a second packet port to the same PCI function.
 // Both RAM and drive storage belong to the caller. Commands complete at
 // the deterministic issue boundary. Unavailable features are not offered.
 use {osemu_ata}/ata.omg;
 use transfer.omg as dma;
 use command.omg;
+use packet.omg;
 
 public const CONFIG_ADDRESS: u32 = 0x8000_1800u32;
 public const BASE: u32 = 0xfebf_0000u32;
@@ -30,6 +32,7 @@ public data Controller [copy] {
     initial: bool8;
     failed: bool8;
     wide: bool8;
+    optical: |packet|::Device;
     high_transfers: u64;
     last: u8;
     issued: u64;
@@ -190,6 +193,7 @@ public machine read(
         offset == 0x114u32 -> c.enable,
         offset == 0x118u32 -> c.cmd,
         offset == 0x120u32 -> c.tfd,
+        offset == 0x124u32 && up && c.optical.enabled -> 0xeb14_0101u32,
         offset == 0x124u32 && up -> 0x101u32,
         offset == 0x124u32 -> 0xffff_ffffu32,
         offset == 0x128u32 && up -> 0x123u32,
@@ -215,13 +219,16 @@ machine receive<const Map: |dma|::Translate>(
         true -> 0x34u32,
         false -> 0x4034u32
     };
-    let value: u32 = match signature {
-        true -> 1u32,
-        false -> 0u32
+    let value: u32 = match {
+        signature && c.optical.enabled -> 0xeb1401u32,
+        signature -> 1u32,
+        _ -> 0u32
     };
-    let amount: u32 = match power {
-        true -> 255u32,
-        false -> value
+    let amount: u32 = match {
+        power -> 255u32,
+        signature -> 1u32,
+        c.optical.enabled && c.last == 0xa0u8 -> 3u32,
+        _ -> 0u32
     };
     match ready {
         true -> {
@@ -254,6 +261,7 @@ machine issue<'d, const Map: |dma|::Translate>(
     c: @mutable Controller,
     ram: @mutable [u8],
     disk: @mutable |ata|::Drive<'d>,
+    disc: @[u8],
     bits: u32,
     left: u64
 )
@@ -268,7 +276,10 @@ machine issue<'d, const Map: |dma|::Translate>(
         true -> {
             let list: u64 = (c.clb as u64) | ((c.clbu as u64) <<% 32u64);
             let fis: u64 = (c.fb as u64) | ((c.fbu as u64) <<% 32u64);
-            let result: |command|::Result = |command|::execute::<Map>(disk, ram, list, fis, slot, c.wide);
+            let result: |command|::Result = match c.optical.enabled {
+                true -> |packet|::execute::<Map>(@mutable c.optical, disc, ram, list, fis, slot, c.wide),
+                false -> |command|::execute::<Map>(disk, ram, list, fis, slot, c.wide)
+            };
             c.issued = c.issued +% 1u64;
             c.last = result.opcode;
             c.tfd = result.tfd;
@@ -284,7 +295,7 @@ machine issue<'d, const Map: |dma|::Translate>(
                 },
                 false -> {
                     c.ci = c.ci & (bit ^ 0xffff_ffffu32);
-                    match result.high && result.opcode != 0xecu8 {
+                    match result.high && result.opcode != 0xecu8 && result.opcode != 0xa1u8 {
                         true -> {
                             c.high_transfers = c.high_transfers +% 1u64;
                         },
@@ -294,7 +305,7 @@ machine issue<'d, const Map: |dma|::Translate>(
                         result.write -> {
                             c.written_bytes = c.written_bytes +% result.bytes;
                         },
-                        result.opcode != 0xecu8 -> {
+                        result.opcode != 0xecu8 && result.opcode != 0xa1u8 -> {
                             c.read_bytes = c.read_bytes +% result.bytes;
                         },
                         _ -> {}
@@ -306,7 +317,7 @@ machine issue<'d, const Map: |dma|::Translate>(
     };
     transition {
         left == 0u64 || c.ci == 0u32 || (c.status & 0x6000_0000u32) != 0u32 -> {},
-        _ -> issue::<Map>(c, ram, disk, bits, left - 1u64)
+        _ -> issue::<Map>(c, ram, disk, disc, bits, left - 1u64)
     }
 }
 
@@ -331,6 +342,19 @@ public machine write_mapped<'d, const Map: |dma|::Translate>(
 )
     reaches none
 {
+    write_port::<Map>(c, ram, disk, "", offset, value)
+}
+
+public machine write_port<'d, const Map: |dma|::Translate>(
+    c: @mutable Controller,
+    ram: @mutable [u8],
+    disk: @mutable |ata|::Drive<'d>,
+    disc: @[u8],
+    offset: u32,
+    value: u32
+)
+    reaches none
+{
     match offset {
         4u32 -> {
             match (value & 1u32) != 0u32 {
@@ -340,8 +364,10 @@ public machine write_mapped<'d, const Map: |dma|::Translate>(
                     let line: u8 = c.line;
                     let present: bool8 = c.present;
                     let wide: bool8 = c.wide;
+                    let optical: |packet|::Device = c.optical;
                     $c = reset(present);
                     c.wide = wide;
+                    c.optical = optical;
                     c.command = cmd;
                     c.bar = bar;
                     c.line = line;
@@ -387,7 +413,11 @@ public machine write_mapped<'d, const Map: |dma|::Translate>(
                 true -> 0x4000u32,
                 false -> 0u32
             };
-            c.cmd = (value & 0x17u32) | running | receive;
+            let mask: u32 = match c.optical.enabled {
+                true -> 0x03000017u32,
+                false -> 0x17u32
+            };
+            c.cmd = (value & mask) | running | receive;
             match running == 0u32 {
                 true -> {
                     c.ci = 0u32;
@@ -426,7 +456,7 @@ public machine write_mapped<'d, const Map: |dma|::Translate>(
         true -> {
             let bits: u32 = c.ci;
             match (c.command & 4u32) != 0u32 {
-                true -> issue::<Map>(c, ram, disk, bits, 32u64),
+                true -> issue::<Map>(c, ram, disk, disc, bits, 32u64),
                 false -> {
                     c.status = c.status | |command|::HBFS;
                     c.failed = true;

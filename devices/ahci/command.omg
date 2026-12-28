@@ -20,7 +20,7 @@ public data Result [copy] {
     high: bool8;
 }
 
-machine failure(
+public machine failure(
     opcode: u8,
     error: u32,
     cause: u32
@@ -35,33 +35,38 @@ machine failure(
     }
 }
 
-public machine execute<'d, const Map: |dma|::Translate>(
-    disk: @mutable |ata|::Drive<'d>,
-    ram: @mutable [u8],
+public data Header [copy] {
+    valid: bool8;
+    list: |dma|::List;
+    flags: u32;
+    counter: u64;
+}
+
+public machine inspect<const Map: |dma|::Translate>(
+    ram: @[u8],
     list_address: u64,
     fis_address: u64,
     slot: u64,
     wide: bool8
-) -> Result
+) -> Header
     reaches none
 {
     let clb: u64 = |dma|::location::<Map>(@ram[..], list_address, 1024u64, wide);
     let fb: u64 = |dma|::location::<Map>(@ram[..], fis_address, 256u64, wide);
     let ready: bool8 = slot < 32u64 && clb != |dma|::INVALID && fb != |dma|::INVALID && |dma|::apart(clb, 1024u64, fb, 256u64);
     transition ready {
-        true -> decode::<Map>(disk, ram, clb, fb, slot, wide),
-        false -> failure(0u8, 4u32, HBFS)
+        true -> decode::<Map>(ram, clb, fb, slot, wide),
+        false -> Header { .. }
     }
 }
 
-machine decode<'d, const Map: |dma|::Translate>(
-    disk: @mutable |ata|::Drive<'d>,
-    ram: @mutable [u8],
+machine decode<const Map: |dma|::Translate>(
+    ram: @[u8],
     clb: u64,
     fb: u64,
     slot: u64,
     wide: bool8
-) -> Result
+) -> Header
     reaches none
 {
     let header: u64 = clb +% slot *% 32u64;
@@ -73,11 +78,30 @@ machine decode<'d, const Map: |dma|::Translate>(
     let list: |dma|::List = |dma|::List { clb: clb, fb: fb, table: table, count: count, wide: wide };
     let valid: bool8 = count <= |dma|::MAX_PRD && (physical & 127u64) == 0u64 && table != |dma|::INVALID && |dma|::apart(table, len, clb, 1024u64)
         && |dma|::apart(table, len, fb, 256u64);
-    let result: Result = match valid {
+    Header {
+        valid: valid,
+        list: list,
+        flags: flags,
+        counter: header +% 4u64
+    }
+}
+
+public machine execute<'d, const Map: |dma|::Translate>(
+    disk: @mutable |ata|::Drive<'d>,
+    ram: @mutable [u8],
+    list_address: u64,
+    fis_address: u64,
+    slot: u64,
+    wide: bool8
+) -> Result
+    reaches none
+{
+    let h: Header = inspect::<Map>(@ram[..], list_address, fis_address, slot, wide);
+    let result: Result = match h.valid {
         true -> {
-            |dma|::put(ram, header +% 4u64, 0u32);
-            let reply: Result = dispatch::<Map>(disk, ram, list, flags);
-            |dma|::put(ram, header +% 4u64, (reply.bytes & 0xffff_ffffu64) as u32);
+            |dma|::put(ram, h.counter, 0u32);
+            let reply: Result = dispatch::<Map>(disk, ram, h.list, h.flags);
+            |dma|::put(ram, h.counter, (reply.bytes & 0xffff_ffffu64) as u32);
             reply
         },
         false -> failure(0u8, 4u32, HBFS)

@@ -30,7 +30,9 @@ Run from the OsEmu root, in Bash or Zsh for the literal escape sequences.
 ```
 omega build --build-dir build/arm64/edk/app apps/arm64/build.omg
 omega build --build-dir build/arm64/edk/grid tools/terminal/build.omg
+omega build --build-dir build/arm64/edk/check tools/osav/build.omg
 cd build/arm64/edk
+umask 077
 ROM=/opt/homebrew/share/qemu/edk2-aarch64-code.fd
 VARS=/opt/homebrew/share/qemu/edk2-arm-vars.fd
 ISO=../casper/ubuntu-24.04.5-live-server-arm64.iso
@@ -147,3 +149,59 @@ profile input without repeating firmware startup.
 Use disposable guest data on this isolated machine. Command-line
 arguments, transcripts and checkpoints can contain sensitive input.
 Keep the files private and never reuse real credentials here.
+
+## From profile to Installing system
+
+For the profile run, keep the same options as above, use
+`uinstall7.osav` and `uinstall7.osad` as inputs, and capture
+`uinstall8.osav`, `uinstall8.osad` and `uinstall8.log`. In the
+`--resave-uefi-send=` plan enter the test name, hostname, username,
+test password and its confirmation, with a Tab after each field.
+The last Tab focuses **Done**. End that send line with a newline
+and wait for `\x1b[22;36H\x1b[?25h`. Use actual Tab, newline and
+escape bytes in the argument. Keep the profile input out of tracked
+files.
+
+The test reached **Skip Ubuntu Pro setup for now** at step
+209,139,874,345. Enter selects it. On **SSH configuration** the
+**Install OpenSSH server** box was unchecked at step 209,336,543,222.
+Tab and Enter left it unchecked and continued to **Installing system**.
+
+```
+app/osemu_arm64 --server=2048 --steps=6000000000 --save-on-budget --map-iso --target-osad=uinstall8.osad --target-out=uinstall9.osad $'--resave-uefi-send=\n\x1b[7;4H\x1b[?25h' "$ROM" "$ISO" <uinstall8.osav >uinstall9.osav 2>uinstall9.log
+app/osemu_arm64 --server=2048 --steps=6000000000 --save-on-budget --map-iso --target-osad=uinstall9.osad --target-out=uinstall10.osad $'--resave-uefi-send=\t\nInstalling system' "$ROM" "$ISO" <uinstall9.osav >uinstall10.osav 2>uinstall10.log
+```
+
+The installer title appeared at step 209,570,535,827. The target
+still matched the empty OSAD. The first visible installation task
+on resume was **configuring apt**.
+
+## Continue installation in bounded runs
+
+The installation can take multiple runs. Wait for the final action
+without sending another key. The following example compresses the
+OSAV stream as it arrives. Use a fresh output basename each time.
+
+```
+set -o pipefail
+app/osemu_arm64 --server=2048 --steps=100000000000 --progress=10000000000 --save-on-budget --map-iso --target-osad=uinstall10.osad --target-out=uinstall11.osad '--resave-uefi-stop=Reboot Now' "$ROM" "$ISO" <uinstall10.osav 2>uinstall11.log | gzip -1 >uinstall11.osav.gz
+gzip -dc uinstall11.osav.gz | check/osav --verify-target=uinstall11.osad
+```
+
+Check the final log line and the [checkpoint inspector](../tools/osav/)
+output. A verified pair has `target_verified=1`. Stop once the serial
+log contains **Reboot Now**. On budget exhaustion, reuse the continuation
+option with the same wait. For example, a pending wait with zero
+matched bytes resumes as follows.
+
+```
+gzip -dc uinstall11.osav.gz | app/osemu_arm64 --server=2048 --steps=100000000000 --progress=10000000000 --save-on-budget=0,0 --map-iso --target-osad=uinstall11.osad --target-out=uinstall12.osad '--resave-uefi-stop=Reboot Now' "$ROM" "$ISO" 2>uinstall12.log | gzip -1 >uinstall12.osav.gz
+gzip -dc uinstall12.osav.gz | check/osav --verify-target=uinstall12.osad
+```
+
+Two earlier builds stopped in EL0 on `ADDP D6,V6.2D` at step
+226,123,103,427 and `UMLAL V2.2D,V6.2S,V3.2S` at step 273,045,675,416.
+Both checkpoints verified with zero target pages allocated. Resuming
+those exact instructions with the updated CPU reached **executing
+curtin install initial step**. Current builds can pass those points
+within a single run.

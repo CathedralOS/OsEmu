@@ -51,6 +51,26 @@ machine packed_ram_banks()
     expect(|physical|::low_size(0x140000000u64) == 0xC0000000u64);
 }
 
+machine test_atomic_ram_banks()
+    satisfies BusTests::run
+{
+    let installed: u64 = 0x1_0000_0000u64;
+    expect(|physical|::ram_end(0xC000_0000u64) == 0xC000_0000u64);
+    expect(|physical|::ram_end(installed) == 0x1_4000_0000u64);
+    expect(|physical|::ram_end(0xFFFF_FFFF_FFFF_FFFFu64) == 0u64);
+    expect(!|physical|::pair_in_ram(0xFFFF0u64, installed));
+    expect(|physical|::pair_in_ram(0x100000u64, installed));
+    expect(|physical|::pair_in_ram(0xBFFF_FFF0u64, installed));
+    expect(!|physical|::pair_in_ram(0xC000_0000u64, installed));
+    expect(!|physical|::pair_in_ram(0xFEE0_0000u64, installed));
+    expect(!|physical|::pair_in_ram(0xFFFF_FFF0u64, installed));
+    expect(!|physical|::pair_in_ram(0x1_0000_0000u64, 0xC000_000Fu64));
+    expect(|physical|::pair_in_ram(0x1_0000_0000u64, 0xC000_0010u64));
+    expect(|physical|::pair_in_ram(0x1_3FFF_FFF0u64, installed));
+    expect(!|physical|::pair_in_ram(0x1_3FFF_FFF8u64, installed));
+    expect(!|physical|::pair_in_ram(0x1_4000_0000u64, installed));
+}
+
 machine transaction(
     address: u64,
     width: |bus|::BusWidth
@@ -205,6 +225,71 @@ machine fixture<'f>(
 
 data LowPages {
     ram: [u8; 1056768];
+}
+
+machine test_cold_cpu_features()
+    satisfies BusTests::run
+{
+    mutable board: |pc|::Pc = |pc|::power_on_with_ram(4096u64);
+    expect(board.processor.cx16_start == 0x100000u64 && board.processor.cx16_end == 0x1_4000_0000u64);
+    board.processor.gpr[0] = 1u64;
+    _ = |cpu|::identify(@mutable board.processor, 2u64);
+    expect((board.processor.gpr[1] & 0x2000u64) != 0u64 && (board.processor.gpr[2] & 0x0400_0040u64) == 0x0400_0040u64);
+    board.processor.gpr[0] = 0x8000_0001u64;
+    _ = |cpu|::identify(@mutable board.processor, 4u64);
+    expect(board.processor.gpr[1] == 0x101u64 && (board.processor.gpr[2] & 0x0010_0000u64) != 0u64);
+    let direct: |pc|::Pc = |pc|::direct_linux(0u64, 1024u64);
+    expect(direct.processor.cx16_end == 0u64);
+}
+
+machine test_cold_atomic_pair_routing()
+    satisfies BusTests::run
+{
+    mutable low: LowPages = LowPages { .. };
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    system.memory.ram = |mem|::Ram { base: 0u64, data_bytes: @mutable low.ram[..] };
+    mutable board: |pc|::Pc = |pc|::power_on_with_ram(4096u64);
+    // LOCK CMPXCHG16B [rdi] in conventional RAM. Place the destination
+    // at the last complete pair in the actual (smaller) backing.
+    write_mmio(@mutable system, 0u64, 0xC70F48F0u64);
+    write_mmio(@mutable system, 4u64, 0x0Fu64);
+    board.processor.gpr[3] = 0xABCD_1111u64;
+    board.processor.gpr[1] = 0x2222u64;
+    let done: |cpu|::Exit = attempt(@mutable board, @mutable system, 0x101FF0u64);
+    expect(done in |cpu|::Exit::Budget && board.processor.rip == 5u64 && (board.processor.rflags & 64u64) != 0u64);
+    let lo: |bus|::BusAccess64 = transaction(0x101FF0u64, |bus|::BusWidth::Doubleword64);
+    let hi: |bus|::BusAccess64 = transaction(0x101FF8u64, |bus|::BusWidth::Doubleword64);
+    expect(|cold|::read(@mutable system, lo).value == 0xABCD_1111u64 && |cold|::read(@mutable system, hi).value == 0x2222u64);
+    // Remap the live VGA aperture directly over the warm target.
+    send(@mutable board, @mutable system, 0xCF8u16, 4u8, 0x80001010u32);
+    send(@mutable board, @mutable system, 0xCFCu16, 4u8, 0x100000u32);
+    send(@mutable board, @mutable system, 0xCF8u16, 4u8, 0x80001004u32);
+    send(@mutable board, @mutable system, 0xCFCu16, 2u8, 2u32);
+    expect(attempt(@mutable board, @mutable system, 0x101FF0u64) in |cpu|::Exit::Unsupported);
+    expect(system.vram.length > 0x1FF8u64 && system.vram[0x1FF0] == 0u8 && system.vram[0x1FF8] == 0u8);
+    send(@mutable board, @mutable system, 0xCFCu16, 2u8, 0u32);
+    system.memory.mask_a20 = true;
+    expect(attempt(@mutable board, @mutable system, 0x101FF0u64) in |cpu|::Exit::Unsupported);
+    system.memory.mask_a20 = false;
+    expect(attempt(@mutable board, @mutable system, 0x102000u64) in |cpu|::Exit::Unsupported);
+    expect(attempt(@mutable board, @mutable system, 0xFEE00000u64) in |cpu|::Exit::Unsupported);
+    expect(attempt(@mutable board, @mutable system, 0x1_0000_0000u64) in |cpu|::Exit::Unsupported);
+    expect(board.processor.retired == 1u64 && board.processor.rip == 0u64 && board.processor.gpr[0] == 0u64);
+    expect(attempt(@mutable board, @mutable system, 0x101FF0u64) in |cpu|::Exit::Budget);
+    expect(board.processor.gpr[0] == 0xABCD_1111u64 && board.processor.gpr[2] == 0x2222u64 && (board.processor.rflags & 64u64) == 0u64);
+
+    machine attempt<'m>(
+        board: @mutable |pc|::Pc,
+        system: @mutable |cold|::System<'m>,
+        address: u64
+    ) -> |cpu|::Exit
+        reaches none
+    {
+        board.processor.rip = 0u64;
+        board.processor.gpr[7] = address;
+        |cpu|::run::<|cold|::System<'m>, |cold|::SystemBus::<'m>>(@mutable board.processor, system, 1u64)
+    }
 }
 
 machine test_low_window_bar_remap()

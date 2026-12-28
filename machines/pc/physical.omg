@@ -21,6 +21,32 @@ public data Map<'mem> {
 public const LOW_END: u64 = 0xC0000000u64;
 public const HIGH: u64 = 0x100000000u64;
 
+// Physical limit of the last installed bank, excluding the PCI hole
+// from the installed byte count. Overflow disables the range.
+public machine ram_end(
+    installed: u64
+) -> u64
+    reaches none
+{
+    transition {
+        installed <= LOW_END -> installed,
+        installed > 0xFFFF_FFFF_FFFF_FFFFu64 - (HIGH - LOW_END) -> 0u64,
+        _ -> installed +% (HIGH - LOW_END)
+    }
+}
+
+// Check the complete pair against the same packed backing used by the
+// bus. Exclude the first MiB, including ISA, PAM and the flash alias.
+public machine pair_in_ram(
+    address: u64,
+    installed: u64
+) -> bool8
+    reaches none
+{
+    let offset: u64 = packed(address, 16u64);
+    address >= 0x100000u64 && (address & 15u64) == 0u64 && offset < installed && installed -% offset >= 16u64
+}
+
 public machine low_size(
     installed: u64
 ) -> u64
@@ -160,6 +186,15 @@ public machine write<'mem>(
 }
 
 public PcBus<'mem> satisfies |bus|::HardwareBus64<Map<'mem>> {
+    machine allows_atomic16(
+        board: @Map<'mem>,
+        address: u64
+    ) -> bool8
+        reaches none
+    {
+        board.ram.base == 0u64 && !board.mask_a20 && pair_in_ram(address, board.ram.data_bytes.length)
+    }
+
     machine read64(
         board: @mutable Map<'mem>,
         access: |bus|::BusAccess64

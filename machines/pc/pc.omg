@@ -8,6 +8,7 @@ use {osemu_devices}/pic.omg;
 use {osemu_fw_cfg}/fw_cfg.omg;
 use {silicon_x86}/cpu.omg;
 use {silicon_core}/bus.omg;
+use physical.omg;
 
 public data Pc {
     processor: |cpu|::Cpu;
@@ -76,13 +77,27 @@ public machine power_on_with_ram(
     // command port. Start in ACPI mode before the guest enables PM I/O.
     mutable pci_bus: |pci|::Bus = |pci|::i440fx();
     pci_bus.chipset.pm_control = 1u32;
+    mutable processor: |cpu|::Cpu = |cpu|::create(0u64);
+    cold_ram(@mutable processor, memory_mib <<% 20u64);
     Pc {
-        processor: |cpu|::create(0u64),
+        processor: processor,
         phase: 0u8,
         devices: devices,
         config: config,
         pci: pci_bus
     }
+}
+
+// The fixed CPUID profile survives reset and guest BAR changes. The
+// cold bus checks the two backing spans and live apertures on each CX16.
+public machine cold_ram(
+    processor: @mutable |cpu|::Cpu,
+    installed: u64
+)
+    reaches none
+{
+    let end: u64 = |physical|::ram_end(installed);
+    |cpu|::set_extended_ram(processor, 0x100000u64, end)
 }
 
 public data Event {

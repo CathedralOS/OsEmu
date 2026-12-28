@@ -30,7 +30,7 @@ an x86 Linux guest against an in-memory ARP and ICMP peer.
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `d1d390a` or newer for the processors and checkpoints.
+directories. Use Silicon `ebe9f65` or newer for the processors and checkpoints.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```
@@ -210,6 +210,10 @@ The [I/O APIC](devices/ioapic/) sees the external ISA lines alongside
 the legacy PIC, with IRQ0 on GSI2. The local APIC shares its priority
 with CR8 and accepts level and edge events. HLT compares the local
 deadline with enabled PIT, RTC and ACPI timer interrupts.
+Cold boots also expose CMPXCHG16B, LAHF/SAHF and PREFETCHW.
+The bus checks each aligned 16-byte operation against both RAM banks,
+the A20 gate and current VGA and SATA apertures before accessing memory.
+It refuses pairs below 1 MiB, in the PCI hole or outside installed RAM.
 An optional [PIIX4 IDE disk](devices/ide/) at 00:01.1 takes a private
 copy of a raw image of 4 to 262144 sectors. Changes disappear on exit.
 For a larger logical disk, see [sparse ATA streams](devices/ata_stream/).

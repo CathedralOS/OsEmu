@@ -65,7 +65,7 @@ machine transfer<'d>(
             t.cursor == 0u64 && ((t.status == 0x50u8 && t.error <= 1u8) || (t.status == 0x51u8 && (t.error == 4u8 || t.error == 16u8))),
         !active -> false,
         t.phase == |ata|::Phase::Identify -> true,
-        !pio -> false,
+        !pio || t.standby -> false,
         !paged -> true,
         t.phase == |ata|::Phase::WriteSectors -> |sparse|::room(@d.media[..], d.layout, lba, count),
         _ -> |sparse|::read(@d.media[..], d.layout, lba, @mutable bytes[..]) && (t.cursor == 0u64 || |slice|::bytes_equal(@bytes[..], @t.staging[..]))
@@ -92,7 +92,7 @@ machine valid<'d>(
     };
     let mode: bool8 = t.transfer <= 1u8 || (t.transfer >= 8u8 && t.transfer <= 12u8);
     let banks: bool8 = t.lba <= |sparse|::LBA28_SECTORS && t.lba_high <= 0xffffffu32 && (!t.extended || t.phase == |ata|::Phase::ReadSectors || t.phase == |ata|::Phase::WriteSectors);
-    state.valid && geometry && total > 0u64 && banks && (t.head & 15u8) == 0u8 && mode && (!attached_to_sata || (ready(@t) && t.control == 0u8))
+    state.valid && geometry && total > 0u64 && banks && (t.head & 15u8) == 0u8 && mode && (!attached_to_sata || (ready(@t) && !t.standby && t.control == 0u8))
         && transfer(d, @t, total)
 }
 
@@ -150,6 +150,10 @@ public machine encode<'d>(
     |b|::store_u64_le(out, 32u64, |ata|::sectors(d));
     |b|::store_u64_le(out, 40u64, d.layout.capacity);
     |b|::store_u64_le(out, 48u64, d.layout.allocated);
+    out[56] = match t.standby {
+        true -> 1u8,
+        false -> 0u8
+    };
     valid(d, state, attached_to_sata) && (n == 0u64 || |slice|::copy_bytes_range(@t.staging[..], out, 0u64, 64u64, n))
 }
 
@@ -177,6 +181,7 @@ public machine decode<'d>(
         error: src[8],
         irq: src[9] == 1u8,
         extended: src[11] == 1u8,
+        standby: src[56] == 1u8,
         count_high: src[12],
         lba_high: (src[13] as u32) | ((src[14] as u32) <<% 8u32) | ((src[15] as u32) <<% 16u32),
         lba: |b|::load_u64_le(src, 16u64),

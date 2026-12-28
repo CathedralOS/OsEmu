@@ -134,6 +134,36 @@ disk byte for byte. Repeating the second Alpine boot with
 `--sparse=64,4096` preserved the marker and reported 65,536 slots
 with one page allocated.
 
+## Cross the 28-bit boundary
+
+Use [the APIC-enabled Alpine ISO](../fw_cfg/#check-the-pci-interrupt-route-under-linux)
+as `build/apic.iso`. A blank 256 GiB disk has a 16 MiB page index.
+Allow 4 MiB for written pages. Write the last sector, drop the guest
+page cache and check that stripping the top address bit would select
+a different, still empty sector.
+
+```
+build/reset/osemu_reset --ram=512 \
+  '--shell=b=/bin/busybox; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b mount -t devtmpfs devtmpfs /dev; $b modprobe sd_mod; $b cat /sys/block/sda/size; if [ -b /dev/sda ]; then echo LBA-$((6*8)) | $b dd of=/dev/sda bs=512 seek=536870911; $b sync; echo 3 > /proc/sys/vm/drop_caches; $b dd if=/dev/sda bs=512 skip=536870911 count=1 | $b hexdump -C; $b dd if=/dev/sda bs=512 skip=268435455 count=1 | $b hexdump -C; fi; $b poweroff -fn' \
+  --sparse-out=256,4 --cdrom build/apic.iso "$VARS" \
+  < "$CODE" > build/piix.osad 2> build/piix.log
+build/reset/osemu_reset --ram=512 --ahci-cd-msi \
+  '--shell=b=/bin/busybox; $b mount -t proc proc /proc; $b mount -t sysfs sysfs /sys; $b mount -t devtmpfs devtmpfs /dev; $b modprobe sd_mod; $b cat /sys/block/sda/size; if [ -b /dev/sda ]; then $b dd if=/dev/sda bs=512 skip=536870911 count=1 | $b hexdump -C; fi; $b poweroff -fn' \
+  --sparse-out=256,4 --cdrom build/apic.iso "$VARS" build/piix.osad \
+  < "$CODE" > build/sata.osad 2> build/sata.log
+cmp build/piix.osad build/sata.osad
+```
+
+OVMF saw `LastBlock : 1FFFFFFF`. Linux reported ATA-6, LBA48 and
+536,870,912 sectors through PIIX. The first read returned `LBA-48` and
+LF. The second read returned only zeroes. The AHCI boot read the same
+marker with six successful disk commands and zero errors. Both exports
+were 68,096 bytes with SHA-256
+`31928c2036635428ef1a5ade797d23029ee932a7e4bf81ecae3da62468c67061`.
+The [raw converter](../../tools/osad-raw/) also reproduced this image
+byte for byte through a 274,877,906,944-byte sparse raw file at
+`--from-raw=4`.
+
 ## OSAD version 1
 
 All numbers are little-endian. The 2,048-byte header and final

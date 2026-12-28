@@ -32,6 +32,7 @@ public data Controller [copy] {
     count_high: u8;
     lba_high: u32;
     extended: bool8;
+    standby: bool8;
     status: u8;
     error: u8;
     irq: bool8;
@@ -80,6 +81,7 @@ machine reset(
         count_high: 0u8,
         lba_high: 0u32,
         extended: false,
+        standby: false,
         status: status,
         error: 1u8,
         irq: false,
@@ -205,6 +207,17 @@ machine begin(
         },
         command == 0xE7u8 || command == 0xeau8 -> {
             task.phase = Phase::Idle;
+            task.status = READY;
+        },
+        command == 0xe0u8 || (command == 0xe1u8 && task.features == 0u8) -> {
+            task.standby = command == 0xe0u8;
+            task.status = READY;
+        },
+        command == 0xe5u8 -> {
+            task.count = match task.standby {
+                true -> 0u8,
+                false -> 255u8
+            };
             task.status = READY;
         },
         // SET FEATURES, set transfer mode. PIO timings are synchronous
@@ -413,7 +426,9 @@ machine register_write(
         port == ALT_STATUS -> {
             match ((task.control ^ value) & 4u8) != 0u8 {
                 true -> {
+                    let standby: bool8 = task.standby;
                     $task = reset(value);
+                    task.standby = standby;
                 },
                 false -> {
                     task.control = value;
@@ -501,6 +516,13 @@ public machine write<'disk>(
                         },
                         false -> {}
                     };
+                },
+                false -> {}
+            };
+            // A rejected range or capacity check leaves standby intact.
+            match port == STATUS && (drive.controller.phase == Phase::ReadSectors || drive.controller.phase == Phase::WriteSectors) {
+                true -> {
+                    drive.controller.standby = false;
                 },
                 false -> {}
             };

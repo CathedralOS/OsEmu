@@ -113,6 +113,8 @@ the high register bank during setup and the high-order byte selector
 in device control. Earlier OSST records decode with the extended flag
 clear and zero high registers. Restore checks the complete remaining
 range and rejects an extended flag on an idle or IDENTIFY task.
+Slot byte 56 preserves PIIX standby. Only an idle or identifying
+PIO disk can be in standby. The SATA profile uses its port state.
 
 ## SATA recovery
 

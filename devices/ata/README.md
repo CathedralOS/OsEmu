@@ -24,6 +24,12 @@ and FLUSH CACHE. The count byte encodes 1–256 sectors, with zero selecting
 updates the image only after word 256. Reset or an interrupted command
 discards the unfinished sector and preserves earlier complete sectors.
 
+STANDBY IMMEDIATE (E0h) parks a disk. IDLE IMMEDIATE (E1h, features
+zero) or an accepted media transfer wakes it. CHECK POWER MODE (E5h)
+reports 00h in the sector count while parked and FFh otherwise.
+IDENTIFY, flush, software reset and a rejected range or capacity
+check preserve the power state. There is no synthetic spin-up delay.
+
 ## Extended addressing
 
 READ SECTORS EXT (24h), WRITE SECTORS EXT (34h) and FLUSH CACHE EXT

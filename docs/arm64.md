@@ -1,6 +1,6 @@
 # ARM64 virt lab
 
-Use Silicon `a8c56b6` or later. The single-core board has a 256 MiB RAM
+Use Silicon `2420d0e` or later. The single-core board has a 256 MiB RAM
 bank at 0x40000000 and a PL011 UART at 0x09000000. Binary mode loads a
 flat guest at 0x40200000. Linux mode follows the
 [arm64 Image boot protocol](https://docs.kernel.org/arch/arm64/booting.html).
@@ -38,7 +38,7 @@ before using the resulting Image.
 "$ARM" --gzip-payload < build/arm64/vmlinuz-virt > build/arm64/Image.gz
 gzip -dc build/arm64/Image.gz > build/arm64/Image
 "$ARM" --dtb build/arm64/initramfs-virt < build/arm64/Image > build/arm64/virt.dtb
-"$ARM" build/arm64/initramfs-virt < build/arm64/Image
+"$ARM" '--shell=/bin/busybox uname -m; echo ARM-$((6*7))' build/arm64/initramfs-virt < build/arm64/Image
 ```
 
 | File | SHA-256 |
@@ -56,13 +56,21 @@ The [PL011 receive timeout](https://documentation-service.arm.com/static/5e8e365
 uses the programmed baud divisor and 24 MHz UART clock. A short batch
 can wake an idle guest even when the FIFO stays below its trigger.
 
-With Silicon `a8c56b6`, OsEmu booted through the MMU switch, earlycon,
-`gic_handle_irq`, timer setup, ttyAMA0 and initramfs unpacking. Linux
-printed `Freeing initrd memory: 8704K` at 11.202128 guest seconds. The
-next stop was unsupported word `0xf800081f` at `0xffff800080be01e0`
-after `0x3025651c` retired instructions.
-With Silicon `95e3a22` the same kernel and initramfs reached a userspace
-SIMD instruction, `0x4e010c20`, after `0x302f541f` retired instructions.
+OsEmu reached `Run /bin/sh as init process` at 12.243225 guest seconds,
+reported `aarch64`, printed `ARM-42` and returned to the prompt at
+`0x33c1104a` retired instructions. The unmodified initramfs supplied
+BusyBox and musl. The device tree requests `rdinit=/bin/sh`, so this
+check bypasses normal Alpine init and service startup.
+
+The following command exercises the guest filesystem, interrupts and
+a pipeline in userspace. It returned to the prompt at `0x348bd404`
+retired instructions. Two separate processes produced identical serial
+output. Both reported 12,327 timer interrupts, one PL011 interrupt and
+zero IRQ errors, then `sh`, `kmod`, `busybox` and `GUEST-42`.
+
+```
+"$ARM" '--shell=b=/bin/busybox; $b mount -t proc proc /proc; $b cat /proc/cpuinfo /proc/interrupts; $b uname -a; $b ls /bin | $b sort -r; echo GUEST-$((6*7))' build/arm64/initramfs-virt < build/arm64/Image
+```
 
 ## Independent tree check
 

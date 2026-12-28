@@ -448,3 +448,27 @@ frame differs from the one taken immediately after saving.
 | --- | ---: | --- |
 | Saved account picker | 2,359,312 | `b00967492766f577a3a3150678cccbc661d55937094c879e0613f295615a038f` |
 | Reopened Colors | 2,359,312 | `25ff68ccc7f9145e65716675f8fd960c4cb9bd1a66a2c110cc5a2291b17ba938` |
+
+### Reopen Colors through OVMF
+
+Use the [cold desktop ESP](#cold-boot-the-desktop) with the same
+exported disk. This run starts at reset and includes the firmware time
+in the input schedule. A separate six-billion-step capture with no input
+read USER 1 and matched the saved picker above.
+
+```
+build/reset/osemu_reset --frame=8800000000,\
+6500000000:mouse:99:-86:0,6520000000:mouse:99:-86:0,\
+6540000000:mouse:99:-86:0,6560000000:mouse:99:-86:0,\
+6600000000:mouse:0:0:1,6620000000:mouse:0:0:0,\
+7800000000:mouse:-46:-112:0,7820000000:mouse:0:-112:0,7840000000:mouse:0:-112:0,\
+7900000000:mouse:0:0:1,7920000000:mouse:0:0:0 \
+  --secondary "$OUT/saved.raw" "$VARS" "$OUT/desktop.raw" < "$CODE" \
+  > "$OUT/reopened.ppm" 2> "$OUT/reopened.log"
+cmp "$OUT/restored.ppm" "$OUT/reopened.ppm"
+```
+
+At the step limit the guest had retired `0x205af262d` instructions.
+All seven pixel checks above passed. The frame matched the reopened
+Colors reference and all 53 Cathedral lines matched the synthetic run
+after sorting. The saved disk came from the earlier export.

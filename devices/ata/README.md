@@ -1,7 +1,7 @@
 # Secondary ISA ATA
 
-[The controller](ata.omg) models one secondary master with a borrowed,
-writable raw image. The [PC adapter](../../machines/pc/storage.omg) adds
+[The controller](ata.omg) models one master with a borrowed writable
+raw image or a sparse arena. The [PC adapter](../../machines/pc/storage.omg) adds
 the disk to a single CPU step. The caller supplies the same drive on
 each step and owns the disk contents independently of guest RAM.
 
@@ -23,6 +23,30 @@ and FLUSH CACHE. The count byte encodes 1–256 sectors, with zero selecting
 256. The complete LBA range must fit before the first transfer. A write
 updates the image only after word 256. Reset or an interrupted command
 discards the unfinished sector and preserves earlier complete sectors.
+
+## Sparse backing
+
+Pass a dedicated mutable arena to `ata.attach`, then initialize it with
+`ata.blank(@mutable drive, sectors)` before running the guest. For the
+[PIIX4 adapter](../ide/) call `ide.blank_primary` on the controller.
+This leaves the secondary ATA disk or ATAPI device in place. Raw callers
+keep using the same interface without initialization.
+
+`sparse.required(sectors, slots)` gives the exact byte count for a
+chosen physical page budget, or zero for invalid geometry. Each 64 KiB
+logical page uses a four-byte entry in a direct index. A zero entry
+reads as zeros, even with a reused arena. The first completed sector
+write in a page claims and clears one physical slot. A zero-valued
+write also counts. There is no implicit reclamation.
+
+The controller checks an entire command before asserting DRQ. A request
+past the logical end returns IDNF. If the command would need more slots
+than remain, the drive returns ABRT, latches `layout.exhausted` and
+leaves all sectors unchanged. Previously allocated pages can still be
+read and overwritten. A software reset preserves the mapping.
+
+See the [sparse disk guide](../ata_stream/) for the portable OSAD stream
+and cold boot examples.
 
 Operations complete synchronously. FLUSH CACHE acknowledges completion
 to the supplied in-memory image. Persistence across host failure requires

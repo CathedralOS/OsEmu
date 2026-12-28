@@ -13,13 +13,15 @@ Alpine runs shell commands from a [serial boot disc](docs/reset-frame.md#boot-th
 Direct Linux boots also reached shells with Alpine and Ubuntu Base on
 VirtIO root disks.
 
-The [ARM64 virt lab](docs/arm64.md) runs a bare-metal guest and loads
-Linux with an Omega-built device tree. ARM64 Linux bring-up is in progress.
+The [ARM64 virt lab](docs/arm64.md) boots Alpine Linux on an emulated
+AArch64 CPU, including the stock initramfs, a PL011 serial shell and
+GICv2 timer interrupts. The [isolated network lab](docs/net.md) runs
+an x86 Linux guest against an in-memory ARP and ICMP peer.
 
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `a40b4b8` or newer for the processors and checkpoints.
+directories. Use Silicon `2420d0e` or newer for the processors and checkpoints.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```
@@ -163,6 +165,9 @@ build/reset/osemu_reset --frame=6000000000 --secondary guest.raw OVMF_VARS.fd bu
 ```
 
 The [reset runner](apps/reset/main.omg) starts at physical `0xfffffff0`.
+It defaults to 256 MiB of guest RAM. Use `--ram=MIB` as the first
+argument for a contiguous bank from 64 to 3072 MiB. The allocated
+size determines both CMOS and the firmware memory map.
 It uses the [i440FX profile](devices/PCI.md). Debug port 402h writes go
 to stderr so the serial stream on stdout contains only guest UART data.
 The 64 KiB smoke ROM enters long mode at `0xfe100`, sends `SP` and writes
@@ -187,6 +192,8 @@ with CR8 and accepts level and edge events. HLT compares the local
 deadline with enabled PIT, RTC and ACPI timer interrupts.
 An optional [PIIX4 IDE disk](devices/ide/) at 00:01.1 takes a private
 copy of a raw image of 4 to 262144 sectors. Changes disappear on exit.
+For a larger logical disk, see [sparse ATA streams](devices/ata_stream/).
+
 The optional [ATAPI CD-ROM](devices/atapi/) uses the secondary master
 and IRQ15. Put `--cdrom IMAGE.iso` before the optional VARS and disk
 arguments. The runner reads the entire disc into private memory. Supply
@@ -219,7 +226,7 @@ a fresh Homebrew QEMU 11.0.2 `edk2-i386-vars.fd` template and
 messages for Boot0001 on the primary IDE master followed by all 27
 kernel stages. OsEmu reported 168 MiB owned memory, eight timer wakes,
 a Ring-3 syscall and fault, then debug exit 0x10 at retirement count
-`0x3db2a6cf`. The raw disk SHA-256 was
+`0x3db2a984` with the PCI root windows in ACPI. The raw disk SHA-256 was
 `b7d29c8d335b26d9345faee981e800d51cc52a2b86242ac0d1658c52e717f92e`.
 This path uses no synthetic EFI services. The PC reports 40 physical
 address bits to limit firmware page table construction. The same boot

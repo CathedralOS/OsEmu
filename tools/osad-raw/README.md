@@ -134,6 +134,7 @@ build/osad/osad_raw --check-alpine build/system.osad
 build/osad/osad_raw --check-uefi-arm64 build/arm64/edk/installed8.osad
 build/osad/osad_raw --check-alpine-arm64 build/arm64/edk/installed8.osad
 build/osad/osad_raw --check-ubuntu-lvm build/arm64/edk/install.osad
+build/osad/osad_raw --check-ubuntu-files install.osad
 build/osad/osad_raw --check-ubuntu-efi x86-install.osad
 build/osad/osad_raw --check-ubuntu-efi-arm64 arm-install.osad
 ```
@@ -229,6 +230,26 @@ Test fixtures used the EFI applications on the Ubuntu 24.04.4 amd64 and
 24.04.5 arm64 live server ISOs in synthetic vendor directories. Both
 profiles rejected the opposite architecture. A mixed image with an
 AArch64 shim and x86-64 GRUB also failed at the GRUB check.
+
+### Ubuntu install files
+
+`--check-ubuntu-files` inspects the guided layout after extraction and
+kernel installation. It checks for the Ubuntu ID in `/usr/lib/os-release`
+and an allocated 64-bit x86 or ARM ELF executable at
+`/usr/lib/systemd/systemd`. On the separate boot filesystem, the probe
+looks for the first matching pair of literal `/vmlinuz-VERSION` and
+`/initrd.img-VERSION` paths on GRUB kernel and initrd command lines.
+It verifies that both files have allocated extents, a plausible leading
+header and a size of at least 1 MiB. The GRUB menu is limited to 64 KiB.
+
+This check can distinguish a formatted volume from a partially populated
+system. It does not run GRUB, decompress the images or validate their
+contents. Use the separate EFI check and a cold boot to test firmware
+and operating system startup.
+
+Both synthetic guided-install images (x86-64 and AArch64) passed with
+stub kernel and initramfs headers. A real Ubuntu Server 24.04.5 ARM64
+snapshot taken during extraction correctly failed at the systemd check.
 
 ## Read a regular file from ext4
 

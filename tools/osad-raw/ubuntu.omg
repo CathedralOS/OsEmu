@@ -1,0 +1,314 @@
+// Check the installed files on the guided root LV and /boot volumes.
+// Resolve a literal kernel/initrd pair in grub.cfg without executing GRUB.
+use {omega}/language/core/authority/filesystem_authority.omg as access;
+use {omega}/language/core/collections/byte_observation.omg as b;
+use {omega}/language/core/collections/slice.omg;
+use ext4.omg as e;
+use ext4_io.omg as io;
+use probe.omg;
+
+public data Status [copy] {
+    case Layout;
+    case Release;
+    case Systemd;
+    case Menu;
+    case Kernel;
+    case Initrd;
+    case Ok;
+}
+
+public data Paths [copy] {
+    kernel: u64;
+    initrd: u64;
+    version: u64;
+}
+
+machine space(
+    c: u8
+) -> bool8
+    reaches none
+{
+    c == 32u8 || c == 9u8
+}
+
+machine skip(
+    data: @[u8],
+    at: u64
+) -> u64
+    requires at <= data.length
+    terminates by data.length - at
+    reaches none
+{
+    let more: bool8 = at < data.length && space(data[at]);
+    transition more && at < data.length {
+        true -> skip(data, at + 1u64),
+        false -> at
+    }
+}
+
+machine token(
+    data: @[u8],
+    at: u64
+) -> u64
+    requires at <= data.length
+    terminates by data.length - at
+    reaches none
+{
+    let end: bool8 = at == data.length || space(data[at]);
+    transition end || at >= data.length {
+        true -> at,
+        false -> token(data, at + 1u64)
+    }
+}
+
+machine line(
+    data: @[u8],
+    at: u64
+) -> u64
+    requires at <= data.length
+    terminates by data.length - at
+    reaches none
+{
+    transition {
+        at == data.length || data[at] == 10u8 || data[at] == 13u8 -> at,
+        _ -> line(data, at + 1u64)
+    }
+}
+
+public machine release(
+    bytes: @[u8]
+) -> bool8
+    terminates by bytes.length
+    reaches none
+{
+    let end: u64 = line(bytes, 0u64);
+    let ubuntu: bool8 = end <= bytes.length && (|slice|::bytes_equal(@bytes[..end], "ID=ubuntu") || |slice|::bytes_equal(@bytes[..end], "ID=\"ubuntu\""));
+    transition {
+        ubuntu -> true,
+        end >= bytes.length -> false,
+        _ -> release(@bytes[end + 1u64..])
+    }
+}
+
+machine version(
+    data: @[u8]
+) -> bool8
+    terminates by data.length
+    reaches none
+{
+    let valid: bool8 = match data.length > 0u64 {
+        true -> {
+            let c: u8 = data[0];
+            (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 45u8 || c == 46u8 || c == 43u8 || c == 95u8
+        },
+        false -> true
+    };
+    transition {
+        !valid || data.length == 0u64 -> valid,
+        _ -> version(@data[1..])
+    }
+}
+
+machine select(
+    data: @[u8],
+    row: @[u8],
+    offset: u64,
+    found: Paths
+) -> Paths
+    reaches none
+{
+    let begin: u64 = skip(row, 0u64);
+    let end: u64 = match begin < row.length {
+        true -> token(row, begin),
+        false -> 0u64
+    };
+    let pos: u64 = match end < row.length {
+        true -> skip(row, end),
+        false -> 0u64
+    };
+    let stop: u64 = match pos < row.length {
+        true -> token(row, pos),
+        false -> 0u64
+    };
+    // Do not join unrelated lines across menu entries or a replacement
+    // kernel declaration. Ignore intervening commands such as echo.
+    let reset: bool8 = begin < end && end <= row.length && (|slice|::bytes_equal(@row[begin..end], "menuentry") || |slice|::bytes_equal(@row[begin..end], "}")
+        || |slice|::bytes_equal(@row[begin..end], "linux") || |slice|::bytes_equal(@row[begin..end], "linuxefi"));
+    let prior: Paths = match reset {
+        true -> Paths { .. },
+        false -> found
+    };
+    let answer: Paths = match begin < end && end < pos && pos < stop && stop <= row.length {
+        true -> {
+            let op: @[u8] = @row[begin..end];
+            let path: @[u8] = @row[pos..stop];
+            let tag: u64 = found.kernel +% 9u64;
+            let limit: u64 = tag +% found.version;
+            match {
+                (|slice|::bytes_equal(op, "linux") || |slice|::bytes_equal(op, "linuxefi")) && path.length > 9u64 && path.length <= 136u64 && |slice|::bytes_starts_with(path, "/vmlinuz-") && version(@path[9..]) ->
+                    Paths { kernel: offset +% pos, version: path.length - 9u64, .. },
+                (|slice|::bytes_equal(op, "initrd") || |slice|::bytes_equal(op, "initrdefi")) && path.length > 12u64 && |slice|::bytes_starts_with(path, "/initrd.img-") && tag < limit && limit <= data.length && |slice|::bytes_equal(@path[12..], @data[tag..limit]) ->
+                    Paths {
+                        kernel: found.kernel,
+                        initrd: offset +% pos,
+                        version: found.version
+                    },
+                _ -> prior
+            }
+        },
+        false -> prior
+    };
+    answer
+}
+
+public machine menu(
+    data: @[u8]
+) -> Paths
+    reaches none
+{
+    scan(data, 0u64, Paths { .. })
+
+    machine scan(
+        data: @[u8],
+        at: u64,
+        found: Paths
+    ) -> Paths
+        requires at <= data.length
+        terminates by data.length - at
+        reaches none
+    {
+        let stop: u64 = line(data, at);
+        let current: Paths = match at <= stop && stop <= data.length {
+            true -> select(data, @data[at..stop], at, found),
+            false -> Paths { .. }
+        };
+        transition {
+            current.initrd != 0u64 -> current,
+            stop < at || stop >= data.length -> Paths { .. },
+            _ -> scan(data, stop + 1u64, current)
+        }
+    }
+}
+
+machine config(
+    v: |io|::Reader,
+    node: @|e|::Node,
+    bytes: @mutable [u8],
+    index: u64
+) -> bool8
+    blocks?
+    terminates by bytes.length
+    reaches |access|::FilesystemContentRead
+{
+    let width: u64 = v.g.size;
+    let ok: bool8 = width > 0u64 && width <= bytes.length && blocks? |io|::page(v, node, index, bytes);
+    transition {
+        !ok || width == 0u64 || width > bytes.length -> false,
+        (index +% 1u64) *% width >= node.size -> true,
+        _ -> blocks? config(v, node, @mutable bytes[width..], index +% 1u64)
+    }
+}
+
+public machine elf(
+    bytes: @[u8]
+) -> u64
+    reaches none
+{
+    let machine_id: u64 = match bytes.length >= 20u64 && bytes[0] == 127u8 && |slice|::bytes_equal(@bytes[1..4], "ELF") && bytes[4] == 2u8 && bytes[5] == 1u8
+            && bytes[19] == 0u8 {
+        true -> bytes[18] as u64,
+        false -> 0u64
+    };
+    transition machine_id == 62u64 || machine_id == 183u64 {
+        true -> machine_id,
+        false -> 0u64
+    }
+}
+
+public machine initramfs(
+    bytes: @[u8]
+) -> bool8
+    reaches none
+{
+    let signature: u32 = match bytes.length >= 4u64 {
+        true -> |b|::load_u32_le(bytes, 0u64),
+        false -> 0u32
+    };
+    // Uncompressed newc, gzip, zstd, LZ4 (legacy or frame), xz.
+    |slice|::bytes_starts_with(bytes, "070701") || |slice|::bytes_starts_with(bytes, "070702") || (signature & 0xFFFFFFu32) == 0x088B1Fu32 || signature == 0xFD2FB528u32
+        || signature == 0x184C2102u32 || signature == 0x184D2204u32 || signature == 0x587A37FDu32
+}
+
+public machine kernel(
+    bytes: @[u8],
+    arch: u64
+) -> bool8
+    reaches none
+{
+    let valid: bool8 = match {
+        arch == 62u64 -> bytes.length >= 518u64 && |slice|::bytes_equal(@bytes[514..518], "HdrS"),
+        arch == 183u64 ->
+            bytes.length >= 60u64 && (|b|::load_u32_le(bytes, 56u64) == 0x644D5241u32 || (|slice|::bytes_starts_with(bytes, "MZ") && |slice|::bytes_equal(
+                @bytes[4..8],
+                "zimg"
+            )) || (|b|::load_u32_le(bytes, 0u64) & 0xFFFFFFu32) == 0x088B1Fu32),
+        _ -> false
+    };
+    valid
+}
+
+machine boot_file(
+    v: |io|::Reader,
+    path: @[u8],
+    arch: u64
+) -> bool8
+    blocks?
+    reaches |access|::FilesystemContentRead
+{
+    mutable bytes: [u8; 4096];
+    let file: |e|::Node = blocks? |io|::locate(v, path);
+    let valid: bool8 = file.size >= 1048576u64 && blocks? |io|::allocated(v, @file) && blocks? |io|::page(v, @file, 0u64, @mutable bytes[..]);
+    let ok: bool8 = match {
+        !valid -> false,
+        arch == 0u64 -> initramfs(@bytes[..]),
+        _ -> kernel(@bytes[..], arch)
+    };
+    ok
+}
+
+public machine check(
+    disk: |probe|::Disk
+) -> Status
+    blocks?
+    reaches |access|::FilesystemContentRead
+{
+    let root: |io|::Reader = blocks? |io|::open(disk, true);
+    let boot: |io|::Reader = blocks? |io|::open(disk, false);
+    mutable bytes: [u8; 4096];
+    let os: |e|::Node = blocks? |io|::locate(root, "/usr/lib/os-release");
+    let ubuntu: bool8 = os.size > 0u64 && os.size <= root.g.size && os.size <= bytes.length && blocks? |io|::page(root, @os, 0u64, @mutable bytes[..])
+        && release(@bytes[..os.size]);
+    let init: |e|::Node = blocks? |io|::locate(root, "/usr/lib/systemd/systemd");
+    let arch: u64 = match init.size >= 64u64 && blocks? |io|::allocated(root, @init) && blocks? |io|::page(root, @init, 0u64, @mutable bytes[..]) {
+        true -> elf(@bytes[..]),
+        false -> 0u64
+    };
+    mutable cfg: [u8; 65536];
+    let grub: |e|::Node = blocks? |io|::locate(boot, "/grub/grub.cfg");
+    let pair: Paths = match grub.valid && grub.size > 0u64 && grub.size <= cfg.length && blocks? config(boot, @grub, @mutable cfg[..], 0u64) {
+        true -> menu(@cfg[..grub.size]),
+        false -> Paths { .. }
+    };
+    let first: u64 = pair.kernel +% 9u64 +% pair.version;
+    let second: u64 = pair.initrd +% 12u64 +% pair.version;
+    let answer: Status = match {
+        root.g.size == 0u64 || boot.g.size == 0u64 -> Status::Layout,
+        !ubuntu -> Status::Release,
+        arch == 0u64 -> Status::Systemd,
+        pair.version == 0u64 || first <= pair.kernel || first > cfg.length || second <= pair.initrd || second > cfg.length -> Status::Menu,
+        !blocks? boot_file(boot, @cfg[pair.kernel..first], arch) -> Status::Kernel,
+        !blocks? boot_file(boot, @cfg[pair.initrd..second], 0u64) -> Status::Initrd,
+        _ -> Status::Ok
+    };
+    answer
+}

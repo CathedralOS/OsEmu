@@ -6,6 +6,7 @@ use lvm.omg;
 use logical.omg;
 use fat.omg;
 use ext4.omg;
+use ubuntu.omg;
 use {osemu_uefi}/tables.omg as checksum;
 use {osemu_ata}/sparse.omg;
 use {osemu_ata_stream}/stream.omg;
@@ -608,4 +609,48 @@ machine ext4_directories()
     check(|raw|::parse("--read-ubuntu-root=/usr/lib/os-release").ubuntu);
     check(|raw|::parse("--read-ubuntu-boot=/grub/grub.cfg").ext_path == 19u64);
     check(|raw|::parse("--read-ext4=/etc/alpine-release").ext_path == 12u64);
+}
+
+machine ubuntu_files()
+    satisfies RawTests::run
+{
+    let mode: |raw|::Options = |raw|::parse("--check-ubuntu-files");
+    check(mode.valid && mode.probe && mode.ubuntu_files && mode.from_osad && !mode.ubuntu);
+    check(|ubuntu|::release("NAME=\"Ubuntu\"\nID=ubuntu\n"));
+    check(|ubuntu|::release("ID=\"ubuntu\""));
+    check(!|ubuntu|::release("ID_LIKE=ubuntu\n#ID=ubuntu\nID=ubuntu2"));
+    let menu: @[u8] = "menuentry 'Ubuntu' {\n\tlinux\t/vmlinuz-6.8.0-90-generic root=/dev/mapper/ubuntu--vg-ubuntu--lv ro\n\tinitrd /initrd.img-6.8.0-90-generic\n}\n";
+    let p: |ubuntu|::Paths = |ubuntu|::menu(menu);
+    check(p.version == 16u64 && p.kernel > 0u64 && p.initrd > p.kernel);
+    check(|ubuntu|::menu("linuxefi /vmlinuz-6.1.2\r\n initrdefi /initrd.img-6.1.2").version == 5u64);
+    check(|ubuntu|::menu("linux /vmlinuz-test\ninitrd /initrd.img-other").version == 0u64);
+    check(|ubuntu|::menu("#linux /vmlinuz-test\ninitrd /initrd.img-test").version == 0u64);
+    check(|ubuntu|::menu("linux /vmlinuz-../a\ninitrd /initrd.img-../a").version == 0u64);
+    check(|ubuntu|::menu("linux /vmlinuz-a\ninitrd /initrd.img-a.bak").version == 0u64);
+    check(|ubuntu|::menu("linux /vmlinuz-a\n}\nmenuentry fallback {\ninitrd /initrd.img-a").version == 0u64);
+    check(|ubuntu|::menu("linux /vmlinuz-a\nlinux /variable\ninitrd /initrd.img-a").version == 0u64);
+}
+
+machine boot_signatures()
+    satisfies RawTests::run
+{
+    mutable data: [u8; 1024];
+    |b|::store_u32_le(@mutable data[..], 0u64, 0x464C457Fu32);
+    data[4] = 2u8;
+    data[5] = 1u8;
+    data[18] = 183u8;
+    check(|ubuntu|::elf(@data[..]) == 183u64);
+    data[18] = 62u8;
+    check(|ubuntu|::elf(@data[..]) == 62u64);
+    data[4] = 1u8;
+    check(|ubuntu|::elf(@data[..]) == 0u64);
+    _ = |slice|::copy_bytes_range("HdrS", @mutable data[..], 0u64, 514u64, 4u64);
+    check(|ubuntu|::kernel(@data[..], 62u64) && !|ubuntu|::kernel(@data[..], 183u64));
+    data[514] = 0u8;
+    |b|::store_u32_le(@mutable data[..], 56u64, 0x644D5241u32);
+    check(|ubuntu|::kernel(@data[..], 183u64) && !|ubuntu|::kernel(@data[..], 62u64));
+    check(|ubuntu|::initramfs("07070100000573") && !|ubuntu|::initramfs("070"));
+    |b|::store_u32_le(@mutable data[..], 0u64, 0xFD2FB528u32);
+    check(|ubuntu|::initramfs(@data[..]));
+    check(!|ubuntu|::initramfs(@data[..3]));
 }

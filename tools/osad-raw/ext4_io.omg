@@ -213,6 +213,34 @@ machine complete(
     }
 }
 
+public machine allocated(
+    v: Reader,
+    node: @|e|::Node
+) -> bool8
+    blocks?
+    reaches |access|::FilesystemContentRead
+{
+    let width: u64 = v.g.size;
+    let ok: bool8 = node.valid && !node.dir && width > 0u64 && blocks? complete(v, node, 0u64, (node.size +% (width - 1u64)) / width);
+    ok
+}
+
+public machine page(
+    v: Reader,
+    node: @|e|::Node,
+    index: u64,
+    bytes: @mutable [u8]
+) -> bool8
+    blocks?
+    reaches |access|::FilesystemContentRead
+{
+    let width: u64 = v.g.size;
+    let path: |e|::Extent = blocks? extent(v, @node.root[..], index);
+    let ok: bool8 = node.valid && width > 0u64 && index <= |e|::MAX_FILE && index *% width < node.size && path.block != 0u64 && width <= bytes.length
+        && blocks? load(v, path.block *% width, @mutable bytes[..width]);
+    ok
+}
+
 public machine extract(
     v: Reader,
     path: @[u8]
@@ -221,8 +249,7 @@ public machine extract(
     reaches |access|::FilesystemContentRead + |process|::StandardOutput
 {
     let node: |e|::Node = blocks? locate(v, path);
-    let width: u64 = v.g.size;
-    let ok: bool8 = node.valid && !node.dir && width > 0u64 && blocks? complete(v, @node, 0u64, (node.size +% (width - 1u64)) / width);
+    let ok: bool8 = blocks? allocated(v, @node);
     transition ok && node.size > 0u64 {
         true -> blocks? output(v, @node, 0u64, node.size),
         false -> ok
@@ -240,16 +267,11 @@ public machine extract(
     {
         mutable block: [u8; 4096];
         let width: u64 = v.g.size;
-        let path: |e|::Extent = blocks? extent(v, @node.root[..], index);
         let take: u64 = match left < width {
             true -> left,
             false -> width
         };
-        let ok: bool8 = match path.block != 0u64 && width <= block.length && take > 0u64 && take <= block.length && blocks? load(
-                v,
-                path.block *% width,
-                @mutable block[..width]
-            ) {
+        let ok: bool8 = match take > 0u64 && take <= block.length && blocks? page(v, node, index, @mutable block[..]) {
             true -> {
                 let result: |fs|::IoResult = |console|::Console::write_stdout_bytes(@block[..take]);
                 result in |fs|::IoResult::Ok && result.count == take

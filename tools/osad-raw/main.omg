@@ -12,6 +12,7 @@ use format.omg as raw;
 use files.omg;
 use probe.omg;
 use ext4_io.omg;
+use ubuntu.omg;
 
 machine fail(
     message: @[u8]
@@ -52,6 +53,29 @@ machine convert_file(
                 !blocks? |ext4_io|::extract(reader, target) -> fail("cannot read the requested ext4 regular file or write its contents"),
                 blocks? |files|::size(source) != size -> fail("source size changed"),
                 _ -> 0i32
+            }
+        },
+        options.ubuntu_files -> {
+            let d: |probe|::Disk = |probe|::Disk {
+                file: source,
+                sectors: work.cursor.layout.sectors,
+                records: work.cursor.records
+            };
+            match blocks? |ubuntu|::check(d) {
+                |ubuntu|::Status::Layout -> fail("invalid or unsupported guided Ubuntu storage layout"),
+                |ubuntu|::Status::Release -> fail("missing or invalid /usr/lib/os-release Ubuntu ID"),
+                |ubuntu|::Status::Systemd -> fail("expected an installed x86-64 or ARM64 /usr/lib/systemd/systemd executable"),
+                |ubuntu|::Status::Menu -> fail("expected a version-matched kernel and initrd pair in /boot/grub/grub.cfg"),
+                |ubuntu|::Status::Kernel -> fail("missing or invalid installed kernel in /boot"),
+                |ubuntu|::Status::Initrd -> fail("missing or invalid installed initrd in /boot"),
+                |ubuntu|::Status::Ok ->
+                    match blocks? |files|::size(source) == size {
+                        true -> {
+                            |stderr|::ErrorConsole::write_line("Ubuntu OS release, systemd ELF and GRUB kernel/initrd pair verified");
+                            0i32
+                        },
+                        false -> fail("source size changed")
+                    }
             }
         },
         options.probe -> {
@@ -179,7 +203,7 @@ public machine main()
         valid && b.length <= 4096u64 && !options.probe && c in |args|::ArgumentRead::Ok && c.length > 0u64 && c.length <= 4096u64 ->
             blocks? run(@source[..b.length], @target [..c.length], options),
         _ ->
-            fail("usage: osad_raw --to-raw SOURCE.osad NEW.raw | --to-qcow2 SOURCE.osad NEW.qcow2 | --from-raw[=MIB] SOURCE.raw NEW.osad | --from-qcow2[=MIB] SOURCE.qcow2 NEW.osad | --check-gpt SOURCE.osad | --check-ubuntu-lvm SOURCE.osad | --check-ubuntu-efi[-arm64] SOURCE.osad | --check-uefi[-arm64] SOURCE.osad | --check-alpine[-arm64] SOURCE.osad | --read-ext4=/PATH SOURCE.osad | --read-ubuntu-root=/PATH SOURCE.osad | --read-ubuntu-boot=/PATH SOURCE.osad")
+            fail("usage: osad_raw --to-raw SOURCE.osad NEW.raw | --to-qcow2 SOURCE.osad NEW.qcow2 | --from-raw[=MIB] SOURCE.raw NEW.osad | --from-qcow2[=MIB] SOURCE.qcow2 NEW.osad | --check-gpt SOURCE.osad | --check-ubuntu-lvm SOURCE.osad | --check-ubuntu-files SOURCE.osad | --check-ubuntu-efi[-arm64] SOURCE.osad | --check-uefi[-arm64] SOURCE.osad | --check-alpine[-arm64] SOURCE.osad | --read-ext4=/PATH SOURCE.osad | --read-ubuntu-root=/PATH SOURCE.osad | --read-ubuntu-boot=/PATH SOURCE.osad")
     };
     |exit|::ProcessExit::exit_process(code);
 }

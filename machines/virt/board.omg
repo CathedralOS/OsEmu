@@ -5,12 +5,14 @@ use {silicon_core}/bus.omg;
 use {silicon_core}/fault.omg;
 use {osemu_core}/memory.omg as mem;
 use {osemu_pl011}/pl011.omg as serial;
+use {osemu_pl031}/pl031.omg as clock;
 use {osemu_gic}/gic.omg;
 use {osemu_virtio_blk}/mmio.omg;
 use {osemu_virtio_blk}/virtio_blk.omg as block;
 
 public const RAM: u64 = 0x40000000u64;
 public const UART: u64 = 0x09000000u64;
+public const RTC: u64 = 0x09010000u64;
 public const GIC: u64 = 0x08000000u64;
 public const VIRTIO: u64 = 0x0A000000u64;
 public const ENTRY: u64 = 0x40200000u64;
@@ -19,6 +21,7 @@ public data Board<'a> {
     ram: |mem|::Ram<'a>;
     uart: |serial|::Uart;
     uart_phase: u64;
+    rtc: |clock|::Clock;
     controller: |gic|::Controller;
     transport: |mmio|::State;
     socket: |mmio|::Socket<'a>;
@@ -35,12 +38,21 @@ public machine create<'a>(
         ram: |mem|::Ram { base: RAM, data_bytes: ram },
         uart: |serial|::reset(),
         uart_phase: 0u64,
+        rtc: |clock|::Clock { .. },
         controller: |gic|::reset(),
         transport: |mmio|::State { .. },
         socket: |mmio|::Socket::Empty,
         pending: false,
         byte: 0u8
     }
+}
+
+public machine install_rtc<'a>(
+    b: @mutable Board<'a>
+)
+    reaches none
+{
+    b.rtc = |clock|::create(|clock|::EPOCH);
 }
 
 public machine disk<'a>(
@@ -61,6 +73,14 @@ machine register(
     reaches none
 {
     access.address >= UART && access.address < UART + 4096u64 && (access.address & 3u64) == 0u64 && access.width != |bus|::BusWidth::Doubleword64
+}
+
+machine rtc_register(
+    access: |bus|::BusAccess64
+) -> bool8
+    reaches none
+{
+    access.address >= RTC && access.address < RTC + 4096u64 && (access.address & 3u64) == 0u64 && access.width != |bus|::BusWidth::Doubleword64
 }
 
 machine mask(
@@ -123,6 +143,10 @@ machine read_low<'a>(
                 false -> |bus|::fault_read64(|fault|::HardwareFaultKind::UnmappedRead, 0u64, 0u32)
             }
         },
+        b.rtc.present && rtc_register(access) && access.kind == |bus|::BusAccessKind::DataRead -> {
+            let value: u32 = |clock|::read(@b.rtc, access.address -% RTC);
+            |bus|::ok_read64((value as u64) & mask(access.width), 0u32)
+        },
         register(access) && access.kind == |bus|::BusAccessKind::DataRead -> {
             let reply: |serial|::Read = |serial|::read(@mutable b.uart, access.address -% UART);
             match reply.handled {
@@ -178,6 +202,10 @@ machine write_low<'a>(
                 true -> |bus|::ok_write(0u32),
                 false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
             }
+        },
+        b.rtc.present && rtc_register(access) && access.kind == |bus|::BusAccessKind::DataWrite -> {
+            |clock|::write(@mutable b.rtc, access.address -% RTC, (narrow & 0xFFFFFFFFu64) as u32);
+            |bus|::ok_write(0u32)
         },
         !register(access) || access.kind != |bus|::BusAccessKind::DataWrite -> |mem|::write(@mutable b.ram, access, value),
         access.address == UART && b.pending -> |bus|::fault_write(|fault|::HardwareFaultKind::BusLockup, 0u32),
@@ -262,7 +290,11 @@ machine sample<'a>(
         true -> 1u64 << 48u64,
         false -> 0u64
     };
-    |gic|::sample(@mutable b.controller, physical | virtual | uart | storage);
+    let alarm: u64 = match |clock|::interrupt(@b.rtc) {
+        true -> 1u64 << 34u64,
+        false -> 0u64
+    };
+    |gic|::sample(@mutable b.controller, physical | virtual | uart | storage | alarm);
 }
 
 // UARTCLK is 24 MHz and the architected timer runs at 62.5 MHz.
@@ -275,6 +307,10 @@ public machine tick<'a>(
     reaches none
 {
     |cpu|::tick(state, clocks);
+    match b.rtc.present {
+        true -> |clock|::tick(@mutable b.rtc, clocks),
+        false -> {}
+    };
     let phase: u64 = b.uart_phase +% (clocks % 125u64) * 48u64;
     b.uart_phase = phase % 125u64;
     match b.uart.remaining != 0u64 {
@@ -283,7 +319,7 @@ public machine tick<'a>(
     };
 }
 
-// While idle, advance only as far as the next timer or receive timeout.
+// While idle, advance only as far as the next timer, alarm or receive timeout.
 // Leave unrelated waits visible to the application.
 public machine wake<'a>(
     state: @mutable |cpu|::Cpu,
@@ -291,10 +327,10 @@ public machine wake<'a>(
 ) -> bool8
     reaches none
 {
-    advance(state, b, 3u64)
+    advance(state, b, 4u64)
 
     // A masked PPI may expire before the timer Linux actually uses.
-    // Each of the two comparators can cross its deadline at most once.
+    // Two comparators, one latched RTC alarm and one UART timeout.
     machine advance<'m>(
         state: @mutable |cpu|::Cpu,
         b: @mutable Board<'m>,
@@ -306,9 +342,14 @@ public machine wake<'a>(
         let now: bool8 = synchronize(state, b);
         let timer: u64 = |cpu|::until_timer(state);
         let receive: u64 = (b.uart.remaining *% 125u64 +% 47u64 -% b.uart_phase) / 48u64;
-        let delay: u64 = match b.uart.remaining > 0u64 && (timer == 0u64 || receive < timer) {
+        let serial: u64 = match b.uart.remaining > 0u64 && (timer == 0u64 || receive < timer) {
             true -> receive,
             false -> timer
+        };
+        let alarm: u64 = |clock|::until_alarm(@b.rtc);
+        let delay: u64 = match alarm != 0u64 && (serial == 0u64 || alarm < serial) {
+            true -> alarm,
+            false -> serial
         };
         let run: bool8 = !now && delay != 0u64 && left > 0u64;
         match run {
@@ -337,7 +378,12 @@ public machine window<'a>(
         _ -> {
             sample(state, b);
             let enabled: bool8 = |cpu|::irq_enabled(state);
-            let bound: u64 = |cpu|::timer_window(state, limit);
+            let timers: u64 = |cpu|::timer_window(state, limit);
+            let alarm: u64 = |clock|::until_alarm(@b.rtc);
+            let bound: u64 = match alarm != 0u64 && alarm < timers {
+                true -> alarm,
+                false -> timers
+            };
             match enabled && |gic|::highest(@b.controller) != |gic|::NONE {
                 true -> 0u64,
                 false -> |cpu|::run_ram_window(state, b.ram.data_bytes, RAM, bound)

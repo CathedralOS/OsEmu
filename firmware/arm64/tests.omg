@@ -38,18 +38,19 @@ machine header_and_reservation()
     check(|tree|::write(@mutable out[0..128], |loader|::SIZE, 0u64, 0u64, "") == 0u64 && out[0] == 33u8);
 }
 
-machine has_transport(
+machine contains(
     blob: @[u8],
+    marker: @[u8],
     pos: u64
 ) -> bool8
     terminates by blob.length - pos
     requires pos <= blob.length
     reaches none
 {
-    let found: bool8 = |slice|::bytes_starts_with(@blob[pos..], "virtio,mmio\0");
+    let found: bool8 = |slice|::bytes_starts_with(@blob[pos..], marker);
     transition {
         found -> true,
-        pos < blob.length -> has_transport(blob, pos + 1u64),
+        pos < blob.length -> contains (blob, marker, pos + 1u64),
         _ -> false
     }
 }
@@ -60,14 +61,29 @@ machine optional_storage()
     mutable out: [u8; 4096];
     let initial: u64 = |tree|::write(@mutable out[..], |loader|::SIZE, 0u64, 0u64, "");
     match initial <= 4096u64 {
-        true -> check(initial > 0u64 && !has_transport(@out[..initial], 0u64)),
+        true -> check(initial > 0u64 && !contains (@out[..initial], "virtio,mmio\0", 0u64)),
         false -> check(false)
     };
     let size: u64 = |tree|::profile(@mutable out[..], |loader|::SIZE, 0u64, 0u64, "", true);
     match size <= 4096u64 {
-        true -> check(size > initial && has_transport(@out[..size], 0u64)),
+        true -> check(size > initial && contains (@out[..size], "virtio,mmio\0", 0u64)),
         false -> check(false)
     };
+}
+
+machine optional_clock()
+    satisfies BootTests::run
+{
+    mutable out: [u8; 4096];
+    mutable other: [u8; 4096];
+    let initial: u64 = |tree|::profile(@mutable out[..], |loader|::SIZE, 0u64, 0u64, "", true);
+    let same: u64 = |tree|::configured(@mutable other[..], |loader|::SIZE, 0u64, 0u64, "", true, false);
+    check(initial == same && |slice|::bytes_equal(@out[..], @other[..]));
+    check(!contains (@out[..], "arm,pl031\0", 0u64));
+    let size: u64 = |tree|::configured(@mutable out[..], |loader|::SIZE, 0u64, 0u64, "", true, true);
+    check(size > initial && size <= 4096u64);
+    check(contains (@out[..], "rtc@9010000\0", 0u64) && contains (@out[..], "arm,pl031\0arm,primecell\0", 0u64));
+    check(contains (@out[..], "virtio,mmio\0", 0u64));
 }
 
 machine reject_short_images()

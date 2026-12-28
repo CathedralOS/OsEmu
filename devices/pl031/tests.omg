@@ -1,0 +1,77 @@
+use pl031.omg as rtc;
+
+public trait ClockTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine primecell()
+    satisfies ClockTests::run
+{
+    mutable c: |rtc|::Clock = |rtc|::create(|rtc|::EPOCH);
+    check(|rtc|::read(@c, 0xFE0u64) == 0x31u32 && |rtc|::read(@c, 0xFE4u64) == 0x10u32);
+    check(|rtc|::read(@c, 0xFE8u64) == 0x14u32 && |rtc|::read(@c, 0xFECu64) == 0u32);
+    check(|rtc|::read(@c, 0xFF0u64) == 13u32 && |rtc|::read(@c, 0xFF4u64) == 240u32);
+    check(|rtc|::read(@c, 0xFF8u64) == 5u32 && |rtc|::read(@c, 0xFFCu64) == 177u32);
+    |rtc|::write(@mutable c, 0u64, 42u32);
+    |rtc|::write(@mutable c, 12u64, 0u32);
+    check(|rtc|::read(@c, 12u64) == 1u32 && |rtc|::read(@c, 0u64) == |rtc|::EPOCH);
+    |rtc|::tick(@mutable c, |rtc|::HZ - 1u64);
+    |rtc|::write(@mutable c, 8u64, 42u32);
+    |rtc|::tick(@mutable c, 1u64);
+    check(|rtc|::read(@c, 0u64) == 43u32 && |rtc|::read(@c, 8u64) == 42u32 && c.phase == 0u64);
+}
+
+machine masked_alarm()
+    satisfies ClockTests::run
+{
+    mutable c: |rtc|::Clock = |rtc|::create(40u32);
+    |rtc|::write(@mutable c, 4u64, 42u32);
+    check(|rtc|::read(@c, 4u64) == 42u32 && |rtc|::until_alarm(@c) == 0u64);
+    |rtc|::tick(@mutable c, 3u64 * |rtc|::HZ);
+    check(!|rtc|::interrupt(@c) && |rtc|::read(@c, 20u64) == 1u32 && |rtc|::read(@c, 24u64) == 0u32);
+    |rtc|::write(@mutable c, 16u64, 3u32);
+    check(|rtc|::interrupt(@c) && |rtc|::read(@c, 24u64) == 1u32 && |rtc|::until_alarm(@c) == 0u64);
+    |rtc|::write(@mutable c, 28u64, 2u32);
+    check(|rtc|::interrupt(@c));
+    |rtc|::write(@mutable c, 28u64, 1u32);
+    check(!|rtc|::interrupt(@c) && |rtc|::read(@c, 20u64) == 0u32);
+    |rtc|::write(@mutable c, 8u64, 42u32);
+    check(|rtc|::interrupt(@c));
+    |rtc|::write(@mutable c, 28u64, 1u32);
+    check(|rtc|::until_alarm(@c) == 0x100000000u64 * |rtc|::HZ);
+    |rtc|::write(@mutable c, 4u64, 42u32);
+    check(|rtc|::interrupt(@c));
+}
+
+machine wrapped_alarm()
+    satisfies ClockTests::run
+{
+    mutable c: |rtc|::Clock = |rtc|::create(0xFFFFFFFFu32);
+    |rtc|::write(@mutable c, 4u64, 1u32);
+    |rtc|::write(@mutable c, 16u64, 1u32);
+    |rtc|::tick(@mutable c, 2u64 * |rtc|::HZ - 1u64);
+    check(c.counter == 0u32 && !c.raw && |rtc|::until_alarm(@c) == 1u64);
+    |rtc|::tick(@mutable c, 1u64);
+    check(c.counter == 1u32 && |rtc|::interrupt(@c));
+    |rtc|::write(@mutable c, 28u64, 1u32);
+    |rtc|::tick(@mutable c, 0x200000000u64 * |rtc|::HZ + 17u64);
+    check(c.counter == 1u32 && |rtc|::interrupt(@c) && c.phase == 17u64);
+}

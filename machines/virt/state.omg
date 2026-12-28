@@ -3,11 +3,13 @@
 use {omega}/language/core/collections/slice.omg;
 use {silicon_core}/binary_codec.omg as codec;
 use {osemu_pl011}/pl011.omg;
+use {osemu_pl031}/pl031.omg as clock;
 use {osemu_gic}/gic.omg;
 use {osemu_virtio_blk}/mmio.omg;
 use board.omg;
 
 public const SIZE: u64 = 440u64;
+public const RTC_SIZE: u64 = 48u64;
 
 public data Devices [copy] {
     phase: u64;
@@ -16,6 +18,7 @@ public data Devices [copy] {
     uart: |pl011|::Uart;
     controller: |gic|::Controller;
     transport: |mmio|::State;
+    rtc: |clock|::Clock;
 }
 
 data Stream<'a> {
@@ -176,7 +179,19 @@ machine fields<'a>(
     serial(s, @mutable d.uart);
     interrupts(s, @mutable d.controller);
     transport(s, @mutable d.transport);
-    s.valid && !s.cursor.overflowed && s.cursor.offset == SIZE && d.phase < 125u64
+    let extra: u64 = match d.rtc.present {
+        true -> {
+            d.rtc.counter = narrow(s, d.rtc.counter, 0xFFFFFFFFu64);
+            d.rtc.alarm = narrow(s, d.rtc.alarm, 0xFFFFFFFFu64);
+            d.rtc.load = narrow(s, d.rtc.load, 0xFFFFFFFFu64);
+            d.rtc.phase = number(s, d.rtc.phase, 0xFFFFFFFFu64);
+            d.rtc.enabled = flag(s, d.rtc.enabled);
+            d.rtc.raw = flag(s, d.rtc.raw);
+            RTC_SIZE
+        },
+        false -> 0u64
+    };
+    s.valid && !s.cursor.overflowed && s.cursor.offset == SIZE +% extra && d.phase < 125u64 && d.rtc.phase < |clock|::HZ
 }
 
 public machine save<'m>(
@@ -191,13 +206,15 @@ public machine save<'m>(
         byte: b.byte,
         uart: b.uart,
         controller: b.controller,
-        transport: b.transport
+        transport: b.transport,
+        rtc: b.rtc
     };
+    let valid: bool8 = (b.rtc.present && dst.length == SIZE + RTC_SIZE) || (!b.rtc.present && dst.length == SIZE);
     mutable s: Stream = Stream {
         cursor: |codec|::create_cursor(),
         src: "",
         dst: dst,
-        valid: true
+        valid: valid
     };
     fields(@mutable s, @mutable d)
 }
@@ -209,11 +226,12 @@ public machine load(
     reaches none
 {
     mutable empty: [u8; 1];
+    d.rtc = |clock|::Clock { present: src.length == SIZE + RTC_SIZE, .. };
     mutable s: Stream = Stream {
         cursor: |codec|::create_cursor(),
         src: src,
         dst: @mutable empty[..0],
-        valid: src.length == SIZE
+        valid: src.length == SIZE || src.length == SIZE + RTC_SIZE
     };
     fields(@mutable s, d)
 }

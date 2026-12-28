@@ -96,14 +96,36 @@ public machine main()
     terminates?
     reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |exit|::ProcessExit
 {
-    mutable flag: [u8; 4096];
-    let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable flag[..]);
-    let mode: @[u8] = match arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && |slice|::bytes_starts_with(@flag[0..arg.length], "--") {
-        true -> @flag[0..arg.length],
-        false -> ""
+    // Keep the optional clock prefix alongside the boot mode for the
+    // image loader. The command and dialog parsers only see the mode.
+    mutable flag: [u8; 4101];
+    let first: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable flag[..4096]);
+    let rtc: bool8 = first in |args|::ArgumentRead::Ok && first.length == 5u64 && |slice|::bytes_equal(@flag[..5], "--rtc");
+    let arg: |args|::ArgumentRead = match rtc {
+        true -> |args|::ProcessArgumentReader::read_argument(2u64, @mutable flag[5..]),
+        false -> first
     };
+    let skip: u64 = match rtc {
+        true -> 5u64,
+        false -> 0u64
+    };
+    let base: u64 = match rtc {
+        true -> 2u64,
+        false -> 1u64
+    };
+    let count: u64 = match arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && skip <= 5u64 && |slice|::bytes_starts_with(
+            @flag[skip..skip + arg.length],
+            "--"
+        ) {
+        true -> skip + arg.length,
+        false -> skip
+    };
+    let input: @[u8] = @flag[..count];
+    let mode: @[u8] = @flag[skip..count];
     let step: u64 = target (mode);
     let code: i32 = match {
+        rtc && (loading(mode) || |slice|::bytes_equal(mode, "--raw") || |slice|::bytes_equal(mode, "--gzip-payload") || |slice|::bytes_equal(mode, "--zstd-payload")) ->
+            fail("--rtc applies only to a fresh Linux boot or device tree"),
         invalid_dialog(mode) -> fail("expected alternating serial waits and input lines, ending with a wait"),
         loading(mode) -> {
             mutable extra: [u8; 1];
@@ -113,15 +135,16 @@ public machine main()
                 false -> fail("the ARM64 checkpoint includes its disk, supply only stdin")
             }
         },
-        live(mode) || step == PROMPT || (step != 0u64 && step <= BUDGET) -> blocks? |input|::configured_limit::<Virt>(true, 2u64, mode, |loader|::MAX_IMAGE),
-        mode.length == 0u64 -> blocks? |input|::configured_limit::<Virt>(true, 1u64, mode, |loader|::MAX_IMAGE),
+        live(mode) || step == PROMPT || (step != 0u64 && step <= BUDGET) ->
+            blocks? |input|::configured_limit::<Virt>(true, base +% 1u64, input, |loader|::MAX_IMAGE),
+        mode.length == 0u64 -> blocks? |input|::configured_limit::<Virt>(true, base, input, |loader|::MAX_IMAGE),
         |slice|::bytes_equal(mode, "--raw") -> blocks? |input|::configured::<Virt>(false, 2u64, mode),
         |slice|::bytes_equal(mode, "--dtb") || (mode.length > 8u64 && |slice|::bytes_starts_with(mode, "--shell=")) || (mode.length > 13u64 && |slice|::bytes_starts_with(mode, "--root-shell=")) || (mode.length > 14u64 && |slice|::bytes_starts_with(mode, "--local-shell=")) ->
-            blocks? |input|::configured_limit::<Virt>(true, 2u64, mode, |loader|::MAX_IMAGE),
+            blocks? |input|::configured_limit::<Virt>(true, base +% 1u64, input, |loader|::MAX_IMAGE),
         |slice|::bytes_equal(mode, "--gzip-payload") || |slice|::bytes_equal(mode, "--zstd-payload") ->
             blocks? |input|::configured_limit::<Virt>(false, 2u64, mode, |loader|::MAX_IMAGE),
         _ ->
-            fail("usage: osemu_arm64 [--dtb|--shell=COMMAND|--root-shell=COMMAND|--local-shell=COMMAND|--save-[root-|local-]at=STEP|--save-[root-|local-]prompt] [initrd [disk]] < Image\n       osemu_arm64 --live-login|--live-dialog=PLAN|--live-dtb|--save-live-at=STEP initrd disk.iso < Image\n       osemu_arm64 --resume|--load-shell=COMMAND|--load-dialog=PLAN|--resave-at=STEP|--resave-prompt < checkpoint.osav\n       osemu_arm64 --gzip-payload|--zstd-payload < vmlinuz, or --raw < binary")
+            fail("usage: osemu_arm64 [--rtc] [--dtb|--shell=COMMAND|--root-shell=COMMAND|--local-shell=COMMAND|--save-[root-|local-]at=STEP|--save-[root-|local-]prompt] [initrd [disk]] < Image\n       osemu_arm64 [--rtc] --live-login|--live-dialog=PLAN|--live-dtb|--save-live-at=STEP initrd disk.iso < Image\n       osemu_arm64 --resume|--load-shell=COMMAND|--load-dialog=PLAN|--resave-at=STEP|--resave-prompt < checkpoint.osav\n       osemu_arm64 --gzip-payload|--zstd-payload < vmlinuz, or --raw < binary")
     };
     |exit|::ProcessExit::exit_process(code);
 }
@@ -146,11 +169,16 @@ Virt satisfies |input|::Guest {
         secondary: @mutable [u8],
         ram: @mutable [u8],
         media: @mutable [u8],
-        options: @[u8]
+        packed: @[u8]
     ) -> i32
         reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
     {
         let size: u64 = |loader|::memory_size(primary.length);
+        let rtc: bool8 = |slice|::bytes_starts_with(packed, "--rtc");
+        let options: @[u8] = match rtc && packed.length >= 5u64 {
+            true -> @packed[5..],
+            false -> packed
+        };
         let zstd: bool8 = |slice|::bytes_equal(options, "--zstd-payload");
         let root: bool8 = |slice|::bytes_starts_with(options, "--root-shell=") || |slice|::bytes_starts_with(options, "--save-root-");
         let local: bool8 = |slice|::bytes_starts_with(options, "--local-shell=") || |slice|::bytes_starts_with(options, "--save-local-");
@@ -187,7 +215,7 @@ Virt satisfies |input|::Guest {
                     size > |loader|::SIZE -> "earlycon=pl011,0x09000000 console=ttyAMA0 nokaslr rootfstype=ramfs rdinit=/bin/sh",
                     _ -> "earlycon=pl011,0x09000000 console=ttyAMA0 nokaslr rdinit=/bin/sh"
                 };
-                let image: |loader|::Image = |loader|::profile(primary, @secondary[..], line, @mutable ram[0..size], media.length != 0u64);
+                let image: |loader|::Image = |loader|::configured(primary, @secondary[..], line, @mutable ram[0..size], media.length != 0u64, rtc);
                 match {
                     image.status in |loader|::Status::Header -> fail("expected an uncompressed arm64 Linux Image"),
                     image.status in |loader|::Status::Unsupported -> fail("unsupported arm64 Image flags"),
@@ -195,6 +223,10 @@ Virt satisfies |input|::Guest {
                     |slice|::bytes_equal(options, "--dtb") || |slice|::bytes_equal(options, "--live-dtb") -> output(@ram[0..image.dtb_size]),
                     _ -> {
                         mutable b: |board|::Board = |board|::disk(@mutable ram[0..size], media, true);
+                        match rtc {
+                            true -> |board|::install_rtc(@mutable b),
+                            false -> {}
+                        };
                         let command: @[u8] = match {
                             save != 0u64 -> "",
                             |slice|::bytes_equal(options, "--live-login") -> "localhost login: ",

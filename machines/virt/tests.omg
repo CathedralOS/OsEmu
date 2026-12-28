@@ -7,6 +7,9 @@ use {silicon_arm64}/cpu.omg;
 use {silicon_core}/bus.omg;
 use {silicon_core}/fault.omg;
 use {osemu_pl011}/pl011.omg as serial;
+use {osemu_pl031}/pl031.omg as clock;
+use {silicon_core}/binary_codec.omg as codec;
+use {omega}/language/core/collections/slice.omg;
 use {omega}/language/core/collections/byte_observation.omg as bytes;
 
 public trait VirtTests {
@@ -62,6 +65,89 @@ machine disk_checkpoint()
     mutable again: [u8; 7288];
     check(|snapshot|::save(@c, @restored, 17u64, 0x0A7E202320u64, @mutable again[..]));
     check(again[3175] == 27u8);
+}
+
+machine clock_checkpoint()
+    satisfies VirtTests::run
+{
+    mutable ram: [u8; 8192];
+    mutable disk: [u8; 512];
+    mutable out: [u8; 7336];
+    mutable again: [u8; 7336];
+    mutable c: |cpu|::Cpu = |cpu|::create(0x40200000u64);
+    disk[511] = 27u8;
+    ram[8191] = 31u8;
+    mutable b: |board|::Board = |board|::disk(@mutable ram[..], @mutable disk[..], true);
+    |board|::install_rtc(@mutable b);
+    |clock|::write(@mutable b.rtc, 8u64, 15u32);
+    |clock|::write(@mutable b.rtc, 4u64, 17u32);
+    |clock|::write(@mutable b.rtc, 16u64, 1u32);
+    |board|::tick(@mutable c, @mutable b, 2u64 * |clock|::HZ + 137u64);
+    check(|snapshot|::measure(@b) == out.length);
+    check(|snapshot|::save(@c, @b, 12u64, 0u64, @mutable out[..]));
+    check(out[4] == 2u8 && |snapshot|::inspect(@out[..]).rtc);
+    check(out[3223] == 27u8);
+    mutable next: [u8; 8192];
+    mutable drive: [u8; 512];
+    mutable restored: |board|::Board = |board|::disk(@mutable next[..], @mutable drive[..], true);
+    c.pc = 7u64;
+    // Give a corrupt fractional second an otherwise correct checksum.
+    |bytes|::store_u64_le(@mutable out[..], 2688u64, |clock|::HZ);
+    let bad: u64 = |codec|::fnv1a_hash_bytes(@out[..7328]);
+    |bytes|::store_u64_le(@mutable out[..], 7328u64, bad);
+    check(!|snapshot|::restore(@mutable c, @mutable restored, @out[..]));
+    check(c.pc == 7u64 && !restored.rtc.present && restored.ram.data_bytes.length == 8192u64 && restored.ram.data_bytes[8191] == 0u8);
+    |bytes|::store_u64_le(@mutable out[..], 2688u64, 137u64);
+    let good: u64 = |codec|::fnv1a_hash_bytes(@out[..7328]);
+    |bytes|::store_u64_le(@mutable out[..], 7328u64, good);
+    check(|snapshot|::restore(@mutable c, @mutable restored, @out[..]));
+    check(restored.rtc.present && restored.rtc.phase == 137u64 && restored.rtc.counter == 17u32);
+    check(restored.rtc.alarm == 17u32 && restored.rtc.load == 15u32 && |clock|::interrupt(@restored.rtc));
+    check(|snapshot|::save(@c, @restored, 12u64, 0u64, @mutable again[..]));
+    check(|slice|::bytes_equal(@again[..], @out[..]));
+}
+
+machine clock_alarm()
+    satisfies VirtTests::run
+{
+    mutable ram: [u8; 32];
+    |bytes|::store_u32_le(@mutable ram[..], 0u64, 0x14000000u32); // B .
+    mutable state: |cpu|::Cpu = |cpu|::create(|board|::RAM);
+    mutable b: |board|::Board = |board|::create(@mutable ram[..]);
+    mutable a: |bus|::BusAccess64 = |bus|::BusAccess64 {
+        address: |board|::RTC,
+        width: |bus|::BusWidth::Word32,
+        kind: |bus|::BusAccessKind::DataRead,
+        privilege: |bus|::BusPrivilege::Supervisor,
+        ..
+    };
+    check(|board|::read(@mutable b, a).fault_kind == |fault|::HardwareFaultKind::UnmappedRead);
+    |board|::install_rtc(@mutable b);
+    check(|board|::read(@mutable b, a).value == |clock|::EPOCH as u64);
+    a.kind = |bus|::BusAccessKind::InstructionFetch;
+    check(|board|::read(@mutable b, a).fault_kind == |fault|::HardwareFaultKind::UnmappedInstructionFetch);
+    a.kind = |bus|::BusAccessKind::DataWrite;
+    a.address = |board|::RTC + 4u64;
+    check(|board|::write(@mutable b, a, (|clock|::EPOCH as u64) + 2u64).fault_kind == |fault|::HardwareFaultKind::None);
+    a.address = |board|::RTC + 16u64;
+    check(|board|::write(@mutable b, a, 1u64).fault_kind == |fault|::HardwareFaultKind::None);
+    check(|gic|::write(@mutable b.controller, 0x822u64, 1u64, 1u64));
+    check(|gic|::write(@mutable b.controller, 0x104u64, 4u64, 4u64));
+    check(|gic|::write(@mutable b.controller, 0u64, 4u64, 1u64));
+    check(|gic|::write(@mutable b.controller, 0x10000u64, 4u64, 1u64));
+    check(|gic|::write(@mutable b.controller, 0x10004u64, 4u64, 255u64));
+    state.deliver_exceptions = true;
+    state.sys.daif = 0u64;
+    |board|::tick(@mutable state, @mutable b, 2u64 * |clock|::HZ - 17u64);
+    check(|board|::window(@mutable state, @mutable b, 100u64) == 17u64);
+    check(|board|::window(@mutable state, @mutable b, 100u64) == 0u64 && |gic|::highest(@b.controller) == 34u64);
+    a.address = |board|::RTC + 28u64;
+    _ = |board|::write(@mutable b, a, 1u64);
+    check(!|board|::synchronize(@state, @mutable b));
+    a.address = |board|::RTC + 4u64;
+    _ = |board|::write(@mutable b, a, (|clock|::EPOCH as u64) + 3u64);
+    check(|board|::wake(@mutable state, @mutable b));
+    check(state.sys.clock.count == 3u64 * |clock|::HZ && |gic|::highest(@b.controller) == 34u64);
 }
 
 machine save_devices()

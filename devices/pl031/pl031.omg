@@ -1,0 +1,138 @@
+// PrimeCell PL031 in the always-running QEMU virt profile. Counter
+// input is explicit and independent of the host's clock or time zone.
+public const HZ: u64 = 62500000u64;
+public const EPOCH: u32 = 1767225600u32; // 2026-01-01 00:00:00 UTC
+
+public data Clock [copy] {
+    present: bool8;
+    counter: u32;
+    alarm: u32;
+    load: u32;
+    phase: u64;
+    enabled: bool8;
+    raw: bool8;
+}
+
+public machine create(
+    seconds: u32
+) -> Clock
+    reaches none
+{
+    Clock { present: true, counter: seconds, .. }
+}
+
+public machine interrupt(
+    rtc: @Clock
+) -> bool8
+    reaches none
+{
+    rtc.present && rtc.enabled && rtc.raw
+}
+
+machine flag(
+    raised: bool8
+) -> u32
+    reaches none
+{
+    transition raised {
+        true -> 1u32,
+        false -> 0u32
+    }
+}
+
+// The bus supplies a word-aligned offset in the 4 KiB aperture.
+public machine read(
+    rtc: @Clock,
+    offset: u64
+) -> u32
+    reaches none
+{
+    let masked: bool8 = interrupt(rtc);
+    transition offset {
+        0u64 -> rtc.counter,
+        4u64 -> rtc.alarm,
+        8u64 -> rtc.load,
+        12u64 -> 1u32,
+        16u64 -> flag(rtc.enabled),
+        20u64 -> flag(rtc.raw),
+        24u64 -> flag(masked),
+        0xFE0u64 -> 0x31u32,
+        0xFE4u64 -> 0x10u32,
+        0xFE8u64 -> 0x14u32,
+        0xFF0u64 -> 0x0Du32,
+        0xFF4u64 -> 0xF0u32,
+        0xFF8u64 -> 0x05u32,
+        0xFFCu64 -> 0xB1u32,
+        _ -> 0u32
+    }
+}
+
+public machine write(
+    rtc: @mutable Clock,
+    offset: u64,
+    value: u32
+)
+    reaches none
+{
+    match offset {
+        4u64 -> {
+            rtc.alarm = value;
+            rtc.raw = rtc.raw || rtc.counter == value;
+        },
+        8u64 -> {
+            rtc.load = value;
+            rtc.counter = value;
+            rtc.raw = rtc.raw || rtc.alarm == value;
+        },
+        16u64 -> {
+            rtc.enabled = (value & 1u32) != 0u32;
+        },
+        28u64 -> {
+            rtc.raw = rtc.raw && (value & 1u32) == 0u32;
+        },
+        _ -> {}
+    };
+}
+
+// Equality on a load or match write latches immediately. Clearing
+// while equal does not generate a second alarm in the same second.
+machine distance(
+    rtc: @Clock
+) -> u64
+    reaches none
+{
+    let seconds: u32 = rtc.alarm -% rtc.counter;
+    transition seconds == 0u32 {
+        true -> 0x100000000u64,
+        false -> seconds as u64
+    }
+}
+
+// Zero means there is no future rising edge on the IRQ output.
+public machine until_alarm(
+    rtc: @Clock
+) -> u64
+    reaches none
+{
+    let seconds: u64 = distance(rtc);
+    transition rtc.present && rtc.enabled && !rtc.raw {
+        true -> seconds *% HZ -% rtc.phase,
+        false -> 0u64
+    }
+}
+
+public machine tick(
+    rtc: @mutable Clock,
+    clocks: u64
+)
+    reaches none
+{
+    // Divide before adding the fractional part to support any u64
+    // interval including multiple complete 32-bit counter periods.
+    let partial: u64 = rtc.phase +% clocks % HZ;
+    let seconds: u64 = clocks / HZ +% partial / HZ;
+    let alarm: u64 = distance(@$rtc);
+    rtc.phase = partial % HZ;
+    rtc.raw = rtc.raw || seconds >= alarm;
+    rtc.counter = rtc.counter +% ((seconds & 0xFFFFFFFFu64) as u32);
+}

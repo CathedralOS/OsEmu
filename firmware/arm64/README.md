@@ -86,6 +86,28 @@ the trailing space of the login prompt. Their SHA-256 was
 `f2d982f512acaea15af12b3f6061a4a9b0c84bc39a0d7c30e410224c6c145fd7`.
 Earlier messages include timestamps that differ between machines.
 
+## Deterministic guest clock
+
+Prefix a new Linux boot or DTB request with `--rtc` to install a
+[PL031](../../devices/pl031/) at `0x09010000`. Time starts at
+2026-01-01 00:00:00 UTC and follows virtual ticks, including WFI
+advances. Host time, time zone and elapsed wall time have no effect.
+Run these examples with the Alpine files above in `build/arm64/live/`.
+
+```
+app/osemu_arm64 --rtc '--shell=/bin/busybox date -u' initramfs-virt <Image
+app/osemu_arm64 --rtc --live-login initramfs-virt alpine-virt-3.22.2-aarch64.iso <Image
+app/osemu_arm64 --rtc --save-prompt initramfs-virt <Image >rtc.osav
+app/osemu_arm64 '--load-shell=/bin/busybox date -u' <rtc.osav
+```
+
+Linux registered `rtc0` and set its initial time to 00:00:07 UTC in
+this run. The direct and resumed shell commands both returned
+`Thu Jan  1 00:00:14 UTC 2026`. A saved guest carries the presence
+and state of its RTC. Omit `--rtc` for all resume operations. Existing
+OSAV v1 guests continue to run and save without a clock, while boards
+with a clock use OSAV v2.
+
 ## Ubuntu 24.04.5 netboot example
 
 Use the [official arm64 netboot tarball](https://cdimage.ubuntu.com/ubuntu/releases/24.04/release/ubuntu-24.04.5-netboot-arm64.tar.gz)

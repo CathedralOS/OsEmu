@@ -19,7 +19,7 @@ use {osemu_checkpoint}/checkpoint.omg as snap;
 use {osemu_checkpoint}/pages.omg as sparse;
 use capture.omg;
 
-const BUDGET: u64 = 10000000000u64;
+const BUDGET: u64 = |flags|::BUDGET;
 const MAX_IMAGE: u64 = |snap|::FIXED + (|linux|::MAX_RAM_SIZE / |sparse|::PAGE) * |sparse|::RECORD;
 
 public machine main()
@@ -36,6 +36,11 @@ public machine main()
         false -> |flags|::Plan { .. }
     };
     let code: i32 = match {
+        plan.load && !plan.shell ->
+            match second in |args|::ArgumentRead::End {
+                true -> blocks? |input|::checkpoint::<Resume>("", MAX_IMAGE),
+                false -> reject_load()
+            },
         plan.load && arg in |args|::ArgumentRead::Ok && arg.length >= 13u64 && arg.length <= 4096u64 ->
             match arg.length > 13u64 && second in |args|::ArgumentRead::End {
                 true -> blocks? |input|::checkpoint::<Resume>(@flag[13..arg.length], MAX_IMAGE),
@@ -69,29 +74,38 @@ Linux satisfies |input|::Guest {
         let valid: bool8 = |flags|::valid(plan, options.length, secondary.length, media.length);
         let cmdline: @[u8] = match {
             plan.shell -> "console=ttyS0 earlyprintk=serial,ttyS0,115200 nokaslr noapic nosmp rdinit=/bin/sh",
-            plan.offset > 0u64 && plan.offset < options.length -> @options[plan.offset..options.length],
+            !plan.save && plan.offset > 0u64 && plan.offset < options.length -> @options[plan.offset..options.length],
             _ -> "console=ttyS0 earlyprintk=serial,ttyS0,115200 nokaslr noapic nosmp"
         };
         let command: @[u8] = match {
-            plan.save -> options,
+            plan.save && plan.shell -> options,
             plan.shell && plan.offset < options.length -> @options[plan.offset..options.length],
             _ -> ""
         };
         let image: |linux|::Image = |linux|::load_with_ram(primary, cmdline, secondary, ram, |linux|::MAX_RAM_SIZE);
         transition {
+            !valid && plan.save && !plan.shell -> bad_step(),
             !valid -> bad_command(),
             image.status != |linux|::Status::Ready -> reject(image.status),
             plan.media in |flags|::Storage::Cdrom -> optical(image, ram, command, @media[..]),
-            _ -> primary_disk(image, ram, command, plan.save, media)
+            _ -> primary_disk(image, ram, command, plan, media)
         }
     }
+}
+
+machine bad_step(
+) -> i32
+    reaches |process|::StandardError
+{
+    |stderr|::ErrorConsole::write_line("expected --save-at=STEPS from 1 to 10000000000");
+    2i32
 }
 
 machine primary_disk(
     image: |linux|::Image,
     ram: @mutable [u8],
     command: @[u8],
-    save: bool8,
+    plan: |flags|::Plan,
     media: @mutable [u8]
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
@@ -102,7 +116,7 @@ machine primary_disk(
         true -> |piix|::ready(@mutable disk),
         false -> {}
     };
-    enter(image, ram, command, save, @mutable disk, attached)
+    enter(image, ram, command, plan, @mutable disk, attached)
 }
 
 machine optical(
@@ -116,14 +130,14 @@ machine optical(
     mutable empty: [u8; 1];
     mutable disk: |ide|::Controller = |ide|::attach_cd(@mutable empty[0..0], media);
     |piix|::ready(@mutable disk);
-    enter(image, ram, command, false, @mutable disk, true)
+    enter(image, ram, command, |flags|::Plan { .. }, @mutable disk, true)
 }
 
 machine reject_load(
 ) -> i32
     reaches |process|::StandardError
 {
-    |stderr|::ErrorConsole::write_line("expected --load-shell=COMMAND and a compatible Linux shell checkpoint on stdin");
+    |stderr|::ErrorConsole::write_line("expected --resume or --load-shell=COMMAND and a compatible Linux checkpoint on stdin");
     2i32
 }
 
@@ -163,10 +177,10 @@ Resume satisfies |input|::Guest {
         mutable memory: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: ram };
         let result: |snap|::Result = |snap|::restore(@mutable board, @mutable memory, primary);
         mutable disk: |ide|::Controller = |ide|::attach(media);
-        mutable console: |shell|::Session = |shell|::Session { command: options, active: true, .. };
+        mutable console: |shell|::Session = |shell|::Session { command: options, active: options.length != 0u64, .. };
         match result.status in |snap|::Status::Ok {
             true -> {
-                |stderr|::ErrorConsole::write("resuming shell at step ");
+                |stderr|::ErrorConsole::write("resuming at step ");
                 |diag|::number(result.step);
                 |stderr|::ErrorConsole::write_line("");
                 |shell|::feed(@mutable console, @mutable board.devices);
@@ -174,7 +188,7 @@ Resume satisfies |input|::Guest {
             false -> {}
         };
         transition result.status in |snap|::Status::Ok {
-            true -> execute(@mutable board, @mutable memory, @mutable console, BUDGET, false, @mutable disk, false),
+            true -> execute(@mutable board, @mutable memory, @mutable console, BUDGET, |flags|::Plan { .. }, @mutable disk, false),
             false -> reject_load()
         }
     }
@@ -201,7 +215,7 @@ machine enter<'d>(
     image: |linux|::Image,
     ram: @mutable [u8],
     command: @[u8],
-    save: bool8,
+    plan: |flags|::Plan,
     disk: @mutable |ide|::Controller<'d>,
     attached: bool8
 ) -> i32
@@ -226,7 +240,7 @@ machine enter<'d>(
     |diag|::number(image.initrd_base);
     |stderr|::ErrorConsole::write_line("");
     mutable console: |shell|::Session = |shell|::Session { command: command, .. };
-    execute(@mutable board, @mutable memory, @mutable console, BUDGET, save, disk, attached)
+    execute(@mutable board, @mutable memory, @mutable console, BUDGET, plan, disk, attached)
 }
 
 machine execute<'a, 's, 'd>(
@@ -234,7 +248,7 @@ machine execute<'a, 's, 'd>(
     ram: @mutable |mem|::Ram<'a>,
     console: @mutable |shell|::Session<'s>,
     left: u64,
-    save: bool8,
+    plan: |flags|::Plan,
     disk: @mutable |ide|::Controller<'d>,
     attached: bool8
 ) -> i32
@@ -254,7 +268,7 @@ machine execute<'a, 's, 'd>(
     };
     match event {
         |pc|::Event::Transmit { byte } -> {
-            match save {
+            match plan.save {
                 true -> |stderr|::ErrorConsole::write_byte(byte as i32),
                 false -> |console|::Console::write_byte(byte as i32)
             };
@@ -262,7 +276,7 @@ machine execute<'a, 's, 'd>(
         },
         _ -> {}
     };
-    match console.active && !save {
+    match console.active && !plan.save {
         true -> |shell|::feed(console, @mutable board.devices),
         false -> {}
     };
@@ -271,8 +285,8 @@ machine execute<'a, 's, 'd>(
         event in |pc|::Event::Reset -> |diag|::reset(),
         event in |pc|::Event::Stop && !wake -> |diag|::stopped(event.reason, @board.processor, board.processor.rip),
         console.done -> 0i32,
-        save && console.active && left > 0u64 -> |capture|::emit(board, ram, BUDGET - (left - 1u64)),
-        left > 0u64 -> execute(board, ram, console, left - 1u64, save, disk, attached),
+        plan.save && left > 0u64 && (console.active || plan.step == BUDGET - (left - 1u64)) -> |capture|::emit(board, ram, BUDGET - (left - 1u64)),
+        left > 0u64 -> execute(board, ram, console, left - 1u64, plan, disk, attached),
         _ -> 1i32
     }
 }

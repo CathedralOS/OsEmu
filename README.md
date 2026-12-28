@@ -338,6 +338,17 @@ the kernel version, and returned identical serial streams. The Linux
 runner selects Silicon's Intel-compatible vendor string so glibc takes
 its CPU feature discovery path. The feature bits remain unchanged.
 
+For a normal kernel command line use `--save-at=STEPS` to stop after
+1 through 10 billion execution attempts. A fresh `--resume` process
+continues from the next instruction or interrupt with its own budget.
+It leaves the guest serial input alone. A checkpoint does not include
+disk state, and capture flags cannot be combined with attached media.
+
+```
+build/linux-app/osemu_linux --save-at=4100000000 amd64/initrd < amd64/linux > build/init.oscp
+build/linux-app/osemu_linux --resume < build/init.oscp
+```
+
 The [Alpine 3.22.2 netboot pair](https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/x86_64/netboot-3.22.2/)
 entered at `0x1000200`, decompressed Linux `6.12.51-0-virt`, enabled its
 `ttyS0` console and calibrated the TSC at 76.361 MHz via the PIT.
@@ -357,7 +368,9 @@ userspace at `CS=0x33`, `SS=0x2b`. With Silicon `e214806`, the stock
 initrd started systemd-udevd 255.4-1ubuntu8.12. A separate run with
 `rdinit=/bin/sh` reached Ubuntu BusyBox 1.36.1 after 32.71 guest seconds,
 evaluated the arithmetic, reported `6.17.0-14-generic` and returned to
-the prompt. Neither normal netboot has completed.
+the prompt. A separate shell snapshot at step `0xedabad6d` occupied
+285,895,648 bytes and repeated the command after a fresh process restored
+it. Neither normal netboot has completed.
 
 ```
 build/linux-app/osemu_linux '--shell=echo OSEMU-$((11*11)); uname -a' amd64/initrd < amd64/linux

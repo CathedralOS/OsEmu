@@ -1,6 +1,7 @@
 // The first argument selects the guest kernel command line or a serial
 // command. Storage is explicit and incompatible with RAM-only snapshots.
 use {omega}/language/core/collections/slice.omg;
+public const BUDGET: u64 = 10000000000u64;
 
 public data Storage [copy] {
     case None;
@@ -14,6 +15,28 @@ public data Plan [copy] {
     shell: bool8;
     save: bool8;
     load: bool8;
+    step: u64;
+}
+
+machine steps(
+    flag: @[u8],
+    at: u64,
+    value: u64
+) -> u64
+    requires at <= flag.length
+    terminates by flag.length - at
+    reaches none
+{
+    let digit: u8 = match at < flag.length {
+        true -> flag[at] -% 48u8,
+        false -> 10u8
+    };
+    transition {
+        value > BUDGET -> 0u64,
+        at == flag.length -> value,
+        digit > 9u8 -> 0u64,
+        _ -> steps(flag, at + 1u64, value *% 10u64 +% (digit as u64))
+    }
 }
 
 machine prefix(
@@ -31,6 +54,8 @@ public machine parse(
     reaches none
 {
     let value: Plan = match {
+        |slice|::bytes_equal(flag, "--resume") -> Plan { load: true, offset: flag.length, .. },
+        flag.length >= 10u64 && prefix(flag, "--save-at=") -> Plan { save: true, step: steps(flag, 10u64, 0u64), offset: 10u64, .. },
         |slice|::bytes_equal(flag, "--save-shell") -> Plan { shell: true, save: true, offset: flag.length, .. },
         prefix(flag, "--load-shell=") -> Plan { shell: true, load: true, offset: 13u64, .. },
         prefix(flag, "--shell=") -> Plan { shell: true, offset: 8u64, .. },
@@ -56,5 +81,6 @@ public machine valid(
         Storage::Cdrom -> media >= 2048u64 && media % 2048u64 == 0u64,
         Storage::Ide -> media >= 2048u64 && media % 512u64 == 0u64
     };
-    storage_ok && !plan.load && (!plan.shell || initrd != 0u64) && (length == 0u64 || plan.save || (plan.offset != 0u64 && plan.offset < length))
+    storage_ok && !plan.load && (!plan.shell || initrd != 0u64) && (!plan.save || plan.shell || plan.step != 0u64) && (length == 0u64 || plan.save
+        || (plan.offset != 0u64 && plan.offset < length))
 }

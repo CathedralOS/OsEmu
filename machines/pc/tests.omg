@@ -264,3 +264,25 @@ machine keyboard_controller_reset()
     let stop: |pc|::Event = |pc|::run(@mutable board, @mutable ram, 3u64);
     expect(stop in |pc|::Event::Reset && board.processor.rip == 10u64 && !board.processor.halted);
 }
+
+machine reset_machine_fw_cfg()
+    satisfies PcTests::run
+{
+    // Select FW_CFG_SIGNATURE via OUTW, then INB four consecutive bytes.
+    mutable code: [u8; 17] = [
+        0xBA, 0x10, 5, 0, 0, 0x66, 0xEF, 0xBA, 0x11, 5, 0, 0, 0xEC, 0xEC, 0xEC, 0xEC, 0xF4
+    ];
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable code[..] };
+    mutable direct: |pc|::Pc = |pc|::start(0u64);
+    let missing: |pc|::Event = |pc|::run(@mutable direct, @mutable ram, 4u64);
+    expect(missing in |pc|::Event::Stop && missing.reason in |cpu|::Exit::Out);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    _ = |pc|::run(@mutable board, @mutable ram, 4u64);
+    expect(board.processor.gpr[0] == 81u64);
+    _ = |pc|::step(@mutable board, @mutable ram);
+    expect(board.processor.gpr[0] == 69u64);
+    _ = |pc|::step(@mutable board, @mutable ram);
+    expect(board.processor.gpr[0] == 77u64);
+    _ = |pc|::step(@mutable board, @mutable ram);
+    expect(board.processor.gpr[0] == 85u64);
+}

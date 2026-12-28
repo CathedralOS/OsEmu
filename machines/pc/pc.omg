@@ -3,6 +3,7 @@
 use {osemu_core}/memory.omg as mem;
 use {osemu_devices}/ports.omg;
 use {osemu_devices}/pci.omg;
+use {osemu_fw_cfg}/fw_cfg.omg;
 use {silicon_x86}/cpu.omg;
 use {silicon_core}/bus.omg;
 
@@ -10,6 +11,7 @@ public data Pc {
     processor: |cpu|::Cpu;
     devices: |ports|::Devices;
     pci: |pci|::Bus;
+    config: |fw_cfg|::Device;
 }
 
 public machine start(
@@ -23,6 +25,21 @@ public machine start(
     Pc {
         processor: |cpu|::create(entry),
         devices: devices,
+        config: |fw_cfg|::Device { .. },
+        pci: |pci|::Bus { .. }
+    }
+}
+
+// The reset CPU owns its own segment caches until the long-mode handoff.
+// These peripherals and fw_cfg describe the physical 256 MiB boot profile.
+public machine power_on(
+) -> Pc
+    reaches none
+{
+    Pc {
+        processor: |cpu|::create(0u64),
+        devices: |ports|::reset(),
+        config: |fw_cfg|::reset(256u64),
         pci: |pci|::Bus { .. }
     }
 }
@@ -115,6 +132,11 @@ public machine dispatch(
         reaches none
     {
         let event: Event = match {
+            pc.config.valid && port == |fw_cfg|::DATA && width == 1u8 -> {
+                let response: |fw_cfg|::Read = |fw_cfg|::read(@mutable pc.config, port, width);
+                |cpu|::complete_in(@mutable pc.processor, width, response.value);
+                Event::Continue
+            },
             |pci|::handles(port, width) -> {
                 let value: u32 = |pci|::read(@pc.pci, port, width);
                 |cpu|::complete_in(@mutable pc.processor, width, value);
@@ -144,6 +166,15 @@ public machine dispatch(
         reaches none
     {
         let event: Event = match {
+            pc.config.valid && (port == |fw_cfg|::SELECTOR || port == |fw_cfg|::DATA) -> {
+                let handled: bool8 = |fw_cfg|::write(@mutable pc.config, port, width, value);
+                match handled {
+                    true -> Event::Continue,
+                    false -> Event::Stop {
+                            reason: |cpu|::Exit::Out { port: port, width: width, value: value }
+                        }
+                }
+            },
             |pci|::handles(port, width) -> {
                 |pci|::write(@mutable pc.pci, port, value);
                 Event::Continue

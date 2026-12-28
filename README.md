@@ -27,6 +27,8 @@ For serial guests,
 [terminal_grid](tools/terminal/) renders the current screen from a UART log.
 The [Alpine live CD](docs/reset-frame.md#exercise-the-live-system) boots
 through OVMF and GRUB, starts OpenRC and accepts a serial login.
+The [legacy BIOS path](docs/seabios.md) boots the same stock ISO
+through SeaBIOS and ISOLINUX into the kernel's 16-bit setup code.
 An [Alpine installation](docs/alpine-disk.md) on a 256 GiB sparse SATA
 disk booted without the CD to a login prompt in OsEmu and QEMU.
 Direct Linux boots also reached shells with Alpine and Ubuntu Base on

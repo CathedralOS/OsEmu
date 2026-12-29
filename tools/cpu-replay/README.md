@@ -48,7 +48,7 @@ cmp build/restored.osfc build/direct.osfc
   for one million further steps. Two more cold runs reach step 2,000,001
   directly. All four final images must agree.
 * Each of the 40 pairs requires successful child exits, exact byte
-  equality and a nonempty checkpoint of at most 5 MiB. The offline OSFC
+  equality and a nonempty checkpoint of at most 8 MiB. The offline OSFC
   inspector validates the shared image, including its checksum and RAM
   records. The tool also checks RAM size, absolute step, embedded ROM
   and the expected C or M serial marker.
@@ -57,6 +57,13 @@ The suite covers arithmetic and streaming memory in 32-bit protected
 mode and 64-bit long mode. It cannot detect an architectural error
 shared by both runners. Use the CPU benchmark's QEMU guest verdicts
 as an independent check of the final loop results.
+
+To exercise unaligned page crossings, run the benchmark again with
+`--copy --steady` after generating the protected-mode ROMs. This
+replaces the long-mode memory workload. Use the steady version to
+keep the guest inside the loop through step 2,000,001. At that step
+the copy ROM produced a 6,490,544-byte checkpoint. Each of the three
+buffers has one extra byte to detect oversized output.
 
 ## Initial run
 

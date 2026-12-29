@@ -100,12 +100,18 @@ machine sweep(
     }
 }
 
+// Three OSFC buffers. Reserve one extra byte each to detect overflow.
+// A 2,000,001-step MOVUPS chain writes over six MiB of distinct RAM.
+const SLOT: u64 = 8388609u64;
+const TWO: u64 = 16777218u64;
+const TOTAL: u64 = 25165827u64;
+
 machine workload(
     path: @[u8] in |paths|::Path,
     marker: u64,
     buffer: @mutable [u8]
 ) -> bool8
-    requires buffer.length >= 15728643u64
+    requires buffer.length >= TOTAL
     blocks?
     terminates?
     reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |proc|::StandardOutput + |proc|::StandardError + |launch|::ProgramLaunch
@@ -116,9 +122,9 @@ machine workload(
         @rom[..65536],
         marker,
         999999u64,
-        @mutable buffer[..5242881],
-        @mutable buffer[5242881..10485762],
-        @mutable buffer[10485762..15728643]
+        @mutable buffer[..SLOT],
+        @mutable buffer[SLOT..TWO],
+        @mutable buffer[TWO..TOTAL]
     ));
     match ok {
         true -> |console|::Console::write_line(path),
@@ -132,12 +138,12 @@ public machine main()
     terminates?
     reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |proc|::StandardOutput + |proc|::StandardError + |launch|::ProgramLaunch + |vm|::OsPageMemory + |exit|::ProcessExit
 {
-    let ok: bool8 = match |pages|::allocate_bytes(15728643u64) {
+    let ok: bool8 = match |pages|::allocate_bytes(TOTAL) {
         |pages|::ZeroedAllocation::<u8>::Failed -> fail("checkpoint allocation failed"),
         |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
             mutable buf: |pages|::PageBuffer<u8> = move storage;
             let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buf);
-            let passed: bool8 = data.length >= 15728643u64 && (blocks? workload("build/cpu-bench/cpu.rom" as + |paths|::Path, 67u64, data)) && (blocks? workload(
+            let passed: bool8 = data.length >= TOTAL && (blocks? workload("build/cpu-bench/cpu.rom" as + |paths|::Path, 67u64, data)) && (blocks? workload(
                 "build/cpu-bench/mem.rom" as + |paths|::Path,
                 77u64,
                 data

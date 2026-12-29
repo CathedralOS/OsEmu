@@ -433,6 +433,25 @@ was `bb68349c162cc6f9b115ae1bd8022bc536863ce56d783b3d481660c2c59b9d33`.
 PIIX DMA reported 44,919,710 bytes read, no writes and no errors.
 The OSAD disk matched the Casper checkpoint byte for byte.
 
+Continue another 20 billion steps with the same runner.
+
+```sh
+"$RUN" --ram=3072 --load --progress=10000000 --save-at=20000000000 \
+  --load-osad="$D/rootfs.osad" --save-osad="$D/udev.osad" \
+  --map-iso "$ISO" <"$D/rootfs.osfc" >"$D/udev.osfc"
+cmp "$D/rootfs.osad" "$D/udev.osad"
+"$RUN" --ram=3072 --load --frame=1 --load-osad="$D/udev.osad" \
+  --map-iso "$ISO" <"$D/udev.osfc" >"$D/udev.ppm" || test "$?" = 1
+```
+
+At 46,120,000,000 steps, the live system had mounted the Subiquity
+snap, started udev and begun the cloud-init local stage. The console
+reported a failed systemd-resolved start followed by a successful retry.
+The raw PPM SHA-256 was
+`15e88cf98fc9a9406a14fc31d022d757df358498b32194b11e419f8e82089fab`.
+PIIX DMA reported 65,420,190 bytes read, no writes and no errors.
+The seed disk was unchanged. Installation remains unverified.
+
 ### QEMU seed control
 
 On QEMU, use `sendkey ret` at the menu and `sendkey alt-f2` after

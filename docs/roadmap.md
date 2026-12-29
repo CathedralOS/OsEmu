@@ -11,9 +11,9 @@ qualify a machine.
 | Workload | Evidence | Next gate |
 | --- | --- | --- |
 | Reset and ISOLINUX | [Cold boot benchmark](../tools/boot-bench/) | Reach 5× TCG, then 2×. Preserve serial, exceptions, interrupt timing and checkpoints. |
-| x86 execution | [32-bit and 64-bit loops](../tools/cpu-bench/), Silicon byte-fetch oracle and guarded short decode cache | Reuse hot blocks, validate full state at exits and measure compilation cost. [Runtime compilation](../tools/dynamic-block/) has replayed three translated blocks on a direct-entry PC. Compare against a cold firmware run. |
+| x86 execution | [32-bit and 64-bit loops](../tools/cpu-bench/), Silicon byte-fetch oracle and guarded short decode cache | The [paired translations](#native-repeat-with-reduced-contention) beat TCG on one synthetic arithmetic loop. Reduce startup costs and measure memory and real firmware workloads.
 | Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md) | Compare time to shell, a fixed command and a restored command. Verify persistent writes across a power cycle. |
-| Ubuntu | [Stock BIOS menu](ubuntu-iso.md#stock-bios-boot-with-a-nocloud-disk) matched TCG outside the countdown. [OsEmu reached Casper and QEMU read both seed files](ubuntu-iso.md#casper-and-seed-discovery). | Check OsEmu cloud-init discovery, install on a disposable disk and reboot it. |
+| Ubuntu | [Stock BIOS menu](ubuntu-iso.md#stock-bios-boot-with-a-nocloud-disk) matched TCG outside the countdown. [OsEmu reached live systemd startup and QEMU read both seed files](ubuntu-iso.md#casper-and-seed-discovery). | Check OsEmu cloud-init discovery, install on a disposable disk and reboot it. |
 | Debian | [BIOS menu and installer language screen](debian.md#reach-the-debian-installer) matched QEMU. The [offline installer](debian.md#configure-an-isolated-installation-from-the-shell) retrieved packages from CD. | Verify partitioning, installation and boot from disk. |
 | FreeBSD | [Installer shell and replay](freebsd.md#reach-the-installer-and-run-a-command), [offline UFS installation, cold boots on OsEmu and TCG, persistent file](freebsd-disk.md) | [Repeated from blank media on one revision](freebsd-disk.md#repeat-the-installation-without-recovery). [Two CPUs and isolated ICMP with replay](freebsd-disk.md#exercise-the-installed-system-with-two-cpus-and-ethernet). Verify a sustained transfer. |
 | Windows | Track each boot stage separately | Use verified stock media. Compare first divergence at firmware, bootloader, kernel, installer, installed boot and desktop. |
@@ -655,3 +655,55 @@ Its read medians changed by −4.0%, +1.3% and +12.6%. All 90 replays
 matched. The batch callback remains excluded. The scalar reduction
 passed all 385 Silicon x86 comparisons, including short grants, refusal,
 32-bit and 64-bit rotates and an aliased destination.
+
+### Register reductions on the ordinary PC
+
+The register path in Silicon de3221a keeps a counter and two distinct
+dependent values in scalars across complete trips. It accepts three
+to five operations including optional feedback and immediate rotates.
+Carry readers, mixed widths and aliases use the existing plan. The PC
+still reserves the clocks and materializes the last trip's flags.
+
+Build apps/reset at 9ece6b0 with dc25f04 and de3221a, respectively.
+Use the paired commands from the indexed read tests. CPU 4 hosted
+the harness and both children. On the shared host, low arithmetic
+times fell by 63–68% and extended arithmetic by 65–71%. Four of nine
+paired commands missed a memory gate. Repeat with other guest and
+build processes pinned to CPUs 0 and 1. The cgroup throttling count
+stayed constant during this second ordinary run.
+
+| Median ms, second run | A/B 1 | A/B 2 | A/B 3 | Candidate against TCG | TCG | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Low arithmetic | 158.194 / 48.509 | 165.232 / 49.900 | 179.717 / 52.209 | 53.803 | 14.034 | 3.83× |
+| Extended arithmetic | 157.432 / 52.879 | 162.040 / 55.602 | 169.922 / 55.384 | | | |
+| Stores | 160.148 / 169.736 | 155.825 / 164.277 | 164.874 / 184.629 | 169.017 | 62.251 | 2.72× |
+| Reads and arithmetic | 212.327 / 182.493 | 192.369 / 180.909 | 213.673 / 264.225 | 192.437 | 21.319 | 9.03× |
+| Low full memory | 401.193 / 380.758 | 391.663 / 382.508 | 385.661 / 347.497 | 385.210 | 79.335 | 4.86× |
+| Extended full memory | 349.761 / 373.110 | 407.971 / 413.109 | 384.075 / 344.392 | | | |
+
+All 90 OSFC comparisons passed in each run. The third split-memory
+command failed both A/B gates. Store medians rose in all three rounds.
+Both full memory commands passed in every second-run round, but
+all four TCG gates still failed. Track stores independently.
+
+### Native repeat with reduced contention
+
+With the same CPU affinity, repeat the paired native host from 201f6dc
+in alias, extended and low order. Reuse the host built with b7f4195.
+The fresh kernels used the library tree at dc25f04. The cgroup recorded
+five additional throttled periods across this repeat and the interval
+between suites. All three timing gates passed. The translated loop was
+faster in 14 of 15 measured pairs. Startup includes cold compilation.
+
+| Mapping | TCG startup ms | Native startup ms | TCG loop ms | Native loop ms |
+| --- | ---: | ---: | ---: | ---: |
+| Low | 44.532 | 1847.825 | 14.230 | 9.590 |
+| Extended | 46.742 | 2014.938 | 15.065 | 11.156 |
+| Alias | 45.103 | 1782.485 | 18.334 | 10.776 |
+
+These three mappings exercise one synthetic guest. The first serial
+interval is measured on a second freshly reset PC after code discovery.
+Cold startup, full-system performance and the memory suite remain
+outside the competitive range.
+
+Silicon de3221a passed 386 x86 comparisons on Psi and native.

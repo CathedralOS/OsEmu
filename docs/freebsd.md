@@ -226,3 +226,23 @@ interrupts. The display had changed from 720 × 400 text to 640 × 480
 planar graphics. At step 1,110,000,000 the kernel was still executing.
 The next stop on Silicon `856b6f8` was the F2-prefixed MOVSB at
 `0xffffffff810e2d36` with RCX 3 and RSI `0xfffff800000b0000`.
+
+To compare the byte copy with QEMU TCG, boot the same ISO without
+keyboard input and use `-d in_asm,cpu -dfilter 0xffffffff810e2d18..0xffffffff810e2d42 -D "$D/movs.log"`.
+QEMU decoded `f2 a4` at the same RIP and reached `0xffffffff810e2d38`
+with RCX zero. Silicon `a7b4e99` recognizes the repeated transfer.
+Reading the source address also exercises the inactive region of the
+[VGA aperture](../devices/vga/).
+
+The [planar renderer](../devices/vga/#planar-scanout) introduced in
+`99832e4` exposes the FreeBSD kernel console from either checkpoint.
+
+```sh
+"$RUN" --ram=1024 --load --frame=1 --map-iso "$ISO" \
+  <"$D/1110m.osfc" >"$D/kernel.ppm" 2>"$D/kernel-frame.log"
+```
+
+Require status 1 with `budget exhausted`. The 640 × 480 frame shows
+HPET, PCI, ATA and PS/2 device initialization. QEMU selected 720 × 400
+text in this configuration. The 16-color probe compares identical
+modes independently of those firmware choices.

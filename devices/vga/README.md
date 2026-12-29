@@ -29,6 +29,13 @@ chain four, both read modes and all four write modes. Reading input
 status 1 resets the attribute flip-flop. The DAC tracks RGB components,
 the palette mask and six-bit or eight-bit precision.
 
+With VGA memory enabled and DISPI off, accesses fully inside
+A0000h–BFFFFh but outside the selected graphics map read as all ones
+and discard writes. They leave the VGA latch and underlying RAM alone.
+An access crossing a map boundary still fails. With the mode 12h
+probe below, QEMU monitor commands `xp /8bx 0xb0000` and
+`xp /8bx 0xb8000` each returned eight FF bytes.
+
 DISPI accepts 8, 15, 16, 24 and 32 bits per pixel. Access it through
 16-bit ports 1CEh and 1CFh (also 1D0h), or the flat registers at
 `BAR2 + 500h`. `BAR2 + 400h` mirrors VGA ports 3C0h through 3DFh. The active

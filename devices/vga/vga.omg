@@ -403,6 +403,7 @@ machine mmio_write(
 data Window [copy] {
     case None;
     case Fault;
+    case OpenBus;
     case Linear;
     case Planar;
     case Registers;
@@ -462,6 +463,11 @@ machine route(
                 offset: address -% 0xA0000u64 +% bank
             },
         legacy && !banked && (ctl.legacy.misc & 2u8) != 0u8 && within(address, size, base, length) -> Route { window: Window::Planar, offset: address -% base },
+        // The card owns the full ISA range. Outside the selected map,
+        // reads float high and writes disappear. Keep rejecting accesses
+        // that straddle either edge rather than partially changing VRAM.
+        legacy && !banked && (ctl.legacy.misc & 2u8) != 0u8 && within(address, size, 0xA0000u64, 0x20000u64) && !overlaps(address, size, base, length) ->
+            Route { window: Window::OpenBus, .. },
         _ -> Route { window: Window::Fault, .. }
     };
     target
@@ -491,6 +497,10 @@ public machine memory_read(
     let path: Route = route(ctl, address, width);
     transition {
         ctl.capacity > vram.length -> MemoryRead { .. },
+        path.window == Window::OpenBus -> MemoryRead {
+                handled: true,
+                value: 0xffff_ffff_ffff_ffffu64 >>% (64u64 -% ((width as u64) <<% 3u64))
+            },
         path.window == Window::Registers -> mmio_read(ctl, path.offset, width),
         path.window == Window::Linear || path.window == Window::Planar -> collect(ctl, vram, path, width as u64, 0u64, 0u64),
         _ -> MemoryRead { .. }
@@ -547,6 +557,7 @@ public machine memory_write(
     let path: Route = route(ctl, address, width);
     transition {
         ctl.capacity > vram.length -> false,
+        path.window == Window::OpenBus -> true,
         path.window == Window::Registers -> mmio_write(ctl, vram, path.offset, width, value),
         path.window == Window::Linear || path.window == Window::Planar -> scatter(ctl, vram, path, width as u64, value),
         _ -> false

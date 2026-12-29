@@ -537,3 +537,19 @@ matches. Another 39 matched the primary bank alone, nine lacked a
 matching short decode and none were unavailable. A larger secondary
 bank could therefore improve coverage by at most 1.6 percentage points
 in this interval. These samples do not measure host CPU time.
+
+### Check disk detection on the log console
+
+From 132,430,000,000 steps, run for 5,000,000,000 steps and then
+8,000,000,000 more without input. At 145,430,000,000 steps tty1
+was still blue. The disk matched the checkpoint before both runs.
+Switch to tty4 with
+`--save-at=120000000,0:key:17:0:1,2000000:key:12:0:1,4000000:key:12:0:0,6000000:key:17:0:0`.
+At 145,550,000,000 steps the log showed a temporary name resolution
+failure during clock setup, then disk detection and selection of
+`partman-base`. The installer fetched LVM and encryption components
+from the CD. PIIX DMA reported 37,478,886 bytes read, zero writes
+and zero errors. The primary disk still had zero allocated pages.
+Retrieval of partitioning components does not imply that a partition
+table exists. The tty4 PPM SHA-256 was
+`87f84ac927e5a441b4d76e2e7696f5beb0586ac12609cfd4e8f996c10d5841b3`.

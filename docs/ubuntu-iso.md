@@ -489,6 +489,29 @@ Switch to Silicon 7e12dc4 and send Alt+F2 with
 `--save-at=350000000,0:key:17:0:1,2000000:key:6:0:1,4000000:key:6:0:0`.
 The second console reported that getty had started.
 
+Continue for 5,000,000,000 steps. The live console displayed Ubuntu
+24.04.4 LTS on tty2 and kernel 6.8.0-100-generic. For the next window
+use the [key plan](../tools/key-plan/) tool to enter a command as the
+ordinary live user. This reads only the instance ID and checks file
+existence without printing the autoinstall configuration.
+
+```sh
+PLAN=$(build/compact/key_plan 3000000000 400000 \
+  'cat /var/lib/cloud/data/instance-id;ls /autoinstall.yaml;id' \
+  --delay=1000000000 --enter --compact)
+"$RUN" --ram=3072 --load --progress=10000000 --save-at="$PLAN" \
+  --load-osad="$D/getty.osad" --save-osad="$D/liveid.osad" --map-iso "$ISO" \
+  <"$D/getty.osfc" >"$D/liveid.osfc" 2>"$D/liveid.log"
+cmp "$D/seed.osad" "$D/liveid.osad"
+```
+
+At step 139,470,000,000 the shell returned `iid-osemu-disposable`
+and UID 1000 as `ubuntu-server`. The instance ID matched the QEMU
+control. The disk matched the original seed and `/autoinstall.yaml`
+was absent. Seed discovery succeeded. Installer acceptance is still
+unverified at this point. The PPM SHA-256 was
+`89a8d4abbd2f8a2f87e4c01e135ab849634c46323c2893d2b369d3912c67d50c`.
+
 ### QEMU seed control
 
 On QEMU, use `sendkey ret` at the menu and `sendkey alt-f2` after
@@ -587,6 +610,11 @@ The default-clock TCG guest reported a clean ext4 filesystem on sda2
 and mounted it. It reached systemd and cloud-init. Journal flush, udev,
 time sync, name resolution and network wait all reported failures during
 startup. Some services restarted. The guest had no network adapter.
+Switch to tty2 with `sendkey alt-f2`. It eventually presented
+`Ubuntu 24.04.4 LTS orbit tty2` and accepted the seed account.
+At the shell, `id` returned UID 1000 for test, `uname -r` printed
+`6.8.0-100-generic` and `findmnt -n -o source /` returned `/dev/sda2`.
+The snapshot was discarded after this check.
 
 Import the same raw disk with the Omega tool. With Silicon 7e12dc4,
 the e29ec60 PC and the same packed firmware as the installer, use

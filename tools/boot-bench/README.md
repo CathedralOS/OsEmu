@@ -120,3 +120,52 @@ All checkpoints had SHA-256
 including a run with profiling and progress every million steps.
 Two restores matched through the next 78 serial bytes. These numbers
 apply to this boot path only.
+
+## Compare two-core firmware startup
+
+Use the same setup and run the following command to change the ISO
+trials to two cores. Keep the three single-CPU ROM preflight checks.
+Both OsEmu builds must support `--smp=2`. QEMU uses one socket,
+two cores and one thread per core.
+
+```sh
+timeout -k 5 600 build/boot-bench/boot_bench --smp=2 >build/bench/dual.csv
+```
+
+The trial includes bringing up the application processor under
+SeaBIOS and parking it before ISOLINUX runs. Linux SMP performance
+requires a separate test. A build with the old fixed quantum can
+exhaust the 40-million-step budget in a
+[firmware lock loop](../../docs/smp.md#check-seabios-spin-lock-progress).
+That build failed the warm-up trial here, after QEMU reached the
+prompt. A zero duration for the remaining runner means it was skipped.
+Discard all output from failed runs.
+
+### Measured bootstrap batching
+
+Both runners used the scheduler with PAUSE handoff and the optical
+PIO path. The candidate also allowed quiet dual-CPU bootstrap grants.
+The reference retained one-step grants for dual CPUs. The builds
+used release Omega `67a11e155d7`, Silicon `a3aad0c` with the PAUSE
+prototype, and OsEmu `39bc646` plus those changes. Pin the benchmark
+to CPU 4 with `taskset -c 4`. Other work continued on separate CPUs.
+Use QEMU 10.0.13 TCG and the Alpine 3.22.2 virt ISO. Values below are
+median seconds and ranges over seven measured trials per configuration.
+
+| CPUs | QEMU | Reference | Candidate | Candidate / QEMU |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 0.263 (0.206–0.289) | 3.076 (2.946–3.262) | 3.048 (2.885–3.384) | 11.6× |
+| 2 | 0.242 (0.206–0.284) | 6.386 (5.990–7.285) | 3.452 (3.364–3.667) | 14.3× |
+
+Median time fell 46.0% on two CPUs. Single-CPU ranges overlap.
+OsEmu serial prefixes agreed in every trial. The QEMU prefix differed
+in four single-CPU trials and five dual-CPU trials. A separate capture
+reproduced a difference at byte 155. QEMU printed the second ISOLINUX
+banner before the final letter of the first banner. All reached the
+prompt. The harness records the first difference without normalizing it.
+
+A fixed-work check with `--ram=128 --smp=2 --progress=1000000
+--steps=20000000 --map-iso build/bench/alpine.iso` produced identical
+serial and diagnostic files for both runners. Both returned 1 at the
+budget with RIP `0x10686c`, AP1 steps 673. A dual save at ten million
+steps returned 2 because both CPUs had yet to enter long mode.

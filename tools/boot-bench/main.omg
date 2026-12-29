@@ -1,4 +1,5 @@
 use prompt.omg;
+use {system}/arguments/arguments.omg as args;
 use {omega}/language/core/authority/filesystem_authority.omg as access;
 use {omega}/language/core/authority/process_authority.omg as proc;
 use {omega}/language/core/process/process_exit.omg as exit;
@@ -155,16 +156,15 @@ machine difference(
     }
 }
 
-machine trials(
+machine benchmark(
     bios: @[u8],
-    index: u64
+    dual: bool8
 ) -> bool8
-    requires index <= 7u64
     blocks?
     terminates?
     reaches |proc|::StandardOutput + |launch|::ProgramLaunch + |time_host|::TimeHost
 {
-    let qargs: [@[u8]; 20] = [
+    let qargs: [@[u8]; 22] = [
         "-machine",
         "pc,accel=tcg,smm=off",
         "-m",
@@ -184,32 +184,59 @@ machine trials(
         "build/bench/alpine.iso",
         "-no-reboot",
         "-monitor",
-        "none"
+        "none",
+        "-smp",
+        "2,sockets=1,cores=2,threads=1"
     ];
-    let args: [@[u8]; 5] = [
+    let single: [@[u8]; 5] = [
         "--ram=128",
         "--steps=40000000",
         "--dialog=boot:",
         "--map-iso",
         "build/bench/alpine.iso"
     ];
+    let pair: [@[u8]; 6] = [
+        single[0],
+        "--smp=2",
+        single[1],
+        single[2],
+        single[3],
+        single[4]
+    ];
+    transition dual {
+        true -> blocks? trials(bios, @qargs[..], @pair[..], 0u64),
+        false -> blocks? trials(bios, @qargs[..20], @single[..], 0u64)
+    }
+}
+
+machine trials(
+    bios: @[u8],
+    reference_args: @[@[u8]],
+    args: @[@[u8]],
+    index: u64
+) -> bool8
+    requires index <= 7u64
+    blocks?
+    terminates?
+    reaches |proc|::StandardOutput + |launch|::ProgramLaunch + |time_host|::TimeHost
+{
     mutable qemu: Sample = Sample { .. };
     mutable baseline: Sample = Sample { .. };
     mutable candidate: Sample = Sample { .. };
-    let reference: bool8 = blocks? measure("build/bench/qemu", @qargs[..], "", "", @mutable qemu);
+    let reference: bool8 = blocks? measure("build/bench/qemu", reference_args, "", "", @mutable qemu);
     let passed: bool8 = match index % 2u64 == 0u64 {
         true ->
-            reference && (blocks? measure("build/bench/baseline", @args[..], bios, "", @mutable baseline)) && (blocks? measure(
+            reference && (blocks? measure("build/bench/baseline", args, bios, "", @mutable baseline)) && (blocks? measure(
                 "build/bench/candidate",
-                @args[..],
+                args,
                 bios,
                 "",
                 @mutable candidate
             )),
         false ->
-            reference && (blocks? measure("build/bench/candidate", @args[..], bios, "", @mutable candidate)) && (blocks? measure(
+            reference && (blocks? measure("build/bench/candidate", args, bios, "", @mutable candidate)) && (blocks? measure(
                 "build/bench/baseline",
-                @args[..],
+                args,
                 bios,
                 "",
                 @mutable baseline
@@ -230,7 +257,7 @@ machine trials(
     |console|::Console::write_line("");
     transition {
         !passed || changed != 0u64 -> false,
-        index < 7u64 -> blocks? trials(bios, index + 1u64),
+        index < 7u64 -> blocks? trials(bios, reference_args, args, index + 1u64),
         _ -> true
     }
 }
@@ -238,17 +265,23 @@ machine trials(
 public machine main()
     blocks?
     terminates?
-    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |proc|::StandardOutput + |proc|::StandardError + |launch|::ProgramLaunch + |time_host|::TimeHost + |exit|::ProcessExit
+    reaches |proc|::ProcessArguments + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |proc|::StandardOutput + |proc|::StandardError + |launch|::ProgramLaunch + |time_host|::TimeHost + |exit|::ProcessExit
 {
+    mutable flag: [u8; 7];
+    mutable extra: [u8; 1];
+    let kind: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable flag[..]);
+    let dual: bool8 = kind in |args|::ArgumentRead::Ok && kind.length == 7u64 && |slice|::bytes_equal(@flag[..], "--smp=2");
+    let end: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2u64, @mutable extra[..]);
     mutable bios: [u8; 262145];
     let read: |fs|::IoResult = blocks? |fs|::Filesystem::read_all("build/bench/bios.bin" as + |paths|::Path, @mutable bios[..], 262145u64);
     |console|::Console::write_line("trial,qemu_us,baseline_us,candidate_us,qemu_diff_byte,baseline_diff_byte");
     let ok: bool8 = match {
+        !(kind in |args|::ArgumentRead::End || (dual && end in |args|::ArgumentRead::End)) -> failure("usage: boot_bench [--smp=2]"),
         !(read in |fs|::IoResult::Ok && read.count == 262144u64) -> failure("Expected a 256 KiB build/bench/bios.bin"),
         !(blocks? check_rom("build/smoke.rom" as + |paths|::Path, "SP")) -> failure("Ring 3 ROM failed"),
         !(blocks? check_rom("build/paging32.rom" as + |paths|::Path, "P4")) -> failure("Paging ROM failed"),
         !(blocks? check_rom("build/timer32.rom" as + |paths|::Path, "T3")) -> failure("APIC timer ROM failed"),
-        !(blocks? trials(@bios[..262144u64], 0u64)) -> failure("Check runners, ISO, boot prompt and OsEmu serial equality"),
+        !(blocks? benchmark(@bios[..262144u64], dual)) -> failure("Check runners, ISO, boot prompt and OsEmu serial equality"),
         _ -> true
     };
     |exit|::ProcessExit::exit_process(

@@ -206,3 +206,25 @@ No second handshake stalls the guest at S. Delayed host receipt can
 move elapsed time from the second pass to the first, especially if the
 two serial bytes are already queued when the host runs. Use the short
 rows to check for this effect and prefer steady trials for comparisons.
+
+### Nonidentity code mapping
+
+Use `--alias` in place of `--long`, including with `--steady --target`.
+The ROM still copies the payload to physical 0x6000 and keeps data
+identity mapped. A second 2 MiB PDE maps linear 0x10000000 to zero.
+The long-mode jump targets 0x10006000, outside the 128 MiB RAM bank.
+This exercises instruction fetch separately from data translation.
+Run cpu-replay before changing modes because the ROM filenames are
+shared with the identity cases.
+
+On shared Linux x86-64 CPU 4 with release Omega 67a11e155d7,
+OsEmu f9b5ed9 / Silicon 73b61a0 and QEMU TCG 10.0.13 passed the
+positive and corrupt-result controls. The standard run also passed
+all 20 long-mode snapshot comparisons against 0361c2c / 99679b3.
+Five steady trials after warm-up at 8,388,608 iterations gave these
+medians. Both miss the 2x gate.
+
+| Workload | OsEmu ms | TCG ms | Ratio |
+| --- | ---: | ---: | ---: |
+| cpu64-alias | 233.380 | 14.708 | 15.87 |
+| memory64-alias | 661.335 | 114.329 | 5.78 |

@@ -3,6 +3,7 @@ use edid.omg;
 use dispi.omg;
 use legacy.omg;
 use planes.omg;
+use planar.omg;
 use text.omg;
 
 public const DEFAULT_BYTES: u64 = 0x0100_0000u64;
@@ -59,9 +60,10 @@ public machine mode(
 ) -> |dispi|::Mode
     reaches none
 {
-    transition (ctl.display.flags & 1u16) == 0u16 && ctl.capacity >= 262144u64 {
-        true -> |text|::mode(@ctl.legacy),
-        false -> |dispi|::mode(@ctl.display, ctl.capacity)
+    transition {
+        (ctl.display.flags & 1u16) != 0u16 || ctl.capacity < 262144u64 -> |dispi|::mode(@ctl.display, ctl.capacity),
+        (ctl.legacy.graphics[6] & 1u8) != 0u8 -> |planar|::mode(@ctl.legacy),
+        _ -> |text|::mode(@ctl.legacy)
     }
 }
 
@@ -135,6 +137,11 @@ public machine pixel(
     let at: u64 = view.start +% y *% view.stride +% x *% ((view.bits +% 7u64) >> 3u64);
     let result: Read = match {
         !view.enabled || x >= view.width || y >= view.height || vram.length < ctl.capacity -> Read { .. },
+        view.bits == 4u64 && vram.length >= 262144u64 && (ctl.legacy.graphics[6] & 1u8) != 0u8 ->
+            Read {
+                handled: true,
+                value: indexed(ctl, |planar|::index(@ctl.legacy, vram, view, x, y))
+            },
         view.bits == 4u64 && vram.length >= 262144u64 -> Read {
                 handled: true,
                 value: indexed(ctl, |text|::index(@ctl.legacy, vram, view, x, y))

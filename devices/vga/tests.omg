@@ -469,3 +469,77 @@ machine test_monitor_identification()
         }
     }
 }
+
+machine test_planar_scanout()
+    satisfies VgaTests::run
+{
+    mutable f: Fixture = Fixture { .. };
+    attach(@mutable f);
+    // 640 x 480. GC write mode 3 and the CPU's sequencer write mask
+    // are independent of the display's plane enable register.
+    f.ctl.legacy.seq[1] = 1u8;
+    f.ctl.legacy.seq[2] = 0u8;
+    f.ctl.legacy.seq[4] = 6u8;
+    f.ctl.legacy.graphics[5] = 3u8;
+    f.ctl.legacy.graphics[6] = 5u8;
+    f.ctl.legacy.crtc[1] = 79u8;
+    f.ctl.legacy.crtc[7] = 0x3eu8;
+    f.ctl.legacy.crtc[9] = 64u8;
+    f.ctl.legacy.crtc[18] = 0xdfu8;
+    f.ctl.legacy.crtc[19] = 40u8;
+    f.ctl.legacy.crtc[23] = 0xe3u8;
+    f.ctl.legacy.crtc[24] = 255u8;
+    f.ctl.legacy.attribute[16] = 1u8;
+    f.ctl.legacy.attribute[18] = 15u8;
+    f.ctl.legacy.attribute[5] = 20u8;
+    f.ctl.legacy.attribute[10] = 7u8;
+    f.ctl.legacy.palette[60] = 63u8;
+    f.ctl.legacy.palette[23] = 42u8;
+    f.ctl.legacy.latch = 0xFFFFFFFFu32;
+    f.memory[0] = 0x80u8;
+    f.memory[1] = 1u8;
+    f.memory[2] = 0x80u8;
+    f.memory[3] = 1u8;
+    f.memory[153597] = 1u8;
+    f.memory[153599] = 1u8;
+    let view: |dispi|::Mode = |vga|::mode(@f.ctl);
+    expect(view.enabled && view.width == 640u64 && view.height == 480u64 && view.stride == 320u64 && view.start == 0u64 && view.bits == 4u64);
+    expect(|vga|::pixel(@f.ctl, @f.memory[..], 0u64, 0u64).value == 0xFF0000u32);
+    expect(|vga|::pixel(@f.ctl, @f.memory[..], 1u64, 0u64).value == 0u32);
+    expect(|vga|::pixel(@f.ctl, @f.memory[..], 7u64, 0u64).value == 0xA8u32);
+    expect(|vga|::pixel(@f.ctl, @f.memory[..], 639u64, 479u64).value == 0xA8u32);
+    expect(!|vga|::pixel(@f.ctl, @f.memory[..], 640u64, 479u64).handled);
+    expect(!|vga|::pixel(@f.ctl, @f.memory[..262143], 0u64, 0u64).handled);
+    expect(f.ctl.legacy.latch == 0xFFFFFFFFu32);
+    f.ctl.legacy.attribute[18] = 11u8;
+    expect(|vga|::pixel(@f.ctl, @f.memory[..], 0u64, 0u64).value == 0u32);
+    f.ctl.legacy.attribute[18] = 15u8;
+    f.ctl.legacy.graphics[5] = 64u8;
+    expect(!|vga|::mode(@f.ctl).enabled);
+    f.ctl.legacy.graphics[5] = 0u8;
+    f.ctl.legacy.seq[1] = 33u8;
+    expect(!|vga|::mode(@f.ctl).enabled);
+
+    // Wrap a full plane, repeat rows and double pixels. Pan the upper
+    // screen by one source pixel, then reset panning at line compare.
+    f.ctl.legacy.seq[1] = 9u8;
+    f.ctl.legacy.crtc[12] = 255u8;
+    f.ctl.legacy.crtc[13] = 255u8;
+    f.ctl.legacy.crtc[7] = 2u8;
+    f.ctl.legacy.crtc[9] = 128u8;
+    f.ctl.legacy.crtc[24] = 3u8;
+    f.ctl.legacy.attribute[16] = 33u8;
+    f.ctl.legacy.attribute[19] = 1u8;
+    f.memory[262141] = 0x40u8;
+    f.memory[262143] = 0x40u8;
+    f.memory[316] = 0x40u8;
+    f.memory[318] = 0x40u8;
+    expect(|vga|::mode(@f.ctl).width == 1280u64);
+    expect(|vga|::pixel(@f.ctl, @f.memory[..], 0u64, 0u64).value == 0xA8u32);
+    expect(|vga|::pixel(@f.ctl, @f.memory[..], 1u64, 1u64).value == 0xA8u32);
+    expect(|vga|::pixel(@f.ctl, @f.memory[..], 2u64, 1u64).value == 0u32);
+    expect(|vga|::pixel(@f.ctl, @f.memory[..], 0u64, 2u64).value == 0xFF0000u32);
+    expect(|vga|::pixel(@f.ctl, @f.memory[..], 0u64, 4u64).value == 0xFF0000u32);
+    f.ctl.legacy.attribute[16] = 1u8;
+    expect(|vga|::pixel(@f.ctl, @f.memory[..], 0u64, 4u64).value == 0u32);
+}

@@ -1,0 +1,31 @@
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {system}/console/console.omg;
+use {system}/filesystem/filesystem.omg as fs;
+
+public machine main()
+    reaches |process|::StandardOutput + |exit|::ProcessExit
+{
+    mutable sector: [u8; 512];
+    |slice|::fill_bytes(@mutable sector[..], 0u8);
+    // INT 10h mode 12h clears all planes. ES:DI = A000:0000,
+    // DX = sequencer port, AH = map mask, AL = register 2.
+    let start: [u8; 20] = [
+        0xb8, 0x12, 0, 0xcd, 0x10, 0xfa, 0xfc, 0xb8, 0, 0xa0, 0x8e, 0xc0, 0x31, 0xff, 0xba, 0xc4, 3, 0xb8, 2, 0
+    ];
+    // Each band is 30 rows of 80 bytes. Enable successive combinations
+    // of planes, then write all ones with the sequencer mask in effect.
+    let fill: [u8; 19] = [
+        0xef, 0x50, 0xb0, 0xff, 0xb9, 0x60, 9, 0xf3, 0xaa, 0x58, 0xfe, 0xc4, 0x80, 0xfc, 16, 0x72, 0xef, 0xf4, 0xf4
+    ];
+    _ = |slice|::copy_bytes_range(@start[..], @mutable sector[..], 0u64, 0u64, start.length);
+    _ = |slice|::copy_bytes_range(@fill[..], @mutable sector[..], 0u64, start.length, fill.length);
+    sector[510] = 0x55u8;
+    sector[511] = 0xaau8;
+    let code: i32 = match |console|::Console::write_stdout_bytes(@sector[..]) {
+        |fs|::IoResult::Ok { count } if count == sector.length -> 0i32,
+        _ -> 1i32
+    };
+    |exit|::ProcessExit::exit_process(code);
+}

@@ -12,7 +12,8 @@ uses the current resolution, stride, pan offsets, color depth and DAC
 state. There is no assumption about where the firmware assigned the PCI
 framebuffer BAR. This capture path supports 8, 15, 16, 24 and 32 bits per
 pixel. With DISPI off, [legacy VGA text](seabios.md#capture-the-legacy-screen)
-uses the CRTC geometry and guest font. Planar graphics are unsupported.
+uses the CRTC geometry and guest font. The [planar renderer](../devices/vga/#planar-scanout)
+also supports standard four-plane 16-color graphics including mode 12h.
 
 | Status | What to check |
 | --- | --- |

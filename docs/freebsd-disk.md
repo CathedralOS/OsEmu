@@ -267,3 +267,71 @@ root@:~ #
 The boot reported zero DMA errors. This proves a file created inside
 OsEmu survived a guest shutdown and a fresh boot on the same emulator.
 The initial OS installation for this test was performed by QEMU TCG.
+
+## Complete the installation inside OsEmu
+
+Continue from the corrected `prd-test` checkpoint above using the
+same runner (`13df339`, Silicon `e73bca5`). This run started with
+the blank OsEmu disk, used `camcontrol rescan all` and changed runner
+versions at checkpoint boundaries. It never used the QEMU installation.
+
+```sh
+"$UPDATED" --ram=1024 --load --progress=10000000 --save-at=12000000000 \
+  --load-osad="$D/prd-test.osad" --save-osad="$D/installed.osad" \
+  --map-iso "$ISO" <"$D/prd-test.osfc" >"$D/installed.osfc" 2>"$D/installed.log"
+"$UPDATED" --ram=1024 --load --frame=1 --load-osad="$D/installed.osad" \
+  --map-iso "$ISO" <"$D/installed.osfc" >"$D/installed.ppm" 2>"$D/installed-frame.log"
+```
+
+At 25,445,000,000 total steps the screen showed the config, entropy
+and umount steps, `Installation Completed` and a shell prompt. The
+controller reported 7,214 allocated pages and zero DMA errors.
+Shut down the guest before exporting the primary disk.
+
+```sh
+PLAN=$("$KEYS" 1200000000 250000 'sync;poweroff' --enter) || exit 1
+"$UPDATED" --ram=1024 --load --progress=10000000 --frame="$PLAN" \
+  --load-osad="$D/installed.osad" --disk-out="$D/osinstalled.osad" \
+  --map-iso "$ISO" <"$D/installed.osfc" >"$D/osinstalled.ppm" 2>"$D/osinstalled.log"
+```
+
+The runner returned status 0 with `ACPI power off` and zero DMA
+errors. This run exported a 451 MiB OSAD with SHA-256
+`3eaf348bd371bee2d36cda15f2706588fb811511559a7b2e7b12873ce75714ac`.
+Boot it independently in each emulator with no CD or saved memory.
+
+```sh
+build/osad/osad_raw --to-raw "$D/osinstalled.osad" "$D/osinstalled.raw"
+qemu-system-x86_64 -machine pc,accel=tcg,smm=off -m 1024 -nic none \
+  -vga std -serial file:"$D/qown.serial" -nographic -boot order=c \
+  -bios "$ROM" -drive file="$D/osinstalled.raw",format=raw,if=ide,index=0,snapshot=on \
+  -no-reboot -monitor stdio
+```
+
+QEMU 10.0.13 TCG reported `FILE SYSTEM CLEAN` on ada0s1a.
+The guest reached the ttyv0 login and accepted the local console
+login on this disposable, network-isolated image. `uname -a`
+reported FreeBSD 15.2-RELEASE, releng/15.2-n286809-188a89823921
+GENERIC amd64. `df -h /` showed /dev/ada0s1a mounted at /, 7.7G
+total, 441M used and 6.7G available. Shut down this snapshot with
+`poweroff` in the guest.
+
+For the separate OsEmu run, use the same unmodified OSAD as input.
+
+```sh
+LOGIN=$("$KEYS" 4400000000 500000 root --delay=4100000000 --enter) || exit 1
+CMD=$("$KEYS" 4400000000 250000 'uname -a;df -h /' --delay=4220000000 --enter) || exit 1
+"$UPDATED" --ram=1024 --piix-dma --progress=10000000 --save-at="$LOGIN,${CMD#*,}" \
+  --sparse=8,4096 --save-osad="$D/ownboot.osad" "$D/vars.fd" "$D/osinstalled.osad" \
+  <"$D/display.rom" >"$D/ownboot.osfc" 2>"$D/ownboot.log"
+"$UPDATED" --ram=1024 --load --frame=1 --load-osad="$D/ownboot.osad" \
+  <"$D/ownboot.osfc" >"$D/ownboot.ppm" 2>"$D/ownboot-frame.log"
+```
+
+At 4,400,000,000 steps OsEmu showed the local shell on ttyv0.
+The release, build ID, architecture and root filesystem matched
+the QEMU console above, including the 441M used and 6.7G available.
+The controller reported zero DMA errors. The cold OsEmu run took
+459.806 seconds including the scheduled login, commands and checkpoint
+output on a shared host. This is a compatibility check. No equivalent
+QEMU timing interval was measured.

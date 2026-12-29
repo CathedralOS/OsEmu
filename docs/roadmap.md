@@ -15,7 +15,7 @@ qualify a machine.
 | Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md) | Compare time to shell, a fixed command and a restored command. Verify persistent writes across a power cycle. |
 | Ubuntu | [Live media](ubuntu-iso.md) | Reproduce unattended installation on a disposable disk and reboot it. |
 | Debian | [Two installer menu frames](debian.md) matched QEMU after keyboard input | Reach Linux installer userspace, install to a disk and reboot. |
-| FreeBSD | [Installer shell and replay](freebsd.md#reach-the-installer-and-run-a-command), [persistent UFS writes across shutdown and cold boot on a QEMU-installed disk](freebsd-disk.md) | Finish the offline installation inside OsEmu and verify an independent cold boot. |
+| FreeBSD | [Installer shell and replay](freebsd.md#reach-the-installer-and-run-a-command), [offline UFS installation, cold boots on OsEmu and TCG, persistent file](freebsd-disk.md) | Repeat from blank media on a single revision without recovery. Exercise the installed network and a second core. |
 | Windows | Track each boot stage separately | Use verified stock media. Compare first divergence at firmware, bootloader, kernel, installer, installed boot and desktop. |
 | Cathedral | [Kernel](cathedral.md), [desktop](bundle.md) | Exercise a current kernel, persistent workspace and user input after replay. Keep archived and current image results separate. |
 | PC devices | [Two CPUs](smp.md), [isolated networking](net.md) | Compare IRQ counts, DMA output, block throughput, input and frame traces with QEMU. Add audio and USB workloads. |

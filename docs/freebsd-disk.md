@@ -97,3 +97,125 @@ discovered `ada0` on the primary channel. The console reported
 `OsEmu PIO Disk 1.0`, UDMA/33 and 16,777,216 sectors of 512 bytes.
 The rescan returned success on both buses. No media edits or guest
 kernel changes were needed.
+
+## Drive the installer from a checkpoint
+
+The test used release Omega `67a11e155d7` with the PC from
+OsEmu `6caa31a` and Silicon `e73bca5`. Build
+[the keyboard tool](../tools/key-plan/) and keep the 1 GiB RAM
+setting on every restore. The original run used the recovered
+`disk-rescan` state above. Only proceed from a root shell on the
+installer with the new 8 GiB disk confirmed as ada0.
+
+For each input, use a new destination name. For example, the first
+input opens `cat` inside the guest to write the installer preamble.
+
+```sh
+KEYS=build/key-plan/key_plan
+PLAN=$("$KEYS" 15000000 200000 'cat >/tmp/p' --enter) || exit 1
+"$RUN" --ram=1024 --load --save-at="$PLAN" \
+  --load-osad="$D/disk-rescan.osad" --save-osad="$D/p0.osad" \
+  --map-iso "$ISO" <"$D/disk-rescan.osfc" >"$D/p0.osfc" 2>"$D/p0.log"
+```
+
+Continue using the previous pair as input and the next as output.
+For each row pass the literal text as one argument, preserving the
+initial space in the second row. Use the same step count and delay
+between key edges. Splitting the lines accommodates the 64-event
+limit, including Shift presses.
+
+| From | To | Text | Append `--enter` |
+| --- | --- | --- | --- |
+| p0 | p1 | `PARTITIONS="ada0 {` | No |
+| p1 | p2 | ` auto freebsd-ufs / }"` | Yes |
+| p2 | p3 | `export BSDINSTALL_` | No |
+| p3 | p4 | `PKG_REPOS_DIR=` | No |
+| p4 | p5 | `/usr/freebsd-packages/repos/` | Yes |
+| p5 | p6 | `export COMPONENTS=` | Yes |
+
+Inspect the guest screen and compare the three lines to the QEMU
+plan. The next run sends Ctrl+D, then starts installation. This
+partitions the disposable virtual disk.
+
+```sh
+"$RUN" --ram=1024 --load --frame=1 --load-osad="$D/p6.osad" \
+  --map-iso "$ISO" <"$D/p6.osfc" >"$D/p6.ppm" 2>"$D/p6-frame.log"
+# Expect status 1 with budget exhausted after the frame.
+PLAN=$("$KEYS" 2000000000 200000 'bsdinstall script /tmp/p' --delay=5000000 --enter) || exit 1
+CTRL_D='0:key:20:0:1,200000:key:35:0:1,400000:key:35:0:0,600000:key:20:0:0'
+"$RUN" --ram=1024 --load --progress=10000000 \
+  --save-at="2000000000,$CTRL_D,${PLAN#*,}" \
+  --load-osad="$D/p6.osad" --save-osad="$D/install2b.osad" \
+  --map-iso "$ISO" <"$D/p6.osfc" >"$D/install2b.osfc" 2>"$D/install2b.log"
+```
+
+At the first two-billion-step stop, OsEmu showed the same 326 packages
+processed and the integrity check in progress. The partition table
+and filesystem had been written, with 1,091 allocated 64 KiB pages
+and zero PIIX DMA errors. The guest was still installing at this point.
+
+### Cold detection after the fix
+
+A new boot with `6caa31a` and Silicon `e73bca5` showed
+`Starting primary installer on ttyv0` at the same 3,750,000,000-step
+stop. For this boot allow 50 million more steps before Right, then
+choose Shell and type `geom disk list`. Use the original blank OSAD
+and its matching OSFC, with no rescan. The guest detected both
+`ada0` (8,589,934,592 bytes) and `cd0` (1,343,555,584 bytes).
+
+```sh
+PLAN=$("$KEYS" 120000000 200000 'geom disk list' --delay=85000000 --enter) || exit 1
+MENU='50000000:key:116:1:1,54000000:key:116:1:0,58000000:key:90:0:1,62000000:key:90:0:0'
+"$RUN" --ram=1024 --load --save-at="120000000,$MENU,${PLAN#*,}" \
+  --load-osad="$D/blank.osad" --save-osad="$D/geom.osad" \
+  --map-iso "$ISO" <"$D/disk-menu.osfc" >"$D/geom.osfc" 2>"$D/geom.log"
+```
+
+After verifying the disk in the frame, use the `geom` pair in
+place of the earlier `disk-rescan` pair when preparing a new plan.
+
+## Installed disk under OsEmu
+
+OsEmu cold-booted the converted QEMU installation from the primary
+disk alone. At four billion steps its console showed
+`FreeBSD/amd64 (Amnesiac) (ttyv0)` and `login:`. The controller
+reported no DMA errors. On this newly created, network-isolated
+test VM, entering root opened the FreeBSD 15.2-RELEASE shell.
+Configure credentials before connecting any such machine to a network.
+
+```sh
+PLAN=$("$KEYS" 90000000 500000 root --enter) || exit 1
+"$RUN" --ram=1024 --load --save-at="$PLAN" \
+  --load-osad="$D/installed-boot.osad" --save-osad="$D/firstlogin.osad" \
+  <"$D/installed-boot.osfc" >"$D/firstlogin.osfc" 2>"$D/firstlogin.log"
+"$RUN" --ram=1024 --load --frame=1 --load-osad="$D/firstlogin.osad" \
+  <"$D/firstlogin.osfc" >"$D/firstlogin.ppm" 2>"$D/firstlogin-frame.log"
+```
+
+After confirming the local prompt on this disposable disk, write a
+marker, sync, and ask the guest to power off before exporting the disk.
+
+```sh
+PLAN=$("$KEYS" 85000000 250000 'echo 73192 >/root/proof;sync' --enter) || exit 1
+"$RUN" --ram=1024 --load --save-at="$PLAN" \
+  --load-osad="$D/firstlogin.osad" --save-osad="$D/marked.osad" \
+  <"$D/firstlogin.osfc" >"$D/marked.osfc" 2>"$D/marked.log"
+PLAN=$("$KEYS" 1200000000 250000 poweroff --enter) || exit 1
+"$RUN" --ram=1024 --load --progress=10000000 --frame="$PLAN" \
+  --load-osad="$D/marked.osad" --disk-out="$D/powered.osad" \
+  <"$D/marked.osfc" >"$D/powered.ppm" 2>"$D/powered.log"
+```
+
+Require status zero and `ACPI power off`. A budget stop is insufficient.
+This shutdown reported no DMA errors and the new OSAD occupied 391 MiB.
+Start again from firmware without a CD, saved RAM or an OSFC input.
+
+```sh
+LOGIN=$("$KEYS" 4175000000 500000 root --delay=4000000000 --enter) || exit 1
+READ=$("$KEYS" 4175000000 250000 'cat /root/proof' --delay=4090000000 --enter) || exit 1
+"$RUN" --ram=1024 --piix-dma --progress=10000000 --save-at="$LOGIN,${READ#*,}" \
+  --sparse=8,4096 --save-osad="$D/rebooted.osad" "$D/vars.fd" "$D/powered.osad" \
+  <"$D/display.rom" >"$D/rebooted.osfc" 2>"$D/rebooted.log"
+"$RUN" --ram=1024 --load --frame=1 --load-osad="$D/rebooted.osad" \
+  <"$D/rebooted.osfc" >"$D/rebooted.ppm" 2>"$D/rebooted-frame.log"
+```

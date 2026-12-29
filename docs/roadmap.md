@@ -15,7 +15,7 @@ qualify a machine.
 | Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md) | Compare time to shell, a fixed command and a restored command. Verify persistent writes across a power cycle. |
 | Ubuntu | [Live media](ubuntu-iso.md) | Reproduce unattended installation on a disposable disk and reboot it. |
 | Debian | [Two installer menu frames](debian.md) matched QEMU after keyboard input | Reach Linux installer userspace, install to a disk and reboot. |
-| FreeBSD | [Installer shell and replay](freebsd.md#reach-the-installer-and-run-a-command) | Install to a writable disk and verify persistence across cold boots. |
+| FreeBSD | [Installer shell and replay](freebsd.md#reach-the-installer-and-run-a-command), [boot and login from a QEMU-installed disk](freebsd-disk.md) | Finish the offline installation inside OsEmu and verify an independent cold boot. |
 | Windows | Track each boot stage separately | Use verified stock media. Compare first divergence at firmware, bootloader, kernel, installer, installed boot and desktop. |
 | Cathedral | [Kernel](cathedral.md), [desktop](bundle.md) | Exercise a current kernel, persistent workspace and user input after replay. Keep archived and current image results separate. |
 | PC devices | [Two CPUs](smp.md), [isolated networking](net.md) | Compare IRQ counts, DMA output, block throughput, input and frame traces with QEMU. Add audio and USB workloads. |
@@ -216,3 +216,24 @@ and 7.77× for a different 32-bit loop against ordinary direct-entry
 execution. Each measurement covered 64 fresh PC pairs with a warm
 translation, excluding compilation, discovery and loading. This host
 checks OSCP checkpoints on replay. The reset runner remains separate.
+
+### Rejected RAM flag optimization
+
+Compared OsEmu `6caa31a` and Silicon `e73bca5` against an experimental
+Silicon change that suppressed flag generation on the leading arithmetic
+load of a RAM loop if a later operation overwrote the flags before use.
+All CPU checkpoint comparisons passed. On the same cloud worker, the
+first run was heavily contended. Repeat with other workloads paused,
+CPU 3, `--steady --compare`, the same compiler and five measured pairs
+after a warm-up. Median times in milliseconds were
+
+| Placement and workload | Existing | Experiment | Change |
+| --- | ---: | ---: | ---: |
+| Low arithmetic | 604.801 | 614.568 | +1.6% |
+| Low memory | 1873.514 | 1874.133 | +0.03% |
+| Extended arithmetic | 1095.584 | 1107.039 | +1.0% |
+| Extended memory | 1807.930 | 1860.138 | +2.9% |
+
+The candidate passed the 10% regression ceiling but did not improve
+either memory median. Removed the extra dispatch logic. Keep the
+load followed by ADD versus ADC differential for future work.

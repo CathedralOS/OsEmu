@@ -109,12 +109,27 @@ machine sample(
         },
         !reject -> {
             match gate.phases {
-                true -> row(gate, "store64", false, count, trial, reference.startup_ns, reference.store_ns, os.startup_ns, os.store_ns),
+                true ->
+                    row(
+                        gate,
+                        match gate.update {
+                            true -> "update64",
+                            false -> "store64"
+                        },
+                        false,
+                        count,
+                        trial,
+                        reference.startup_ns,
+                        reference.store_ns,
+                        os.startup_ns,
+                        os.store_ns
+                    ),
                 false -> {}
             };
             row(
                 gate,
                 match {
+                    gate.update -> "subtract-mix64",
                     gate.phases -> "load-mix64",
                     gate.movs && memory -> "movs64",
                     gate.copy && memory -> "copy64",
@@ -166,6 +181,7 @@ machine benchmark(
         gate.movs && memory && count >= 2u32 && count % 2u32 == 0u32 -> |long_mode|::move_chain(@mutable image[..], count, reject),
         gate.copy && memory && count >= 2u32 && count % 2u32 == 0u32 -> |long_mode|::copy_chain(@mutable image[..], count, reject),
         gate.alias_code -> |long_mode|::alias_code(@mutable image[..], memory, count, reject),
+        gate.update -> |long_mode|::update_chain(@mutable image[..], count, reject),
         wide -> |long_mode|::install(@mutable image[..], memory, count, gate.high, gate.phases, reject),
         _ -> {
             |rom|::install(@mutable image[..], memory, count);
@@ -206,17 +222,56 @@ machine suite(
                 false
             )) && (blocks? benchmark(gate, "build/cpu-bench/cpu64.rom" as + |paths|::Path, false, true, 8388608u32, false)),
         gate.phases ->
-            (blocks? benchmark(gate, "build/cpu-bench/phases-reject64.rom" as + |paths|::Path, true, true, 256u32, true)) && (blocks? benchmark(
-                gate,
-                "build/cpu-bench/phases-short64.rom" as + |paths|::Path,
-                true,
-                true,
-                256u32,
-                false
-            )) && (
+            (
+                blocks? benchmark(
+                    gate,
+                    match gate.update {
+                        true -> "build/cpu-bench/update-reject64.rom" as + |paths|::Path,
+                        false -> "build/cpu-bench/phases-reject64.rom" as + |paths|::Path
+                    },
+                    true,
+                    true,
+                    256u32,
+                    true
+                )
+            ) && (
+                blocks? benchmark(
+                    gate,
+                    match gate.update {
+                        true -> "build/cpu-bench/update-short64.rom" as + |paths|::Path,
+                        false -> "build/cpu-bench/phases-short64.rom" as + |paths|::Path
+                    },
+                    true,
+                    true,
+                    256u32,
+                    false
+                )
+            ) && (
                 match gate.sustained {
-                    true -> blocks? benchmark(gate, "build/cpu-bench/phases-steady64.rom" as + |paths|::Path, true, true, 8388608u32, false),
-                    false -> blocks? benchmark(gate, "build/cpu-bench/phases64.rom" as + |paths|::Path, true, true, 524288u32, false)
+                    true ->
+                        blocks? benchmark(
+                            gate,
+                            match gate.update {
+                                true -> "build/cpu-bench/update-steady64.rom" as + |paths|::Path,
+                                false -> "build/cpu-bench/phases-steady64.rom" as + |paths|::Path
+                            },
+                            true,
+                            true,
+                            8388608u32,
+                            false
+                        ),
+                    false ->
+                        blocks? benchmark(
+                            gate,
+                            match gate.update {
+                                true -> "build/cpu-bench/update64.rom" as + |paths|::Path,
+                                false -> "build/cpu-bench/phases64.rom" as + |paths|::Path
+                            },
+                            true,
+                            true,
+                            524288u32,
+                            false
+                        )
                 }
             ),
         wide ->
@@ -284,7 +339,8 @@ public machine main()
     let high: bool8 = kind in |args|::ArgumentRead::Ok && kind.length == 6u64 && |slice|::bytes_equal(@flag[..6], "--high");
     let movs: bool8 = kind in |args|::ArgumentRead::Ok && kind.length == 6u64 && |slice|::bytes_equal(@flag[..6], "--movs");
     let copy: bool8 = kind in |args|::ArgumentRead::Ok && kind.length == 6u64 && |slice|::bytes_equal(@flag[..6], "--copy");
-    let phases: bool8 = kind in |args|::ArgumentRead::Ok && kind.length == 8u64 && |slice|::bytes_equal(@flag[..8], "--phases");
+    let update: bool8 = kind in |args|::ArgumentRead::Ok && kind.length == 8u64 && |slice|::bytes_equal(@flag[..8], "--update");
+    let phases: bool8 = update || kind in |args|::ArgumentRead::Ok && kind.length == 8u64 && |slice|::bytes_equal(@flag[..8], "--phases");
     let wide: bool8 = alias_code || phases || high || copy || movs || kind in |args|::ArgumentRead::Ok && kind.length == 6u64 && |slice|::bytes_equal(
         @flag[..6],
         "--long"
@@ -316,12 +372,13 @@ public machine main()
         copy: copy,
         movs: movs,
         phases: phases,
+        update: update,
         sustained: sustained,
         ..
     };
     let status: i32 = match {
         !valid -> {
-            |stderr|::ErrorConsole::write_line("usage: cpu_bench [--long|--high|--alias|--copy|--movs|--phases [--steady]] [--compare|--target] or cpu_bench --long|--high|--alias --steady --native");
+            |stderr|::ErrorConsole::write_line("usage: cpu_bench [--long|--high|--alias|--copy|--movs|--phases|--update [--steady]] [--compare|--target] or cpu_bench --long|--high|--alias --steady --native");
             1i32
         },
         !(blocks? suite(@mutable gate, wide)) -> 1i32,

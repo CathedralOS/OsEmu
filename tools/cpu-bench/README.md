@@ -294,3 +294,24 @@ and A–F the full loop. Expect 12 data rows. Discard trial zero in
 each group. Exit 2 reports a full-loop median above twice TCG's, exit
 1 an invalid run. Review startup separately before drawing conclusions
 about short or cold workloads.
+
+## Read-modify-write throughput
+
+Run `--update` with the same options as `--phases`. Each cold
+guest starts with zeroed RAM. The first pass subtracts RCX from
+each qword at 2 MiB + 8 × RCX. The second subtracts that negative
+qword from RAX before the rotate and accumulation. This produces
+the same two reference digests as the positive store and add pair.
+The rejection ROM still corrupts the second digest. The two CSV
+rows are `update64` and `subtract-mix64`, with the same M, S and
+final serial boundaries as the original phase workload.
+
+```sh
+timeout -k 3 300 build/cpu-bench/cpu_bench --update >build/update.csv
+timeout -k 3 300 build/cpu-bench/cpu_bench --update --steady --compare >build/update-ab.csv
+timeout -k 3 300 build/cpu-bench/cpu_bench --update --steady --target >build/update-tcg.csv
+```
+
+The standard run generates `update64.rom` for
+[checkpoint comparison](../cpu-replay/). Steady uses
+`update-steady64.rom` and preserves the standard image.

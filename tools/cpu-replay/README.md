@@ -90,3 +90,9 @@ stores. Both restored and uninterrupted runs at step 2,000,001 must
 show MS during the load and mix pass. This checks that the partially
 written array and serial history survive restore. The steady ROM uses
 a different filename because it would still be storing at that step.
+
+Use `--update` on both commands in place of `--phases` to compare
+read-modify-write execution. Expect `build/cpu-bench/update64.rom`
+as the only path. The serial milestones and checkpoint steps are
+identical. The restored guest continues subtracting from memory
+before switching to the pass that consumes the negative values.

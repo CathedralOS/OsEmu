@@ -168,7 +168,7 @@ machine unpaged<'m>(
     let aligned: bool8 = !memory.cores.dual || state.cpu.retired -% before == run.steps;
     // Yield at a repeated loop head so a quiet grant need not
     // coincide with a multiple of the PIT period.
-    let loop_head: bool8 = run.steps > 1u64 && address >= |reset|::linear(@$state) && |reset|::loop_candidate(@$state);
+    let loop_head: bool8 = run.steps > 1u64 && address >= |reset|::linear(@$state) && |reset|::grant_candidate(@$state);
     transition {
         steps < limit && aligned && !loop_head && !state.pause_hint && run.reason in |cpu|::Exit::Budget && memory.deferred != 0u64 && !state.long_mode && !state.cpu.paged ->
             unpaged(board, state, memory, limit, steps),
@@ -188,8 +188,9 @@ machine unpaged<'m>(
         ensures result.steps > 0u64 && result.steps <= budget
         reaches none
     {
-        let copied: u64 = match pair && budget >= 40u64 {
-            true -> {
+        let copied: u64 = match {
+            pair && budget >= 40u64 && |reset|::fill_prefix(word) -> fill_run(state, memory, word, second, budget),
+            pair && budget >= 40u64 && |reset|::copy_prefix(word) -> {
                 let plan: |reset|::CopyRun = |reset|::descending_copy(@$state, word, second, budget);
                 mutable last: u8 = 0u8;
                 match plan.steps != 0u64 && plan.steps <= budget && |cold|::bootstrap_copy(memory, plan.source, plan.destination, @mutable last) {
@@ -200,7 +201,7 @@ machine unpaged<'m>(
                     false -> 0u64
                 }
             },
-            false -> 0u64
+            _ -> 0u64
         };
         transition {
             copied > 0u64 && copied <= budget -> |cpu|::Window { reason: |cpu|::Exit::Budget, steps: copied },
@@ -227,6 +228,29 @@ machine unpaged<'m>(
     }
 }
 
+// Called only after reserving the requested interval and fetching both
+// words through a side-effect-free mapping on one instruction page.
+machine fill_run<'m>(
+    state: @mutable |reset|::State,
+    memory: @mutable |cold|::System<'m>,
+    first: u64,
+    second: u64,
+    budget: u64
+) -> u64
+    ensures result <= budget
+    reaches none
+{
+    let fill: |reset|::FillRun = |reset|::descending_fill(@$state, first, second, budget);
+    let steps: u64 = match fill.steps > 0u64 && fill.steps <= budget && |cold|::bootstrap_fill(memory, fill.address, fill.bytes, fill.value) {
+        true -> {
+            |reset|::commit_fill(state, @fill);
+            fill.steps
+        },
+        false -> 0u64
+    };
+    steps
+}
+
 // Only a validated register or indexed RAM loop can span multiple PIT ticks.
 // advance charged the first attempt. Settle exactly the rest.
 machine loop_interval<'m>(
@@ -245,14 +269,15 @@ machine loop_interval<'m>(
     };
     mutable first: u64 = 0u64;
     mutable second: u64 = 0u64;
-    let valid: bool8 = cap >= 128u64 && !state.pause_hint && |reset|::loop_candidate(@$state) && (address & 4095u64) <= 4080u64 && !|ports|::interrupt(@board.devices)
+    let valid: bool8 = cap >= 128u64 && !state.pause_hint && |reset|::grant_candidate(@$state) && (address & 4095u64) <= 4080u64 && !|ports|::interrupt(@board.devices)
         && |cold|::quiet_clocks(@$board, @$memory, cap - 1u64) && |cold|::bootstrap_word(@$memory, address, @mutable first) && |cold|::bootstrap_word(
         @$memory,
         address +% 8u64,
         @mutable second
     );
-    let steps: u64 = match valid && cap <= limit {
-        true -> {
+    let steps: u64 = match {
+        valid && cap <= limit && |reset|::fill_prefix(first) -> fill_run(state, memory, first, second, cap),
+        valid && cap <= limit -> {
             let frame: u64 = |reset|::loop_frame(@$state);
             let end: u64 = frame +% 4096u64;
             match frame < end && end <= memory.memory.ram.data_bytes.length && |cold|::bootstrap_page(@$memory, frame) {
@@ -260,7 +285,7 @@ machine loop_interval<'m>(
                 false -> |reset|::try_loop(state, first, second, cap)
             }
         },
-        false -> 0u64
+        _ -> 0u64
     };
     match steps > 0u64 {
         true -> |cold|::settle_clocks(board, memory, steps - 1u64),

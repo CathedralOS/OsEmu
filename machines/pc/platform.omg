@@ -2115,3 +2115,38 @@ public machine bootstrap_page<'m>(
         frame +% 4088u64
     )
 }
+
+// Called only inside a reserved, side-effect-free clock interval.
+// One page stays inside a single PAM region. A movable video BAR may
+// invalidate either end of a conventional or shadow-RAM span.
+public machine bootstrap_fill<'m>(
+    system: @mutable System<'m>,
+    address: u64,
+    count: u64,
+    value: u8
+) -> bool8
+    reaches none
+{
+    let end: u64 = address +% count;
+    let safe: bool8 = count >= 8u64 && count <= 4096u64 && (address ^ (end -% 1u64)) < 4096u64 && system.memory.ram.base == 0u64 && !system.memory.mask_a20
+        && !system.cores.dual && writable(@$system, address) && writable(@$system, end -% 8u64);
+    let ok: bool8 = safe && address < end && end <= system.memory.ram.data_bytes.length;
+    match ok && address < end && end <= system.memory.ram.data_bytes.length {
+        true -> |slice|::fill_bytes(@mutable system.memory.ram.data_bytes[address..end], value),
+        false -> {}
+    };
+    ok
+
+    machine writable(
+        system: @System<'m>,
+        address: u64
+    ) -> bool8
+        reaches none
+    {
+        ordinary(system, address) || conventional(system, address) || (|physical|::writable_shadow_word(@system.memory, address) && !|vga|::claims(
+            @system.video,
+            address,
+            8u8
+        ))
+    }
+}

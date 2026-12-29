@@ -10,8 +10,8 @@ qualify a machine.
 
 | Workload | Evidence | Next gate |
 | --- | --- | --- |
-| Reset and ISOLINUX | [Cold boot benchmark](../tools/boot-bench/) | Reach 5× TCG, then 2×. Preserve serial, exceptions, interrupt timing and checkpoints. |
-| x86 execution | [32-bit and 64-bit loops](../tools/cpu-bench/), Silicon byte-fetch oracle and guarded short decode cache | The [paired translations](#native-repeat-with-reduced-contention) beat TCG on one synthetic arithmetic loop. [Register and indexed reductions](#register-and-indexed-reductions) improved the default runner. [Ordered vector copies](#ordered-vector-copies) reached 1.20–1.28× TCG. [Batched qword updates and Linux guest RAM](#batched-qword-updates-and-linux-guest-ram) passed the six steady suites. Address cold boot and protected mode next. |
+| Reset and ISOLINUX | [Cold boot benchmark](../tools/boot-bench/) | [Descending fills](#descending-byte-fills-in-cold-firmware) improved time to the prompt. Reach 5× TCG, then 2×. Preserve serial, exceptions, interrupt timing and checkpoints. |
+| x86 execution | [32-bit and 64-bit loops](../tools/cpu-bench/), Silicon byte-fetch oracle and guarded short decode cache | The [paired translations](#native-repeat-with-reduced-contention) beat TCG on one synthetic arithmetic loop. [Register and indexed reductions](#register-and-indexed-reductions) improved the default runner. [Ordered vector copies](#ordered-vector-copies) reached 1.20–1.28× TCG. [Batched qword updates and Linux guest RAM](#batched-qword-updates-and-linux-guest-ram) passed the six steady suites. [Protected-mode reductions](#unpaged-32-bit-register-and-indexed-loops) passed the short ROM gates. Address cold boot next. |
 | Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md) | Compare time to shell, a fixed command and a restored command. Verify persistent writes across a power cycle. |
 | Ubuntu | [Stock BIOS menu](ubuntu-iso.md#stock-bios-boot-with-a-nocloud-disk) matched TCG outside the countdown. [OsEmu reached live systemd startup and QEMU read both seed files](ubuntu-iso.md#casper-and-seed-discovery). | Check OsEmu cloud-init discovery, install on a disposable disk and reboot it. |
 | Debian | [BIOS menu and installer language screen](debian.md#reach-the-debian-installer) matched QEMU. The [offline installer](debian.md#configure-an-isolated-installation-from-the-shell) retrieved packages from CD. | Verify partitioning, installation and boot from disk. |
@@ -1259,3 +1259,49 @@ Silicon 949a4d0 adds register MOV and signed byte immediates to
 [dynamic translation](../tools/dynamic-block/#register-mov-and-signed-group-1-immediates).
 Two warmed 600-trip programs ran in about a tenth of their direct-entry
 interpreter time. This remains a separate host with runtime compilation.
+
+### Descending byte fills in cold firmware
+
+Use the [Alpine boot benchmark](../tools/boot-bench/) with the same
+ROM and ISO, release Omega 67a11e155d7, QEMU 10.0.13 and CPU 4.
+Compare 3a16410 / dbffe40 with the PC grant and Silicon 24deb1d.
+One profile to the first prompt found 73 of 316 samples in a
+five-instruction fill loop. Its destination included PAM shadow RAM.
+Read and write enables there are independent.
+
+The board rechecks the current bytes, page, RAM bounds, A20, SMP
+and video mapping before a bulk write. Silicon checks the zero test,
+index decrement, unscaled indexed byte store, backward jump and
+register aliases. At most 819 stores fit in a 4,096-step interval.
+A data page boundary or earlier clock deadline can shorten a run.
+The first version used eight stores per grant. Extending the grant
+reduced the time for the first five million steps appreciably.
+With the final build, compare separate cold starts with `--profile`
+and `--save-at` as in the fixed-work recipe. Each log and OSFC matched.
+
+| Steps | Previous s | New s |
+| ---: | ---: | ---: |
+| 1,000,000 | 0.507 | 0.227 |
+| 3,500,003 | 0.520 | 0.300 |
+| 5,000,000 | 0.646 | 0.390 |
+| 10,000,000 | 1.318 | 1.061 |
+
+The single observations include saving the machine. The full cold
+benchmark below instead stops the timer at the serial prompt. Each
+row uses the median and range of seven trials after one warmup.
+Background guests and a compiler ran on CPUs 0 and 1.
+
+| Added throttled periods | TCG s | Previous s | New s | Faster pairs |
+| ---: | --- | --- | --- | ---: |
+| 10 | 0.212 (0.165–0.347) | 2.819 (2.743–2.971) | 2.508 (2.421–2.556) | 7/7 |
+| 0 | 0.191 (0.171–0.228) | 2.478 (2.361–2.595) | 2.190 (2.171–2.407) | 6/7 |
+
+The median fell 11.0% and 11.6%, to 11.8× and 11.5× TCG.
+Both OsEmu builds emitted identical bytes. QEMU differed in six
+and two measured trials respectively. The repeat used 460d829 and
+neither difference was cursor-only. See the serial diagnostics in
+the benchmark README. The remaining hot page around 0x106000
+accounted for 157 samples in the original profile.
+
+All 98 x86 reset and 133 PC comparisons passed on Psi and native.
+The PC host and reset applications built with zero registered comparisons.

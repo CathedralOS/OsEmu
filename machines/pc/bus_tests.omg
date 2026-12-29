@@ -323,8 +323,13 @@ machine test_bootstrap_pam_fetch()
     // with writes enabled must not redirect instruction reads.
     system.memory.ram.data_bytes[0xE9FBA] = 0x85u8;
     system.memory.pam_high = 0x02000000u32;
+    system.deferred = 1u64;
+    expect(|cold|::bootstrap_fill(@mutable system, 0xEBFF8u64, 8u64, 0xabu8));
+    expect(system.memory.ram.data_bytes[0xEBFFF] == 0xabu8);
+    expect(!|cold|::bootstrap_fill(@mutable system, 0xEBFF9u64, 8u64, 0x55u8));
     expect(!|cold|::bootstrap_word(@system, 0xE9FBAu64, @mutable word));
     system.memory.pam_high = 0x01000000u32;
+    expect(!|cold|::bootstrap_fill(@mutable system, 0xEBFF8u64, 8u64, 0x55u8));
     expect(|cold|::bootstrap_word(@system, 0xE9FBAu64, @mutable word) && word == 0x85u64);
     system.memory.ram.data_bytes[0xE9FBA] = 0x90u8;
     expect(|cold|::bootstrap_word(@system, 0xE9FBAu64, @mutable word) && word == 0x90u64);
@@ -2608,10 +2613,17 @@ machine test_bootstrap_copy()
     write_mmio(@mutable system, 0x100u64, 0x11223344u64);
     write_mmio(@mutable system, 0x104u64, 0x55667788u64);
     expect(!|cold|::bootstrap_copy(@mutable system, 256u64, 257u64, @mutable last));
+    expect(!|cold|::bootstrap_fill(@mutable system, 256u64, 7u64, 0xabu8));
+    expect(!|cold|::bootstrap_fill(@mutable system, 4095u64, 256u64, 0xabu8));
+    expect(|cold|::bootstrap_fill(@mutable system, 4096u64, 819u64, 0xabu8));
+    expect(system.memory.ram.data_bytes[4914] == 0xabu8 && system.memory.ram.data_bytes[4915] == 0u8);
     system.deferred = 1u64;
     expect(!|cold|::bootstrap_copy(@mutable system, 0xa0000u64, 257u64, @mutable last));
     expect(!|cold|::bootstrap_copy(@mutable system, 256u64, 0xa0000u64, @mutable last));
     expect(last == 0u8);
+    expect(!|cold|::bootstrap_fill(@mutable system, 0xa0000u64, 8u64, 0xabu8));
+    expect(|cold|::bootstrap_fill(@mutable system, 0x100001u64, 8u64, 0xabu8));
+    expect(|cold|::read(@mutable system, transaction(0x100001u64, |bus|::BusWidth::Word32)).value == 0xabab_ababu64);
     expect(|cold|::bootstrap_copy(@mutable system, 256u64, 257u64, @mutable last));
     expect(last == 0x44u8);
     expect(|cold|::read(@mutable system, transaction(257u64, |bus|::BusWidth::Word32)).value == 0x11223344u64);

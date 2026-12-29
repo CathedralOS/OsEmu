@@ -615,3 +615,43 @@ there and after restoring for 2,000,003 more steps. Both reached COM1
 `+`. An additional byte at step 500,009 also matched those checks
 with 10,449 calls. A refused keyboard input stopped at exactly 500,009
 and produced no snapshot.
+
+### Indexed reads with scalar accumulators
+
+Repeat the preceding ordinary reset benchmark procedure using OsEmu
+9ece6b0, Silicon b7f4195 as baseline and the register_loop.omg change
+in dc25f04 as candidate. Same release compiler, CPU 4 and shared host.
+The clock and page checks still precede the batch. Silicon carries
+the loaded value and accumulator in scalars until the last register
+tail, which reconstructs flags in the existing executor. Aliases and
+unsupported shapes take the generic path.
+
+| Median ms | A/B 1 | A/B 2 | A/B 3 | Candidate against TCG | TCG | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stores | 243.231 / 298.277 | 212.576 / 195.446 | 198.469 / 195.780 | 267.554 | 73.658 | 3.6× |
+| Reads and arithmetic | 384.866 / 251.791 | 398.414 / 233.077 | 394.078 / 238.375 | 247.770 | 30.708 | 8.1× |
+| Low arithmetic | 228.849 / 230.528 | 197.738 / 195.384 | 326.736 / 285.707 | 201.445 | 13.370 | 15.1× |
+| Low full memory | 616.253 / 500.903 | 573.897 / 462.614 | 652.231 / 450.409 | 467.729 | 89.903 | 5.2× |
+| Extended arithmetic | 229.170 / 201.960 | 219.317 / 210.395 | 214.440 / 204.839 | | | |
+| Extended full memory | 605.354 / 476.842 | 593.446 / 453.195 | 652.370 / 504.880 | | | |
+
+Reads improved 34.6%, 41.5% and 39.5%. Full memory time fell in
+all six comparisons. The first store median regressed 22.6% and
+failed the paired gate. The other two improved 8.1% and 1.4%.
+All 90 replay comparisons passed. All four TCG gates failed.
+An earlier incomplete suite used an old replay binary without
+phase support. Its only timing pair measured 251.845 / 203.111
+for stores and 416.499 / 275.207 for reads.
+
+Two follow-up experiments stayed outside the default runner. Enlarging
+the scratch array to 512 words and the PC grant to 4,096 clocks cut read
+time by 17.5%, 15.1% and 8.6% but increased store time by 18.2%, 3.2%
+and 6.5%. Trying a single ordinary trip after a declined indexed grant
+increased read time by 9.0%, 13.9% and 4.0%. Both experiments passed
+the same 90 replay comparisons.
+
+A third experiment batched qword reads through an optional RAM callback.
+Its read medians changed by −4.0%, +1.3% and +12.6%. All 90 replays
+matched. The batch callback remains excluded. The scalar reduction
+passed all 385 Silicon x86 comparisons, including short grants, refusal,
+32-bit and 64-bit rotates and an aliased destination.

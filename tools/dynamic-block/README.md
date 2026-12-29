@@ -291,8 +291,10 @@ The ordinary reset and desktop applications are unchanged.
 A native call requires an existing executable TLB hit and exact bytes
 in ordinary RAM. The host checks A20, live video apertures, the ISA
 hole, page boundaries, segment mode and debug state. The firmware
-runner can grant up to 1,024 clocks for whole register bodies. It
-uses the PC's timer and DMA checks to cross quiet PIT ticks. A
+runner can grant up to 16,384 clocks for whole register bodies. It
+uses the PC timer and DMA checks to cross quiet PIT ticks. If a
+deadline conflicts, it tries 1,024 clocks before falling back to
+the interval before the next PIT tick. A
 pending interrupt, an active
 LAPIC timer, an enabled HPET or a pending device update sends execution
 to the PC. The regular PC handles all other instructions. Both

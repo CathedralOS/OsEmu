@@ -584,3 +584,34 @@ snapshots on all three ROMs with 49,345 native calls per run. These
 results exclude memory operations, cold compile latency from loop
 time and OS workloads. Next reduce native exits when device deadlines
 allow, then measure memory translation separately.
+
+### Longer native grants with deadline fallback
+
+Repeat the preceding paired experiment with a 16,384-clock ceiling.
+The PC tests each interval against pending input, DMA and interrupt
+deadlines and can shorten it to 1,024 clocks or stop before the next
+PIT tick. The ordinary reset scheduler keeps its previous slice size.
+Run low, extended and alias in order, then reverse order, then forward
+again. Retain every measured trial including scheduling outliers.
+
+| Mapping | Round 1 TCG / native ms | Round 2 | Round 3 | Pooled TCG / native ms | Native wins |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Low | 14.301 / 10.388 | 22.366 / 10.824 | 16.858 / 27.968 | 16.320 / 12.892 | 9/15 |
+| Extended | 14.479 / 10.165 | 31.689 / 10.172 | 15.487 / 11.338 | 17.137 / 11.073 | 9/15 |
+| Alias | 17.349 / 13.547 | 18.380 / 10.643 | 20.796 / 10.259 | 17.863 / 10.597 | 12/15 |
+
+Each round uses five measured pairs per mapping. All nine commands
+passed the 2× gate and eight beat the TCG median. The pooled columns
+are medians of the 15 samples per placement. Median startup including
+compilation was 2,250 / 2,340 / 2,306 ms versus 55 / 64 / 64 ms for
+TCG in table order. The compiler cost outweighs these loop savings in
+every cold run. This is one dependent arithmetic loop on a shared host.
+
+For all three steady ROMs the 64 MiB timed checkpoint used 3,073 calls
+instead of 49,345 for 50,331,642 native steps and matched the ordinary
+machine at step 50,336,664. Low and extended snapshots at step
+1,000,003 used 61 calls instead of 976. They matched ordinary execution
+there and after restoring for 2,000,003 more steps. Both reached COM1
+`+`. An additional byte at step 500,009 also matched those checks
+with 10,449 calls. A refused keyboard input stopped at exactly 500,009
+and produced no snapshot.

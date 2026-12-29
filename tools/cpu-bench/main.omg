@@ -133,6 +133,8 @@ machine sample(
                     gate.phases -> "load-mix64",
                     gate.movs && memory -> "movs64",
                     gate.copy && memory -> "copy64",
+                    gate.translated && gate.invariant -> "native64-invariant",
+                    gate.invariant && !memory -> "invariant64",
                     gate.translated && gate.timers -> "native64-timers",
                     gate.timers && memory -> "memory64-timers",
                     gate.timers -> "cpu64-timers",
@@ -189,6 +191,7 @@ machine benchmark(
         gate.copy && memory && count >= 2u32 && count % 2u32 == 0u32 -> |long_mode|::copy_chain(@mutable image[..], count, reject),
         gate.load && !memory -> |long_mode|::reload(@mutable image[..], count, reject),
         gate.lea && !memory -> |long_mode|::addresses(@mutable image[..], count, reject),
+        gate.invariant && !memory -> |long_mode|::invariant_load(@mutable image[..], count, reject),
         gate.timers -> |long_mode|::timers(@mutable image[..], memory, count, reject),
         gate.alias_code -> |long_mode|::alias_code(@mutable image[..], memory, count, reject),
         gate.update -> |long_mode|::update_chain(@mutable image[..], count, reject),
@@ -342,7 +345,7 @@ public machine main()
     terminates?
     reaches |proc|::ProcessArguments + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |proc|::StandardOutput + |proc|::StandardError + |launch|::ProgramLaunch + |time_host|::TimeHost + |exit|::ProcessExit
 {
-    mutable flag: [u8; 9];
+    mutable flag: [u8; 11];
     mutable extra: [u8; 1];
     let kind: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable flag[..]);
     let alias_code: bool8 = kind in |args|::ArgumentRead::Ok && kind.length == 7u64 && |slice|::bytes_equal(@flag[..7], "--alias");
@@ -354,7 +357,8 @@ public machine main()
     let update: bool8 = kind in |args|::ArgumentRead::Ok && kind.length == 8u64 && |slice|::bytes_equal(@flag[..8], "--update");
     let phases: bool8 = update || kind in |args|::ArgumentRead::Ok && kind.length == 8u64 && |slice|::bytes_equal(@flag[..8], "--phases");
     let timers: bool8 = kind in |args|::ArgumentRead::Ok && kind.length == 8u64 && |slice|::bytes_equal(@flag[..8], "--timers");
-    let wide: bool8 = timers || load || lea || alias_code || phases || high || copy || movs || kind in |args|::ArgumentRead::Ok && kind.length == 6u64
+    let invariant: bool8 = kind in |args|::ArgumentRead::Ok && kind.length == 11u64 && |slice|::bytes_equal(@flag[..], "--invariant");
+    let wide: bool8 = invariant || timers || load || lea || alias_code || phases || high || copy || movs || kind in |args|::ArgumentRead::Ok && kind.length == 6u64
         && |slice|::bytes_equal(@flag[..6], "--long");
     let index: u64 = match wide {
         true -> 2u64,
@@ -367,7 +371,7 @@ public machine main()
         false -> index
     };
     let mode: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(pos, @mutable flag[..]);
-    let compare: bool8 = mode in |args|::ArgumentRead::Ok && mode.length == 9u64 && |slice|::bytes_equal(@flag[..], "--compare");
+    let compare: bool8 = mode in |args|::ArgumentRead::Ok && mode.length == 9u64 && |slice|::bytes_equal(@flag[..9], "--compare");
     let translated: bool8 = sustained && !phases && !copy && !movs && mode in |args|::ArgumentRead::Ok && mode.length == 8u64 && |slice|::bytes_equal(
         @flag[..8],
         "--native"
@@ -380,6 +384,7 @@ public machine main()
         compare: compare,
         high: high,
         timers: timers,
+        invariant: invariant,
         lea: lea,
         load: load,
         alias_code: alias_code,
@@ -392,7 +397,7 @@ public machine main()
     };
     let status: i32 = match {
         !valid -> {
-            |stderr|::ErrorConsole::write_line("usage: cpu_bench [--long|--timers|--high|--lea|--load|--alias|--copy|--movs|--phases|--update [--steady]] [--compare|--target] or cpu_bench --long|--timers|--high|--lea|--load|--alias --steady --native");
+            |stderr|::ErrorConsole::write_line("usage: cpu_bench [--long|--invariant|--timers|--high|--lea|--load|--alias|--copy|--movs|--phases|--update [--steady]] [--compare|--target] or cpu_bench --long|--invariant|--timers|--high|--lea|--load|--alias --steady --native");
             1i32
         },
         !(blocks? suite(@mutable gate, wide)) -> 1i32,

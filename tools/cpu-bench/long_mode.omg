@@ -251,12 +251,53 @@ public machine timers(
     _ = |slice|::copy_bytes_range(@start[..], rom, 0u64, 0xc0u64, start.length);
 }
 
+// Store the initial count once, then start each trip at the load.
+public machine invariant_load(
+    rom: @mutable [u8],
+    count: u32,
+    reject: bool8
+)
+    requires rom.length == 65536u64 && count > 0u32 && count <= 8388608u32
+    reaches none
+{
+    load_body(rom, count);
+    rom[54] = 0xedu8;
+    verify(rom, 55u64, accumulate(count as u64, count, Digest { .. }), false, reject);
+
+    machine accumulate(
+        value: u64,
+        left: u32,
+        state: Digest
+    ) -> Digest
+        terminates by left
+        reaches none
+    {
+        let sum: u64 = state.a +% value;
+        let rotated: u64 = (sum <<% 7u64) | (sum >> 57u64);
+        transition left > 0u32 {
+            true -> accumulate(value, left - 1u32, Digest { a: rotated, b: state.b +% rotated }),
+            false -> state
+        }
+    }
+}
+
 // Each iteration replaces the same RAM operand. The reference uses
 // the counter directly so a stale read changes the guest's verdict.
 public machine reload(
     rom: @mutable [u8],
     count: u32,
     reject: bool8
+)
+    requires rom.length == 65536u64 && count > 0u32 && count <= 8388608u32
+    reaches none
+{
+    load_body(rom, count);
+    verify(rom, 55u64, reference(true, count, Digest { .. }), false, reject);
+}
+
+machine load_body(
+    rom: @mutable [u8],
+    count: u32
 )
     requires rom.length == 65536u64 && count > 0u32 && count <= 8388608u32
     reaches none
@@ -296,7 +337,6 @@ public machine reload(
         0xe9
     ];
     _ = |slice|::copy_bytes_range(@code[..], rom, 0u64, 27u64, code.length);
-    verify(rom, 55u64, reference(true, count, Digest { .. }), false, reject);
 }
 
 // Both destinations alias address inputs. The second calculation

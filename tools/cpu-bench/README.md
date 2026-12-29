@@ -291,6 +291,23 @@ CPU labels are `load64` and `native64-load`. This measures a dependency
 on one repeatedly overwritten location. It does not measure bandwidth.
 The suite rewrites the same ROM paths as `--long`.
 
+### Fixed-address read loop
+
+Use `--invariant` in place of `--load` to store the initial count
+once. The JNZ displacement changes from −23 to −19 so the first
+instruction on subsequent trips is MOV RDI,[RSI+8]. No instruction
+writes RSI. Every iteration adds the same operand to RAX, rotates
+the sum and adds the result to RBX. Both 64-bit digest checks use
+an independent recurrence. The negative control corrupts the high
+half of the expected RAX value.
+
+Use `--invariant --steady --target` for the reset runner and
+`--invariant --steady --native` for the paired translated runner.
+The CPU labels are `invariant64` and `native64-invariant`. The memory
+control and ROM paths match `--load`. Run both load suites to test
+the distinction between an invariant operand and a changing value
+at a fixed address.
+
 ### Running timers
 
 Use `--timers --steady --target` to run the long-mode arithmetic and

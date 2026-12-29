@@ -728,6 +728,31 @@ Clock<'m> satisfies |cpu|::WindowClock<System<'m>> {
 
     // A run is contiguous within one page. Keep it below the first
     // enabled BAR in the identity bank. Both endpoints must be safe.
+    machine update_block(
+        board: @mutable System<'m>,
+        priority: u8,
+        clocks: u64,
+        run: |cpu|::StoreRun,
+        subtract: bool8,
+        forward: bool8
+    ) -> |cpu|::UpdateResult
+        reaches none
+    {
+        let last: u64 = run.address +% (run.count -% 1u64) *% 8u64;
+        let result: |cpu|::UpdateResult = match clock_room(@$board, priority, clocks) && board.memory.ram.base == 0u64 && ordinary(@$board, run.address)
+                && ordinary(@$board, last) {
+            true -> |cpu|::update_run(board.memory.ram.data_bytes, run, subtract, forward),
+            false -> |cpu|::UpdateResult { .. }
+        };
+        match result.issued {
+            true -> {
+                board.deferred = board.deferred +% clocks;
+            },
+            false -> {}
+        };
+        result
+    }
+
     machine store_run(
         board: @mutable System<'m>,
         priority: u8,

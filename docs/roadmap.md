@@ -11,7 +11,7 @@ qualify a machine.
 | Workload | Evidence | Next gate |
 | --- | --- | --- |
 | Reset and ISOLINUX | [Cold boot benchmark](../tools/boot-bench/) | Reach 5× TCG, then 2×. Preserve serial, exceptions, interrupt timing and checkpoints. |
-| x86 execution | [32-bit and 64-bit loops](../tools/cpu-bench/), Silicon byte-fetch oracle and guarded short decode cache | The [paired translations](#native-repeat-with-reduced-contention) beat TCG on one synthetic arithmetic loop. [Register and indexed reductions](#register-and-indexed-reductions) improved the default runner. [Ordered vector copies](#ordered-vector-copies) reached 1.20–1.28× TCG. Track control regressions and address cold startup next. |
+| x86 execution | [32-bit and 64-bit loops](../tools/cpu-bench/), Silicon byte-fetch oracle and guarded short decode cache | The [paired translations](#native-repeat-with-reduced-contention) beat TCG on one synthetic arithmetic loop. [Register and indexed reductions](#register-and-indexed-reductions) improved the default runner. [Ordered vector copies](#ordered-vector-copies) reached 1.20–1.28× TCG. [Batched qword updates and Linux guest RAM](#batched-qword-updates-and-linux-guest-ram) passed the six steady suites. Address cold boot and protected mode next. |
 | Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md) | Compare time to shell, a fixed command and a restored command. Verify persistent writes across a power cycle. |
 | Ubuntu | [Stock BIOS menu](ubuntu-iso.md#stock-bios-boot-with-a-nocloud-disk) matched TCG outside the countdown. [OsEmu reached live systemd startup and QEMU read both seed files](ubuntu-iso.md#casper-and-seed-discovery). | Check OsEmu cloud-init discovery, install on a disposable disk and reboot it. |
 | Debian | [BIOS menu and installer language screen](debian.md#reach-the-debian-installer) matched QEMU. The [offline installer](debian.md#configure-an-isolated-installation-from-the-shell) retrieved packages from CD. | Verify partitioning, installation and boot from disk. |
@@ -1059,3 +1059,85 @@ Silicon 855a788 passed 392 x86 and 132 PC comparisons. The new
 checks cover distinct read and write translations, a high-byte
 source register, a refused direct store with a live carry and a
 read-only page fault with unchanged flags and memory.
+
+### Batched qword updates and Linux guest RAM
+
+Repeat the [memory arithmetic](#memory-arithmetic) checks on the
+same host. Silicon validates a loop with a leading unlocked qword
+ADD or SUB, an independent INC or DEC counter and JNZ. The counter
+may supply the operand. ADC and SBB still need incoming carry.
+Only disjoint words within one writable translation qualify. The
+PC must accept every byte and reserve the clocks before a run.
+The final counter operation recomputes all arithmetic flags except
+carry, which must come from the last update in guest order.
+
+The first batch build processed one word per iteration. The next
+processed four where possible and specialized subtract and add
+reductions over contiguous input. The final build also requested
+Linux transparent huge pages for guest RAM. Each cell gives the
+three medians in milliseconds of the 64 MiB update pass. Each
+comparison runs a fresh guest. No throttled periods were added
+during any of the three six-command suites.
+
+| Change | Previous | Candidate | TCG | Candidate against TCG |
+| --- | --- | --- | --- | --- |
+| Single-page batches | 721, 707, 741 | 87, 106, 100 | 32.71, 28.59, 30.49 | 80.29, 72.48, 70.60 |
+| Four-word batches | 73.97, 68.68, 71.16 | 65.16, 64.99, 66.12 | 29.69, 30.81, 31.43 | 66.64, 77.39, 67.50 |
+| Large-page hint | 70.98, 64.85, 65.16 | 23.72, 22.90, 22.70 | 26.28, 29.07, 26.54 | 21.16, 22.13, 20.16 |
+
+The first two builds failed all three target checks. The last
+passed all three. In those runs the update pass took 0.76–0.81×
+TCG, and subtract-mix took 1.52–1.71×. The ten standard replay
+pairs matched the single-step runner at each stage.
+
+Separately, touch every 4 KiB of the 128 MiB allocation before
+reset as a diagnostic. In three comparisons this moved the median
+startup from 2.81 to 52.04 ms and the update pass from 66.42 to
+19.68 ms. Keep demand allocation. With the large-page hint the
+paired startup medians were 2.70–2.98 ms before and 2.78–3.16 ms
+after. The host used Linux THP mode `madvise`. For the Cathedral
+450 million step interval, sampling smaps_rollup five seconds in
+showed 0 and 8 MiB of anonymous huge pages with about 73 and 79
+MiB resident respectively. The serial logs and checkpoints matched
+Silicon 855a788, including the same `f72a5d9d` machine image above.
+
+Repeat the five other steady suites three times against 855a788
+and once against TCG. The cgroup added three throttled periods.
+All 15 paired and five TCG checks passed. The standard long, high
+and phase ROMs plus steady copy and MOVS matched all 170 single-step
+checkpoint pairs. Measured TCG runs below use five trials following
+one warmup. These are loop timings on one Linux x86-64 host.
+
+| Suite | Loop | TCG ms | OsEmu ms | Ratio |
+| --- | --- | ---: | ---: | ---: |
+| phases | store64 | 41.23 | 27.22 | 0.66× |
+| phases | load-mix64 | 18.11 | 28.93 | 1.60× |
+| long | cpu64 | 15.06 | 23.68 | 1.57× |
+| long | memory64 | 59.23 | 56.13 | 0.95× |
+| high | cpu64-high | 12.82 | 23.72 | 1.85× |
+| high | memory64-high | 62.30 | 56.32 | 0.90× |
+| copy | cpu64 | 13.06 | 23.29 | 1.78× |
+| copy | copy64 | 51.32 | 46.03 | 0.90× |
+| movs | cpu64 | 12.88 | 23.87 | 1.85× |
+| movs | movs64 | 129.30 | 52.38 | 0.41× |
+
+The image package built for Linux, Windows and macOS on x86-64
+and Arm64. Runtime checks here used Linux x86-64 only. Linux may
+back a sparsely touched region with more physical memory. Hosts
+that decline MADV_HUGEPAGE retain their default allocation policy.
+
+Repeat the Cathedral cold check against 855a788 with all other
+guests and builds sharing CPUs 0 and 1. All 12 processes passed
+and the cgroup added 11 throttled periods. After warmup the three
+TCG boots took 3.503, 3.234 and 3.197 s. The previous runner took
+22.163, 22.251 and 23.522 s. The combined runner took 22.041,
+21.302 and 21.799 s. All three pairs improved but the median fell
+only 2.0%. Cold boot still took 6.74× TCG.
+
+Silicon ccdeadd passed 394 x86 comparisons, including forward and
+backward ADD and SUB, final carry, tail words, board refusal and
+a tight clock deadline. The PC integration passed 132 comparisons.
+Use OsEmu 3a13cc6 with the accompanying PC update grant for the
+combined results. The Debian 1 GiB guest also resumed from the
+pre-change clock setup interval and used 308 MiB of anonymous
+huge pages in a sample during disk discovery.

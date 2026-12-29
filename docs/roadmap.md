@@ -789,3 +789,15 @@ passed with the extended read test. A subsequent four-case run also
 passed with a 40-tick PIT deadline in the store test, forcing a
 4,096-clock request down to 1,024 and retiring 1,023 clocks of
 complete trips.
+
+Two follow-ups remain experimental. A RAM span callback for contiguous
+qwords cut read time by 9–12% in a run with 111 throttled periods but
+lost 35% in one extended arithmetic pairing. Repeating at reduced load
+gave changes of +8.7%, −6.6% and −6.6% for reads, with three additional
+throttled periods. Raising the ordinary ceiling to 16,384 clocks with
+4,096 and 1,024 fallbacks improved arithmetic in all six pairs by
+3–11% but two commands failed the regression check. Stores regressed
+19% in one round and low full memory regressed 33% in another despite
+zero additional throttled periods. All three suites passed their 90
+replay comparisons. Retain the simpler 4,096-clock path and per-word
+RAM validation.

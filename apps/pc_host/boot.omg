@@ -122,6 +122,7 @@ public machine restart<'m>(
 // A mapping change or a device access that revokes the interval must
 // return to the board before another word is fetched.
 machine unpaged<'m>(
+    board: @|pc|::Pc,
     state: @mutable |reset|::State,
     memory: @mutable |cold|::System<'m>,
     limit: u64,
@@ -142,11 +143,27 @@ machine unpaged<'m>(
         address +% 8u64,
         @mutable second
     );
-    let run: |cpu|::Window = fetch(state, memory, word, second, available, pair, budget);
+    let burst: u64 = match state.cpu.rep_progress && available && budget >= 8u64 && !state.cpu.ins.pending {
+        true -> {
+            let plan: |reset|::InputRun = |reset|::input_run(@$state, word, budget);
+            match plan.bytes > 0u64 && plan.bytes <= budget && |cold|::input_words(board, memory, plan.port, plan.address, plan.bytes) {
+                true -> {
+                    |reset|::commit_input(state, @plan);
+                    plan.bytes
+                },
+                false -> 0u64
+            }
+        },
+        false -> 0u64
+    };
+    let run: |cpu|::Window = match burst > 0u64 && burst <= budget {
+        true -> |cpu|::Window { reason: |cpu|::Exit::Budget, steps: burst },
+        false -> fetch(state, memory, word, second, available, pair, budget)
+    };
     let steps: u64 = done + run.steps;
     transition {
         steps < limit && run.reason in |cpu|::Exit::Budget && memory.deferred != 0u64 && !state.long_mode && !state.cpu.paged ->
-            unpaged(state, memory, limit, steps),
+            unpaged(board, state, memory, limit, steps),
         _ -> |cpu|::Window { reason: run.reason, steps: steps }
     }
 
@@ -223,7 +240,7 @@ machine bootstrap<'m>(
         },
         _ -> {
             let count: u64 = |cold|::bootstrap_budget(@$board, memory, limit);
-            let run: |cpu|::Window = unpaged(state, memory, count, 0u64);
+            let run: |cpu|::Window = unpaged(@$board, state, memory, count, 0u64);
             memory.deferred = 0u64;
             board.phase = board.phase +% ((run.steps -% 1u64) as u8);
             run

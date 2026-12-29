@@ -1820,3 +1820,25 @@ public machine wake<'m>(
     };
     elapsed
 }
+
+// Only the plain IDE profile has exclusive port ownership here.
+// Require the IRQ pins to be quiet and leave the word ending DRQ to
+// the ordinary bus. The CPU guarantees a single-page destination,
+// disjoint from its instruction, in the current bootstrap grant.
+public machine input_words<'m>(
+    board: @|pc|::Pc,
+    system: @mutable System<'m>,
+    port: u16,
+    address: u64,
+    size: u64
+) -> bool8
+    reaches none
+{
+    let last: u64 = address +% size -% 8u64;
+    let plain: bool8 = system.deferred != 0u64 && system.memory.ram.base == 0u64 && !system.cores.dual && !system.audio.present && !system.ac97.present
+        && !system.sata.present && !system.optical.present && !system.express.present && !system.network.wired.present && system.network.device.bar == 0u32
+        && system.virtio.bar == 0u32 && system.usb.bar == 0u32;
+    plain && size >= 8u64 && size <= 64u64 && (address & 4095u64) +% size <= 4096u64 && ((conventional(@$system, address) && conventional(@$system, last))
+        || (ordinary(@$system, address) && ordinary(@$system, last))) && (|pic|::asserted(@board.devices.pic) & 0xc000u32) == 0u32 && !|ide|::interrupt(@system.disk)
+        && !|ide|::secondary_interrupt(@system.disk) && |ide|::read_words(@mutable system.disk, port, system.memory.ram.data_bytes, address, size)
+}

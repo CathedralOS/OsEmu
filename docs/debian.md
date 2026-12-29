@@ -192,3 +192,124 @@ On OsEmu the Enter schedule loaded the kernel and initramfs via
 SeaBIOS, switched to VGA mode 114 and entered long mode at
 `0x100200`. The checkpoint at 1,230,000,000 steps had RIP
 `0xffffffff98e8eb04` and no allocated hard disk pages.
+
+## Time the optical transfer
+
+The first four ten-million-step samples after Enter all reached
+SeaBIOS at `0xfaa41`, a 32-bit address override followed by REP INSW.
+For each runner, resume the **same** menu pair from step 230,000,000
+and stop at 260,000,001. The odd budget allows stopping between the
+port read and its pending store. The reference and candidate must
+agree even if the checkpoint lands there.
+
+```sh
+# Set RUN to the executable and N to a fresh output basename for each run.
+time taskset -c 4 "$RUN" --ram=1024 --load --progress=10000000 \
+  '--save-at=30000001,0:key:90:0:1,4000000:key:90:0:0' \
+  --load-osad="$D/ide.osad" --save-osad="$D/$N.osad" --map-iso "$ISO" \
+  <"$D/ide.osfc" >"$D/$N.osfc" 2>"$D/$N.log"
+# After the first measured pair with N=c1 and N=b1
+cmp "$D/b1.osfc" "$D/c1.osfc"
+cmp "$D/b1.osad" "$D/c1.osad"
+cmp "$D/b1.log" "$D/c1.log"
+```
+
+The baseline used OsEmu `0112645` with Silicon `fdf99e2`. The
+candidate added the optical transfer path and Silicon `a3aad0c`.
+Both used release Omega `67a11e155d7`. Exclude one warm-up pair.
+Alternate execution order starting with the candidate. Seconds include
+restoring the machine and optical mapping, guest execution, and saving
+the machine and disk. Other builds and guest work shared this host.
+
+| Pair | Baseline elapsed | Candidate elapsed | Baseline user | Candidate user |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 14.314 | 6.754 | 7.553 | 4.130 |
+| 2 | 11.523 | 5.546 | 7.436 | 4.045 |
+| 3 | 20.145 | 6.203 | 8.170 | 4.168 |
+| 4 | 17.204 | 5.503 | 8.134 | 4.133 |
+| 5 | 11.993 | 6.818 | 8.606 | 4.277 |
+| Median | 14.314 | 6.203 | 8.134 | 4.133 |
+
+Every pair matched all three files. The OSFC SHA-256 was
+`7b6a112ce8a60e2df351349f8c2656bcaa6df41b01121ac358f3d2db3c47f185`.
+Median elapsed time fell 56.7% and user CPU time fell 49.2%. This
+interval covers only part of the boot. QEMU has no corresponding
+OsEmu step counter, so the result gives no TCG ratio.
+
+The accelerated runner also repeated the one-billion-step Enter
+schedule from `ide.osfc` with fresh `fast-linux` outputs. All three
+files matched the original `kernel` outputs, including the switch
+to long mode and the subsequent execution in Linux. The machine
+checkpoint SHA-256 was
+`87bb4c18219de01945c9f39fae4d5d4519e99568084e41a38f5300d613a61305`.
+
+## Reach the Debian installer
+
+Continue the IDE experiment without further keyboard input. The first
+two runs here used the same runner as `kernel`. The final stage and
+frame used the optical transfer candidate above. These runs used
+paired checkpoints at each boundary. A single uninterrupted run
+through all 10,230,000,000 steps remains to be checked.
+
+```sh
+"$RUN" --ram=1024 --load --progress=10000000 --save-at=2000000000 \
+  --load-osad="$D/kernel.osad" --save-osad="$D/init.osad" --map-iso "$ISO" \
+  <"$D/kernel.osfc" >"$D/init.osfc" 2>"$D/init.log"
+"$RUN" --ram=1024 --load --progress=10000000 --save-at=3000000000 \
+  --load-osad="$D/init.osad" --save-osad="$D/installer.osad" --map-iso "$ISO" \
+  <"$D/init.osfc" >"$D/installer.osfc" 2>"$D/installer.log"
+"$RUN" --ram=1024 --load --progress=10000000 --save-at=4000000000 \
+  --load-osad="$D/installer.osad" --save-osad="$D/stage2.osad" --map-iso "$ISO" \
+  <"$D/installer.osfc" >"$D/stage2.osfc" 2>"$D/stage2.log"
+"$RUN" --ram=1024 --load --frame=1 --load-osad="$D/stage2.osad" \
+  --map-iso "$ISO" <"$D/stage2.osfc" >"$D/stage2.ppm" 2>"$D/stage2-frame.log"
+```
+
+Both intermediate frames displayed
+`mce: Unable to init MCE device (rc: -5)`. The warning did not
+prevent the installer from starting. The final checkpoint reported
+`0x1230c6` DMA bytes read, zero DMA errors and no allocated disk pages.
+The frame command returned 1 with `budget exhausted` as expected.
+
+On the QEMU reference above, use `screendump build/debian/qlang8.ppm`
+after the language selector has drawn. Both 1280 × 800 PPMs showed
+English selected, with matching controls and text. The files were
+byte-identical with SHA-256
+`28bf23c79e06344ad9910180c037d525f6427acdbca0b6930c3e3695212ab8bc`.
+
+```sh
+cmp "$D/stage2.ppm" "$D/qlang8.ppm"
+sha256sum "$D/stage2.ppm" "$D/qlang8.ppm"
+```
+
+## Inspect storage from BusyBox
+
+From the language selector, press left Alt+F2 and then Enter. This
+uses the installer console provided by the unmodified ISO. Continue
+with the same optical transfer runner and the [compact keyboard
+planner](../tools/key-plan/).
+
+```sh
+KEYS=build/compact/key_plan
+SWITCH='350000000,0:key:17:0:1,2000000:key:6:0:1,4000000:key:6:0:0,6000000:key:17:0:0,70000000:key:90:0:1,74000000:key:90:0:0'
+"$RUN" --ram=1024 --load --progress=10000000 --save-at="$SWITCH" \
+  --load-osad="$D/stage2.osad" --save-osad="$D/console.osad" --map-iso "$ISO" \
+  <"$D/stage2.osfc" >"$D/console.osfc" 2>"$D/console.log"
+CMD=$("$KEYS" 100000000 300000 'uname -a; cat /proc/partitions; ls /sys/block; cat /proc/cmdline' --compact --enter) || exit 1
+"$RUN" --ram=1024 --load --progress=10000000 --save-at="$CMD" \
+  --load-osad="$D/console.osad" --save-osad="$D/disks.osad" --map-iso "$ISO" \
+  <"$D/console.osfc" >"$D/disks.osfc" 2>"$D/disks.log"
+"$RUN" --ram=1024 --load --frame=1 --load-osad="$D/disks.osad" \
+  --map-iso "$ISO" <"$D/disks.osfc" >"$D/disks.ppm" 2>"$D/disks-frame.log"
+```
+
+BusyBox 1.37.0 opened an ash root prompt. At step 10,680,000,000
+the guest reported Linux `6.12.117+deb13-amd64` on x86_64. The
+kernel command line used `/install.amd/vmlinuz`, `vga=788` and
+`/install.amd/initrd.gz`. Both `/sys/block` and `/proc/partitions`
+showed the devices below. The disk was still blank.
+
+| Device | Major | Minor | 1 KiB blocks |
+| --- | ---: | ---: | ---: |
+| sda | 8 | 0 | 8,388,608 |
+| sr0 | 11 | 0 | 776,192 |

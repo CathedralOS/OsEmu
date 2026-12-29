@@ -469,6 +469,16 @@ stage. Rendering with OsEmu d4662b5 and Silicon 24deb1d gave PPM SHA-256
 PIIX DMA reported 100,123,646 bytes read, zero writes and zero
 errors. The disk still matched `services` byte for byte.
 
+Resume `next` with the same runner for 20,000,000,000 steps as
+`network`. At 106,120,000,000 steps cloud-init had completed the
+network stage and the console reported the start of the config
+stage. PIIX DMA counted 100,762,622 bytes read, zero writes and
+zero errors. The disk matched `next` byte for byte. Render one step
+from `network` with Silicon 4dfced1 and the e29ec60 PC. The PPM
+SHA-256 was
+`b00d816eefe3d24ca46d6586d006b94eab42f6a300d760a4a34553c0a34c5793`.
+The systemd network target alone does not establish connectivity.
+
 ### QEMU seed control
 
 On QEMU, use `sendkey ret` at the menu and `sendkey alt-f2` after
@@ -546,7 +556,8 @@ prompt only on the disposable disk. Curtin completed partitioning,
 mounting and extraction, then started installing grub-pc. At that
 point `info blockstats` showed 54,112,768 bytes read and 919,003,136
 bytes written on ide0-hd0. This checks that the offline seed can
-drive installation under TCG. A boot from the resulting disk is
+drive installation under TCG. Curtin subsequently reported that
+grub-pc had finished and kernel installation had started. A boot from the resulting disk is
 still needed.
 
 ## Measure descending byte transfers

@@ -553,3 +553,24 @@ and zero errors. The primary disk still had zero allocated pages.
 Retrieval of partitioning components does not imply that a partition
 table exists. The tty4 PPM SHA-256 was
 `87f84ac927e5a441b4d76e2e7696f5beb0586ac12609cfd4e8f996c10d5841b3`.
+
+### Starting the partitioner
+
+Resume the log console for 20,000,000,000 more steps with the
+d4662b5 PC and Silicon 24deb1d. At 165,550,000,000 steps tty4
+reported Btrfs, JFS and XFS support. Restore on the e29ec60 PC
+with Silicon 4dfced1 and send Alt+F1 using
+`--save-at=110000000,0:key:17:0:1,2000000:key:5:0:1,4000000:key:5:0:0,6000000:key:17:0:0`.
+The installer displayed “Starting up the partitioner” at 34%.
+The tty1 frame SHA-256 was
+`573dfc1a7315251ba11de98fde98339ea72b7caa713167e24bfd4b47c68de201`.
+
+Profile the next 1,000,000,000 steps with `--profile` and
+`--progress=10000000`. At 166,660,000,000 steps PIIX still reported
+37,478,886 bytes read, zero writes and zero errors. The disk matched
+the log console checkpoint. Three user pages accounted for 12,608
+of 15,258 samples. Only 39 samples lacked a short decode and 122
+matched only the primary bank. The sequence at `0x7fd6efbabcd8`
+and `0x7fd6efbabcdf` contained MOV, SHL and a scaled LEA. Silicon
+87024d0 added it to the native translation verifier. These installer
+measurements used the normal reset runner.

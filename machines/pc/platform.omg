@@ -1910,3 +1910,28 @@ public machine input_words<'m>(
         || (ordinary(@$system, address) && ordinary(@$system, last))) && (|pic|::asserted(@board.devices.pic) & 0xc000u32) == 0u32 && !|ide|::interrupt(@system.disk)
         && !|ide|::secondary_interrupt(@system.disk) && |ide|::read_words(@mutable system.disk, port, system.memory.ram.data_bytes, address, size)
 }
+
+// The CPU proved that a descending transfer can read all eight bytes
+// before the first write. Reject every non-RAM mapping on either side.
+public machine bootstrap_copy<'m>(
+    system: @mutable System<'m>,
+    source: u64,
+    destination: u64,
+    last: @mutable u8
+) -> bool8
+    reaches none
+{
+    let size: u64 = system.memory.ram.data_bytes.length;
+    let safe: bool8 = system.deferred != 0u64 && system.memory.ram.base == 0u64 && !system.memory.mask_a20 && !system.cores.dual && (ordinary(@$system, source)
+        || conventional(@$system, source)) && (ordinary(@$system, destination) || conventional(@$system, destination));
+    let moved: bool8 = match safe && source <= size && size - source >= 8u64 && destination <= size && size - destination >= 8u64 {
+        true -> {
+            let value: u64 = |bytes|::load_u64_le(@system.memory.ram.data_bytes[..], source);
+            |bytes|::store_u64_le(system.memory.ram.data_bytes, destination, value);
+            $last = (value & 255u64) as u8;
+            true
+        },
+        false -> false
+    };
+    moved
+}

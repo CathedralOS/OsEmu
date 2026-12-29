@@ -377,3 +377,32 @@ All 381 x86 and 125 PC comparisons passed with this change. The PC
 test warmed the loop in 60 steps, crossed four quiet PIT ticks in 255
 more steps and stopped the next grant after four steps before the
 next tick. The timing table above predates the cold-entry change.
+
+### Cold-page promotion and boot copies
+
+The [stock Ubuntu interval](ubuntu-iso.md#measure-descending-byte-transfers)
+fell from 25.737 to 21.136 seconds with Silicon `25da4c2` and the PC
+transfer guard. All five measured pairs and the warm-up reproduced the
+same progress log, OSFC and OSAD.
+
+Using that runner as baseline, change only Silicon to `a355b8f` to
+measure promotion. Use the preceding steady workload, compiler, TCG
+version and CPU affinity, with other guests and builds on other CPUs.
+The table gives two separate runs of five measured trials each after
+warm-up, in milliseconds. Execution order was low then extended,
+the separate low TCG run, then low and extended again.
+
+| Workload | First baseline | First candidate | Second baseline | Second candidate |
+| --- | ---: | ---: | ---: | ---: |
+| Low arithmetic | 192.973 | 185.891 | 192.517 | 178.568 |
+| Low memory | 1221.203 | 1197.710 | 1267.150 | 1193.720 |
+| Extended arithmetic | 220.226 | 200.086 | 176.666 | 171.920 |
+| Extended memory | 1186.839 | 1237.722 | 1194.488 | 1200.516 |
+
+All four paired performance gates passed. The variation between runs
+is substantial. Use the cold-page test to establish promotion directly.
+The first replay attempts lacked the 32-bit ROMs. After adding the
+default images, both second runs passed all 40 checkpoint comparisons
+per placement. The separate low run took 195.587 vs 19.089 ms for
+arithmetic (10.2× TCG) and 1169.110 vs 89.298 ms for memory (13.1×).
+Both TCG gates failed.

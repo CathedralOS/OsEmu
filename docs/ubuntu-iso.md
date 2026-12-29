@@ -377,3 +377,70 @@ Resume the OsEmu checkpoint and press Enter with PS/2 scancode 90.
   --load-osad="$D/menu.osad" --save-osad="$D/linux.osad" \
   --map-iso "$ISO" <"$D/menu.osfc" >"$D/linux.osfc"
 ```
+
+On this schedule the last 32-bit progress sample was at cumulative
+step 1,210,000,000. Linux entered long mode at RIP `0x1000200` before
+the next sample at 1,220,000,000. At 4,620,000,000 steps the controller
+reported 4,158 DMA bytes read, no writes and no errors. Restore the
+checkpoint to inspect the Linux console.
+
+```sh
+"$RUN" --ram=3072 --load --frame=1 --load-osad="$D/linux.osad" \
+  --map-iso "$ISO" <"$D/linux.osfc" >"$D/linux.ppm" || test "$?" = 1
+```
+
+The guest reported loading its X.509 certificates, initializing RAS
+and freeing the unused kernel image at guest time 25.633801. The
+frame SHA-256 was
+`a563ce7510978f0c56527b1a4e98c64b002d64ef525f10e1e306b2aaaed6b999`.
+The original disk still contained only its three populated seed pages.
+
+## Measure descending byte transfers
+
+During this stock BIOS boot, samples after the Enter key clustered at
+`0xc6a3` through `0xc6ae`. Disassembly showed a 32-bit loop subtracting
+one from an index, branching on borrow, loading and storing a byte via
+the index and jumping back. Silicon `25da4c2` recognizes this instruction
+sequence with variable register assignments and validates eight trips.
+The PC requires a quiet grant of at least 40 instructions and two plain
+RAM spans. It moves a word only when the transfer order is equivalent.
+A stale fetch, alias with the instruction page, unsafe overlap, debug
+trap or imminent clock boundary leaves execution to the ordinary path.
+
+Use the same initial menu and seed for both builds. Set `N` to a fresh
+name for each invocation. Run the baseline and candidate once to warm
+the host. Alternate order starting with the candidate for measured pair 1.
+For each pair compare the machine, disk and log with `cmp`.
+
+```sh
+time taskset -c 4 "$RUN" --ram=3072 --load --progress=10000000 \
+  '--save-at=100000003,0:key:90:0:1,4000000:key:90:0:0' \
+  --load-osad="$D/menu.osad" --save-osad="$D/$N.osad" \
+  --map-iso "$ISO" <"$D/menu.osfc" >"$D/$N.osfc" 2>"$D/$N.log"
+```
+
+Both runners used Omega `67a11e155d7` and the same PC register grants.
+The baseline used Silicon `80d23c5`. The candidate added the transfer
+path. The host also ran builds and other guests on different CPUs.
+Times in seconds include checkpoint and ISO loading and saving outputs.
+
+| Pair | Baseline elapsed | Candidate elapsed | Baseline user | Candidate user |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 26.191 | 21.136 | 19.698 | 15.781 |
+| 2 | 26.842 | 23.642 | 20.589 | 17.878 |
+| 3 | 25.460 | 22.910 | 19.320 | 17.379 |
+| 4 | 23.330 | 18.591 | 17.434 | 14.172 |
+| 5 | 25.737 | 20.705 | 19.751 | 15.847 |
+| Median | 25.737 | 21.136 | 19.698 | 15.847 |
+
+Median elapsed time fell 17.9% and median user time fell 19.6%.
+Every pair matched on all three outputs, including the warm-up.
+The warm-up OSFC SHA-256 was
+`a2ff9c13a2776c90b8398bedbe37662ea3de61ee0b3ae68a5a5ee798c93e479c`.
+The interval ends inside the boot loader. It has no equivalent step
+counter in QEMU.
+
+As a longer correctness check the accelerated build also repeated
+the 4,500,000,000-step Enter schedule above. The 450 progress samples,
+the full log, the 326 MiB machine image and the sparse disk matched
+the baseline byte for byte at cumulative step 4,620,000,000.

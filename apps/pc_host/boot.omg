@@ -185,9 +185,24 @@ machine unpaged<'m>(
         ensures result.steps > 0u64 && result.steps <= budget
         reaches none
     {
-        transition pair {
-            true -> |reset|::prefetched_pair::<|cold|::System<'m>,
-            |cold|::SystemBus::<'m>>(state, memory, word, second, budget), false -> single(state, memory, word, available)
+        let copied: u64 = match pair && budget >= 40u64 {
+            true -> {
+                let plan: |reset|::CopyRun = |reset|::descending_copy(@$state, word, second, budget);
+                mutable last: u8 = 0u8;
+                match plan.steps != 0u64 && plan.steps <= budget && |cold|::bootstrap_copy(memory, plan.source, plan.destination, @mutable last) {
+                    true -> {
+                        |reset|::commit_copy(state, @plan, last);
+                        plan.steps
+                    },
+                    false -> 0u64
+                }
+            },
+            false -> 0u64
+        };
+        transition {
+            copied > 0u64 && copied <= budget -> |cpu|::Window { reason: |cpu|::Exit::Budget, steps: copied },
+            pair -> |reset|::prefetched_pair::<|cold|::System<'m>,
+            |cold|::SystemBus::<'m>>(state, memory, word, second, budget), _ -> single(state, memory, word, available)
         }
     }
 

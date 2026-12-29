@@ -2507,3 +2507,24 @@ machine test_register_pit_deadline()
     let clipped: |pc|::Advance = |cold|::active_cached(@mutable board, @mutable system, 255u64, @mutable bank[..]);
     expect(clipped.steps == 4u64 && board.phase == 63u8 && board.devices.pit.system.phase == 4u64);
 }
+
+machine test_bootstrap_copy()
+    satisfies BusTests::run
+{
+    mutable low: LowPages = LowPages { .. };
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    system.memory.ram = |mem|::Ram { base: 0u64, data_bytes: @mutable low.ram[..] };
+    mutable last: u8 = 0u8;
+    write_mmio(@mutable system, 0x100u64, 0x11223344u64);
+    write_mmio(@mutable system, 0x104u64, 0x55667788u64);
+    expect(!|cold|::bootstrap_copy(@mutable system, 256u64, 257u64, @mutable last));
+    system.deferred = 1u64;
+    expect(!|cold|::bootstrap_copy(@mutable system, 0xa0000u64, 257u64, @mutable last));
+    expect(!|cold|::bootstrap_copy(@mutable system, 256u64, 0xa0000u64, @mutable last));
+    expect(last == 0u8);
+    expect(|cold|::bootstrap_copy(@mutable system, 256u64, 257u64, @mutable last));
+    expect(last == 0x44u8);
+    expect(|cold|::read(@mutable system, transaction(257u64, |bus|::BusWidth::Word32)).value == 0x11223344u64);
+    expect(|cold|::read(@mutable system, transaction(261u64, |bus|::BusWidth::Word32)).value == 0x55667788u64);
+}

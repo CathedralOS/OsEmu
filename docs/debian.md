@@ -395,3 +395,28 @@ The last visible entry was retrieval of mtd-core-modules for kernel
 `8e1b67ef3012d5d379b4c6e1ad12c6a4a1e9c84ee4a065a850101d9931126f8d`.
 PIIX DMA reported 13,035,814 bytes read, zero written and no errors.
 The installer had yet to write a partition table.
+
+### Profile the next package retrieval
+
+From `partman`, run OsEmu 9ece6b0 with Silicon dc25f04, release Omega
+67a11e155d7 and the same ISO on Linux x86-64.
+
+```sh
+time taskset -c 4 "$RUN" --ram=1024 --load --profile --progress=10000000 \
+  --save-at=150000000 --load-osad="$D/partman.osad" \
+  --save-osad="$D/sample.osad" --map-iso "$ISO" \
+  <"$D/partman.osfc" >"$D/sample.osfc" 2>"$D/sample.log"
+```
+
+Linear page 0x565355faf000 in context 0x3f62f000 accounted for
+1,665 of 2,289 samples. The top PC at 0x565355fafb36 accounted for
+35–36 samples. Many short register instructions share this page.
+
+An experimental path reused the trailing bytes of a validated qword
+to issue a second cached register instruction when the PC accepted
+one more clock. One warm-up and three alternating pairs matched
+the profile log, OSFC and OSAD byte for byte. Baseline elapsed times
+were 12.503, 13.681 and 14.447 seconds. The experimental path took
+14.636, 14.378 and 15.295 seconds. All three user CPU times also
+increased. The change was discarded. These times include checkpoint
+loading, ISO validation and output.

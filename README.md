@@ -196,6 +196,8 @@ writes 0x10 to isa-debug-exit. Guest validation failure writes 0x11 (status 35).
 The [ROM generator](tools/smoke-rom/main.omg) adds a reset-to-long-mode
 bootstrap. The headless command starts at the kernel's first IRETQ.
 The reset runner executes the entire ROM, including that bootstrap.
+The [boot benchmark](tools/boot-bench/) checks three reset ROMs against
+QEMU TCG and times two OsEmu builds through the first ISOLINUX prompt.
 
 The PC integration suite also runs a guest that remaps the PICs, programs
 the PIT with Cathedral's divisor, halts, and services eight interrupts.

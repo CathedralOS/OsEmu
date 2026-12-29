@@ -1,0 +1,122 @@
+# Compare x86 reset boots with QEMU TCG
+
+Run from the OsEmu root on Linux x86-64. The benchmark starts three fresh
+processes per trial. Each starts at reset with one CPU, 128 MiB RAM, the
+same 256 KiB SeaBIOS and the same stock Alpine virt x86-64 ISO. The timer
+starts before process creation and stops at the first line-start
+`boot:` on COM1. This includes loading firmware and excludes shutdown.
+It measures the firmware and bootloader path. Linux has yet to start.
+
+## Prepare two builds
+
+Keep the sibling Silicon checkout and Omega binary fixed. Before applying
+changes, build the reference executable once and keep it under a separate
+name. If the changes are already present, use a saved baseline executable
+from the same host.
+
+```sh
+mkdir -p build/bench
+omega build --build-dir build/before apps/reset/build.omg
+cp -n build/before/osemu_reset build/bench/baseline
+```
+
+After applying changes, set `ROM` and `ISO` to the local images from the
+[SeaBIOS recipe](../../docs/seabios.md). Use an empty benchmark directory
+apart from the reference binary for initial setup. The launch paths are
+relative to the repository root.
+
+```sh
+omega build --build-dir build/after apps/reset/build.omg
+ln -s ../after/osemu_reset build/bench/candidate
+ln -s "$(command -v qemu-system-x86_64)" build/bench/qemu
+ln -s "$(realpath "$ROM")" build/bench/bios.bin
+ln -s "$(realpath "$ISO")" build/bench/alpine.iso
+omega build --build-dir build/smoke tools/smoke-rom/build.omg
+build/smoke/smoke_rom >build/smoke.rom
+build/smoke/smoke_rom --paging32 >build/paging32.rom
+build/smoke/smoke_rom --timer32 >build/timer32.rom
+omega build --build-dir build/boot-bench tools/boot-bench/build.omg
+omega build --compare-tests tools/boot-bench/build.omg
+```
+
+## Run and interpret
+
+```sh
+git rev-parse HEAD
+git -C ../Silicon rev-parse HEAD
+omega --version
+build/bench/qemu --version
+sha256sum build/bench/{bios.bin,alpine.iso,baseline,candidate}
+timeout -k 5 300 build/boot-bench/boot_bench >build/bench/results.csv
+```
+
+Require exit 0 before using the CSV. The external deadline covers the
+whole group, including blocked pipes and a stalled QEMU. The three
+[synthetic ROMs](../smoke-rom/) must first emit exactly `SP`, `P4` and
+`T3` through EOF. Successful debug exits are 33 for QEMU and 0 for OsEmu.
+The ISO trials use a 40-million-step ceiling for OsEmu. The harness stops
+QEMU at the prompt and requires each OsEmu process to exit successfully.
+Serial captures are bounded to 4096 bytes. For diagnostics, rerun the
+individual guest with stderr visible using the linked recipes.
+
+Discard warm-up row 0. Take the median of rows 1–7 in each microsecond
+column. QEMU runs first. Baseline and candidate alternate order.
+The two difference columns give the first byte where the candidate
+differs from QEMU or baseline through the prompt, starting at 1.
+Zero means identical. Any baseline difference fails the run. Inspect
+QEMU differences separately because BIOS cursor positioning and serial
+interleaving can vary between launches. Keep measurements on an idle
+host and report the range alongside the median.
+
+## Verify a fixed amount of work
+
+Compare all guest state at the same step count, independently of serial
+timing. Preserve the same media for subsequent restores.
+
+```sh
+time build/bench/baseline --ram=128 --save-at=10000000 --map-iso build/bench/alpine.iso <build/bench/bios.bin >build/bench/baseline.osfc 2>build/bench/baseline.log
+time build/bench/candidate --ram=128 --save-at=10000000 --map-iso build/bench/alpine.iso <build/bench/bios.bin >build/bench/candidate.osfc 2>build/bench/candidate.log
+cmp build/bench/baseline.osfc build/bench/candidate.osfc
+```
+
+Check both exit codes and the checkpoint step in the logs before accepting
+the comparison. Steps include interrupt handling and partial REP operations.
+Divide by elapsed time to report steps per second.
+
+## Firmware fetch and bootstrap results
+
+The baseline was OsEmu `c7232ac`. Both runners used Silicon `c367b36`
+and release Omega `67a11e155d7` on a four-CPU Linux x86-64 cloud
+instance. The reference used QEMU 10.0.13 TCG and Debian SeaBIOS 1.16.3.
+The ISO was Alpine virt 3.22.2. Input SHA-256 digests were
+`fc6d2ea888862e6b26d53fb877ab712324726eb8f44eb6baf076c64a31f1c3fb`
+for the ROM and
+`b6c45d69829b1b0416ada798353805099d57b8bef9093b85a8319fe5373595d5`
+for the ISO.
+
+| Time to first prompt | Median | Range over seven trials |
+| --- | ---: | ---: |
+| QEMU TCG | 0.266 s | 0.235–0.317 s |
+| Baseline | 5.698 s | 5.202–6.094 s |
+| Shadow fetch and bootstrap batching | 3.639 s | 3.140–3.901 s |
+
+All seven candidate prefixes matched both references. The combined
+change cut median elapsed time by 36%. In a separate paired run the
+shadow fetch change alone cut the median from 5.879 s to 4.571 s.
+Compare within each run because host speed varies.
+
+In the first ten million steps, 80 of 158 guest PC samples fell on page
+`0xe9000`. The new path reads an eight-byte word from live shadow RAM
+only when read permission covers it and VGA does not claim it. Reads
+across a 16 KiB boundary still use the bus. The single-CPU bootstrap
+loop returns to the host runner on an event, a mode switch or the
+caller’s budget. It advances clocks and samples interrupts every step.
+Dual-CPU bootstrap still returns after each step.
+
+With the same warm-up and alternating order, ten million steps including
+checkpoint output took a median 3.482 s before and 1.990 s after.
+All checkpoints had SHA-256
+`05a7820544de31d94f8e0b4c78edeed5912ab3e64a8915824a0dbe1bebe1ce68`,
+including a run with profiling and progress every million steps.
+Two restores matched through the next 78 serial bytes. These numbers
+apply to this boot path only.

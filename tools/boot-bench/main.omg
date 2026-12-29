@@ -1,0 +1,324 @@
+use prompt.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as access;
+use {omega}/language/core/authority/process_authority.omg as proc;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {omega}/language/core/process/program_launch.omg as launch;
+use {omega}/language/core/collections/slice.omg;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg;
+use {system}/console_process/console_process.omg as cp;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+use {system}/time/time.omg;
+use {system}/time/time_host.omg;
+
+data Sample {
+    serial: [u8; 4096];
+    length: u64;
+    micros: u64;
+}
+
+// Empty expected output selects the timed ISOLINUX prompt. The short
+// ROMs instead require exact serial output through EOF and a debug exit.
+machine measure(
+    exe: @[u8],
+    argv: @[@[u8]],
+    bios: @[u8],
+    expected: @[u8],
+    sample: @mutable Sample
+) -> bool8
+    blocks?
+    terminates?
+    reaches |launch|::ProgramLaunch + |time_host|::TimeHost
+{
+    let env: [@[u8]; 0] = [];
+    let streams: |cp|::StdioConfig = |cp|::StdioConfig {
+        stdin: |cp|::StreamMode::Pipe,
+        stdout: |cp|::StreamMode::Pipe,
+        stderr: |cp|::StreamMode::Null
+    };
+    let start: |time|::Instant = |time|::instant_now();
+    let spawned: |cp|::SpawnOutcome = blocks? |cp|::ConsoleProcessService::spawn(exe, argv, "", @env[..], streams);
+    let ok: bool8 = match spawned {
+        |cp|::SpawnOutcome::Ok { child } -> {
+            _ = |cp|::ConsoleProcessService::close_reader(child.stderr);
+            let sent: bool8 = blocks? send(@child.stdin, bios);
+            _ = |cp|::ConsoleProcessService::close_writer(child.stdin);
+            let length: u64 = match sent {
+                true -> blocks? collect(@child.stdout, sample, 0u64, expected.length == 0u64),
+                false -> 0u64
+            };
+            let duration: |time|::Duration = |time|::elapsed_since(start);
+            sample.micros = duration.seconds *% 1000000u64 +% (duration.subsecond_nanoseconds as u64 / 1000u64);
+            sample.length = length;
+            _ = |cp|::ConsoleProcessService::close_reader(child.stdout);
+            let reference: bool8 = bios.length == 0u64;
+            let code: u32 = match reference {
+                true -> 33u32,
+                false -> 0u32
+            };
+            let success: bool8 = match (reference && expected.length == 0u64) || length == 0u64 {
+                true -> {
+                    _ = blocks? |cp|::ConsoleProcessService::terminate(child.process);
+                    length > 0u64
+                },
+                false -> {
+                    let result: |cp|::WaitOutcome = blocks? |cp|::ConsoleProcessService::wait(child.process);
+                    result in |cp|::WaitOutcome::Ok && result.status in |cp|::ExitStatus::Exited && result.status.code == code && (expected.length == 0u64
+                        || (length <= 4096u64 && |slice|::bytes_equal(@sample.serial[..length], expected)))
+                }
+            };
+            success
+        },
+        _ -> false
+    };
+    ok
+}
+
+machine check_rom(
+    path: @[u8] in |paths|::Path,
+    expected: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |launch|::ProgramLaunch + |time_host|::TimeHost
+{
+    mutable rom: [u8; 65537];
+    let read: |fs|::IoResult = blocks? |fs|::Filesystem::read_all(path, @mutable rom[..], 65537u64);
+    let qemu: [@[u8]; 20] = [
+        "-machine",
+        "pc",
+        "-accel",
+        "tcg",
+        "-cpu",
+        "max",
+        "-m",
+        "256M",
+        "-nodefaults",
+        "-monitor",
+        "none",
+        "-display",
+        "none",
+        "-serial",
+        "stdio",
+        "-no-reboot",
+        "-bios",
+        path,
+        "-device",
+        "isa-debug-exit,iobase=0xf4,iosize=4"
+    ];
+    let args: [@[u8]; 1] = ["--steps=20000"];
+    mutable sample: Sample = Sample { .. };
+    read in |fs|::IoResult::Ok && read.count == 65536u64 && (blocks? measure("build/bench/qemu", @qemu[..], "", expected, @mutable sample)) && (blocks? measure(
+        "build/bench/baseline",
+        @args[..],
+        @rom[..65536u64],
+        expected,
+        @mutable sample
+    )) && (blocks? measure("build/bench/candidate", @args[..], @rom[..65536u64], expected, @mutable sample))
+}
+
+machine number(
+    value: u64
+)
+    reaches |proc|::StandardOutput
+{
+    mutable out: [u8; 20];
+    digits(@mutable out, value, 19u64)
+
+    machine digits(
+        out: @mutable [u8; 20],
+        value: u64,
+        pos: u64
+    )
+        requires pos < 20u64
+        terminates by pos
+        reaches |proc|::StandardOutput
+    {
+        out[pos] = 48u8 + ((value % 10u64) as u8);
+        transition value >= 10u64 && pos > 0u64 {
+            true -> digits(out, value / 10u64, pos - 1u64),
+            false -> |console|::Console::write(@out[pos..20u64])
+        }
+    }
+}
+
+machine difference(
+    a: @Sample,
+    b: @Sample
+) -> u64
+    reaches none
+{
+    transition a.length <= 4096u64 && b.length <= 4096u64 {
+        true -> |prompt|::difference(@a.serial[..a.length], @b.serial[..b.length], 0u64),
+        false -> 4097u64
+    }
+}
+
+machine trials(
+    bios: @[u8],
+    index: u64
+) -> bool8
+    requires index <= 7u64
+    blocks?
+    terminates?
+    reaches |proc|::StandardOutput + |launch|::ProgramLaunch + |time_host|::TimeHost
+{
+    let qargs: [@[u8]; 20] = [
+        "-machine",
+        "pc,accel=tcg,smm=off",
+        "-m",
+        "128",
+        "-nic",
+        "none",
+        "-vga",
+        "none",
+        "-serial",
+        "stdio",
+        "-nographic",
+        "-boot",
+        "order=d",
+        "-bios",
+        "build/bench/bios.bin",
+        "-cdrom",
+        "build/bench/alpine.iso",
+        "-no-reboot",
+        "-monitor",
+        "none"
+    ];
+    let args: [@[u8]; 5] = [
+        "--ram=128",
+        "--steps=40000000",
+        "--dialog=boot:",
+        "--map-iso",
+        "build/bench/alpine.iso"
+    ];
+    mutable qemu: Sample = Sample { .. };
+    mutable baseline: Sample = Sample { .. };
+    mutable candidate: Sample = Sample { .. };
+    let reference: bool8 = blocks? measure("build/bench/qemu", @qargs[..], "", "", @mutable qemu);
+    let passed: bool8 = match index % 2u64 == 0u64 {
+        true ->
+            reference && (blocks? measure("build/bench/baseline", @args[..], bios, "", @mutable baseline)) && (blocks? measure(
+                "build/bench/candidate",
+                @args[..],
+                bios,
+                "",
+                @mutable candidate
+            )),
+        false ->
+            reference && (blocks? measure("build/bench/candidate", @args[..], bios, "", @mutable candidate)) && (blocks? measure(
+                "build/bench/baseline",
+                @args[..],
+                bios,
+                "",
+                @mutable baseline
+            ))
+    };
+    let changed: u64 = difference(@candidate, @baseline);
+    number(index);
+    |console|::Console::write(",");
+    number(qemu.micros);
+    |console|::Console::write(",");
+    number(baseline.micros);
+    |console|::Console::write(",");
+    number(candidate.micros);
+    |console|::Console::write(",");
+    number(difference(@qemu, @candidate));
+    |console|::Console::write(",");
+    number(changed);
+    |console|::Console::write_line("");
+    transition {
+        !passed || changed != 0u64 -> false,
+        index < 7u64 -> blocks? trials(bios, index + 1u64),
+        _ -> true
+    }
+}
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |proc|::StandardOutput + |proc|::StandardError + |launch|::ProgramLaunch + |time_host|::TimeHost + |exit|::ProcessExit
+{
+    mutable bios: [u8; 262145];
+    let read: |fs|::IoResult = blocks? |fs|::Filesystem::read_all("build/bench/bios.bin" as + |paths|::Path, @mutable bios[..], 262145u64);
+    |console|::Console::write_line("trial,qemu_us,baseline_us,candidate_us,qemu_diff_byte,baseline_diff_byte");
+    let ok: bool8 = match {
+        !(read in |fs|::IoResult::Ok && read.count == 262144u64) -> failure("Expected a 256 KiB build/bench/bios.bin"),
+        !(blocks? check_rom("build/smoke.rom" as + |paths|::Path, "SP")) -> failure("Ring 3 ROM failed"),
+        !(blocks? check_rom("build/paging32.rom" as + |paths|::Path, "P4")) -> failure("Paging ROM failed"),
+        !(blocks? check_rom("build/timer32.rom" as + |paths|::Path, "T3")) -> failure("APIC timer ROM failed"),
+        !(blocks? trials(@bios[..262144u64], 0u64)) -> failure("Check runners, ISO, boot prompt and OsEmu serial equality"),
+        _ -> true
+    };
+    |exit|::ProcessExit::exit_process(
+        match ok {
+            true -> 0i32,
+            false -> 1i32
+        }
+    );
+}
+
+machine failure(
+    message: @[u8]
+) -> bool8
+    reaches |proc|::StandardError
+{
+    |stderr|::ErrorConsole::write_line(message);
+    false
+}
+
+machine send(
+    pipe: @|cp|::PipeWriter,
+    bytes: @[u8]
+) -> bool8
+    blocks?
+    terminates by bytes.length
+    reaches none
+{
+    let count: u64 = match bytes.length > 0u64 {
+        true ->
+            match blocks? |cp|::ConsoleProcessService::write_pipe(pipe, bytes) {
+                |cp|::PipeTransferOutcome::Ok { count as n } -> n,
+                _ -> 0u64
+            },
+        false -> 0u64
+    };
+    transition {
+        bytes.length == count -> true,
+        count > 0u64 && count < bytes.length -> blocks? send(pipe, @bytes[count..bytes.length]),
+        _ -> false
+    }
+}
+
+machine collect(
+    pipe: @|cp|::PipeReader,
+    sample: @mutable Sample,
+    pos: u64,
+    prompt_mode: bool8
+) -> u64
+    requires pos < 4096u64
+    blocks?
+    terminates by 4096u64 - pos
+    reaches none
+{
+    let read: |cp|::PipeTransferOutcome = blocks? |cp|::ConsoleProcessService::read_pipe(pipe, @mutable sample.serial[pos..4096u64], 4096u64 - pos);
+    let next: u64 = match read in |cp|::PipeTransferOutcome::Ok && read.count <= 4096u64 - pos {
+        true -> pos + read.count,
+        false -> pos
+    };
+    let start: u64 = match pos >= 5u64 {
+        true -> pos - 5u64,
+        false -> 0u64
+    };
+    let end: u64 = match prompt_mode && next <= 4096u64 && start <= next {
+        true -> |prompt|::end_of_prompt(@sample.serial[..next], start),
+        false -> 0u64
+    };
+    transition {
+        end != 0u64 -> end,
+        !prompt_mode && read in |cp|::PipeTransferOutcome::Ok && read.count == 0u64 -> pos,
+        next > pos && next < 4096u64 -> blocks? collect(pipe, sample, next, prompt_mode),
+        _ -> 0u64
+    }
+}

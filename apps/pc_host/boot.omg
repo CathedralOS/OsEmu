@@ -50,19 +50,37 @@ public machine issue<'m>(
 ) -> |pc|::Advance
     reaches |process|::StandardError
 {
-    let progress: |pc|::Advance = match {
-        limit == 0u64 -> |pc|::Advance {
+    transition {
+        state.long_mode && limit > 0u64 -> |cold|::active_cached(board, memory, limit, extra),
+        limit > 0u64 -> bootstrap_slice(state, board, memory, limit, 0u64),
+        _ -> |pc|::Advance {
                 event: |pc|::Event::Stop { reason: |cpu|::Exit::Budget },
                 steps: 0u64
-            },
-        state.long_mode && limit > 0u64 -> |cold|::active_cached(board, memory, limit, extra),
-        _ -> {
-            |cold|::advance(board, memory);
-            let event: |pc|::Event = bootstrap(state, board, memory);
-            |pc|::Advance { event: event, steps: 1u64 }
-        }
-    };
-    progress
+            }
+    }
+}
+
+// The runner clips limit to the next input, sample or checkpoint. Keep
+// clocks, interrupt delivery and bus routing instruction-granular inside
+// that interval. The dual scheduler must still observe every legacy step.
+machine bootstrap_slice<'m>(
+    state: @mutable |reset|::State,
+    board: @mutable |pc|::Pc,
+    memory: @mutable |cold|::System<'m>,
+    limit: u64,
+    done: u64
+) -> |pc|::Advance
+    requires done < limit
+    terminates by limit - done
+    reaches |process|::StandardError
+{
+    |cold|::advance(board, memory);
+    let event: |pc|::Event = bootstrap(state, board, memory);
+    let steps: u64 = done + 1u64;
+    transition {
+        event in |pc|::Event::Continue && !state.long_mode && !memory.cores.dual && steps < limit -> bootstrap_slice(state, board, memory, limit, steps),
+        _ -> |pc|::Advance { event: event, steps: steps }
+    }
 }
 
 public machine restart<'m>(

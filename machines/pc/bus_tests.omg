@@ -303,6 +303,39 @@ machine test_bootstrap_word_routing()
     expect(!|cold|::bootstrap_word(@system, 4095u64, @mutable word));
 }
 
+machine test_bootstrap_pam_fetch()
+    satisfies BusTests::run
+{
+    mutable low: LowPages = LowPages { .. };
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    system.memory.ram = |mem|::Ram { base: 0u64, data_bytes: @mutable low.ram[..] };
+    mutable word: u64 = 0u64;
+    // PAM6 low nibble covers E8000..EBFFF. Copying into shadow
+    // with writes enabled must not redirect instruction reads.
+    system.memory.ram.data_bytes[0xE9FBA] = 0x85u8;
+    system.memory.pam_high = 0x02000000u32;
+    expect(!|cold|::bootstrap_word(@system, 0xE9FBAu64, @mutable word));
+    system.memory.pam_high = 0x01000000u32;
+    expect(|cold|::bootstrap_word(@system, 0xE9FBAu64, @mutable word) && word == 0x85u64);
+    system.memory.ram.data_bytes[0xE9FBA] = 0x90u8;
+    expect(|cold|::bootstrap_word(@system, 0xE9FBAu64, @mutable word) && word == 0x90u64);
+    expect(|cold|::bootstrap_word(@system, 0xEBFF8u64, @mutable word));
+    expect(!|cold|::bootstrap_word(@system, 0xEBFF9u64, @mutable word));
+    expect(!|cold|::bootstrap_word(@system, 0xEC000u64, @mutable word));
+    system.video.command = 2u32;
+    system.video.mmio = 0xE9000u64;
+    expect(!|cold|::bootstrap_word(@system, 0xE9FBAu64, @mutable word));
+    system.video.command = 0u32;
+    system.memory.pam_high = 0u32;
+    expect(!|cold|::bootstrap_word(@system, 0xE9FBAu64, @mutable word));
+    system.memory.pam_low = 0x1000u32;
+    system.memory.mask_a20 = true;
+    expect(|cold|::bootstrap_word(@system, 0xFFFF8u64, @mutable word));
+    expect(!|cold|::bootstrap_word(@system, 0xFFFF9u64, @mutable word));
+    expect(!|cold|::bootstrap_word(@system, 0x1FFFF8u64, @mutable word));
+}
+
 machine test_cold_cpu_features()
     satisfies BusTests::run
 {

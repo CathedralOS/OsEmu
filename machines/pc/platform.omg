@@ -119,8 +119,8 @@ machine ordinary<'m>(
         || ((system.video.framebuffer == 0u64 || end <= system.video.framebuffer) && (system.video.mmio == 0u64 || end <= system.video.mmio)))
 }
 
-// Reset execution may also fetch from conventional RAM or the immutable
-// top ROM. Exclude ISA and VARS and check live VGA BARs before peeking.
+// Read the current bytes on every hit, including after PAM or VGA changes.
+// Unshadowed ISA and VARS still require the normal bus decoder.
 public machine bootstrap_word<'m>(
     system: @System<'m>,
     address: u64,
@@ -128,7 +128,7 @@ public machine bootstrap_word<'m>(
 ) -> bool8
     reaches none
 {
-    let low: bool8 = address <= 0xA0000u64 - 8u64 && !|vga|::claims(@system.video, address, 8u8);
+    let low: bool8 = (address <= 0xA0000u64 - 8u64 || |physical|::shadow_word(@system.memory, address)) && !|vga|::claims(@system.video, address, 8u8);
     let safe: bool8 = system.memory.ram.base == 0u64 && (low || ordinary(system, address));
     let offset: u64 = address -% (TOP -% system.memory.rom.code.length);
     let flash_code: bool8 = address >= TOP - |flash|::MAX_SIZE && address < TOP && address >= code_base(system);

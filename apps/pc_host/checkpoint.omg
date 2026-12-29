@@ -78,19 +78,7 @@ public machine resume_single<'m>(
             let result: |image|::Status = |image|::restore_execution(board, system, input, @mutable boot);
             match result in |image|::Status::Ok {
                 true -> {
-                    $state = |reset|::State {
-                        cpu: board.processor,
-                        cs_base: boot.cs_base,
-                        cs_limit: boot.cs_limit,
-                        ds_base: boot.ds_base,
-                        es_base: boot.es_base,
-                        ss_base: boot.ss_base,
-                        efer: boot.efer,
-                        wide: boot.wide,
-                        stack32: boot.stack32,
-                        null_segments: boot.null_segments,
-                        ..
-                    };
+                    restore_state(state, @board.processor, boot);
                 },
                 false -> {}
             };
@@ -114,6 +102,7 @@ machine configure(
 }
 
 public machine resume_pair<'m>(
+    state: @mutable |reset|::State,
     board: @mutable |pc|::Pc,
     system: @mutable |cold|::System<'m>,
     pair: @mutable |duo|::State,
@@ -123,12 +112,24 @@ public machine resume_pair<'m>(
 {
     configure(board);
     mutable schedule: |partner|::Schedule = |partner|::Schedule { .. };
-    let result: |image|::Status = |image|::restore_scheduled(board, system, @mutable pair.ap.processor, @mutable schedule, input, true);
+    mutable first: |processor|::Bootstrap = |processor|::Bootstrap { .. };
+    mutable second: |processor|::Bootstrap = |processor|::Bootstrap { .. };
+    let result: |image|::Status = |image|::restore_processors(
+        board,
+        system,
+        @mutable pair.ap.processor,
+        @mutable schedule,
+        input,
+        true,
+        true,
+        @mutable first,
+        @mutable second
+    );
     let step: u64 = |image|::header(input).step;
     match result in |image|::Status::Ok {
         true -> {
-            pair.boot.long_mode = true;
-            pair.boot.wait_for_sipi = false;
+            restore_state(state, @board.processor, first);
+            restore_state(@mutable pair.boot, @pair.ap.processor, second);
             pair.clock = step;
             pair.turn = schedule.turn;
             pair.steps = schedule.steps;
@@ -172,7 +173,19 @@ public machine finish<'m>(
 {
     transition system.cores.dual {
         true -> 2i32,
-        false -> encode(board, system, @board.processor, |partner|::Schedule { .. }, step, recent, |processor|::Bootstrap { .. }, check)
+        false ->
+            encode(
+                board,
+                system,
+                @board.processor,
+                @board.processor,
+                |partner|::Schedule { .. },
+                step,
+                recent,
+                |processor|::Bootstrap { .. },
+                |processor|::Bootstrap { .. },
+                check
+            )
     }
 }
 
@@ -190,25 +203,14 @@ public machine finish_single<'m>(
         state.long_mode -> finish(board, system, step, recent, check),
         system.cores.dual || state.wait_for_sipi -> 2i32,
         _ -> {
-            let boot: |processor|::Bootstrap = |processor|::Bootstrap {
-                active: true,
-                cs_base: state.cs_base,
-                cs_limit: state.cs_limit,
-                ds_base: state.ds_base,
-                es_base: state.es_base,
-                ss_base: state.ss_base,
-                efer: state.efer,
-                wide: state.wide,
-                stack32: state.stack32,
-                null_segments: state.null_segments
-            };
-            encode(board, system, @state.cpu, |partner|::Schedule { .. }, step, recent, boot, check)
+            encode(board, system, @state.cpu, @state.cpu, |partner|::Schedule { .. }, step, recent, descriptor(state), |processor|::Bootstrap { .. }, check)
         }
     };
     status
 }
 
 public machine finish_pair<'m>(
+    state: @|reset|::State,
     board: @|pc|::Pc,
     system: @|cold|::System<'m>,
     pair: @|duo|::State,
@@ -223,10 +225,21 @@ public machine finish_pair<'m>(
         turn: pair.turn,
         remaining: pair.remaining
     };
-    let result: i32 = match system.cores.dual && pair.boot.long_mode && pair.clock == step {
-        true -> encode(board, system, @pair.ap.processor, schedule, step, recent, |processor|::Bootstrap { .. }, check),
+    let valid: bool8 = system.cores.dual && pair.clock == step && !state.wait_for_sipi && !(pair.boot.long_mode && pair.boot.wait_for_sipi);
+    let result: i32 = match valid {
+        true -> {
+            let bsp: @|cpu|::Cpu = match state.long_mode {
+                true -> @board.processor,
+                false -> @state.cpu
+            };
+            let ap: @|cpu|::Cpu = match pair.boot.long_mode {
+                true -> @pair.ap.processor,
+                false -> @pair.boot.cpu
+            };
+            encode(board, system, bsp, ap, schedule, step, recent, descriptor(state), descriptor(@pair.boot), check)
+        },
         false -> {
-            |stderr|::ErrorConsole::write_line("OSFC requires both processors in long mode");
+            |stderr|::ErrorConsole::write_line("OSFC inconsistent dual processor state");
             2i32
         }
     };
@@ -236,11 +249,13 @@ public machine finish_pair<'m>(
 machine encode<'m>(
     board: @|pc|::Pc,
     system: @|cold|::System<'m>,
+    bsp: @|cpu|::Cpu,
     ap: @|cpu|::Cpu,
     schedule: |partner|::Schedule,
     step: u64,
     recent: u64,
     boot: |processor|::Bootstrap,
+    other: |processor|::Bootstrap,
     check: @mutable Verification
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
@@ -261,7 +276,7 @@ machine encode<'m>(
                     mutable buffer: |pages|::PageBuffer<u8> = move storage;
                     let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buffer);
                     let saved: bool8 = size <= data.length && report(
-                        |image|::save_execution(board, system, ap, schedule, step, recent, check.detached, boot, @mutable data[..size]),
+                        |image|::save_processors(board, system, bsp, ap, schedule, step, recent, check.detached, boot, other, @mutable data[..size]),
                         step
                     );
                     check.actual = match saved && data.length >= 8u64 {
@@ -310,4 +325,55 @@ public machine write(
         io in |fs|::IoResult::Ok && io.count == data.length - at -> true,
         _ -> false
     }
+}
+
+machine descriptor(
+    state: @|reset|::State
+) -> |processor|::Bootstrap
+    reaches none
+{
+    |processor|::Bootstrap {
+        active: !state.long_mode,
+        wait_for_sipi: state.wait_for_sipi,
+        cs_base: state.cs_base,
+        cs_limit: state.cs_limit,
+        ds_base: state.ds_base,
+        es_base: state.es_base,
+        ss_base: state.ss_base,
+        efer: state.efer,
+        wide: state.wide,
+        stack32: state.stack32,
+        null_segments: state.null_segments
+    }
+}
+
+machine restore_state(
+    state: @mutable |reset|::State,
+    core: @|cpu|::Cpu,
+    boot: |processor|::Bootstrap
+)
+    reaches none
+{
+    match boot.active {
+        true -> {
+            $state = |reset|::State {
+                cpu: $core,
+                wait_for_sipi: boot.wait_for_sipi,
+                cs_base: boot.cs_base,
+                cs_limit: boot.cs_limit,
+                ds_base: boot.ds_base,
+                es_base: boot.es_base,
+                ss_base: boot.ss_base,
+                efer: boot.efer,
+                wide: boot.wide,
+                stack32: boot.stack32,
+                null_segments: boot.null_segments,
+                ..
+            };
+        },
+        false -> {
+            state.long_mode = true;
+            state.wait_for_sipi = false;
+        }
+    };
 }

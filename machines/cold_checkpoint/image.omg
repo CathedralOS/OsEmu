@@ -468,6 +468,28 @@ public machine save_execution<'m>(
 ) -> Status
     reaches none
 {
+    transition {
+        startup.active && system.cores.dual -> Status::Machine,
+        startup.active -> save_processors(board, system, ap, ap, schedule, step, recent, detached, startup, |processor|::Bootstrap { .. }, out),
+        _ -> save_processors(board, system, @board.processor, ap, schedule, step, recent, detached, startup, |processor|::Bootstrap { .. }, out)
+    }
+}
+
+public machine save_processors<'m>(
+    board: @|pc|::Pc,
+    system: @|cold|::System<'m>,
+    bsp: @|cpu|::Cpu,
+    ap: @|cpu|::Cpu,
+    schedule: |partner|::Schedule,
+    step: u64,
+    recent: u64,
+    detached: bool8,
+    startup: |processor|::Bootstrap,
+    other: |processor|::Bootstrap,
+    out: @mutable [u8]
+) -> Status
+    reaches none
+{
     let timers: u64 = FIXED +% system.memory.rom.code.length +% system.memory.rom.vars.length;
     let transport: u64 = timers +% |hp|::measure(@system.timer);
     let nic: u64 = transport +% |transport|::measure(system);
@@ -497,19 +519,18 @@ public machine save_execution<'m>(
         system.virtio.bar != 0u32,
         system.express.present
     ));
-    let count: bool8 = board.config.dual == dual && board.processor.dual_core == dual && board.processor.apic_id == 0u8 && (!dual || (|cpu|::timestamp(@board.processor) == step
-        && ap.x86_64_v2 == board.processor.x86_64_v2 && ap.rdtscp == board.processor.rdtscp));
+    let count: bool8 = board.config.dual == dual && bsp.dual_core == dual && bsp.apic_id == 0u8 && (!dual || (|cpu|::timestamp(bsp) == step && ap.x86_64_v2 == bsp.x86_64_v2
+        && ap.rdtscp == bsp.rdtscp));
     let ready: bool8 = count && ordered && supported(system) && |transport|::supported(system) && flash_ok && |fw_cfg|::valid_with_rom(
         @board.config,
         system.memory.rom.code
     ) && board.phase < 64u8 && system.pit_shift <= 4u8 && (system.pit_group as u64) < (1u64 <<% (system.pit_shift as u64));
     let result: Status = match {
-        !ready || (startup.active && dual) -> Status::Machine,
+        !ready || (other.active && !dual) -> Status::Machine,
         out.length < FIXED || out.length > MAX_IMAGE || disks > out.length -> Status::Format,
-        dual && (second < FIXED || start < second || start > out.length || !|partner|::save(ap, @system.cores, schedule, step, @mutable out[second..start])) ->
+        dual && (second < FIXED || start < second || start > out.length || !|partner|::save(ap, other, @system.cores, schedule, step, @mutable out[second..start])) ->
             Status::Cpu,
-        startup.active && !save_cpu(ap, startup, @mutable out[CPU..IO]) -> Status::Cpu,
-        !startup.active && !save_cpu(@board.processor, startup, @mutable out[CPU..IO]) -> Status::Cpu,
+        !save_cpu(bsp, startup, @mutable out[CPU..IO]) -> Status::Cpu,
         !|devices|::save(@board.devices, @board.pci, @mutable out[IO..IRQ]) -> Status::Ports,
         !|apic|::save(@system.local, @system.io, @mutable out[IRQ..VGA]) -> Status::Interrupts,
         !|video|::save(@system.video, @mutable out[VGA..STORAGE]) -> Status::Display,
@@ -650,12 +671,38 @@ public machine restore_scheduled<'m>(
 ) -> Status
     reaches none
 {
+    mutable first: |processor|::Bootstrap = |processor|::Bootstrap { .. };
+    mutable second: |processor|::Bootstrap = |processor|::Bootstrap { .. };
+    restore_processors(board, system, ap, schedule, src, zeroed, false, @mutable first, @mutable second)
+}
+
+public machine restore_processors<'m>(
+    board: @mutable |pc|::Pc,
+    system: @mutable |cold|::System<'m>,
+    ap: @mutable |cpu|::Cpu,
+    schedule: @mutable |partner|::Schedule,
+    src: @[u8],
+    zeroed: bool8,
+    allow_boot: bool8,
+    first: @mutable |processor|::Bootstrap,
+    second: @mutable |processor|::Bootstrap
+) -> Status
+    reaches none
+{
     let h: Header = header(src);
     let valid: bool8 = h.valid && h.dual && h.partner_start <= h.ram_start && h.ram_start <= src.length && |cpu|::set_dual(@mutable board.processor, 0u8)
-        && |partner|::restore(@board.processor, ap, @mutable system.cores, schedule, h.step, @src[h.partner_start..h.ram_start]);
-    mutable boot: |processor|::Bootstrap = |processor|::Bootstrap { .. };
+        && |partner|::restore(@board.processor, ap, second, allow_boot, @mutable system.cores, schedule, h.step, @src[h.partner_start..h.ram_start]);
+    let profile: |processor|::Summary = processor_summary(src);
+    first.active = allow_boot && profile.bootstrap;
+    match first.active {
+        true -> {
+            board.processor.cache.enabled = profile.tlb_enabled;
+            board.processor.code_cache.enabled = profile.code_cache_enabled;
+        },
+        false -> {}
+    };
     transition valid {
-        true -> restore_candidate(board, system, src, zeroed, true, @mutable boot),
+        true -> restore_candidate(board, system, src, zeroed, true, first),
         false -> Status::Cpu
     }
 }

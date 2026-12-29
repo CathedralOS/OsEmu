@@ -1286,8 +1286,7 @@ machine start_system<'s>(
             mutable pair: |duo|::State;
             let ready: bool8 = match {
                 saved.dual -> {
-                    state.long_mode = true;
-                    |savepoint|::resume_pair(@mutable board, @mutable memory, @mutable pair, image)
+                    |savepoint|::resume_pair(@mutable state, @mutable board, @mutable memory, @mutable pair, image)
                 },
                 image.length != 0u64 -> |savepoint|::resume_single(@mutable state, @mutable board, @mutable memory, image),
                 action.dual -> |duo|::start(@mutable pair, @mutable state, @mutable board, @mutable memory),
@@ -1536,7 +1535,7 @@ machine start_system<'s>(
                 saving && result == 3i32 && !memory.disk.drive.layout.exhausted -> {
                     mutable check: |savepoint|::Verification = |savepoint|::Verification { publish: true, detached: profile.detached, .. };
                     let rc: i32 = match stop.dual {
-                        true -> |savepoint|::finish_pair(@board, @memory, @pair, base +% stop.elapsed, session.recent, @mutable check),
+                        true -> |savepoint|::finish_pair(@state, @board, @memory, @pair, base +% stop.elapsed, session.recent, @mutable check),
                         false -> |savepoint|::finish_single(@state, @board, @memory, base +% stop.elapsed, session.recent, @mutable check)
                     };
                     match rc == 0i32 && action.on_budget {
@@ -1889,8 +1888,7 @@ machine execute<'m, 's>(
     let wake: bool8 = state.long_mode && event in |pc|::Event::Stop && event.reason in |cpu|::Exit::Halted && |cold|::wake(board, memory);
     // Preserve the machine at an instruction the core could not execute.
     // Never reinterpret a completed OUT or a pending IN as a retry.
-    let can_save: bool8 = state.long_mode || !stop.dual;
-    let retry: bool8 = stop.on_stop && can_save && event in |pc|::Event::Stop && event.reason in |cpu|::Exit::Unsupported;
+    let retry: bool8 = stop.on_stop && event in |pc|::Event::Stop && event.reason in |cpu|::Exit::Unsupported;
     let restarted: bool8 = match stop.follow && event in |pc|::Event::Reset && !memory.disk.drive.layout.exhausted {
         true -> |duo|::restart(pair, state, board, memory, stop.base +% plan.limit -% left +% steps),
         false -> false
@@ -1909,8 +1907,8 @@ machine execute<'m, 's>(
         failed -> frame_failure(),
         missed -> refused(plan.limit -% left),
         left == 0u64 && stop.on_budget && session.active -> incomplete_send(),
-        left == 0u64 && stop.saving && stop.on_budget && can_save && session.dialog.enabled -> 3i32,
-        left == 0u64 && stop.saving && session.command.length == 0u64 && can_save -> 3i32,
+        left == 0u64 && stop.saving && stop.on_budget && session.dialog.enabled -> 3i32,
+        left == 0u64 && stop.saving && session.command.length == 0u64 -> 3i32,
         event in |pc|::Event::Reset && !restarted -> |diag|::reset(),
         event in |pc|::Event::PowerOff -> power_off(board.processor.retired, session),
         event in |pc|::Event::Stop && retry && stop.dual && pair.dispatched == 1u8 -> unsupported(@pair.boot, @pair.ap, event.reason, @memory.memory),
@@ -1918,7 +1916,7 @@ machine execute<'m, 's>(
         event in |pc|::Event::Stop && !wake && stop.dual && pair.dispatched == 1u8 && left > 0u64 ->
             |firmware|::stopped(@pair.boot, @pair.ap, event.reason, @memory.memory),
         event in |pc|::Event::Stop && !wake -> |firmware|::stopped(state, board, event.reason, @memory.memory),
-        session.done && stop.saving && can_save -> 3i32,
+        session.done && stop.saving -> 3i32,
         session.done -> 0i32,
         steps > 0u64 && steps <= left -> execute(pair, state, board, memory, plan, capture, session, left - steps, stop, extra),
         _ -> 1i32

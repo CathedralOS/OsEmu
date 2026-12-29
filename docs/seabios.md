@@ -261,5 +261,5 @@ early FPU probe at offset `0xa73` of the disc's `boot/vmlinuz-virt`.
 The [OVMF route](reset-frame.md#exercise-the-live-system) uses GRUB.
 The [non-PAE paging test](../tools/smoke-rom/#resume-with-32-bit-paging)
 also exercises the reset core. Privilege-changing protected gates and
-SMM remain outside this profile. The two-core PC requires both CPUs in long mode
-to save.
+SMM remain outside this profile. See the [two-core checkpoint test](smp.md#resume-during-startup)
+for a save during firmware startup.

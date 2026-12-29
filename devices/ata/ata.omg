@@ -27,6 +27,7 @@ public data Controller [copy] {
     control: u8;
     features: u8;
     transfer: u8;
+    multiple: bool8;
     head: u8;
     count: u8;
     lba: u64;
@@ -82,6 +83,7 @@ public machine reset(
         control: control,
         features: 0u8,
         transfer: 0u8,
+        multiple: false,
         head: 0xA0u8,
         count: 1u8,
         lba: 1u64,
@@ -267,10 +269,15 @@ machine begin(
     let dma_read: bool8 = bus_master && (command == 0xc8u8 || command == 0xc9u8 || command == 0x25u8);
     let dma_write: bool8 = bus_master && (command == 0xcau8 || command == 0xcbu8 || command == 0x35u8);
     task.dma = dma_read || dma_write;
-    task.extended = command == 0x24u8 || command == 0x34u8 || command == 0x25u8 || command == 0x35u8 || command == 0x42u8;
+    // A one-sector multiple block has exactly the same DRQ and interrupt
+    // boundaries as ordinary PIO. Never accept a larger block size.
+    let multi_read: bool8 = task.multiple && (command == 0xc4u8 || command == 0x29u8);
+    let multi_write: bool8 = task.multiple && (command == 0xc5u8 || command == 0x39u8);
+    task.extended = command == 0x24u8 || command == 0x34u8 || command == 0x25u8 || command == 0x35u8 || command == 0x42u8 || (multi_read && command == 0x29u8)
+        || (multi_write && command == 0x39u8);
     let verify: bool8 = verify_opcode(command);
-    let read: bool8 = dma_read || command == 0x20u8 || command == 0x21u8 || command == 0x24u8;
-    let write: bool8 = dma_write || command == 0x30u8 || command == 0x31u8 || command == 0x34u8;
+    let read: bool8 = dma_read || multi_read || command == 0x20u8 || command == 0x21u8 || command == 0x24u8;
+    let write: bool8 = dma_write || multi_write || command == 0x30u8 || command == 0x31u8 || command == 0x34u8;
     let chs: bool8 = (task.head & 64u8) == 0u8;
     match task.geometry == 0u16 && (command == 0xecu8 || (chs && !task.extended && (read || write || verify))) {
         true -> {
@@ -282,6 +289,11 @@ machine begin(
     task.cursor = 0u64;
     task.irq = true;
     match {
+        command == 0xc6u8 && task.count <= 1u8 -> {
+            task.multiple = task.count == 1u8;
+            task.phase = Phase::Idle;
+            task.status = READY;
+        },
         command == 0x91u8 -> {
             task.geometry = |geometry|::select(sectors, task.lba, task.count);
             match task.geometry == |geometry|::FAILED {
@@ -463,9 +475,11 @@ machine receive_word<'disk>(
             0xFFFFu16
         },
         drive.controller.phase == Phase::Identify -> {
-            let result: u16 = match drive.bus_master {
-                true -> |identify|::dma_word(cursor, total, drive.controller.transfer),
-                false -> |identify|::word(cursor, total)
+            let result: u16 = match {
+                cursor == 47u64 -> 0x8001u16,
+                cursor == 59u64 && drive.controller.multiple -> 0x101u16,
+                drive.bus_master -> |identify|::dma_word(cursor, total, drive.controller.transfer),
+                _ -> |identify|::word(cursor, total)
             };
             advance(@mutable drive.controller);
             |smart|::identify(cursor, |geometry|::identify(drive.controller.geometry, cursor, total, result), drive.controller.smart)

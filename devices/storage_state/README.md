@@ -131,6 +131,11 @@ geometry, an active CHS request without a usable translation and a
 remaining span past the last full cylinder. The unused PIIX task file
 of an AHCI disk must retain zeroes in these fields.
 
+ATA slot byte 61 records SET MULTIPLE MODE. Zero disables multiple
+commands, including for older records. One enables a single sector
+per block. The same PIO phases and staging bytes apply. Other values
+are invalid, and reset or inactive task files require zero.
+
 ## SATA recovery
 
 The SATA records retain PCI and port registers, queued tags, error

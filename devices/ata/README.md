@@ -24,6 +24,14 @@ and FLUSH CACHE. The count byte encodes 1–256 sectors, with zero selecting
 updates the image only after word 256. Reset or an interrupted command
 discards the unfinished sector and preserves earlier complete sectors.
 
+SET MULTIPLE MODE (C6h) accepts one sector per block or zero to
+disable. Larger blocks abort. IDENTIFY word 47 advertises the limit
+and word 59 reports the current selection. When enabled, READ and
+WRITE MULTIPLE (C4h and C5h) and their extended forms (29h and 39h)
+use the same one-sector DRQ and interrupt boundaries as ordinary PIO.
+Reset clears the selection. The [FreeBSD installer](../../docs/freebsd-disk.md)
+negotiates this setting during discovery even when it later uses DMA.
+
 READ VERIFY SECTORS (40h and 41h) and READ VERIFY SECTORS EXT (42h)
 validate the same sector ranges without transferring a data word.
 An accepted command wakes a parked drive, advances the address,

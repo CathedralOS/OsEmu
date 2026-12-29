@@ -870,3 +870,26 @@ machine piix_refusal()
     check(!|record|::restore(@mutable disk, @mutable sata, @mutable optical, 2048u64, @saved[..]));
     check(disk.command == 1u32 && disk.cd.controller.cursor == 0u64);
 }
+
+machine multiple_mode_resume()
+    satisfies StorageStateTests::run
+{
+    mutable a: [u8; 4096];
+    mutable disk: |ide|::Controller = |ide|::attach(@mutable a[..]);
+    disk.fixed_ports = true;
+    mutable sata: |ahci|::Controller = |ahci|::reset(false);
+    mutable optical: |ahci|::Controller = |pair|::optical(false);
+    mutable saved: [u8; 2048];
+    begin(@mutable disk, 0x1f0u16, 0xc6u32, 0u32);
+    begin(@mutable disk, 0x1f0u16, 0xc5u32, 0u32);
+    check(|ide|::write(@mutable disk, 0x1f0u16, 2u8, 0x1234u32));
+    check(|record|::save(@disk, @sata, @optical, 0u64, @mutable saved[..]));
+    check(saved[317] == 1u8);
+    check(|ide|::write(@mutable disk, 0x3f6u16, 1u8, 4u32));
+    saved[317] = 2u8;
+    check(!|record|::restore(@mutable disk, @mutable sata, @mutable optical, 0u64, @saved[..]));
+    check(!disk.drive.controller.multiple);
+    saved[317] = 1u8;
+    check(|record|::restore(@mutable disk, @mutable sata, @mutable optical, 0u64, @saved[..]));
+    check(disk.drive.controller.multiple && disk.drive.controller.cursor == 1u64 && disk.drive.controller.staging[0] == 0x34u8);
+}

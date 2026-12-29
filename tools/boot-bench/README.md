@@ -274,3 +274,28 @@ while OsEmu uses its deterministic dialog and a 14-billion-step cap.
 The reader limits output to 256 KiB. Use an external timeout for a
 silent guest. If the run stops after stage 0, inspect the TCG serial
 log for a lost boot selection. Discard incomplete runs.
+
+### Repeated file checksum
+
+Use the same media and links. These modes boot once per invocation
+and run six checksums in the guest. Pin each process to the same
+host CPU. Run the two commands sequentially.
+
+```sh
+timeout -k 5 5400 build/boot-bench/boot_bench --file-tcg >build/bench/tcg-file.csv
+timeout -k 5 5400 build/boot-bench/boot_bench --file >build/bench/osemu-file.csv
+```
+
+Require exit 0 and stages 0 through 14 in order. Stages 0 through 6
+are identical to the stock shell check. The guest concatenates eight
+copies of its own `/bin/busybox` into `/tmp/bench`. Stage 7 matches
+`FILE-72` after preparation. Stages 8 through 13 each require an
+entire result line of `2739676990 6469696 /tmp/bench`. These values
+depend on the pinned Alpine ISO. Stage 14 requires `RUN-72`.
+
+Exclude the first checksum. Subtract the preceding timestamp from
+each timestamp at stages 9 through 13. Report all five intervals and
+their median. Each includes the shell loop, launching cksum, file reads,
+computation and serial output. Report boot time separately. The
+[checkpoint experiment](../../docs/seabios.md#replay-a-checksum-from-the-stock-live-shell)
+includes restore time and uses different timing boundaries.

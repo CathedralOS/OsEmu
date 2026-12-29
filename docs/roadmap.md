@@ -1431,3 +1431,26 @@ The final OSFC matched the one-instruction PC runner byte for byte
 (`00ca04cfc12ac3b026599fc120cf69c5015809557a3ec4fd6b8ad79f41385e28`).
 All 397 x86 comparisons passed, including a rejected clock grant
 and a load replaced by a store after warming the cache.
+
+### Live Alpine file checksums
+
+The [repeated file benchmark](../tools/boot-bench/#repeated-file-checksum)
+uses the same eight copies of BusyBox as the restored run. The driver
+prepares the file in each live guest and measures successive serial
+results without saving or restoring. On CPU 4, run TCG 10.0.13 first,
+then the d4662b5 PC with Silicon 4dfced1, Omega 67a11e155d7 and the
+same Alpine and SeaBIOS images as the live shell test. Both passed
+all 15 stages. These are seconds from one cold boot each.
+
+| Runner | Root prompt | First checksum | Following five checksums | Median excluding first | Throttled periods added |
+| --- | ---: | ---: | --- | ---: | ---: |
+| TCG | 36.016281 | 0.110648 | 0.108482, 0.119544, 0.129305, 0.107635, 0.108946 | 0.108946 | 370 |
+| OsEmu | 500.827034 | 3.549611 | 3.282308, 3.525002, 5.210616, 3.765431, 3.637788 | 3.637788 | 5273 |
+
+Time to the prompt was 13.9× TCG. The median file pass took 33.4×
+TCG. The host also ran builds and installers on other CPUs and
+throttled through nearly every quota period. Repeat under a quieter
+quota before using these absolute times to grade small changes.
+The file result includes process startup and guest file reads. Use
+the fixed-step profile above to distinguish time inside the checksum
+loop from time in the kernel and shell.

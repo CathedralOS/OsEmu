@@ -521,3 +521,26 @@ steps in 56 native calls. On Linux x86-64 CPU 4, the 64 measured
 pairs summed to 26.547 / 2.643 ms and 25.045 / 2.599 ms respectively
 (ordinary direct-entry PC / translated). These exclude compilation
 and use the direct-entry PC interpreter as the control.
+
+### Low-byte extraction from Alpine
+
+With Silicon 23ee8b6 and Omega 67a11e155d7, the host passed eight
+comparisons. Silicon passed 13 translator comparisons and the generated
+native verifier. Use a separate private directory for each successful
+run as above.
+
+```sh
+./host/x86_dynamic 0fb6c0c1e708
+./host/x86_dynamic --pc b96400000001c80fb6c04801c348ffc975f3f4
+```
+
+The first sequence, MOVZX EAX,AL and SHL EDI,8, occurs in the
+[Alpine checksum loop](../../docs/roadmap.md#guarded-read-only-loops-in-alpine).
+It matched all 256 interpreter checkpoints. Inputs `0fb6c4` (AH),
+`0fb600` (memory) and `0fb7` (truncated) returned 2. The second
+sequence is a synthetic direct-entry PC loop. It adds ECX to EAX,
+keeps the low byte, accumulates into RBX and decrements RCX. Starting
+at 100 iterations, the host promoted RIP 5 at step 6. Nine native
+calls retired 464 of 502 steps. Intermediate, restore and halt checks
+passed. The full Alpine loop still needs memory operands and an
+interior conditional branch before it can run in this translator.

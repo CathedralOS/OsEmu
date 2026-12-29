@@ -43,6 +43,12 @@ of at most eight bytes. Compare the same runner and cache setup.
   counts the rest. These categories use the same priority as the
   clocked execution window.
 
+A single-CPU reset run using [compiled spans](../../tools/read-profile/README.md#compile-straight-line-spans)
+reports `profile compiled spans=` and `steps=` if any spans ran.
+These hexadecimal totals count successful calls and guest steps
+inside them, including the first instruction. They are independent
+of the sample interval and reset on restore.
+
 These are snapshots before the next instruction. A match does not
 guarantee that the processor will use the entry. Interrupts, TLB
 checks or device mappings may still change the execution path. Cache

@@ -1,7 +1,7 @@
-# Profile-guided compilation for x86 read loops
+# Profile-guided compilation for x86 read loops and spans
 
 Use this experimental host tool to build a PC runner specialized for a
-hot loop observed in a guest profile. The input is one hex argument,
+hot code observed in a guest profile. Loop mode takes one hex argument,
 beginning at a CMP or TEST and ending with the complete backward JMP.
 The output is an Omega module for an isolated Silicon build. No guest
 text becomes source code. The decoder and emitter use fixed templates
@@ -55,3 +55,39 @@ RAM word. A failed read abandons speculative work. The normal trace
 walker produces exact flags and partial-trip state before the window
 ends. No profile state is serialized. Rebuilding with another profile
 or restoring on the default runner requires no checkpoint conversion.
+
+## Compile straight-line spans
+
+Use `read_profile --spans HEX [HEX ...]` for one to eight complete
+instruction sequences. Each argument covers 8–96 bytes and 2–24
+instructions. Use a final ALU operation that sets all arithmetic flags.
+The generator accepts simple RAM reads and register operations with
+no carry input. Branches, stores and incomplete instructions fail the
+whole invocation with status 2. A write failure exits 1.
+
+To replay the Alpine decompression experiment, follow the private
+build above through the base runner build. In the same subshell,
+replace the loop generation and subsequent commands with the following.
+The first six rows come from the sampled decompression page. The last
+row exercises the x86 suite's deadline and budget test.
+
+```sh
+build/tool/read_profile --spans \
+  0fb653018d4e080fb63b4883c30248d3e289f183c61048d3e74801fa4801d0488b5424104821c2498d14910fb64a010fb63a440fb7420248d3e829ce400fb6cf450fb7f085c9 \
+  488b5424104821c2498d14910fb64a010fb63a440fb7420248d3e829ce400fb6cf450fb7f085c9 \
+  4489d2d3e2448d42ff4c89c24821c24e8d04324b8d14810fb64a010fb63a440fb7720248d3e829ce400fb6cf85c9 \
+  21c1498d4c8d00440fb601440fb771020fb6490148d3e829ce \
+  4189ff41d3e74489f983e9014821c14c01f1498d4c8d00440fb601440fb771020fb6490148d3e829ce \
+  440fb60389f14883c30183c60849d3e04c01c0 \
+  0fb64e010fb63e440fb7460248d3e885c9 >../profile.omg
+mv ../profile.omg ../Silicon/processors/x86/span_profile.omg
+omega build --compare-tests --build-dir build/check ../Silicon/processors/x86/build.omg
+omega build --compare-tests --build-dir build/hot apps/reset/build.omg
+```
+
+Use the [decompression replay](../../docs/seabios.md#replay-kernel-decompression-from-the-live-iso)
+with these base and hot runners. The two checkpoints must match
+exactly. Compare the sampled logs after checking and removing the
+candidate's extra `profile compiled spans=` line. Time unprofiled
+runs separately. Compilation is offline and can cost more than a
+single boot.

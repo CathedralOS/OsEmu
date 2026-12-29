@@ -12,7 +12,7 @@ qualify a machine.
 | --- | --- | --- |
 | Reset and ISOLINUX | [Cold boot benchmark](../tools/boot-bench/) | [Descending fills](#descending-byte-fills-in-cold-firmware) improved time to the prompt. Reach 5× TCG, then 2×. Preserve serial, exceptions, interrupt timing and checkpoints. |
 | x86 execution | [32-bit and 64-bit loops](../tools/cpu-bench/), Silicon byte-fetch oracle and guarded short decode cache | The [paired translations](#native-repeat-with-reduced-contention) beat TCG on one synthetic arithmetic loop. [Register and indexed reductions](#register-and-indexed-reductions) improved the default runner. [Ordered vector copies](#ordered-vector-copies) reached 1.20–1.28× TCG. [Batched qword updates and Linux guest RAM](#batched-qword-updates-and-linux-guest-ram) passed the six steady suites. [Protected-mode reductions](#unpaged-32-bit-register-and-indexed-loops) passed the short ROM gates. [Scaled address calculations](#reusing-decoded-address-arithmetic) passed in the default runner. [Native MOVZX](../tools/dynamic-block/#low-byte-extraction-from-alpine) passed direct-entry checks. [Guarded native loads](../tools/dynamic-block/#guarded-loads-from-paged-ram) passed replay. [Store forwarding](#forwarding-stores-to-loads) closed the gap for one loop. [Native back edges](#native-back-edges-with-timers-and-ram) beat TCG on two loop intervals. [Native store forwarding](#native-store-and-reload-loops) closed another loop gap. Reduce compilation cost. |
-| Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md) | [Live checksums](#resuming-read-loops-between-timer-deadlines) took 31.96× TCG. [Offline read profiles](#profile-guided-read-loops-in-the-regular-pc) reduced restored time 3.7%. Measure kernel decompression and persistent writes across a power cycle. |
+| Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md) | [Profiled cold boot and live checksums](#profiled-cold-boot-and-live-checksums) took 17.97× and 27.90× TCG. [Offline read profiles](#profile-guided-read-loops-in-the-regular-pc) reduced restored time 3.7%. [Compiled spans](#compiled-spans-during-kernel-decompression) reduced restored decompression time 6.3–7.0%. Measure other boot phases and persistent writes. |
 | Ubuntu | [Stock BIOS menu](ubuntu-iso.md#stock-bios-boot-with-a-nocloud-disk) matched TCG outside the countdown. [OsEmu read the seed instance ID and hostname](ubuntu-iso.md#casper-and-seed-discovery). [Login, kernel and root mount matched TCG](ubuntu-iso.md#verify-the-installed-ubuntu-account) on a TCG-installed disk. | Complete installation entirely on OsEmu and verify persistence across a fresh cold boot. |
 | Debian | [BIOS menu and installer language screen](debian.md#reach-the-debian-installer) matched QEMU. The [offline installer](debian.md#configure-an-isolated-installation-from-the-shell) retrieved packages from CD and [replayed partition writes](debian.md#first-writes-and-replay). Base installation reached 48%. | Finish installation and verify boot from disk. |
 | FreeBSD | [Installer shell and replay](freebsd.md#reach-the-installer-and-run-a-command), [offline UFS installation, cold boots on OsEmu and TCG, persistent file](freebsd-disk.md) | [Repeated from blank media on one revision](freebsd-disk.md#repeat-the-installation-without-recovery). [Two CPUs and isolated ICMP with replay](freebsd-disk.md#exercise-the-installed-system-with-two-cpus-and-ethernet). [Replayed 256 full MTU echoes](freebsd-disk.md#replay-full-mtu-traffic). [UDP echo](freebsd-disk.md#send-a-full-udp-datagram) matched the host checksum. [Numbered UDP stream](freebsd-disk.md#replay-a-sequence-through-udp-echo) matched across a CPU revision and restore. Check queue saturation next. |
@@ -2017,3 +2017,69 @@ starting with the baseline and exclude the first pair. Median time
 fell from 1.102 to 1.087 seconds but only two of five pairs improved.
 There was one throttled period. Drop the per-instruction check and
 test longer spans with static load grouping.
+
+### Compiled spans during kernel decompression
+
+Use Silicon 96d8c0f. All 409 x86 tests passed in both the default
+and generated builds on Psi and native. The same comparison passed
+for 26 translator tests and four profile tool tests. Invalid input,
+an unsupported trailing row and a ninth row returned status 2 with
+empty output. Writing to `/dev/full` returned status 1.
+
+Build [the seven-row profile](../tools/read-profile/README.md#compile-straight-line-spans)
+with release Omega 67a11e155d7 on Linux x86-64. Six rows describe
+straight-line code from the sampled page. The seventh exercises
+variable shifts, adjacent loads and budget boundaries in the CPU tests.
+The default PC takes no profile. Its reset build took 107.095 seconds
+on CPU 4. The generated build took 104.926 seconds.
+
+The profile recorded 1,068,068 successful calls covering 14,620,424 of
+50,000,007 steps (29.2%). At 170,000,007 and again after restoring
+to 171,000,010, both full OSFC images matched the
+[reference hashes](seabios.md#replay-kernel-decompression-from-the-live-iso).
+The extra counter line was the only difference in the sampled logs.
+Both unprofiled commands exhausted the budget at the same IP with
+identical diagnostics and no serial output.
+
+Time the same replay without sampling or saving. Pin to CPU 4 and
+alternate order in each of six pairs per round. Exclude the first pair.
+The two runners use the same source except for the generated module.
+Times include restore. Other guest and compiler jobs ran concurrently.
+
+| First runner | Default median s | Profile median s | Profile wins | Added throttled periods during timing |
+| --- | ---: | ---: | ---: | ---: |
+| Default | 1.145 | 1.065 | 4/5 | 72 |
+| Profile | 1.175 | 1.101 | 4/5 | 56 |
+
+Elapsed time fell 7.0% and 6.3%. Against Silicon 41f8df5 the new
+default alone produced mixed results (1.523 to 1.418 seconds and
+1.463 to 1.484 seconds, 174 and 176 throttled periods). Treat that
+comparison as inconclusive. An earlier version checked all seven
+prefixes on every instruction and lost three of five pairs. Publish
+the prefix hint once per decode and recheck the full sequence only
+on a possible hit. Measure full cold boots separately before drawing
+conclusions about the gap to TCG.
+
+### Profiled cold boot and live checksums
+
+Generate both modules in the same private tree using the
+[read loop and span recipes](../tools/read-profile/). Build reset
+once after installing both modules. The build took 100.988 seconds
+with release Omega 67a11e155d7. Exclude build time from these results.
+Use [boot_bench](../tools/boot-bench/#repeated-file-checksum) with
+Alpine virt 3.22.2 x86-64, SeaBIOS and 512 MiB, first with `--file-tcg`
+and then with `--file`. Pin each to CPU 4. Both cold boots passed all
+15 stages. Each guest returned `2739676990 6469696 /tmp/bench` six
+times. The table uses seconds and excludes the first checksum.
+
+| Runner | Shell prompt | Five live passes | Median | Final marker | Added throttled periods |
+| --- | ---: | --- | ---: | ---: | ---: |
+| QEMU TCG 10.0.13 | 22.939 | 0.070475, 0.072907, 0.067806, 0.070837, 0.071465 | 0.070837 | 23.505 | 125 |
+| Both profiles | 412.279 | 1.575525, 1.958684, 1.976554, 2.210035, 2.067065 | 1.976554 | 428.357 | 2151 |
+
+The ratios were 17.97× to the shell and 27.90× per checksum, well
+above the 2× target. The previous cold test measured 18.47× and
+31.96×. Each result uses one boot per runner. Background work and
+throttling differed, so these comparisons cannot isolate the effect
+of compilation. Next measure time spent outside the decompressor and
+the cost of abandoning long read loops at translation boundaries.

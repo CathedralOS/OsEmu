@@ -321,9 +321,12 @@ for run in baseline candidate; do
     "$tool" --ram=512 --load --progress=1000000 --save-at=1000003 \
       --map-iso "$ISO" <"$D/$run.mid" >"$D/$run.cut" 2>"$D/$run.cutlog"
 done
-for file in mid midlog cut cutlog; do
+for file in mid cut cutlog; do
     cmp "$D/baseline.$file" "$D/candidate.$file"
 done
+# Only the optional compiled-span counters may differ.
+diff -u <(sed '/^profile compiled spans=/d' "$D/baseline.midlog") \
+        <(sed '/^profile compiled spans=/d' "$D/candidate.midlog")
 ```
 
 For timing, alternate the two executables and omit profiling, progress

@@ -707,3 +707,55 @@ Cold startup, full-system performance and the memory suite remain
 outside the competitive range.
 
 Silicon de3221a passed 386 x86 comparisons on Psi and native.
+
+### Large data translations
+
+A 64 MiB stream touches 16,384 distinct 4 KiB pages even if the
+guest maps them with 32 large leaves. Keep the existing 64 TLB slots
+and use one tag bit for a 2 MiB data slice. All execution tiers now
+consume the same translations. Fetch, read and write tags remain
+distinct. The RAM fast path still stops at 4 KiB boundaries.
+
+Two experiments informed this choice. Unrolling groups of four
+stores changed paired store time by +20.3%, −5.1% and −1.5%, so
+keep the original writes. Unconditionally replacing a fetch entry
+with a large data translation took 292.242 ms for load and mix
+against 186.227 ms previously. A collision can repeat for the entire
+2 MiB slice. Fall back to 4 KiB indexing on such a conflict.
+
+Repeat the low, extended and phase benchmarks with OsEmu 9ece6b0,
+Silicon de3221a and the revised TLB. Run on CPU 4 with other guests
+and compilers on CPUs 0 and 1. No new cgroup throttle periods occurred.
+Each pair is the median of five 8,388,608-iteration trials in ms
+before and after. The last columns use separate live TCG comparisons.
+
+| Workload | Pair 1 | Pair 2 | Pair 3 | OsEmu | TCG | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Low arithmetic | 50.752 / 49.147 | 52.810 / 56.300 | 51.096 / 48.641 | 49.727 | 14.450 | 3.44× |
+| Extended arithmetic | 53.433 / 48.417 | 54.832 / 52.932 | 51.301 / 51.653 | | | |
+| Stores | 155.500 / 54.065 | 163.287 / 60.087 | 160.503 / 57.388 | 74.677 | 49.360 | 1.51× |
+| Reads and arithmetic | 196.195 / 78.143 | 182.274 / 92.628 | 192.157 / 82.489 | 83.762 | 22.467 | 3.73× |
+| Low full memory | 343.505 / 124.223 | 393.379 / 132.555 | 372.778 / 130.090 | 144.079 | 70.044 | 2.06× |
+| Extended full memory | 359.375 / 131.733 | 329.288 / 154.882 | 341.324 / 120.511 | | | |
+
+All nine paired commands passed. Only stores passed the 2× TCG
+threshold. Old snapshots load with the original entries. A new snapshot
+can contain large entries that older readers will reject. To compare
+complete OSFC bytes with identical TLB semantics, build a second reset
+runner from the same candidate with the input limit of PC
+`active_cached` clamped to one. All 90 cpu-replay comparisons passed
+against this single-step control (phases, low and extended, including
+repeated protected-mode cases). This checks window execution and restore.
+Both builds share the same page walker.
+
+Repeat the Debian partman profile for 150 million steps. After one
+candidate warmup, wall times in seconds in B/A, A/B and B/A order
+were 11.188/12.503, 11.544/11.391 and 11.222/12.162. The median
+fell 7.7% including restore, profiling and save. All progress logs and
+OSAD files matched. Comparing the warmup OSFC to the old control with
+`cmp -l` found differences only in the image and CPU checksums,
+TLB validity mask and two TLB slots. All bytes beyond the 2,048-byte
+CPU record matched.
+
+Silicon f9f20e7 passed 388 x86 comparisons. The PC suite passed all
+127 comparisons with the cold store test crossing into another leaf.

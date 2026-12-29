@@ -247,6 +247,68 @@ HPET, PCI, ATA and PS/2 device initialization. QEMU selected 720 × 400
 text in this configuration. The 16-color probe compares identical
 modes independently of those firmware choices.
 
+## Profile 32-bit loader arithmetic
+
+Use the menu and kernel checkpoints above to separate loader work from
+kernel entry. For the following comparisons build `apps/reset/build.omg`
+from OsEmu `b79f82a` against each Silicon revision in separate sibling
+checkouts. Set `BEFORE` to the runner built with Silicon `5eb665f` and
+`AFTER` to the one built with `829f974` plus the isolated change from
+`fdf99e2` (cherry-pick that commit onto `829f974` to exclude the intervening
+XMM work). The input `menu.osfc` at 140,000,000 steps had SHA-256
+`6290bc1fffc987b97e6993d2d890ae0bf572c55d4309953f544548cdc58457e7`.
+
+```sh
+for label in before after
+do
+  case "$label" in
+    before) RUNNER=$BEFORE ;;
+    after) RUNNER=$AFTER ;;
+  esac
+  time taskset -c 0 "$RUNNER" --ram=1024 --load --profile --progress=10000000 \
+    --save-at=50000000 --map-iso "$ISO" <"$D/menu.osfc" \
+    >"$D/loader-$label.osfc" 2>"$D/loader-$label.log" || exit 1
+  taskset -c 0 "$RUNNER" --ram=1024 --load --profile --progress=1000000 \
+    --save-at=10000000 --map-iso "$ISO" <"$D/720m.osfc" \
+    >"$D/entry-$label.osfc" 2>"$D/entry-$label.log" || exit 1
+done
+for slice in loader entry
+do
+  cmp "$D/$slice-before.osfc" "$D/$slice-after.osfc" || exit 1
+  cmp "$D/$slice-before.log" "$D/$slice-after.log" || exit 1
+done
+```
+
+The 50-million-step slice recorded 450 of 769 samples on linear page
+`0x36000` and 229 on `0x35000`. The loop at `0x36ea2` uses SHLD, NOT,
+SHR and SAR on registers. Silicon `829f974` batches these instructions.
+An isolated replay of its 79 bytes at CPL0 with synthetic stack data
+and 524,288 iterations retired 16,252,930 instructions. Five paired
+runs on CPU 2 reduced median user CPU time from 3.282 s (`e73bca5`)
+to 2.052 s. Registers, flags, retirement count and test RAM matched.
+BTX runs the actual loader at CPL3, which required the follow-up
+change to allow validated register blocks in unpaged user code.
+
+Three paired full-system loader runs on CPU 0 alternated the order
+of the two builds. Times include reading the ISO for validation,
+restoring RAM, executing the guest and saving the checkpoint.
+
+| Silicon | User CPU seconds in run order | Median wall seconds |
+| --- | --- | ---: |
+| `5eb665f` | 37.142, 49.576, 48.731 | 54.646 |
+| `829f974` + `fdf99e2` | 48.050, 44.017, 42.987 | 57.827 |
+
+Median user CPU time fell 9.7%. Concurrent jobs and the spread of
+times preclude a claim of faster wall-clock boot. All six runs gave
+identical logs and the same checkpoint at step 190,000,000 with
+SHA-256 `3708d594436552d4411f3126261b8759d530bedf0d33532d02ac48e2c76e540d`.
+
+The separate 10-million-step replay entered long mode at `0x31e36`
+and reached RIP `0xffffffff81106d94` at step 730,000,000. Both builds
+and a third runner with Silicon `829f974` alone produced identical
+profile logs and OSFC bytes. The resulting checkpoint had SHA-256
+`a3d81195f3c77ac7977ab03a68ecd2909435bcef2e3b18d48630e52f02cce45c`.
+
 ## IDE resource diagnostic
 
 With OsEmu `e787f7b` and Silicon `a7b4e99`, resume the 1,110,000,000

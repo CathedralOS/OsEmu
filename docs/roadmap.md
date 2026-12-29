@@ -11,7 +11,7 @@ qualify a machine.
 | Workload | Evidence | Next gate |
 | --- | --- | --- |
 | Reset and ISOLINUX | [Cold boot benchmark](../tools/boot-bench/) | [Descending fills](#descending-byte-fills-in-cold-firmware) improved time to the prompt. Reach 5× TCG, then 2×. Preserve serial, exceptions, interrupt timing and checkpoints. |
-| x86 execution | [32-bit and 64-bit loops](../tools/cpu-bench/), Silicon byte-fetch oracle and guarded short decode cache | The [paired translations](#native-repeat-with-reduced-contention) beat TCG on one synthetic arithmetic loop. [Register and indexed reductions](#register-and-indexed-reductions) improved the default runner. [Ordered vector copies](#ordered-vector-copies) reached 1.20–1.28× TCG. [Batched qword updates and Linux guest RAM](#batched-qword-updates-and-linux-guest-ram) passed the six steady suites. [Protected-mode reductions](#unpaged-32-bit-register-and-indexed-loops) passed the short ROM gates. [Scaled address calculations](#reusing-decoded-address-arithmetic) passed in the default runner. [Native MOVZX](../tools/dynamic-block/#low-byte-extraction-from-alpine) passed direct-entry checks. [Guarded native loads](../tools/dynamic-block/#guarded-loads-from-paged-ram) passed replay. [Store forwarding](#forwarding-stores-to-loads) closed the gap for one loop. [Native back edges](#native-back-edges-with-timers-and-ram) beat TCG on two loop intervals. Batch observable RAM effects safely and reduce compilation cost. |
+| x86 execution | [32-bit and 64-bit loops](../tools/cpu-bench/), Silicon byte-fetch oracle and guarded short decode cache | The [paired translations](#native-repeat-with-reduced-contention) beat TCG on one synthetic arithmetic loop. [Register and indexed reductions](#register-and-indexed-reductions) improved the default runner. [Ordered vector copies](#ordered-vector-copies) reached 1.20–1.28× TCG. [Batched qword updates and Linux guest RAM](#batched-qword-updates-and-linux-guest-ram) passed the six steady suites. [Protected-mode reductions](#unpaged-32-bit-register-and-indexed-loops) passed the short ROM gates. [Scaled address calculations](#reusing-decoded-address-arithmetic) passed in the default runner. [Native MOVZX](../tools/dynamic-block/#low-byte-extraction-from-alpine) passed direct-entry checks. [Guarded native loads](../tools/dynamic-block/#guarded-loads-from-paged-ram) passed replay. [Store forwarding](#forwarding-stores-to-loads) closed the gap for one loop. [Native back edges](#native-back-edges-with-timers-and-ram) beat TCG on two loop intervals. [Native store forwarding](#native-store-and-reload-loops) closed another loop gap. Reduce compilation cost. |
 | Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md) | [Read loops across timer intervals](#resuming-read-loops-between-timer-deadlines) took 31.96× TCG on live file checksums. Profile data access and verify persistent writes across a power cycle. |
 | Ubuntu | [Stock BIOS menu](ubuntu-iso.md#stock-bios-boot-with-a-nocloud-disk) matched TCG outside the countdown. [OsEmu read the seed instance ID and hostname](ubuntu-iso.md#casper-and-seed-discovery). [Login, kernel and root mount matched TCG](ubuntu-iso.md#verify-the-installed-ubuntu-account) on a TCG-installed disk. | Complete installation entirely on OsEmu and verify persistence across a fresh cold boot. |
 | Debian | [BIOS menu and installer language screen](debian.md#reach-the-debian-installer) matched QEMU. The [offline installer](debian.md#configure-an-isolated-installation-from-the-shell) retrieved packages from CD and [replayed partition writes](debian.md#first-writes-and-replay). Base installation reached 48%. | Finish installation and verify boot from disk. |
@@ -1836,3 +1836,34 @@ For the load case the [ordinary runner](#forwarding-stores-to-loads)
 already batches stores to one location. Extend native admission to
 cover the complete loop only when intermediate writes cannot be
 observed. Separately reduce the cost of compiling a single short body.
+
+### Native store and reload loops
+
+With Silicon 7348f22, repeat the preceding paired native protocol in
+the order shown below. The host now executes both the store and the
+following reload under a single grant. The [firmware checks](../tools/dynamic-block/#guarded-stores-and-reloads)
+compare RAM and CPU state after full trips, individual memory
+instructions, input delivery and restore. Each new process still
+compiles and verifies its own library.
+
+| Suite | TCG loop ms | Native loop ms | Ratio | TCG total ms | Native total ms | Ratio | Throttled periods |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| load 1 | 20.319 | 6.480 | 0.32× | 54.985 | 1445.090 | 26.28× | 0 |
+| invariant | 20.077 | 6.590 | 0.33× | 57.051 | 1486.741 | 26.06× | 0 |
+| timers | 16.194 | 9.216 | 0.57× | 57.086 | 1535.514 | 26.90× | 1 |
+| load 2 | 20.829 | 6.663 | 0.32× | 60.686 | 1728.138 | 28.48× | 4 |
+| load 3 | 23.328 | 7.224 | 0.31× | 61.057 | 1863.469 | 30.52× | 7 |
+
+All five timing gates passed. The earlier 4494.158 ms load loop now
+takes 6.480–7.224 ms. At 1,000,003 attempts native calls fell from
+142,139 to 61. This only applies to loops with matching ordinary RAM
+mappings, no outside observers and a branch that returns to the store.
+Nineteen Silicon translator tests, 512 additional generated-code cases
+and nine host tests passed. The direct register and PC smoke tests
+also passed with the new ABI, including refusal of stale jobs and
+memory operands on the register-only entry. Generated modules with
+only memory rows still warn about an unused guard import.
+
+Compilation and verification dominate the total. Preserve the cold
+figures when measuring any reuse. Separately test general guest code
+where stores are observable and cannot be combined.

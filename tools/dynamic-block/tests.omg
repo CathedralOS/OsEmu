@@ -297,6 +297,30 @@ machine firmware_load()
     |tlb|::flush(@mutable b.processor.cache);
     |tlb|::insert(@mutable b.processor.cache, b.processor.cr3, fetch, 8192u64);
     check(|paged|::authorize(@b, @s, @p.table.rows[0], 64u64).budget == 0u64);
+    // MOV [RSI-8],RCX / MOV RAX,[RSI-8] / DEC ECX / JNZ -12.
+    let pair: [u8; 12] = [
+        0x48, 0x89, 0x4e, 0xf8, 0x48, 0x8b, 0x46, 0xf8, 0xff, 0xc9, 0x75, 0xf4
+    ];
+    _ = |slice|::copy_bytes_range(@pair[..], @mutable s.memory.ram.data_bytes[..], 0u64, 8192u64, pair.length);
+    mutable stores: |live|::Program = |live|::Program { .. };
+    |tlb|::insert(@mutable b.processor.cache, b.processor.cr3, data, 4096u64);
+    check(!|paged|::promote(@b, @s, @mutable stores, 64u64));
+    let write: |tlb|::Key = |tlb|::key(0x8001u64, false, true, false, true, true);
+    |tlb|::insert(@mutable b.processor.cache, b.processor.cr3, write, 4096u64);
+    check(|paged|::promote(@b, @s, @mutable stores, 64u64));
+    let ticket: |paged|::Ticket = |paged|::authorize(@b, @s, @stores.table.rows[0], 64u64);
+    check(ticket.budget == 63u64 && ticket.branch == 0x75u8 && ticket.width == 8u64 && ticket.destination == 4097u64);
+    check(|paged|::authorize(@b, @s, @stores.table.rows[0], 3u64).budget == 0u64);
+    match s.memory.ram.data_bytes.length > 8203u64 {
+        true -> {
+            s.memory.ram.data_bytes[8203] = 0xf8u8;
+            check(|paged|::authorize(@b, @s, @stores.table.rows[0], 64u64).budget == 0u64);
+            s.memory.ram.data_bytes[8203] = 0xf4u8;
+        },
+        false -> check(false)
+    };
+    |tlb|::insert(@mutable b.processor.cache, b.processor.cr3, write, 12288u64);
+    check(|paged|::authorize(@b, @s, @stores.table.rows[0], 64u64).budget == 0u64);
 }
 
 machine port_verdict()

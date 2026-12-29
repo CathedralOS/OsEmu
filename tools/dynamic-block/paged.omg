@@ -93,9 +93,14 @@ public machine promote<'m>(
             let bytes: @[u8] = @system.memory.ram.data_bytes[address..end];
             let registers: |admit|::Report = |admit|::scan(bytes, @mutable ops);
             let memory: bool8 = registers.count == 0u64;
-            let scan: |admit|::Report = match memory {
+            let read: |admit|::Report = match memory {
                 true -> |admit|::scan_load(bytes, @mutable ops),
                 false -> registers
+            };
+            let store: bool8 = memory && read.count == 0u64;
+            let scan: |admit|::Report = match store {
+                true -> |admit|::scan_store(bytes, @mutable ops),
+                false -> read
             };
             let size: u64 = scan.offset;
             scan.count >= 2u64 && size > 0u64 && size <= bytes.length && |guard|::mapped(
@@ -105,8 +110,21 @@ public machine promote<'m>(
                 @bytes[..size],
                 budget,
                 scan.count
-            ) && match memory {
-                true -> {
+            ) && match {
+                store -> {
+                    mutable trial: |catalog|::Table = |catalog|::Table { .. };
+                    let displacement: u64 = size +% 1u64;
+                    let ready: bool8 = size < bytes.length && displacement < bytes.length && budget > scan.count && |hot|::edge(
+                        size,
+                        bytes[size],
+                        bytes[displacement]
+                    ) != 0u8 && |catalog|::insert_store(@mutable trial, board.processor.rip, program.steps, @bytes[..size]) && plain(
+                        system,
+                        |guard|::store(@board.processor, @trial.rows[0], @bytes[..size], budget)
+                    );
+                    ready && |catalog|::insert_store(@mutable program.table, board.processor.rip, program.steps, @bytes[..size])
+                },
+                memory -> {
                     // A failed data guard must not consume the only
                     // compilation slot during firmware discovery.
                     mutable candidate: |catalog|::Table = |catalog|::Table { .. };
@@ -116,7 +134,7 @@ public machine promote<'m>(
                     );
                     ready && |catalog|::insert_load(@mutable program.table, board.processor.rip, program.steps, @bytes[..size])
                 },
-                false -> |catalog|::insert(@mutable program.table, board.processor.rip, program.steps, @bytes[..size])
+                _ -> |catalog|::insert(@mutable program.table, board.processor.rip, program.steps, @bytes[..size])
             }
         },
         false -> false
@@ -128,6 +146,35 @@ public data Ticket {
     budget: u64;
     branch: u8;
     loaded: u64;
+    destination: u64;
+    width: u64;
+}
+
+// Every trip overwrites the same data before reading it. Only a complete
+// loop over ordinary writable RAM may project the final store.
+machine forward<'m>(
+    board: @|pc|::Pc,
+    system: @|cold|::System<'m>,
+    row: @|catalog|::Block,
+    code: @[u8],
+    branch: u8,
+    budget: u64
+) -> Ticket
+    reaches none
+{
+    let address: u64 = |guard|::store(@board.processor, row, code, budget);
+    let width: u64 = row.load_width as u64;
+    let safe: bool8 = branch != 0u8 && (width == 4u64 || width == 8u64) && plain(system, address) && width <= 4096u64 - (address & 4095u64);
+    transition safe {
+        true -> Ticket {
+                budget: budget,
+                branch: branch,
+                destination: address,
+                width: width,
+                ..
+            },
+        false -> Ticket { .. }
+    }
 }
 
 // A read-only loop can reuse this projection for the duration of
@@ -155,12 +202,14 @@ machine operand<'m>(
             Ticket {
                 budget: grant,
                 branch: branch,
-                loaded: |bytes|::load_u32_le(ram, p) as u64
+                loaded: |bytes|::load_u32_le(ram, p) as u64,
+                ..
             },
         row.load_width == 8u8 && p < ram.length && ram.length - p >= 8u64 -> Ticket {
                 budget: grant,
                 branch: branch,
-                loaded: |bytes|::load_u64_le(ram, p)
+                loaded: |bytes|::load_u64_le(ram, p),
+                ..
             },
         _ -> Ticket { .. }
     };
@@ -187,6 +236,7 @@ public machine authorize<'m>(
     };
     transition {
         !good -> Ticket { .. },
+        row.store -> forward(board, system, row, @system.memory.ram.data_bytes[address..end], branch, budget),
         row.load_width == 0u8 -> Ticket { budget: budget, branch: branch, .. },
         _ -> operand(board, system, row, @system.memory.ram.data_bytes[address..end], branch, budget)
     }

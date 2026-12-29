@@ -22,7 +22,8 @@ Only the guest instruction bytes vary. The compiler path, arguments,
 template names, output paths, library path and symbol names are fixed.
 Silicon admits up to 16 complete long-mode operations per block
 and emits source from fixed templates and decimal integer literals.
-Firmware mode can start a block with one guarded MOV from RAM.
+Firmware mode can start a block with one guarded MOV from RAM or
+a MOV store immediately followed by a matching MOV reload.
 All other operands in the block must be registers or immediates.
 In the default mode unsupported operations fail before staging. The host
 creates a new `job` directory and declines to reuse one, including after a failed
@@ -183,9 +184,11 @@ loop (`4801c848ffc9ebf8`) exited 13.
 
 ## Native loop dispatch
 
-The current PC path also resolves `translated_run_v4`. It passes a
+The current PC path also resolves `translated_run_v5`. It passes a
 packed request, 16 GPRs and a two-word array containing RFLAGS and
-the current RAM operand (zero for a register block).
+the current RAM operand (zero for a register block). A store loop
+returns the final value in the second word. Older libraries lack
+this output and cannot be used with this host.
 For loop dispatch, bits 24 and above select the catalog row, bits
 8 through 23 hold the instruction grant and the low byte holds the
 branch opcode. Checkpoint dispatch retains its v2 layout with the row
@@ -198,8 +201,9 @@ reads up to two fresh bytes after the body from the same page. Silicon
 can fuse any short conditional branch targeting the start of that exact
 body. Each native call executes complete trips, counting the branch on
 each trip, until the condition fails or the remaining grant is too
-small. If only the body fits, or the branch fails admission, it executes
-the body once and leaves the branch to the PC. If the body itself
+small. If only the body fits, or the branch fails admission, a
+register or read-only block executes once and leaves the branch to
+the PC. Store loops require the live branch. If the body itself
 cannot run, the PC advances one step and checks again. Direct-entry
 runs leave PIT wrap steps to the PC. The host charges the actual retired count
 and computes the next RIP from the live branch and resulting flags.
@@ -384,6 +388,51 @@ matched uninterrupted single stepping with SHA-256
 The serial verdict was `+`. This comparison used the integrated host
 with Silicon 1323c23 and release Omega 67a11e155d7.
 
+### Guarded stores and reloads
+
+Firmware discovery can promote a MOV store followed immediately by
+a MOV load of the same width at the same address. The rest of the
+body can only use registers and must preserve the base register.
+The PC needs live read and write translations to the same page of
+ordinary RAM, distinct from the entire physical instruction page.
+It must also validate a conditional jump back to the store. A missing
+translation, a changed instruction or insufficient time for a whole
+trip sends execution back to the ordinary PC.
+
+Inside a grant, every new store replaces the previous value before
+another guest read can observe it. The generated body forwards that
+value into the load. It returns the last stored value in word 1,
+even if the loop later modifies the source register. The PC commits
+the checked four or eight bytes with the resulting GPRs, flags, RIP
+and retirement count. The compiled library never receives a pointer
+to guest RAM. This relies on the diskless, single-CPU firmware profile
+and does not authorize stores with DMA or concurrent observers.
+
+Generate the ROM with [`--load --steady`](../cpu-bench/#read-after-write).
+Repeat the paged firmware commands above with 68,000,000 steps for the
+final verdict. Use fresh directories for each compilation. With
+Silicon 7348f22, the host promoted 0x6020 at step 5,016. It made 61
+native calls for 994,987 steps through attempt 1,000,003. The OSFC
+matched single stepping with SHA-256
+`7d417201827472a1a0662d88e428aa1e5e79715b9229eaebb11456ceeb5a8a6e`.
+Restoring for 2,000,003 more attempts matched uninterrupted execution
+with SHA-256
+`417ff7aa6bfbcddbecca2806128f36a6b5960d0d27f0cef8c43052cf6df20682`.
+The guest returned `+`.
+
+For the boundary checks, pass each plan below to both hosts with
+`--save-at=` and compare the full OSFC against single stepping.
+
+| Plan | Observation | Native steps |
+| --- | --- | ---: |
+| `5024,5000:serial:71` | One full trip and the next store | 7 |
+| `5025,5000:serial:71` | One full trip, store and reload | 7 |
+| `1000011,5000:serial:71,500009:serial:83` | Input during the loop | 940,296 |
+
+All three matched, including RAM. The tests also check a missing
+write translation, a remapped write page, a changed edge and a
+budget one instruction short. See the [timings](../../docs/roadmap.md#native-store-and-reload-loops).
+
 ### Guarded loads from paged RAM
 
 During firmware discovery a repeated RIP may begin with MOV r32 or
@@ -400,13 +449,16 @@ guest RAM through the ABI. A block that changes its address register
 runs once. If the address is invariant and the next two live bytes
 are a short conditional jump to the start of the block, the host can
 also grant the branch and further complete trips. The PC excludes
-DMA, other CPUs and interrupt deadlines for the whole grant. Stores
-still use the regular PC. The checkpoint entry refuses memory rows
+DMA, other CPUs and interrupt deadlines for the whole grant. Only
+the store and reload pair described below can change RAM from a
+native loop. The checkpoint entry refuses memory rows
 because it has no RAM input.
 
 Before dispatch the host compares 256 seeded straight-line results
 with the interpreter. Its test bus allows exactly one read per trip
-of the expected width at linear 4096 and refuses writes. The base
+of the expected width at linear 4096. For a store row it also
+requires exactly one matching write before each read and compares
+the last stored value. Other writes fail. The base
 register is prepared so the displacement resolves to that address.
 For invariant bodies with room for a jump in the 64-byte verifier
 buffer, another 256 cases cover all short conditions and varying
@@ -414,7 +466,7 @@ budgets. The interpreter executes both the body and the branch and
 determines when to exit. The host checks the instruction count and
 all 2,048 bytes of CPU state.
 
-To exercise this path use the same recipe above with
+To exercise the historical single-load path on Silicon 9611554, use the same recipe above with
 [`cpu_bench --load`](../cpu-bench/#read-after-write) in place of
 `--long`. The ROM should promote its load at RIP 0x6024. Each store
 changes the operand, so the guest's final digest depends on reloading it.
@@ -454,7 +506,7 @@ single stepping with SHA-256
 `54848ec1550d28a7d1064d956380c041b44a72c520c8c876a627201d42439eb6`.
 The serial verdict was `+`.
 
-Repeat with `--load --steady` and allow 65,000,000 steps for the
+On the same 1323c23 build, repeat with `--load --steady` and allow 65,000,000 steps for the
 last command. Here the branch targets the store before MOV, so the
 translator again made 142,139 calls for 710,695 instructions. Both
 checkpoints matched single stepping and the guest returned `+`.

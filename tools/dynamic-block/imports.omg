@@ -8,6 +8,7 @@ use oracle.omg;
 use {silicon_x86}/checkpoint.omg as save;
 use {silicon_x86}/cpu.omg;
 use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
 use {omega}/language/core/memory/c_layout.omg;
 use {omega}/language/core/memory/layout.omg;
 use {omega}/language/core/types/reflect.omg;
@@ -167,7 +168,7 @@ public machine compare(
     let missing: Symbol in Entry::Loaded = Loader::lookup(handle, @stale[0]);
     let name: [u8; 14] = "translated_v2\0";
     let entry: Symbol in Entry::Loaded = Loader::lookup(handle, @name[0]);
-    let run_name: [u8; 18] = "translated_run_v4\0";
+    let run_name: [u8; 18] = "translated_run_v5\0";
     let fast: Symbol in Entry::Loaded = Loader::lookup(handle, @run_name[0]);
     let status: i32 = match {
         missing.target != (0 as address) || entry.target == (0 as address) || fast.target == (0 as address) -> 6i32,
@@ -310,7 +311,8 @@ public machine native_step(
     count: u64,
     branch: u8,
     grant: u64,
-    loaded: u64
+    loaded: u64,
+    destination: @mutable [u8]
 ) -> u64
     reaches |unsafe|::ForeignCodeExecution
 {
@@ -321,9 +323,16 @@ public machine native_step(
     flags[1] = loaded;
     mutable gpr: [u64; 16] = board.processor.gpr;
     let steps: u64 = Kernel::run(request, @mutable gpr, @mutable flags, entry);
-    let ok: bool8 = steps > 0u64 && steps <= grant && steps <= 16384u64 && width > 0u64 && steps % width == 0u64;
+    let ok: bool8 = steps > 0u64 && steps <= grant && steps <= 16384u64 && width > 0u64 && steps % width == 0u64 && (destination.length == 0u64
+        || destination.length == 4u64 || destination.length == 8u64);
     match ok && steps <= 16384u64 {
         true -> {
+            // No guest or host RAM address crosses the foreign boundary.
+            match {
+                destination.length == 4u64 -> |bytes|::store_u32_le(destination, 0u64, (flags[1] & 0xffffffffu64) as u32),
+                destination.length == 8u64 -> |bytes|::store_u64_le(destination, 0u64, flags[1]),
+                _ -> {}
+            };
             board.processor.gpr = gpr;
             board.processor.rflags = flags[0];
             board.processor.rip = |hot|::next(board.processor.rip, length, branch, board.processor.rflags);
@@ -362,7 +371,8 @@ machine attempt(
             };
             match chosen {
                 true -> {
-                    let used: u64 = native_step(entry, @mutable actual.pc, slot, n, count, branch, grant, 0u64);
+                    mutable empty: [u8; 1];
+                    let used: u64 = native_step(entry, @mutable actual.pc, slot, n, count, branch, grant, 0u64, @mutable empty[..0]);
                     match used > 0u64 && used <= 63u64 {
                         true -> {
                             actual.pc.phase = actual.pc.phase +% (used as u8);
@@ -476,6 +486,8 @@ machine exercise_load(
     expected.retired = 0xffffffffffffffffu64 -% remaining;
     expected.gpr[(row.load_base & 15u8) as u64] = 4096u64 -% row.load_offset;
     board.width = row.load_width;
+    board.store = row.store;
+    board.written = false;
     board.value = match row.load_width == 4u8 {
         true -> seed & 0xffffffffu64,
         false -> seed
@@ -500,7 +512,15 @@ machine exercise_load(
         true -> (2u64 +% ((remaining >> 4u64) & 7u64)) *% cost +% (remaining % cost),
         false -> count
     };
-    let used: u64 = native_step(fast, @mutable pc, slot, n, count, branch, grant, board.value);
+    mutable target: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0];
+    let width: u64 = match row.store {
+        true -> row.load_width as u64,
+        false -> 0u64
+    };
+    let used: u64 = match width <= 8u64 {
+        true -> native_step(fast, @mutable pc, slot, n, count, branch, grant, board.value, @mutable target [..width]),
+        false -> 0u64
+    };
     let reference_steps: u64 = match {
         branch != 0u8 && cost > 0u64 && cost <= grant -> |oracle|::read_trips(@mutable expected, board, row.load_width, cost, n +% 2u64, grant, 0u64),
         branch == 0u8 && count > 0u64 && |oracle|::interpret(@mutable expected, board, count, n) -> count,
@@ -508,7 +528,8 @@ machine exercise_load(
     };
     mutable actual: [u8; 2048];
     mutable reference: [u8; 2048];
-    let ok: bool8 = used > 0u64 && used == reference_steps && board.width == 0u8 && |save|::save(@expected, @mutable reference[..]) == |save|::Status::Ok
+    let memory: bool8 = !row.store || (board.written && |bytes|::load_u64_le(@target [..], 0u64) == board.value);
+    let ok: bool8 = used > 0u64 && used == reference_steps && memory && board.width == 0u8 && |save|::save(@expected, @mutable reference[..]) == |save|::Status::Ok
         && |save|::save(@pc.processor, @mutable actual[..]) == |save|::Status::Ok && |slice|::bytes_equal(@reference[..], @actual[..]);
     transition {
         !ok -> false,

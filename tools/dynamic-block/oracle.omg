@@ -7,6 +7,8 @@ public data Board {
     bytes: [u8; 64];
     width: u8;
     value: u64;
+    store: bool8;
+    written: bool8;
 }
 Fetch satisfies |bus|::HardwareBus64<Board> {
     machine read64(
@@ -16,8 +18,8 @@ Fetch satisfies |bus|::HardwareBus64<Board> {
         reaches none
     {
         let p: u64 = access.address;
-        let operand: bool8 = access.kind == |bus|::BusAccessKind::DataRead && p == 4096u64 && ((board.width == 4u8 && access.width == |bus|::BusWidth::Word32)
-            || (board.width == 8u8 && access.width == |bus|::BusWidth::Doubleword64));
+        let operand: bool8 = (!board.store || board.written) && access.kind == |bus|::BusAccessKind::DataRead && p == 4096u64 && ((board.width == 4u8
+            && access.width == |bus|::BusWidth::Word32) || (board.width == 8u8 && access.width == |bus|::BusWidth::Doubleword64));
         match operand {
             true -> {
                 board.width = 0u8;
@@ -39,7 +41,22 @@ Fetch satisfies |bus|::HardwareBus64<Board> {
     ) -> |bus|::BusWriteResult
         reaches none
     {
-        |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
+        let valid: bool8 = board.store && !board.written && access.kind == |bus|::BusAccessKind::DataWrite && access.address == 4096u64 && ((board.width == 4u8
+            && access.width == |bus|::BusWidth::Word32) || (board.width == 8u8 && access.width == |bus|::BusWidth::Doubleword64));
+        match valid {
+            true -> {
+                board.value = match board.width == 4u8 {
+                    true -> value & 0xffffffffu64,
+                    false -> value
+                };
+                board.written = true;
+            },
+            false -> {}
+        };
+        transition valid {
+            true -> |bus|::ok_write(0u32),
+            false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
+        }
     }
 }
 
@@ -90,6 +107,7 @@ public machine read_trips(
     reaches none
 {
     board.width = width;
+    board.written = false;
     let result: |cpu|::Exit = |cpu|::run::<Board, Fetch>(state, board, cost);
     transition {
         !(result in |cpu|::Exit::Budget) || board.width != 0u8 -> 0u64,

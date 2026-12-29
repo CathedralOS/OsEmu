@@ -2614,3 +2614,34 @@ machine test_store_pit_grant()
     expect(system.memory.ram.data_bytes[0x101004] == 0x44u8 && system.memory.ram.data_bytes[0x101000] == 0u8);
     expect(board.processor.retired == 1140u64 && |cpu|::timestamp(@board.processor) == 1140u64 && system.deferred == 0u64);
 }
+
+machine test_flash_window_data_read()
+    satisfies BusTests::run
+{
+    // MOV RAX,[RSI] / JMP back. Data lies in the last eight bytes of
+    // the CODE image, then in VARS immediately below the same image.
+    mutable storage: ColdStorage = ColdStorage { .. };
+    storage.rom[0] = 0x48u8;
+    storage.rom[1] = 0x8bu8;
+    storage.rom[2] = 0x06u8;
+    storage.rom[3] = 0xebu8;
+    storage.rom[4] = 0xfbu8;
+    storage.rom[4088] = 0x37u8;
+    storage.rom[4095] = 0x42u8;
+    storage.vars[4088] = 0x81u8;
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    write_mmio(@mutable system, 0u64, 3u64);
+    write_mmio(@mutable system, 24u64, 3u64);
+    write_mmio(@mutable system, 4088u64, 0xFFE00083u64);
+    board.processor.rip = 0xfffff000u64;
+    board.processor.gpr[6] = 0xfffffff8u64;
+    board.processor.paged = true;
+    board.processor.code_cache.enabled = true;
+    |cpu|::set_tlb(@mutable board.processor, true);
+    let warm: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 6u64);
+    expect(warm.steps == 6u64 && board.processor.rip == 0xfffff000u64 && board.processor.gpr[0] == 0x4200000000000037u64);
+    board.processor.gpr[6] = 0xffffeff8u64;
+    let vars: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 4u64);
+    expect(vars.steps == 4u64 && board.processor.rip == 0xfffff000u64 && board.processor.gpr[0] == 0x81u64);
+}

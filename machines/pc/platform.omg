@@ -791,9 +791,10 @@ HighCode<'m> satisfies |cpu|::CodeMemory<System<'m>> {
     }
 }
 
-// The flash fetch window never establishes a data range. Only the
-// ordinary low RAM bank can service these accesses and every transfer
-// checks the live A20 and VGA routing before using the RAM backing.
+// Only the high CODE window calls FlashData. Its entry guard has
+// checked the flash layout and excluded both VGA BARs. Within that
+// window CODE is also readable as data. VARS still takes the bus and
+// direct writes are restricted to independently checked low RAM.
 FlashData<'m> satisfies |cpu|::CodeMemory<System<'m>> {
     machine peek(
         board: @System<'m>,
@@ -802,10 +803,12 @@ FlashData<'m> satisfies |cpu|::CodeMemory<System<'m>> {
     ) -> bool8
         reaches none
     {
+        let base: u64 = TOP -% board.memory.rom.code.length;
         let allowed: bool8 = board.memory.ram.base == 0u64 && ordinary(board, address);
-        transition allowed {
-            true -> |pc|::fetch_word(@board.memory.ram.data_bytes[..], address, value),
-            false -> false
+        transition {
+            allowed -> |pc|::fetch_word(@board.memory.ram.data_bytes[..], address, value),
+            address >= base && address < TOP && !board.memory.mask_a20 -> |pc|::fetch_word(board.memory.rom.code, address -% base, value),
+            _ -> false
         }
     }
 

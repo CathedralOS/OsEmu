@@ -207,3 +207,34 @@ The cgroup recorded seven additional throttled periods. OsEmu took
 3.342 seconds. The median ratio was **7.72×**. All repeated OsEmu
 transcripts matched including firmware output. All TCG guest
 transcripts matched. This includes startup, OVMF, disk and kernel work.
+
+### Firmware profile
+
+Adding `--profile --progress=10000000` to the cold run produced
+the same serial transcript. Of 13,718 samples, 6,109 were on page
+0xfffcd000 and 1,177 on 0xfffcc000 with CR3 0x800000. Sample counts
+reflect guest steps. They do not measure host cycles. The five
+instructions of a byte copy at 0xfffcd875 accounted for at least
+1,100 samples.
+
+Compare three runners by replacing `--steps=3000000000` with
+`--progress=10000000 --save-at=450000000` and saving checkpoint
+stdout separately. A is the prior reset build, B also reads data
+from the high CODE image within an authorized flash window, C
+instead batches validated ascending MOV, INC, MOV, CMP, JNE loops.
+Time one warmup of each then ABC, CAB and BCA on CPU 4. All 12
+OSFC files and logs matched exactly. No new throttle periods occurred.
+
+| Runner | Three wall times in seconds | Median |
+| --- | --- | ---: |
+| A | 13.074, 13.600, 13.265 | 13.265 |
+| B | 12.837, 13.109, 12.194 | 12.837 |
+| C | 13.108, 12.770, 12.348 | 12.770 |
+
+The copy prototype needed a second loop recognizer and board clock
+interface. Its median was only 67 ms below B. Keep it out of the
+default path. Repeat complete GPT boots without progress logs, with
+one B warmup followed by AB, BA and AB. A took 27.246, 25.516 and
+25.616 seconds. B took 25.189, 25.243 and 24.933 seconds, improving
+the median by 1.7%. Every serial and exit log matched the original
+cold run. No new throttle periods occurred.

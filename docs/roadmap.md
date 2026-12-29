@@ -406,3 +406,38 @@ default images, both second runs passed all 40 checkpoint comparisons
 per placement. The separate low run took 195.587 vs 19.089 ms for
 arithmetic (10.2× TCG) and 1169.110 vs 89.298 ms for memory (13.1×).
 Both TCG gates failed.
+
+### Indexed reads and separate store timing
+
+OsEmu `fdd7e24` ran with Silicon `a355b8f` and then `91cd291`.
+The second build gathers up to 16 side-effect-free reads on one
+translated RAM page. The CPU must prove an independent index, stable
+base and register tail that reconstructs flags. It reserves all clocks
+before applying any values. A carry consumer, a changed address or
+a refused grant keeps the original per-iteration path available.
+
+Use Omega `67a11e155d7` and QEMU 10.0.13 TCG on Linux x86-64.
+Other builds and guests shared the machine on other CPUs. Pin the
+[benchmark](../tools/cpu-bench/) and [replay](../tools/cpu-replay/)
+to CPU 4. Generate the default 32-bit and standard split ROMs first.
+Use `--phases`, `--long`, then `--high`, each with `--steady --compare`.
+Run replay after each, passing `--phases` only for the split trial.
+Finally run `--phases --steady --target` and `--long --steady --target`.
+Times below are median milliseconds over trials 1–5 after the warm-up,
+8,388,608 iterations. The split run emits a serial marker between
+passes and has independent timing noise.
+
+| Workload | Before | After | Change | Target run | TCG | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stores | 361.801 | 381.483 | +5.4% | 356.243 | 68.353 | 5.2× |
+| Reads and arithmetic | 933.345 | 790.805 | −15.3% | 716.477 | 18.880 | 37.9× |
+| Low arithmetic | 199.491 | 196.768 | −1.4% | 194.200 | 17.167 | 11.3× |
+| Low full memory | 1433.041 | 1115.195 | −22.2% | 984.881 | 92.981 | 10.6× |
+| Extended arithmetic | 256.974 | 239.897 | −6.6% | | | |
+| Extended full memory | 1341.551 | 1106.482 | −17.5% | | | |
+
+All 382 x86 tests passed, including the interpreter differential
+with an early deadline and a carry-consuming tail. All three paired
+timing gates and 90 checkpoint comparisons passed. All four TCG
+timing gates failed. Target the read pass first. Check longer grants
+against the exact PIT phase, clock deadline and first page boundary.

@@ -1,0 +1,91 @@
+use plan.omg;
+public trait KeyTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine test_uname()
+    satisfies KeyTests::run
+{
+    mutable events: |plan|::Plan = |plan|::Plan { .. };
+    let cfg: |plan|::Options = |plan|::Options { steps: 80000000u64, gap: 4000000u64, enter: true, .. };
+    check(|plan|::prepare(@cfg, "uname", @mutable events) in |plan|::Status::Ready);
+    check(events.count == 12u64 && events.scan[0] == 60u8 && events.scan[2] == 49u8 && events.scan[4] == 28u8);
+    check(events.scan[6] == 58u8 && events.scan[8] == 36u8 && events.scan[10] == 90u8 && events.scan[11] == 90u8);
+    check(events.down[0] && !events.down[1] && events.down[10] && !events.down[11]);
+}
+
+machine test_shift_and_delay()
+    satisfies KeyTests::run
+{
+    mutable cfg: |plan|::Options = |plan|::Options { steps: 145u64, gap: 10u64, .. };
+    mutable events: |plan|::Plan = |plan|::Plan { .. };
+    check(|plan|::option(@mutable cfg, "--delay=14") && |plan|::option(@mutable cfg, "--enter"));
+    check(!|plan|::option(@mutable cfg, "--enter") && !|plan|::option(@mutable cfg, "--delay=1"));
+    // Shift down, A and :, Shift up, space, Shift down, |, Shift up, Enter.
+    check(|plan|::prepare(@cfg, "A: |", @mutable events) in |plan|::Status::Ready);
+    check(events.count == 14u64 && events.scan[0] == 18u8 && events.down[0] && events.scan[1] == 28u8 && events.scan[3] == 76u8);
+    check(events.scan[5] == 18u8 && !events.down[5] && events.scan[6] == 41u8 && events.scan[8] == 18u8);
+    check(events.scan[9] == 93u8 && events.scan[11] == 18u8 && !events.down[11] && events.scan[12] == 90u8);
+    cfg.steps = 144u64;
+    check(|plan|::prepare(@cfg, "A: |", @mutable events) in |plan|::Status::Timing);
+}
+
+machine test_limits()
+    satisfies KeyTests::run
+{
+    mutable cfg: |plan|::Options = |plan|::Options { steps: 64u64, gap: 1u64, .. };
+    mutable events: |plan|::Plan = |plan|::Plan { .. };
+    check(|plan|::prepare(@cfg, "01234567890123456789012345678901", @mutable events) in |plan|::Status::Ready && events.count == 64u64);
+    check(|plan|::prepare(@cfg, "0123456789012345678901234567890!", @mutable events) in |plan|::Status::TooMany);
+    check(|plan|::prepare(@cfg, "", @mutable events) in |plan|::Status::Empty);
+    check(|plan|::prepare(@cfg, "a\n", @mutable events) in |plan|::Status::Unsupported);
+    cfg.enter = true;
+    check(|plan|::prepare(@cfg, "", @mutable events) in |plan|::Status::Ready && events.count == 2u64);
+    check(|plan|::prepare(@cfg, "01234567890123456789012345678901", @mutable events) in |plan|::Status::TooMany);
+    cfg.gap = 0u64;
+    check(|plan|::prepare(@cfg, "abc", @mutable events) in |plan|::Status::Timing);
+    check(|plan|::decimal("1000000000000") == |plan|::MAX && |plan|::decimal("1000000000001") == |plan|::INVALID);
+    check(|plan|::decimal("-1") == |plan|::INVALID && |plan|::decimal("") == |plan|::INVALID && |plan|::decimal("00000000000001") == |plan|::INVALID);
+}
+
+machine test_printable()
+    satisfies KeyTests::run
+{
+    verify(32u8)
+
+    machine verify(
+        ch: u8
+    )
+        requires ch <= 126u8
+        terminates by 126u8 - ch
+        crashes? Trap
+    {
+        let cfg: |plan|::Options = |plan|::Options { steps: 4u64, gap: 1u64, .. };
+        let text: [u8; 1] = [ch];
+        mutable events: |plan|::Plan = |plan|::Plan { .. };
+        check(|plan|::prepare(@cfg, @text[..], @mutable events) in |plan|::Status::Ready);
+        check(events.scan[0] != 0u8 && events.down[0] && (events.count == 2u64 || events.count == 4u64));
+        transition ch < 126u8 {
+            true -> verify(ch + 1u8),
+            false -> {}
+        }
+    }
+}

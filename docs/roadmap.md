@@ -1454,3 +1454,22 @@ quota before using these absolute times to grade small changes.
 The file result includes process startup and guest file reads. Use
 the fixed-step profile above to distinguish time inside the checksum
 loop from time in the kernel and shell.
+
+### Rejected shift flag deferral
+
+In the [read-only trace](#multiple-loads-in-a-short-x86-loop), omit
+the flags for SHL and SHR only when the next decoded instruction is
+a binary operation that overwrites them without reading carry. Keep
+live flags for a cut between the two instructions and roll back the
+interval on a failed read. Both file checksum checkpoints and logs
+above matched, including the stop inside the loop. Use the same
+restored file command with four alternating pairs per round.
+
+| Round | 4dfced1 median s | Prototype median s | Added throttled periods |
+| --- | ---: | ---: | ---: |
+| 1 | 4.112 | 4.263 | 342 |
+| 2 | 3.815 | 4.660 | 126 |
+
+After excluding warmup the prototype won only one of three pairs in
+each round. Discard it. Its additional test build was stopped before
+completion and is excluded from the 397 comparisons for 4dfced1.

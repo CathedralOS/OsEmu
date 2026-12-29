@@ -485,6 +485,18 @@ guided storage API returned FAILED. The live shell still showed the
 establish that the guest failed to enumerate the disk. This run used
 the default QEMU clock on a busy host.
 
+On a new copy of the seed disk, repeat the no-NIC QEMU command with
+`-icount shift=4,sleep=off -rtc clock=vm`. This gives 16 ns per
+instruction outside idle periods. On tty2 the instance ID again
+matched, cloud-init returned `done`, and both Subiquity services
+appeared active. The live shell listed sda and sda1, but polkit and
+udisks2 were failed. After an hour of guest uptime there was still
+no `/autoinstall.yaml` or `/run/subiquity`. The server process was
+runnable and its journal showed language initialization. At this
+point the QEMU monitor's `info blockstats` reported 5,569,024 bytes
+read and zero written on ide0-hd0. Service activation alone is
+insufficient evidence that the installer is accepting requests.
+
 ## Measure descending byte transfers
 
 During this stock BIOS boot, samples after the Enter key clustered at

@@ -154,6 +154,40 @@ processed and the integrity check in progress. The partition table
 and filesystem had been written, with 1,091 allocated 64 KiB pages
 and zero PIIX DMA errors. The guest was still installing at this point.
 
+### Diagnose a failed 128 KiB DMA write
+
+On the rescan path, advancing another ten billion steps with
+`6caa31a` produced five DMA errors and a UFS failure during
+installation. To isolate the first error, replay from `install2b`
+and save before it. Change to the runner built at `13df339`
+for the second command. Keep the same Silicon and media.
+
+```sh
+"$RUN" --ram=1024 --load --progress=10000000 --save-at=6900000000 \
+  --load-osad="$D/install2b.osad" --save-osad="$D/pre-write.osad" \
+  --map-iso "$ISO" <"$D/install2b.osfc" >"$D/pre-write.osfc" 2>"$D/pre-write.log"
+"$UPDATED" --ram=1024 --load --progress=10000000 --save-at=500000000 \
+  --load-osad="$D/pre-write.osad" --save-osad="$D/prd-test.osad" \
+  --map-iso "$ISO" <"$D/pre-write.osfc" >"$D/prd-test.osfc" 2>"$D/prd-test.log"
+```
+
+All 690 progress records matched the original run. At step
+12,945,000,000 there were no errors. A diagnostic build of the
+old runner saved immediately after the first primary DMA error
+at step 13,124,454,654. The table at physical address `033d5000`
+still contained the two active entries below. Waiting for the
+guest to report the problem loses this evidence to later reads.
+
+| Buffer | Count and end marker | Length |
+| --- | --- | ---: |
+| `160f0000` | `00010000` | 65,536 |
+| `16100000` | `80010000` | 65,536 |
+
+The [corrected decoder](../devices/ide/) matched all 17 progress
+samples before the failed write. At step 13,445,000,000 the guest
+was extracting FreeBSD-rescue (26 of 67), with 5,050 allocated
+pages and zero DMA errors. The failed run never exceeded 4,841 pages.
+
 ### Cold detection after the fix
 
 A new boot with `6caa31a` and Silicon `e73bca5` showed

@@ -15,7 +15,8 @@ qualify a machine.
 | Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md) | Compare time to shell, a fixed command and a restored command. Verify persistent writes across a power cycle. |
 | Ubuntu | [Live media](ubuntu-iso.md) | Reproduce unattended installation on a disposable disk and reboot it. |
 | Debian | [Two installer menu frames](debian.md) matched QEMU after keyboard input | Reach Linux installer userspace, install to a disk and reboot. |
-| FreeBSD and Windows | Track each boot stage separately | Use verified stock media. Compare first divergence at firmware, bootloader, kernel, installer, installed boot and desktop. |
+| FreeBSD | [Loader and Escape replay](freebsd.md) | Reach kernel entry, installer and disk boot. |
+| Windows | Track each boot stage separately | Use verified stock media. Compare first divergence at firmware, bootloader, kernel, installer, installed boot and desktop. |
 | Cathedral | [Kernel](cathedral.md), [desktop](bundle.md) | Exercise a current kernel, persistent workspace and user input after replay. Keep archived and current image results separate. |
 | PC devices | [Two CPUs](smp.md), [isolated networking](net.md) | Compare IRQ counts, DMA output, block throughput, input and frame traces with QEMU. Add audio and USB workloads. |
 
@@ -90,3 +91,42 @@ Cold Alpine checkpoints at 10 million steps and restored checkpoints
 at 30 million matched the prior build byte for byte. The candidate
 also reproduced the [Debian menu](debian.md) checkpoint at 245 million
 steps from reset with the same four keyboard events.
+
+## Long-mode register loops
+
+OsEmu `b9ccd88` with Silicon `3c0ced5` repeats validated register
+loops inside the next clock deadline. A/B measurements compare against
+`c8b9b27` with `24eafe3` on the same host and compiler as above. The
+first unpinned extended-RAM memory run regressed by 19.3%. All six
+repeat gates passed with both processes pinned to CPU 3. A smaller
+memory regression remained on both mappings.
+
+The first two numeric columns pool trials 1–5 from three runs of
+`taskset -c 3 build/cpu-bench/cpu_bench --long --compare` or the
+equivalent `--high` command. Each run discarded its own warm-up.
+The final columns are independent five-trial `--target` medians
+without pinning. Times are in milliseconds for 524,288 iterations.
+
+| Code location and workload | Prior | New | Change in time | New in target run | QEMU TCG | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Low arithmetic | 56.858 | 44.337 | −22.0% | 46.412 | 1.027 | 45.2× |
+| Low memory | 101.566 | 106.038 | +4.4% | 110.665 | 9.039 | 12.2× |
+| Extended arithmetic | 58.028 | 44.681 | −23.0% | 50.829 | 2.294 | 22.2× |
+| Extended memory | 102.098 | 106.034 | +3.9% | 117.241 | 7.895 | 14.8× |
+
+Both target runs failed. Short TCG timings varied substantially, so
+use the paired OsEmu columns when judging placement. Next measure
+the cost of probing branches that cannot form register loops.
+
+For all four ordinary ROMs (`cpu`, `mem`, `cpu64`, `mem64`), inject
+serial G at step 5000 using `--ram=128 --save-at=1000001,5000:serial:71`.
+The two builds emitted identical checkpoints at every stop from 999,999
+through 1,000,006. Both also emitted identical checkpoints after loading
+the 1,000,001 image and running another million steps. The PC test for
+a partial register loop checks the LAPIC countdown and PIT phase.
+
+Silicon's standalone native verifier at `70d326c` ran its five-operation
+kernel in 24 ms versus 336 ms for its uncached interpreter (median of
+four alternating process times pinned to CPU 3). These exclude compiler
+time and machine devices. No native translation gain is included in the
+OsEmu numbers.

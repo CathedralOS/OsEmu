@@ -1141,3 +1141,54 @@ Use OsEmu 3a13cc6 with the accompanying PC update grant for the
 combined results. The Debian 1 GiB guest also resumed from the
 pre-change clock setup interval and used 308 MiB of anonymous
 huge pages in a sample during disk discovery.
+
+### Cached signed register multiply
+
+The firmware profile includes 32-bit IMUL with a register source at
+0xfffcd378 and 0xfffcd3d5. On a validated short decode, dispatch
+two- and three-operand register IMUL directly for 32- and 64-bit
+operands. Preserve the ordinary signed product and overflow rules.
+Memory sources and 16-bit register merging still use normal dispatch.
+
+Compare 7d72a42 and Silicon ccdeadd with the changed CPU using the
+same CPU 4, release Omega and Cathedral media. At 450 million steps,
+warm up in baseline then candidate order and run BA, AB, BA.
+All eight logs and checkpoints matched the earlier firmware
+interval byte for byte. Four throttled periods were added. Measured
+times were 12.244, 12.926 and 12.333 seconds before and 11.295,
+11.403 and 11.698 seconds after. The median fell 7.5%.
+
+Repeat the full cold benchmark twice. Each set includes a warmup
+excluded below. The PC compiler moved off CPU 2 during the first
+set. The second kept the other workloads on CPUs 0 and 1 throughout.
+Both sets passed with identical serial output between OsEmu builds.
+
+| Added throttled periods | TCG s | Previous s | Candidate s | Change in median |
+| ---: | --- | --- | --- | ---: |
+| 270 | 3.460, 3.350, 3.507 | 22.476, 21.968, 21.670 | 25.462, 21.928, 22.246 | +1.3% |
+| 25 | 3.514, 3.571, 3.364 | 21.573, 23.650, 23.115 | 20.977, 21.276, 21.530 | −8.0% |
+
+Four of six measured pairs improved. The repeat median was 6.06×
+TCG. The short interval is the more consistent result.
+
+The same reset build passed all six x86-64 steady TCG gates on CPU 4
+with five measured trials per workload. The two medians in each cell
+are TCG and OsEmu in milliseconds. The copy and MOVS suites repeat
+the low-address CPU control.
+
+| Suite | First workload | Second workload |
+| --- | ---: | ---: |
+| phases | store 41.22 / 27.90 | load-mix 18.95 / 28.73 |
+| long | CPU 13.26 / 24.08 | memory 61.79 / 58.06 |
+| high | CPU 14.09 / 24.49 | memory 58.45 / 58.01 |
+| copy | CPU 12.90 / 23.86 | copy 52.21 / 48.09 |
+| movs | CPU 12.62 / 24.03 | MOVS 137.92 / 57.59 |
+| update | update 29.92 / 23.00 | subtract-mix 18.43 / 28.88 |
+
+Seventeen of eighteen paired comparisons passed against the previous
+build. The first copy run missed the 10% gate on its CPU control
+(28.00 to 31.01 ms). The next two controls improved and the actual
+copy medians changed by −3.0%, −3.2% and +5.2%. Two throttled periods
+were added across the suite. Replay passed five standard runs, one
+phase run and one update run against the scalar control, covering 60
+distinct pairs. Silicon `9277834` passed 395 x86 and 132 PC comparisons.

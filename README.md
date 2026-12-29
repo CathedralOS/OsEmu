@@ -233,6 +233,12 @@ It defaults to 256 MiB of guest RAM. Use `--ram=MIB` as the first
 argument for 64 to 16384 MiB. Up to 3072 MiB sits below the PCI
 window. More RAM starts at 4 GiB. The installed size determines
 both CMOS and the [firmware memory map](devices/fw_cfg/#high-memory).
+On Linux, the image loaders request transparent huge pages for
+[guest RAM](apps/images/guest_ram.omg). This can speed up the first
+access to large regions and increase resident memory for sparse
+workloads. Allocation stays demand-paged. Guests see the same
+memory map and checkpoint format if the host declines the hint.
+
 For an installer that checks release dates, supply a reproducible
 [`--rtc=YYYY-MM-DD`](devices/rtc/#choose-a-boot-date) after the optional
 clock ratio and before the step limit. The default remains 2000-01-01.

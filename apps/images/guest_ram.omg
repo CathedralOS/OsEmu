@@ -1,0 +1,58 @@
+// The host may coalesce guest RAM into larger pages. This is only a
+// placement hint. Rejection must leave guest state and timing intact.
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {system}/virtual_memory/platforms/linux/x86_64/virtual_memory_io.omg as x64;
+use {system}/virtual_memory/platforms/linux/arm64/virtual_memory_io.omg as arm;
+
+// Linux MADV_HUGEPAGE is 14 on both supported architectures.
+boundary trait Advice {
+    machine huge(
+        base: u64,
+        length: u64
+    )
+        reaches |vm|::OsPageMemory;
+}
+
+LinuxX64 satisfies Advice {
+    machine huge(
+        base: u64,
+        length: u64
+    )
+        reaches |vm|::OsPageMemory
+    {
+        _ = |x64|::LinuxX64VirtualMemoryIo::madvise(base, length, 14i32);
+    }
+}
+
+LinuxArm satisfies Advice {
+    machine huge(
+        base: u64,
+        length: u64
+    )
+        reaches |vm|::OsPageMemory
+    {
+        _ = |arm|::LinuxArm64VirtualMemoryIo::madvise(base, length, 14i32);
+    }
+}
+
+DefaultPages satisfies Advice {
+    machine huge(
+        base: u64,
+        length: u64
+    )
+        reaches |vm|::OsPageMemory
+    {
+    }
+}
+
+public machine prepare(
+    ram: @|pages|::PageBuffer<u8>
+)
+    reaches |vm|::OsPageMemory
+{
+    match ram.byte_length >= 2097152u64 {
+        true -> Advice::huge(ram.base as u64, ram.byte_length),
+        false -> {}
+    };
+}

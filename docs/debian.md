@@ -636,3 +636,10 @@ bytes read, 199,819,264 written and zero errors. The 8 GiB disk used
 `69d82b8f33e653fb640662c3bb8e513fc554b796e955322d62e38815d63177b9`.
 This verifies writes across a replay of the installer. It does not
 establish that the disk is bootable.
+
+Resume that OSFC with the matching OSAD for 10,000,000,000 steps
+without input. At step 217,360,000,000 tty1 displayed “Installing the
+base system” at 6% and “Validating tzdata”. PIIX reported 92,668,582
+bytes read, 231,419,904 written and zero errors. The sparse disk held
+3,533 pages. The frame SHA-256 was
+`31032917ad10dc8c32f1e8c16fb40ac9ac84a381d8ffb8046b1859f334e2511f`.

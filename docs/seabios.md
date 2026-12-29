@@ -296,3 +296,45 @@ The [non-PAE paging test](../tools/smoke-rom/#resume-with-32-bit-paging)
 also exercises the reset core. Privilege-changing protected gates and
 SMM remain outside this profile. See the [two-core checkpoint test](smp.md#resume-during-startup)
 for a save during firmware startup.
+
+## Replay kernel decompression from the live ISO
+
+Use the same unmodified Alpine ISO and BIOS links as in the
+[checksum test](#replay-a-checksum-from-the-stock-live-shell).
+Stop during early long-mode execution. Skip any further input.
+This checkpoint has a pending wait for the login prompt.
+
+```bash
+set -eu
+umask 077
+D=$(mktemp -d build/inflate.XXXXXX)
+R=build/reset/osemu_reset
+ISO=build/bench/alpine.iso
+"$R" --ram=512 --rtc=2026-12-28 --profile --progress=10000000 \
+  --steps=120000000 --save-on-budget \
+  $'--save-dialog=boot:\nvirt console=ttyS0,115200 nokaslr\nlocalhost login:' \
+  --map-iso "$ISO" <build/bench/bios.bin >"$D/start.osfc" 2>"$D/start.log"
+for run in baseline candidate; do
+    tool=build/bench/$run
+    "$tool" --ram=512 --load --profile --progress=1000000 --save-at=50000007 \
+      --map-iso "$ISO" <"$D/start.osfc" >"$D/$run.mid" 2>"$D/$run.midlog"
+    "$tool" --ram=512 --load --progress=1000000 --save-at=1000003 \
+      --map-iso "$ISO" <"$D/$run.mid" >"$D/$run.cut" 2>"$D/$run.cutlog"
+done
+for file in mid midlog cut cutlog; do
+    cmp "$D/baseline.$file" "$D/candidate.$file"
+done
+```
+
+For timing, alternate the two executables and omit profiling, progress
+and checkpoint output. Use `--ram=512 --load --steps=50000007 --map-iso`
+with the ISO and the same initial checkpoint. Expect exit 1, budget
+exhaustion at RIP `0x359c9ce`, matching diagnostics and empty serial
+output. The reference checkpoints produced with release Omega
+67a11e155d7 have the following SHA-256 values.
+
+| Step | SHA-256 |
+| ---: | --- |
+| 120,000,000 | `960a8a8166a8131ebe767a592c6dd2ad98b9887ed839d78a94a9a4b42a27151a` |
+| 170,000,007 | `150625884fd64999a96c09ff0516f6a0fe8867bcff599b842a45e664398f76ac` |
+| 171,000,010 | `eb4dc23399fd4b47ca37d2489a5f2c24bc0f806139818e2c168208fb889abd7d` |

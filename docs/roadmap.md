@@ -1998,3 +1998,22 @@ but it won only three of five pairs (2.537 to 2.394 seconds, 298
 throttled periods). Keep the per-access checks until the page approach
 demonstrates consistent gains. The build cost exceeds the benefit for
 a single checksum. Measure cold kernel and userspace paths separately.
+
+### Alpine kernel decompression
+
+Use the [early boot checkpoint](seabios.md#replay-kernel-decompression-from-the-live-iso)
+with PC 3d59253 and Silicon 04aa2f4. At 120 million steps, 972 of the
+first 1,007 long-mode samples belonged to page `0x359c000`. During
+the next 50,000,007 steps the page accounted for 765 of 769 samples.
+The secondary decode bank classified 549 as direct, 33 as scalar and
+183 as memory. Only four were missing.
+
+A prototype combined three successive loads from one base on the
+ordinary path, checking both following instructions with a single
+code word. The data fit within one translated RAM word. Both OSFC
+comparisons and all logs matched. Against the default-profile build
+with Silicon 41f8df5 on CPU 4, alternate six baseline/candidate pairs
+starting with the baseline and exclude the first pair. Median time
+fell from 1.102 to 1.087 seconds but only two of five pairs improved.
+There was one throttled period. Drop the per-instruction check and
+test longer spans with static load grouping.

@@ -178,3 +178,51 @@ returned execution to kernel mode. Its SHA-256 was
 Second, restoring the menu and injecting Escape reproduced the entire
 cold OsEmu frame byte for byte. The replayed frame command also exited
 1 with `budget exhausted`.
+
+## Enter the 64-bit kernel
+
+Resume the menu without pressing Escape. Use 1 GiB RAM and the same
+ISO and display ROM. A run on OsEmu `b9ccd88` with Silicon `3c0ced5`
+produced a checkpoint at step 720,000,000 with SHA-256
+`28cd372045f76191534d0e9c99a5671a2551cbe59b7909ef41e2b20173dda535`.
+The loader had finished the kernel and reported missing optional files
+`/etc/hostid` and `/boot/entropy`.
+
+```sh
+"$RUN" --ram=1024 --load --progress=10000000 --save-at=580000000 --map-iso "$ISO" \
+  <"$D/menu.osfc" >"$D/720m.osfc" 2>"$D/720m.log"
+"$RUN" --ram=1024 --load --progress=1000000 --steps=50000000 --map-iso "$ISO" \
+  <"$D/720m.osfc" >"$D/kernel.serial" 2>"$D/kernel.log"
+```
+
+The old processor stopped at `ea 36 1e 03 00 08 00` at linear
+`0x31e2f`. To trace the switch on QEMU, use the BIOS boot command
+above with no keyboard input. Add
+`-d in_asm,cpu -dfilter 0x31e20..0x31e3f -D "$D/jump.log"`.
+Wait for kernel entry, then issue `xp /3gx 0x7500a` at the monitor.
+QEMU showed a GDT base of `0x7500a` and code descriptor
+`0x0020980000000000` at selector 8. The limit field is zero.
+The jump entered 64-bit code at RIP `0x31e36` with EFER `0x500`.
+
+Silicon `2e6313f` with OsEmu `b9ccd88` entered long mode at the same
+RIP. By step 722,000,000 it was executing at `0xffffffff80b7c3a4`.
+By step 724,000,000 CR3 had changed from `0x72000` to `0x2674000`.
+The 50-million-step slice returned 1 with `budget exhausted`, CS
+`0x20`, SS `0x28` and RIP `0xffffffff8110717f`.
+
+The integrated run with OsEmu `36db48d` and Silicon `856b6f8` continued
+from the same 720-million-step checkpoint. These stops permit shorter
+replays of later kernel initialization.
+
+```sh
+"$RUN" --ram=1024 --load --progress=10000000 --save-at=150000000 --map-iso "$ISO" \
+  <"$D/720m.osfc" >"$D/870m.osfc" 2>"$D/870m.log"
+"$RUN" --ram=1024 --load --progress=10000000 --save-at=240000000 --map-iso "$ISO" \
+  <"$D/870m.osfc" >"$D/1110m.osfc" 2>"$D/1110m.log"
+```
+
+At step 870,000,000 the kernel had installed its own IDT and enabled
+interrupts. The display had changed from 720 × 400 text to 640 × 480
+planar graphics. At step 1,110,000,000 the kernel was still executing.
+The next stop on Silicon `856b6f8` was the F2-prefixed MOVSB at
+`0xffffffff810e2d36` with RCX 3 and RSI `0xfffff800000b0000`.

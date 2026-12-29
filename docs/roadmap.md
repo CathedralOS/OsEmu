@@ -15,7 +15,7 @@ qualify a machine.
 | Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md) | Compare time to shell, a fixed command and a restored command. Verify persistent writes across a power cycle. |
 | Ubuntu | [Live media](ubuntu-iso.md) | Reproduce unattended installation on a disposable disk and reboot it. |
 | Debian | [Two installer menu frames](debian.md) matched QEMU after keyboard input | Reach Linux installer userspace, install to a disk and reboot. |
-| FreeBSD | [Loader and Escape replay](freebsd.md) | Reach kernel entry, installer and disk boot. |
+| FreeBSD | [Loader and Escape replay](freebsd.md) | Kernel execution verified. Reach installer userspace and disk boot. |
 | Windows | Track each boot stage separately | Use verified stock media. Compare first divergence at firmware, bootloader, kernel, installer, installed boot and desktop. |
 | Cathedral | [Kernel](cathedral.md), [desktop](bundle.md) | Exercise a current kernel, persistent workspace and user input after replay. Keep archived and current image results separate. |
 | PC devices | [Two CPUs](smp.md), [isolated networking](net.md) | Compare IRQ counts, DMA output, block throughput, input and frame traces with QEMU. Add audio and USB workloads. |
@@ -130,3 +130,26 @@ kernel in 24 ms versus 336 ms for its uncached interpreter (median of
 four alternating process times pinned to CPU 3). These exclude compiler
 time and machine devices. No native translation gain is included in the
 OsEmu numbers.
+
+## Loops beginning with a RAM transfer
+
+The next experiment admitted one initial RAM transfer when the live
+TLB, physical page, clock and alias checks permitted it. Compare
+OsEmu `36db48d` with `b9ccd88` using the preceding pinned protocol.
+The measured binary used Silicon `3c0ced5` plus the execution changes
+in `856b6f8` before final formatting. It omitted the unrelated
+FreeBSD segment fix in `2e6313f`. The target runs also used CPU 3.
+
+| Code location and workload | Prior ms | New ms | Change in time | Target run ms | TCG ms | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Low arithmetic | 43.118 | 45.152 | +4.7% | 45.097 | 1.132 | 39.8× |
+| Low memory | 101.118 | 87.817 | −13.2% | 88.197 | 5.183 | 17.0× |
+| Extended arithmetic | 44.362 | 43.533 | −1.9% | 47.632 | 1.184 | 40.2× |
+| Extended memory | 103.028 | 85.650 | −16.9% | 85.731 | 5.962 | 14.4× |
+
+All six A/B checks passed. Both TCG gates still failed. Use the
+[checkpoint suite](../tools/cpu-replay/) before accepting more changes.
+The [dynamic translation host](../tools/dynamic-block/) now generates,
+compiles and loads isolated register blocks. PC integration still needs
+a low-cost calling convention, replay-safe admission and a way to
+amortize compiler startup across many reused blocks.

@@ -2233,3 +2233,36 @@ used 394.7 seconds of user CPU versus 383.8 for PIO. Throttling was
 heavier during PIO, and the warmed file resides in guest RAM. Repeat
 under comparable load and measure device transfers separately before
 attributing any speedup to the controller.
+
+### Host instruction counts for three Alpine intervals
+
+Use [host-cost](../tools/host-cost/) at 7799239 with Callgrind 3.24.0.
+Profile the default reset runner built with 8cb6613, Silicon 96d8c0f
+and release Omega 67a11e155d7 on Linux x86-64. Check its text base
+against the entry stub. The call at `0x561040` targets `0x401000`.
+The matching sidecar accounted for all but one instruction in each
+longer run. Inlined functions contribute to their caller.
+
+Replace the cold arguments in the tool example with
+`--ram=512 --load --steps=N --map-iso build/bench/alpine.iso`
+and supply the checkpoint on stdin. For each input run once at N=1
+and once at one plus the indicated number of steps. Both must report
+budget exhaustion. Subtract the shorter run to remove startup and
+restore costs. Use the [decompressor checkpoint](seabios.md#replay-kernel-decompression-from-the-live-iso),
+the checkpoint at 2,170,000,007 steps in [mixed startup](#sampling-mixed-code-during-alpine-startup)
+and the [file preparation marker](#multiple-loads-in-a-short-x86-loop).
+
+| Start | Additional steps | One-step Ir | Longer Ir | Difference per step | CPU batch self Ir |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Decompression | 1,000,000 | 1,084,453,994 | 1,356,347,775 | 271.9 | 158,718,839 |
+| Mixed startup | 2,000,000 | 1,552,443,090 | 2,778,902,356 | 613.2 | 357,813,594 |
+| File ready | 15,000,000 | 1,706,238,636 | 4,809,471,374 | 206.9 | 773,791,927 |
+
+The batch dispatcher accounted for 58%, 29% and 25% of the respective
+differences. In mixed startup the page walker, decode preparation
+and PC issue loop each contributed another 6% or more. The read-loop
+body cost 375 million instructions in the file interval. These are
+exclusive instruction counts. They do not measure cycles, stalls
+or the wall time of a complete boot or checksum. In particular,
+`restore_candidate` alone accounted for 1.06–1.65 billion instructions
+in the one-step controls, including validation of the ISO and checkpoint.

@@ -988,3 +988,43 @@ Silicon e2f8f8f passed 390 x86 comparisons. The 132 PC comparisons
 also passed. Tests cover incomplete spans, overlapping vectors,
 missing or noncontiguous write translations, board refusal and the
 final XMM and RAM contents after a page crossing.
+
+### Retry unsuccessful loop scans periodically
+
+Compare 8502efd with Silicon e2f8f8f against a runner with a
+64-byte per-CPU retry table. A backward branch whose loop body
+fails the structural scan skips the next 31 eligible attempts at
+its slot. Ordinary dispatch still executes the guest instructions.
+An alias or a changed loop can defer planning but cannot authorize
+execution. A clock refusal after planning leaves the hint unchanged.
+
+Repeat the [Cathedral cold boot regression check](#cathedral-cold-boot-regression-check)
+twice on CPU 4 with the same toolchain and disk. The cgroup added
+842 and 135 throttled periods respectively. For the repeat, pause
+the other OsEmu guests and leave QEMU and the PC build on CPUs
+0 and 1. All 24 processes passed, including warmups. Both OsEmu
+serial captures matched in each trial. Times in seconds omit trial 0.
+
+| Run | TCG | Previous | Retry table | Median change | Median vs TCG |
+| --- | --- | --- | --- | ---: | ---: |
+| 1 | 3.709, 3.761, 3.388 | 23.732, 25.722, 24.341 | 22.451, 22.181, 21.338 | −8.9% | 5.98× |
+| 2 | 4.285, 3.653, 3.748 | 24.069, 25.304, 25.437 | 22.628, 23.902, 22.839 | −9.7% | 6.09× |
+
+All six measured pairs improved. The separate
+[450 million step check](cathedral.md#firmware-profile) produced
+identical logs and checkpoints. The machine image SHA-256 was
+`f72a5d9dd402c82b846d156b80b4061b6812d7f75a1b80b5391d5f75b50a5f71`.
+
+Run three paired CPU checks each for phases, long, high, steady
+copy and steady MOVS. A 256-byte prototype failed five of the
+15 checks on a repeat. The 64-byte version passed all 15. Four
+of the five separate TCG checks passed. In long mode cpu64 took
+31.70 ms against 12.68 ms (2.50×), missing the target. Store64
+took 44.20 ms against 50.80 ms (0.87×) and MOVS took 78.07 ms
+against 149.55 ms (0.52×). All 170 checkpoint pairs across these
+modes matched the single-step control, including split runs.
+
+Silicon 08700f9 passed 391 x86 and 132 PC comparisons. The new
+test changes an unsupported shift to a supported rotate while a
+retry hint is active. The engine eventually constructs the new
+plan and matches single-step flags, registers, RIP and retirement.

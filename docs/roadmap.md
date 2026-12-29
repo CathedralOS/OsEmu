@@ -1905,3 +1905,42 @@ tests passed. Psi and native agreed on 21 translator, nine host and
 Reuse is opt-in for trusted single-block jobs. These specialized
 ROM results exclude the original compilation cost on reuse. They
 do not predict performance on a general-purpose kernel.
+
+### Fixed-address reductions in the reset runner
+
+Silicon 04aa2f4 reuses invariant loads in guarded register reductions.
+With the same e92700c PC, compare dd8ce9b to the reduction change
+before merging the compact read plan. Use release Omega 67a11e155d7,
+CPU 4, `--invariant --steady --compare` and the TCG 10.0.13 target.
+Five measured 8,388,608-iteration trials after a warm-up gave median
+loop times of 657.667 and 21.998 ms (29.90× speedup). The streaming
+control took 52.736 and 49.145 ms. In the TCG pass, fixed-address
+times were 17.979 and 21.539 ms (1.20×), streaming times 60.606 and
+49.899 ms (0.82×). The run added 54 throttled periods.
+
+Repeat with the integrated 04aa2f4 CPU and PC from 3d59253 using
+[steady target mode](../tools/cpu-bench/). Each cell is the ratio of
+OsEmu to TCG median loop times. Run the suites in this order. After
+each of the first three, run [cpu-replay](../tools/cpu-replay/)
+on the same ROMs against the single-step PC with the large checkpoint
+reader. All 120 comparisons passed. The first pass added 206 throttled
+periods including replay.
+
+| Suite | First loop | Second loop |
+| --- | ---: | ---: |
+| load | 2.071× | 0.844× |
+| invariant | 1.271× | 0.959× |
+| timers | 1.784× | 0.872× |
+| long | 2.002× | 0.958× |
+| high | 1.829× | 0.990× |
+| lea | 1.496× | 0.939× |
+| phases | 1.075× | 1.621× |
+| copy | 1.868× | 0.933× |
+| movs | 1.862× | 0.404× |
+| update | 0.757× | 1.594× |
+
+Repeat load and long three times in alternation without replay, adding
+63 throttled periods. Load ratios were 1.220×, 1.348× and 1.427×.
+Long ratios were 1.777×, 1.849× and 1.872×. All six streaming controls
+were within 0.933–0.998×. Both initial misses remain relevant to the
+stability of the timing gate.

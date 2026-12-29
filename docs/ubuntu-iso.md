@@ -414,6 +414,27 @@ preseed steps and `Begin: Adding live session user...`. The frame
 SHA-256 was `56add54df50d031316a6d9a853962cf53545f4e234a3ef31f03e08b65e58f798`.
 PIIX DMA reported 20,208,446 bytes read, zero written and zero errors.
 
+Continue through the transition from Casper to the live system with
+the same executable. Use the checkpoint from the 6.5 billion step run.
+
+```sh
+"$RUN" --ram=3072 --load --progress=10000000 --save-at=15000000000 \
+  --load-osad="$D/casper.osad" --save-osad="$D/rootfs.osad" \
+  --map-iso "$ISO" <"$D/casper.osfc" >"$D/rootfs.osfc"
+cmp "$D/casper.osad" "$D/rootfs.osad"
+"$RUN" --ram=3072 --load --frame=1 --load-osad="$D/rootfs.osad" \
+  --map-iso "$ISO" <"$D/rootfs.osfc" >"$D/rootfs.ppm" || test "$?" = 1
+```
+
+At 26,120,000,000 cumulative steps the restored display showed
+systemd-journald running, udev coldplug starting and successful
+module loads for DRM, EFI pstore, FUSE and loop. The raw PPM SHA-256
+was `bb68349c162cc6f9b115ae1bd8022bc536863ce56d783b3d481660c2c59b9d33`.
+PIIX DMA reported 44,919,710 bytes read, no writes and no errors.
+The OSAD disk matched the Casper checkpoint byte for byte.
+
+### QEMU seed control
+
 On QEMU, use `sendkey ret` at the menu and `sendkey alt-f2` after
 the live system starts. Check just the following fields at the shell
 to avoid exposing the password hash.

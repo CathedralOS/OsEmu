@@ -1,9 +1,10 @@
-# Protected-mode CPU and memory benchmark
+# Protected-mode and long-mode CPU and memory benchmarks
 
 This Linux x86-64 benchmark boots the same synthetic 64 KiB reset ROM
 in OsEmu and QEMU TCG. Each process gets 128 MiB RAM and one CPU.
-The guest installs a flat 32-bit GDT, copies its test to physical 6000h
-and runs from RAM. No operating system, disk, BIOS download or KVM is
+The guest enters protected mode, copies its test to physical 6000h
+and runs from RAM. With `--long` it also installs paging and enters
+64-bit mode before the start signal. No operating system, disk, BIOS download or KVM is
 needed. For a real BIOS and CD workload see [boot-bench](../boot-bench/).
 
 ## Run
@@ -22,11 +23,13 @@ git rev-parse HEAD
 git -C ../Silicon rev-parse HEAD
 build/cpu-bench/qemu --version
 timeout -k 3 180 build/cpu-bench/cpu_bench >build/cpu.csv
+timeout -k 3 180 build/cpu-bench/cpu_bench --long >build/cpu64.csv
 ```
 
-Require exit 0 and 24 data rows. The outer timeout covers the entire
+Require exit 0 and 24 data rows per invocation. The outer timeout covers the entire
 process group, including serial reads from a stalled guest. The tool
-rewrites its five ROMs in `build/cpu-bench/`. To compare different
+rewrites five protected-mode ROMs or six long-mode ROMs (suffix
+`64.rom`) in `build/cpu-bench/`. To compare different
 OsEmu binaries, point `build/cpu-bench/osemu` at each executable and
 keep separate CSV files. Record the executable and ROM digests with
 `sha256sum build/cpu-bench/osemu build/cpu-bench/*.rom`.
@@ -39,9 +42,18 @@ keep separate CSV files. Record the executable and ROM digests with
   `0x200000 + index * 4`, then reads the whole array in a second pass
   mixing each word into two registers. At 524,288 iterations this
   touches 2 MiB and executes eight loop instructions per index.
-* Each ROM compares EAX and EBX with an independent Omega calculation.
-  A deliberately corrupted comparison must first emit `C!` and fail
-  with OsEmu status 1 and QEMU status 35. Positive cases must emit
+* **CPU64 and memory64** perform the same operations using RAX, RBX and
+  RCX, a 64-bit rotate and a REX.W-prefixed DEC. The memory
+  case uses `0x200000 + index * 8`, touching 4 MiB in the sustained run.
+  Both use four 2 MiB identity mappings covering the first 8 MiB. Page
+  table setup is included in startup. The timed loop includes instruction
+  fetch and data access under paging.
+* Each ROM compares both full accumulator registers with an independent
+  Omega calculation. The protected-mode rejection control corrupts EAX.
+  The two long-mode controls independently flip bit 63 of expected RAX
+  (CPU) and RBX (memory), leaving the low halves intact. Both emulators
+  must report `C!` or `M!` for the corresponding corrupted ROM with
+  OsEmu status 1 and QEMU status 35. Positive cases must emit
   exactly `C+` or `M+`. OsEmu's serial dialog stops on the plus sign
   with status 0. QEMU also executes the debug port write and exits 33.
 

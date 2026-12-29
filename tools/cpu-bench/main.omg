@@ -1,3 +1,6 @@
+use long_mode.omg;
+use {system}/arguments/arguments.omg as args;
+use {omega}/language/core/collections/slice.omg;
 use rom.omg;
 use runner.omg;
 use {omega}/language/core/process/process_exit.omg as exit;
@@ -48,6 +51,7 @@ machine sample(
     path: @[u8],
     image: @[u8],
     memory: bool8,
+    wide: bool8,
     reject: bool8,
     count: u32,
     trial: u64
@@ -80,9 +84,11 @@ machine sample(
         },
         !reject -> {
             |console|::Console::write(
-                match memory {
-                    true -> "memory",
-                    false -> "cpu"
+                match {
+                    wide && memory -> "memory64",
+                    wide -> "cpu64",
+                    memory -> "memory",
+                    _ -> "cpu"
                 }
             );
             column(count as u64);
@@ -98,13 +104,14 @@ machine sample(
     transition {
         !ok -> false,
         reject || trial >= 5u64 -> true,
-        _ -> blocks? sample(path, image, memory, reject, count, trial + 1u64)
+        _ -> blocks? sample(path, image, memory, wide, reject, count, trial + 1u64)
     }
 }
 
 machine benchmark(
     path: @[u8] in |paths|::Path,
     memory: bool8,
+    wide: bool8,
     count: u32,
     reject: bool8
 ) -> bool8
@@ -114,35 +121,87 @@ machine benchmark(
     reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |proc|::StandardOutput + |proc|::StandardError + |launch|::ProgramLaunch + |time_host|::TimeHost
 {
     mutable image: [u8; 65536];
-    |rom|::install(@mutable image[..], memory, count);
-    // Deliberately corrupt the expected accumulator in the CPU control.
-    match reject {
-        true -> {
-            image[40] = image[40] ^ 1u8;
-        },
-        false -> {}
+    match wide {
+        true -> |long_mode|::install(@mutable image[..], memory, count, reject),
+        false -> {
+            |rom|::install(@mutable image[..], memory, count);
+            match reject {
+                true -> {
+                    image[40] = image[40] ^ 1u8;
+                },
+                false -> {}
+            };
+        }
     };
     let wrote: |fs|::UnitResult = blocks? |fs|::Filesystem::write_all(path, @image[..]);
-    wrote in |fs|::UnitResult::Ok && (blocks? sample(path, @image[..], memory, reject, count, 0u64))
+    wrote in |fs|::UnitResult::Ok && (blocks? sample(path, @image[..], memory, wide, reject, count, 0u64))
+}
+
+machine suite(
+    wide: bool8
+) -> bool8
+    blocks?
+    terminates?
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |proc|::StandardOutput + |proc|::StandardError + |launch|::ProgramLaunch + |time_host|::TimeHost
+{
+    |console|::Console::write_line("workload,iterations,trial,qemu_start_ns,qemu_loop_ns,osemu_start_ns,osemu_loop_ns");
+    let ok: bool8 = match wide {
+        true ->
+            (blocks? benchmark("build/cpu-bench/reject64.rom" as + |paths|::Path, false, true, 256u32, true)) && (blocks? benchmark(
+                "build/cpu-bench/mem-reject64.rom" as + |paths|::Path,
+                true,
+                true,
+                256u32,
+                true
+            )) && (blocks? benchmark("build/cpu-bench/cpu-short64.rom" as + |paths|::Path, false, true, 256u32, false)) && (blocks? benchmark(
+                "build/cpu-bench/cpu64.rom" as + |paths|::Path,
+                false,
+                true,
+                524288u32,
+                false
+            )) && (blocks? benchmark("build/cpu-bench/mem-short64.rom" as + |paths|::Path, true, true, 256u32, false)) && (blocks? benchmark(
+                "build/cpu-bench/mem64.rom" as + |paths|::Path,
+                true,
+                true,
+                524288u32,
+                false
+            )),
+        false ->
+            (blocks? benchmark("build/cpu-bench/reject.rom" as + |paths|::Path, false, false, 256u32, true)) && (blocks? benchmark(
+                "build/cpu-bench/cpu-short.rom" as + |paths|::Path,
+                false,
+                false,
+                256u32,
+                false
+            )) && (blocks? benchmark("build/cpu-bench/cpu.rom" as + |paths|::Path, false, false, 524288u32, false)) && (blocks? benchmark(
+                "build/cpu-bench/mem-short.rom" as + |paths|::Path,
+                true,
+                false,
+                256u32,
+                false
+            )) && (blocks? benchmark("build/cpu-bench/mem.rom" as + |paths|::Path, true, false, 524288u32, false))
+    };
+    ok
 }
 
 public machine main()
     blocks?
     terminates?
-    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |proc|::StandardOutput + |proc|::StandardError + |launch|::ProgramLaunch + |time_host|::TimeHost + |exit|::ProcessExit
+    reaches |proc|::ProcessArguments + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |proc|::StandardOutput + |proc|::StandardError + |launch|::ProgramLaunch + |time_host|::TimeHost + |exit|::ProcessExit
 {
-    |console|::Console::write_line("workload,iterations,trial,qemu_start_ns,qemu_loop_ns,osemu_start_ns,osemu_loop_ns");
-    let ok: bool8 = (blocks? benchmark("build/cpu-bench/reject.rom" as + |paths|::Path, false, 256u32, true)) && (blocks? benchmark(
-        "build/cpu-bench/cpu-short.rom" as + |paths|::Path,
-        false,
-        256u32,
-        false
-    )) && (blocks? benchmark("build/cpu-bench/cpu.rom" as + |paths|::Path, false, 524288u32, false)) && (blocks? benchmark(
-        "build/cpu-bench/mem-short.rom" as + |paths|::Path,
-        true,
-        256u32,
-        false
-    )) && (blocks? benchmark("build/cpu-bench/mem.rom" as + |paths|::Path, true, 524288u32, false));
+    mutable flag: [u8; 6];
+    mutable extra: [u8; 1];
+    let kind: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable flag[..]);
+    let end: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2u64, @mutable extra[..]);
+    let ok: bool8 = match {
+        kind in |args|::ArgumentRead::End -> blocks? suite(false),
+        kind in |args|::ArgumentRead::Ok && kind.length == 6u64 && |slice|::bytes_equal(@flag[..], "--long") && end in |args|::ArgumentRead::End ->
+            blocks? suite(true),
+        _ -> {
+            |stderr|::ErrorConsole::write_line("usage: cpu_bench [--long]");
+            false
+        }
+    };
     |exit|::ProcessExit::exit_process(
         match ok {
             true -> 0i32,

@@ -499,3 +499,11 @@ answer. The installer asked for credentials interactively.
 At step 114,830,000,000 tty1 prompted for the new user's password.
 PIIX DMA still reported 34,736,486 bytes read, zero written and
 zero errors. The primary disk matched `netcfg` byte for byte.
+
+Enter a disposable password twice, checking that the second prompt
+asks for verification. For each entry use the compact key plan with
+300,000,000 steps, 1,000,000 spacing and Return. This run used 20
+lowercase hexadecimal characters. Treat the key events and all guest
+artifacts as sensitive. Continue without input for 2,000,000,000
+steps. At 117,430,000,000 steps the installer offered US time zones
+with Eastern highlighted. The disk still matched `username`.

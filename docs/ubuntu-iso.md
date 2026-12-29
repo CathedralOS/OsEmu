@@ -525,7 +525,10 @@ a cold boot before claiming an installed system.
 The install handler then reported a failure running `netplan apply`.
 On tty2 a subsequent `sudo netplan apply` returned zero. A second
 `sudo snap restart subiquity` succeeded and tty1 again showed
-`waiting for cloud-init...`.
+`waiting for cloud-init...`. The next attempt also failed. The
+server debug log showed `Call failed: Connection timed out` on
+netplan stderr about 68 guest seconds after the command started.
+QEMU reported 9,959,936 bytes read and zero written on ide0-hd0.
 
 ## Measure descending byte transfers
 

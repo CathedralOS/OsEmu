@@ -66,7 +66,7 @@ an in-memory DHCPv4, DNS, ARP and ICMP peer. Cold PCs can use VirtIO
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `3c0ced5` or newer for the processors and checkpoints.
+directories. Use Silicon `856b6f8` or newer for the processors and checkpoints.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```

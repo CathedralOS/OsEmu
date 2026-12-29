@@ -580,6 +580,18 @@ machine settle<'m>(
     };
 }
 
+// issue() already clipped the interval to the timer and input deadlines.
+// A controller access cancels the grant by settling the deferred clocks.
+machine clock_room<'m>(
+    board: @System<'m>,
+    priority: u8,
+    clocks: u64
+) -> bool8
+    reaches none
+{
+    board.deferred != 0u64 && (board.local.tpr >> 4u8) == priority && clocks > 0u64 && clocks <= 1024u64 -| board.deferred
+}
+
 // A subclock decrements a timer at most once. Hand a possible expiry,
 // a queued vector or a priority change back to normal arbitration.
 Clock<'m> satisfies |cpu|::WindowClock<System<'m>> {
@@ -620,7 +632,7 @@ Clock<'m> satisfies |cpu|::WindowClock<System<'m>> {
     ) -> bool8
         reaches none
     {
-        let allowed: bool8 = board.deferred != 0u64 && (board.local.tpr >> 4u8) == priority && clocks > 0u64 && clocks <= 1024u64 -| board.deferred;
+        let allowed: bool8 = clock_room(@$board, priority, clocks);
         match allowed {
             true -> {
                 board.deferred = board.deferred +% clocks;
@@ -628,6 +640,31 @@ Clock<'m> satisfies |cpu|::WindowClock<System<'m>> {
             false -> {}
         };
         allowed
+    }
+
+    // Silicon checked the writable translation and excluded the physical
+    // code page. Only admit the identity bank so no alias can invalidate
+    // the running block. A refused store must consume no time or bytes.
+    machine store_block(
+        board: @mutable System<'m>,
+        priority: u8,
+        clocks: u64,
+        address: u64,
+        width: u8,
+        value: u64
+    ) -> bool8
+        reaches none
+    {
+        let valid: bool8 = clock_room(@$board, priority, clocks) && board.memory.ram.base == 0u64 && !board.memory.mask_a20 && (address & 4095u64) <= 4088u64
+            && (width == 8u8 || width == 4u8 || width == 2u8 || width == 1u8) && (ordinary(@$board, address) || conventional(@$board, address));
+        let stored: bool8 = valid && |pc|::store_word(board.memory.ram.data_bytes, address, width, value);
+        match stored {
+            true -> {
+                board.deferred = board.deferred +% clocks;
+            },
+            false -> {}
+        };
+        stored
     }
 
     machine advance(

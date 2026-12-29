@@ -92,6 +92,7 @@ machine sample(
             };
             |console|::Console::write(
                 match {
+                    gate.copy && memory -> "copy64",
                     gate.high && memory -> "memory64-high",
                     gate.high -> "cpu64-high",
                     wide && memory -> "memory64",
@@ -131,9 +132,10 @@ machine benchmark(
     reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |proc|::StandardOutput + |proc|::StandardError + |launch|::ProgramLaunch + |time_host|::TimeHost
 {
     mutable image: [u8; 65536];
-    match wide {
-        true -> |long_mode|::install(@mutable image[..], memory, count, gate.high, reject),
-        false -> {
+    match {
+        gate.copy && memory && count >= 2u32 && count % 2u32 == 0u32 -> |long_mode|::copy_chain(@mutable image[..], count, reject),
+        wide -> |long_mode|::install(@mutable image[..], memory, count, gate.high, reject),
+        _ -> {
             |rom|::install(@mutable image[..], memory, count);
             match reject {
                 true -> {
@@ -224,7 +226,8 @@ public machine main()
     mutable extra: [u8; 1];
     let kind: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable flag[..]);
     let high: bool8 = kind in |args|::ArgumentRead::Ok && kind.length == 6u64 && |slice|::bytes_equal(@flag[..6], "--high");
-    let wide: bool8 = high || kind in |args|::ArgumentRead::Ok && kind.length == 6u64 && |slice|::bytes_equal(@flag[..6], "--long");
+    let copy: bool8 = kind in |args|::ArgumentRead::Ok && kind.length == 6u64 && |slice|::bytes_equal(@flag[..6], "--copy");
+    let wide: bool8 = high || copy || kind in |args|::ArgumentRead::Ok && kind.length == 6u64 && |slice|::bytes_equal(@flag[..6], "--long");
     let index: u64 = match wide {
         true -> 2u64,
         false -> 1u64
@@ -240,10 +243,16 @@ public machine main()
     let target: bool8 = mode in |args|::ArgumentRead::Ok && mode.length == 8u64 && |slice|::bytes_equal(@flag[..8], "--target");
     let end: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(pos +% 1u64, @mutable extra[..]);
     let valid: bool8 = mode in |args|::ArgumentRead::End || ((compare || target) && end in |args|::ArgumentRead::End);
-    mutable gate: |timing|::Gate = |timing|::Gate { compare: compare, high: high, sustained: sustained, .. };
+    mutable gate: |timing|::Gate = |timing|::Gate {
+        compare: compare,
+        high: high,
+        copy: copy,
+        sustained: sustained,
+        ..
+    };
     let status: i32 = match {
         !valid -> {
-            |stderr|::ErrorConsole::write_line("usage: cpu_bench [--long|--high [--steady]] [--compare|--target]");
+            |stderr|::ErrorConsole::write_line("usage: cpu_bench [--long|--high|--copy [--steady]] [--compare|--target]");
             1i32
         },
         !(blocks? suite(@mutable gate, wide)) -> 1i32,

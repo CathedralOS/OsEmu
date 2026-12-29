@@ -146,3 +146,28 @@ These runs overwrite the corresponding 64-bit ROMs. Regenerate the
 standard images before comparing historical checkpoint hashes.
 Compare like sizes only. The larger footprint can change cache
 behavior independently of timing noise.
+
+## Unaligned copy chain
+
+Use `--copy` in place of `--long` for the same arithmetic control
+and a different memory workload. This mode overwrites the long-mode
+ROMs in the benchmark directory. Regenerate them with `--long` for
+the original integer tests. Example commands are
+
+```sh
+timeout -k 3 300 build/cpu-bench/cpu_bench --copy --steady --compare >build/copy-ab.csv
+timeout -k 3 300 build/cpu-bench/cpu_bench --copy --steady --target >build/copy-tcg.csv
+```
+
+The `copy64` rows count qwords. Each pair is one MOVUPS load and
+one MOVUPS store. The guest seeds two different 64-bit words at
+2 MiB + 1, copies them forward by 16 bytes and uses that destination
+as the next source. Every 256th vector crosses a page boundary.
+Read both halves from a fixed final address and compare them to the
+original constants. A negative control flips one high bit of the second
+expected word. Both runners must report the bad result before timing.
+
+The default measured chain copies 4 MiB. The steady chain copies
+64 MiB. This measures dependent transfers, loop overhead, page walks
+and split accesses together. It does not measure independent streams
+or the guest's general-purpose memcpy implementation.

@@ -187,21 +187,118 @@ public machine install(
             45u64
         }
     };
+    verify(rom, end, reference(memory, count, Digest { .. }), memory, reject);
+}
+
+// Count qwords for parity with the integer memory workload. Each
+// unaligned 16-byte copy reads the preceding store, including across
+// page boundaries. Read back a fixed address independent of RSI.
+public machine copy_chain(
+    rom: @mutable [u8],
+    count: u32,
+    reject: bool8
+)
+    requires rom.length == 65536u64 && count >= 2u32 && count <= 8388608u32 && count % 2u32 == 0u32
+    reaches none
+{
+    |base|::prefix(rom, true, count / 2u32);
+    paging(rom);
+    extend_map(rom, 4u64);
+    rom[0xe06f] = 2u8; // CR4.OSFXSR
+    let seed: Digest = Digest { a: 0x0102030405060708u64, b: 0xfefdfcfbfaf9f8f7u64 };
+    let code: [u8; 58] = [
+        // MOV ESI,200001h / seed both halves using MOVABS
+        0xbe,
+        1,
+        0,
+        0x20,
+        0,
+        0x48,
+        0xb8,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0x48,
+        0x89,
+        6,
+        0x48,
+        0xbb,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0x48,
+        0x89,
+        0x5e,
+        8,
+        // MOVUPS XMM0,[RSI] / MOVUPS [RSI+16],XMM0 / ADD ESI,16 / DEC ECX / JNZ
+        15,
+        0x10,
+        6,
+        15,
+        0x11,
+        0x46,
+        16,
+        0x83,
+        0xc6,
+        16,
+        0xff,
+        0xc9,
+        0x75,
+        0xf2,
+        0xbe,
+        0,
+        0,
+        0,
+        0,
+        0x48,
+        0x8b,
+        6,
+        0x48,
+        0x8b,
+        0x5e,
+        8
+    ];
+    _ = |slice|::copy_bytes_range(@code[..], rom, 0u64, 27u64, code.length);
+    |bytes|::store_u64_le(rom, 34u64, seed.a);
+    |bytes|::store_u64_le(rom, 47u64, seed.b);
+    |bytes|::store_u32_le(rom, 74u64, 0x200001u32 + count * 8u32);
+    verify(rom, 85u64, seed, true, reject);
+}
+
+machine verify(
+    rom: @mutable [u8],
+    end: u64,
+    expected: Digest,
+    memory: bool8,
+    reject: bool8
+)
+    requires rom.length == 65536u64 && end <= 128u64
+    reaches none
+{
     // Compare each full register with a MOVABS immediate, then signal the verdict.
     let finish: [u8; 46] = [
         0x48, 0xbf, 0, 0, 0, 0, 0, 0, 0, 0, 0x48, 0x39, 0xf8, 0x75, 23, 0x48, 0xbf, 0, 0, 0, 0, 0, 0, 0, 0, 0x48, 0x39, 0xfb, 0x75, 8, 0xb0, 43, 0xee, 0xb0,
         0x10, 0xe6, 0xf4, 0xf4, 0xb0, 33, 0xee, 0xb0, 0x11, 0xe6, 0xf4, 0xf4
     ];
     _ = |slice|::copy_bytes_range(@finish[..], rom, 0u64, end, finish.length);
-    let expected: Digest = reference(memory, count, Digest { .. });
     |bytes|::store_u64_le(rom, end + 2u64, expected.a);
     |bytes|::store_u64_le(rom, end + 17u64, expected.b);
     // Check the high halves independently. Leave both low halves correct.
     match reject {
         true -> {
             let index: u64 = match memory {
-                true -> 89u64,
-                false -> 54u64
+                true -> end + 24u64,
+                false -> end + 9u64
             };
             rom[index] = rom[index] ^ 0x80u8;
         },

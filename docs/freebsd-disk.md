@@ -508,3 +508,19 @@ for OSFC and
 `86875626757db07f9980dc75350c333f9b42a5fa86ffacf7ce69d7c83f3ffc04`
 for OSAD. Use the same source disk for both runs. Fresh installations
 can have different filesystem contents.
+
+An uninterrupted cold boot on OsEmu `25ff96d` with Silicon `1f8a000`
+produced exactly the same OSFC and OSAD. To reproduce it, schedule
+all three keyboard sequences relative to reset.
+
+```sh
+A=$("$KEYS" 5900000000 500000 root --compact --delay=5200000000 --enter) || exit 1
+B=$("$KEYS" 5900000000 500000 'sysctl hw.ncpu; ifconfig vtnet0' --compact --delay=5345000000 --enter) || exit 1
+C=$("$KEYS" 5900000000 500000 'ifconfig vtnet0 inet 192.0.2.2/24 up; ping -c 2 192.0.2.1' --compact --delay=5500000000 --enter) || exit 1
+"$RUN" --ram=1024 --piix-dma --net --smp=2 --progress=10000000 \
+  --save-at="$A,${B#*,},${C#*,}" --sparse=8,4096 --save-osad="$D/joint-net.osad" \
+  "$D/vars.fd" "$D/fresh-export.osad" <"$D/display.rom" \
+  >"$D/joint-net.osfc" 2>"$D/joint-net.log"
+cmp "$D/joint-net.osfc" "$D/nic-end.osfc"
+cmp "$D/joint-net.osad" "$D/nic-end.osad"
+```

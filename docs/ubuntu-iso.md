@@ -479,6 +479,16 @@ SHA-256 was
 `b00d816eefe3d24ca46d6586d006b94eab42f6a300d760a4a34553c0a34c5793`.
 The systemd network target alone does not establish connectivity.
 
+With the same CPU and PC, continue for 25,000,000,000 steps. At
+131,120,000,000 steps tty1 reported completion of cloud-config.service
+and was waiting for snapd. The disk matched `network` byte for byte.
+PIIX DMA read 123,409,406 bytes with no writes or errors. The PPM
+SHA-256 was
+`8aaf3045bc1f9262053615b261f039a61111c60342fc420913ac0bf784d18688`.
+Switch to Silicon 7e12dc4 and send Alt+F2 with
+`--save-at=350000000,0:key:17:0:1,2000000:key:6:0:1,4000000:key:6:0:0`.
+The second console reported that getty had started.
+
 ### QEMU seed control
 
 On QEMU, use `sendkey ret` at the menu and `sendkey alt-f2` after
@@ -557,8 +567,52 @@ mounting and extraction, then started installing grub-pc. At that
 point `info blockstats` showed 54,112,768 bytes read and 919,003,136
 bytes written on ide0-hd0. This checks that the offline seed can
 drive installation under TCG. Curtin subsequently reported that
-grub-pc had finished and kernel installation had started. A boot from the resulting disk is
-still needed.
+grub-pc had finished and kernel installation had started. The guest
+powered off and the monitor exited successfully.
+
+### Boot the installed disk without the ISO
+
+Use the powered-off 16 GiB raw disk from the shift=0 control.
+Keep the original unchanged. In QEMU 10.0.13 use
+
+```sh
+qemu-system-x86_64 -machine pc,accel=tcg,smm=off -cpu Haswell -m 3072 \
+  -nic none -vga std -serial file:"$D/cold.serial" -display none \
+  -boot order=c -bios "$ROM" \
+  -drive file="$D/qslow.raw",format=raw,if=ide,index=0,snapshot=on \
+  -no-reboot -monitor stdio
+```
+
+The default-clock TCG guest reported a clean ext4 filesystem on sda2
+and mounted it. It reached systemd and cloud-init. Journal flush, udev,
+time sync, name resolution and network wait all reported failures during
+startup. Some services restarted. The guest had no network adapter.
+
+Import the same raw disk with the Omega tool. With Silicon 7e12dc4,
+the e29ec60 PC and the same packed firmware as the installer, use
+the following commands. With only one drive omit `--boot`. That option
+selects between optical media and a hard disk when both are present.
+
+```sh
+set -e
+umask 077
+build/osad/osad_raw --from-raw=6144 "$D/qslow.raw" "$D/installed.osad"
+"$RUN" --ram=3072 --piix-dma --progress=10000000 --save-at=15000000000 \
+  --sparse=16,6144 --save-osad="$D/osdisk15.osad" \
+  "$D/vars.fd" "$D/installed.osad" <"$DISPLAY_ROM" \
+  >"$D/osdisk15.osfc" 2>"$D/osdisk15.log"
+"$RUN" --ram=3072 --load --frame=1 --load-osad="$D/osdisk15.osad" \
+  <"$D/osdisk15.osfc" >"$D/osdisk15.ppm" || test "$?" = 1
+```
+
+The imported disk had 33,580 allocated pages. A separate frame run
+stopped at 2.5 billion steps in long mode with a black display.
+The longer boot took 1,023 seconds including disk import into memory
+and checkpoint output. At 15 billion steps the restored console showed
+successful journal flush, swap activation and the local filesystems
+target. PIIX DMA reported 64,291,840 bytes read, 8,163,328 bytes written
+and zero errors. The resulting disk held 33,645 pages. This boot used
+neither an ISO nor a kernel override. The installer itself ran in QEMU.
 
 ## Measure descending byte transfers
 

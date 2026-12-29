@@ -438,6 +438,13 @@ had no /autoinstall.yaml. Record seed discovery, cloud-init completion
 and installer acceptance separately when comparing OsEmu with TCG.
 The warning alone does not identify which stage caused the delay.
 
+After dismissing the warning and continuing offline through the mirror
+screen, the Subiquity server logged a block probing TimeoutError. The
+guided storage API returned FAILED. The live shell still showed the
+16 GiB sda and 8 MiB sda1 in `lsblk`. A failed probe does not by itself
+establish that the guest failed to enumerate the disk. This run used
+the default QEMU clock on a busy host.
+
 ## Measure descending byte transfers
 
 During this stock BIOS boot, samples after the Enter key clustered at

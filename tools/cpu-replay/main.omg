@@ -1,3 +1,5 @@
+use {system}/arguments/arguments.omg as args;
+use {omega}/language/core/collections/slice.omg;
 use {omega}/language/core/authority/filesystem_authority.omg as access;
 use {omega}/language/core/authority/process_authority.omg as proc;
 use {omega}/language/core/process/process_exit.omg as exit;
@@ -136,25 +138,39 @@ machine workload(
 public machine main()
     blocks?
     terminates?
-    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |proc|::StandardOutput + |proc|::StandardError + |launch|::ProgramLaunch + |vm|::OsPageMemory + |exit|::ProcessExit
+    reaches |proc|::ProcessArguments + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |proc|::StandardOutput + |proc|::StandardError + |launch|::ProgramLaunch + |vm|::OsPageMemory + |exit|::ProcessExit
 {
-    let ok: bool8 = match |pages|::allocate_bytes(TOTAL) {
-        |pages|::ZeroedAllocation::<u8>::Failed -> fail("checkpoint allocation failed"),
-        |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
-            mutable buf: |pages|::PageBuffer<u8> = move storage;
-            let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buf);
-            let passed: bool8 = data.length >= TOTAL && (blocks? workload("build/cpu-bench/cpu.rom" as + |paths|::Path, 67u64, data)) && (blocks? workload(
-                "build/cpu-bench/mem.rom" as + |paths|::Path,
-                77u64,
-                data
-            )) && (blocks? workload("build/cpu-bench/cpu64.rom" as + |paths|::Path, 67u64, data)) && (blocks? workload(
-                "build/cpu-bench/mem64.rom" as + |paths|::Path,
-                77u64,
-                data
-            ));
-            |pages|::release_plain::<u8>(move buf);
-            passed
-        }
+    mutable flag: [u8; 8];
+    let mode: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable flag[..]);
+    let phases: bool8 = mode in |args|::ArgumentRead::Ok && mode.length == 8u64 && |slice|::bytes_equal(@flag[..], "--phases");
+    let end: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2u64, @mutable flag[..]);
+    let valid: bool8 = mode in |args|::ArgumentRead::End || phases && end in |args|::ArgumentRead::End;
+    let ok: bool8 = match valid {
+        false -> fail("usage: cpu_replay [--phases]"),
+        true ->
+            match |pages|::allocate_bytes(TOTAL) {
+                |pages|::ZeroedAllocation::<u8>::Failed -> fail("checkpoint allocation failed"),
+                |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
+                    mutable buf: |pages|::PageBuffer<u8> = move storage;
+                    let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buf);
+                    let passed: bool8 = match {
+                        data.length < TOTAL -> false,
+                        phases -> blocks? workload("build/cpu-bench/phases64.rom" as + |paths|::Path, |check|::PHASES, data),
+                        _ ->
+                            (blocks? workload("build/cpu-bench/cpu.rom" as + |paths|::Path, 67u64, data)) && (blocks? workload(
+                                "build/cpu-bench/mem.rom" as + |paths|::Path,
+                                77u64,
+                                data
+                            )) && (blocks? workload("build/cpu-bench/cpu64.rom" as + |paths|::Path, 67u64, data)) && (blocks? workload(
+                                "build/cpu-bench/mem64.rom" as + |paths|::Path,
+                                77u64,
+                                data
+                            ))
+                    };
+                    |pages|::release_plain::<u8>(move buf);
+                    passed
+                }
+            }
     };
     |exit|::ProcessExit::exit_process(
         match ok {

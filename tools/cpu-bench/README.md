@@ -171,3 +171,38 @@ The default measured chain copies 4 MiB. The steady chain copies
 64 MiB. This measures dependent transfers, loop overhead, page walks
 and split accesses together. It does not measure independent streams
 or the guest's general-purpose memcpy implementation.
+
+## Separate store and load timings
+
+Run `--phases` in place of `--long` to time the two passes of
+`memory64` in one boot. This mode skips the arithmetic workload and
+writes separate `phases-reject64.rom`, `phases-short64.rom` and
+`phases64.rom` files. The steady run uses `phases-steady64.rom`
+for its full trial and leaves the standard image available for
+[checkpoint replay](../cpu-replay/).
+
+```sh
+timeout -k 3 180 build/cpu-bench/cpu_bench --phases >build/phases.csv
+timeout -k 3 300 build/cpu-bench/cpu_bench --phases --steady --target >build/phases-tcg.csv
+timeout -k 3 300 build/cpu-bench/cpu_bench --phases --steady --compare >build/phases-ab.csv
+```
+
+The guest emits S on COM1 between the original loops and clears
+EAX again. It checks both full accumulators after reading the stored
+sequence. Both runners must produce exactly `MS+` or, for the
+corrupt RBX control, `MS!` with the same exit codes as `memory64`.
+Each trial yields two rows with the same startup measurement.
+
+* `store64` covers M to S. It includes the start signal, descending
+  qword stores, decrement and branch. The first writes can incur host
+  allocation and page faults.
+* `load-mix64` covers S to the verdict. It includes the count
+  reload, memory ADD, rotate, register ADD, decrement and branch
+  plus the final checks. It reads the same pages in descending order.
+
+Expect 24 data rows. Discard trial 0 and evaluate the two full-size
+medians separately. Both gates apply independently to each pass.
+No second handshake stalls the guest at S. Delayed host receipt can
+move elapsed time from the second pass to the first, especially if the
+two serial bytes are already queued when the host runs. Use the short
+rows to check for this effect and prefer steady trials for comparisons.

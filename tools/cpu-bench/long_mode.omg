@@ -110,6 +110,7 @@ public machine install(
     memory: bool8,
     count: u32,
     high: bool8,
+    phases: bool8,
     reject: bool8
 )
     requires rom.length == 65536u64 && count > 0u32 && count <= 8388608u32
@@ -178,9 +179,19 @@ public machine install(
     ];
     let end: u64 = match memory {
         true -> {
-            _ = |slice|::copy_bytes_range(@ram[..], rom, 0u64, 27u64, ram.length);
-            |bytes|::store_u32_le(rom, 41u64, count);
-            65u64
+            _ = |slice|::copy_bytes_range(@ram[..], rom, 0u64, 27u64, 13u64);
+            let reload: u64 = match phases {
+                true -> {
+                    // COM1 remains in DX. Emit S, then restore the zero accumulator.
+                    let split: [u8; 5] = [0xb0, 83, 0xee, 0x31, 0xc0];
+                    _ = |slice|::copy_bytes_range(@split[..], rom, 0u64, 40u64, split.length);
+                    45u64
+                },
+                false -> 40u64
+            };
+            _ = |slice|::copy_bytes_range(@ram[..], rom, 13u64, reload, 25u64);
+            |bytes|::store_u32_le(rom, reload + 1u64, count);
+            reload + 25u64
         },
         false -> {
             _ = |slice|::copy_bytes_range(@cpu[..], rom, 0u64, 27u64, cpu.length);

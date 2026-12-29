@@ -4,11 +4,17 @@ public data Gate {
     compare: bool8;
     high: bool8;
     copy: bool8;
+    phases: bool8;
     sustained: bool8;
-    reference: [u64; 5];
-    candidate: [u64; 5];
+    stores: Window;
+    loops: Window;
     cpu_ok: bool8;
     memory_ok: bool8;
+}
+
+public data Window {
+    reference: [u64; 5];
+    candidate: [u64; 5];
 }
 
 public machine median(
@@ -54,31 +60,52 @@ public machine record(
 )
     reaches none
 {
+    let compare: bool8 = gate.compare;
+    let passed: bool8 = match gate.phases && !memory {
+        true -> update(@mutable gate.stores, compare, trial, reference, candidate),
+        false -> update(@mutable gate.loops, compare, trial, reference, candidate)
+    };
+    match trial == 5u64 {
+        true ->
+            match memory {
+                true -> {
+                    gate.memory_ok = passed;
+                },
+                false -> {
+                    gate.cpu_ok = passed;
+                }
+            },
+        false -> {}
+    };
+}
+
+machine update(
+    window: @mutable Window,
+    compare: bool8,
+    trial: u64,
+    reference: u64,
+    candidate: u64
+) -> bool8
+    reaches none
+{
     match trial >= 1u64 && trial <= 5u64 {
         true -> {
-            gate.reference[trial - 1u64] = reference;
-            gate.candidate[trial - 1u64] = candidate;
+            window.reference[trial - 1u64] = reference;
+            window.candidate[trial - 1u64] = candidate;
         },
         false -> {}
     };
-    match trial == 5u64 {
+    let passed: bool8 = match trial == 5u64 {
         true -> {
-            let base: u64 = median(@gate.reference);
-            let elapsed: u64 = median(@gate.candidate);
-            let slack: u64 = match gate.compare {
+            let base: u64 = median(@window.reference);
+            let elapsed: u64 = median(@window.candidate);
+            let slack: u64 = match compare {
                 true -> base / 10u64,
                 false -> base
             };
-            let good: bool8 = base > 0u64 && elapsed > 0u64 && elapsed -| base <= slack;
-            match memory {
-                true -> {
-                    gate.memory_ok = good;
-                },
-                false -> {
-                    gate.cpu_ok = good;
-                }
-            };
+            base > 0u64 && elapsed > 0u64 && elapsed -| base <= slack
         },
-        false -> {}
+        false -> false
     };
+    passed
 }

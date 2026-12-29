@@ -73,3 +73,20 @@ using Omega `67a11e155d7`. Both replay tests agreed on Psi and native
 execution. Separate integration checks returned 1 for a missing
 candidate, a 65,535-byte ROM, an all-zero ROM and a valid memory
 workload substituted for the arithmetic ROM.
+
+## Replay across the store and load boundary
+
+With both executable links in place, generate the standard phase
+workload and run its replay separately.
+
+```sh
+timeout -k 3 180 build/cpu-bench/cpu_bench --phases >build/phases.csv
+timeout -k 5 300 build/cpu-replay/cpu_replay --phases
+```
+
+Require exit 0 and the single path `build/cpu-bench/phases64.rom`.
+The eight cold checkpoints must still show M during the descending
+stores. Both restored and uninterrupted runs at step 2,000,001 must
+show MS during the load and mix pass. This checks that the partially
+written array and serial history survive restore. The steady ROM uses
+a different filename because it would still be storing at that step.

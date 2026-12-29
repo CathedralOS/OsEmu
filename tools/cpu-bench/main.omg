@@ -63,8 +63,17 @@ machine sample(
     reaches |proc|::StandardOutput + |proc|::StandardError + |launch|::ProgramLaunch + |time_host|::TimeHost
 {
     let first: bool8 = trial % 2u64 == 0u64;
-    let a: |runner|::Sample = blocks? |runner|::run(first && gate.compare, first && !gate.compare, path, image, memory, reject, count > 524288u32);
-    let b: |runner|::Sample = blocks? |runner|::run(!first && gate.compare, !first && !gate.compare, path, image, memory, reject, count > 524288u32);
+    let a: |runner|::Sample = blocks? |runner|::run(first && gate.compare, first && !gate.compare, path, image, memory, gate.phases, reject, count > 524288u32);
+    let b: |runner|::Sample = blocks? |runner|::run(
+        !first && gate.compare,
+        !first && !gate.compare,
+        path,
+        image,
+        memory,
+        gate.phases,
+        reject,
+        count > 524288u32
+    );
     let reference: |runner|::Sample = match first {
         true -> a,
         false -> b
@@ -86,12 +95,14 @@ machine sample(
             |stderr|::ErrorConsole::write_line(path);
         },
         !reject -> {
-            match count == 524288u32 || count == 8388608u32 {
-                true -> |timing|::record(gate, memory, trial, reference.loop_ns, os.loop_ns),
+            match gate.phases {
+                true -> row(gate, "store64", false, count, trial, reference.startup_ns, reference.store_ns, os.startup_ns, os.store_ns),
                 false -> {}
             };
-            |console|::Console::write(
+            row(
+                gate,
                 match {
+                    gate.phases -> "load-mix64",
                     gate.copy && memory -> "copy64",
                     gate.high && memory -> "memory64-high",
                     gate.high -> "cpu64-high",
@@ -99,15 +110,15 @@ machine sample(
                     wide -> "cpu64",
                     memory -> "memory",
                     _ -> "cpu"
-                }
+                },
+                memory,
+                count,
+                trial,
+                reference.startup_ns,
+                reference.loop_ns,
+                os.startup_ns,
+                os.loop_ns
             );
-            column(count as u64);
-            column(trial);
-            column(reference.startup_ns);
-            column(reference.loop_ns);
-            column(os.startup_ns);
-            column(os.loop_ns);
-            |console|::Console::write_line("");
         },
         _ -> {}
     };
@@ -134,7 +145,7 @@ machine benchmark(
     mutable image: [u8; 65536];
     match {
         gate.copy && memory && count >= 2u32 && count % 2u32 == 0u32 -> |long_mode|::copy_chain(@mutable image[..], count, reject),
-        wide -> |long_mode|::install(@mutable image[..], memory, count, gate.high, reject),
+        wide -> |long_mode|::install(@mutable image[..], memory, count, gate.high, gate.phases, reject),
         _ -> {
             |rom|::install(@mutable image[..], memory, count);
             match reject {
@@ -163,8 +174,22 @@ machine suite(
             false -> "workload,iterations,trial,qemu_start_ns,qemu_loop_ns,osemu_start_ns,osemu_loop_ns"
         }
     );
-    let ok: bool8 = match wide {
-        true ->
+    let ok: bool8 = match {
+        gate.phases ->
+            (blocks? benchmark(gate, "build/cpu-bench/phases-reject64.rom" as + |paths|::Path, true, true, 256u32, true)) && (blocks? benchmark(
+                gate,
+                "build/cpu-bench/phases-short64.rom" as + |paths|::Path,
+                true,
+                true,
+                256u32,
+                false
+            )) && (
+                match gate.sustained {
+                    true -> blocks? benchmark(gate, "build/cpu-bench/phases-steady64.rom" as + |paths|::Path, true, true, 8388608u32, false),
+                    false -> blocks? benchmark(gate, "build/cpu-bench/phases64.rom" as + |paths|::Path, true, true, 524288u32, false)
+                }
+            ),
+        wide ->
             (blocks? benchmark(gate, "build/cpu-bench/reject64.rom" as + |paths|::Path, false, true, 256u32, true)) && (blocks? benchmark(
                 gate,
                 "build/cpu-bench/mem-reject64.rom" as + |paths|::Path,
@@ -197,7 +222,7 @@ machine suite(
                     false
                 )
             ),
-        false ->
+        _ ->
             (blocks? benchmark(gate, "build/cpu-bench/reject.rom" as + |paths|::Path, false, false, 256u32, true)) && (blocks? benchmark(
                 gate,
                 "build/cpu-bench/cpu-short.rom" as + |paths|::Path,
@@ -227,7 +252,8 @@ public machine main()
     let kind: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable flag[..]);
     let high: bool8 = kind in |args|::ArgumentRead::Ok && kind.length == 6u64 && |slice|::bytes_equal(@flag[..6], "--high");
     let copy: bool8 = kind in |args|::ArgumentRead::Ok && kind.length == 6u64 && |slice|::bytes_equal(@flag[..6], "--copy");
-    let wide: bool8 = high || copy || kind in |args|::ArgumentRead::Ok && kind.length == 6u64 && |slice|::bytes_equal(@flag[..6], "--long");
+    let phases: bool8 = kind in |args|::ArgumentRead::Ok && kind.length == 8u64 && |slice|::bytes_equal(@flag[..8], "--phases");
+    let wide: bool8 = phases || high || copy || kind in |args|::ArgumentRead::Ok && kind.length == 6u64 && |slice|::bytes_equal(@flag[..6], "--long");
     let index: u64 = match wide {
         true -> 2u64,
         false -> 1u64
@@ -247,22 +273,35 @@ public machine main()
         compare: compare,
         high: high,
         copy: copy,
+        phases: phases,
         sustained: sustained,
         ..
     };
     let status: i32 = match {
         !valid -> {
-            |stderr|::ErrorConsole::write_line("usage: cpu_bench [--long|--high|--copy [--steady]] [--compare|--target]");
+            |stderr|::ErrorConsole::write_line("usage: cpu_bench [--long|--high|--copy|--phases [--steady]] [--compare|--target]");
             1i32
         },
         !(blocks? suite(@mutable gate, wide)) -> 1i32,
         (compare || target) && (!gate.cpu_ok || !gate.memory_ok) -> {
             match !gate.cpu_ok {
-                true -> |stderr|::ErrorConsole::write_line("CPU timing gate failed"),
+                true ->
+                    |stderr|::ErrorConsole::write_line(
+                        match phases {
+                            true -> "Store timing gate failed",
+                            false -> "CPU timing gate failed"
+                        }
+                    ),
                 false -> {}
             };
             match !gate.memory_ok {
-                true -> |stderr|::ErrorConsole::write_line("Memory timing gate failed"),
+                true ->
+                    |stderr|::ErrorConsole::write_line(
+                        match phases {
+                            true -> "Load and mix timing gate failed",
+                            false -> "Memory timing gate failed"
+                        }
+                    ),
                 false -> {}
             };
             2i32
@@ -270,4 +309,31 @@ public machine main()
         _ -> 0i32
     };
     |exit|::ProcessExit::exit_process(status);
+}
+
+machine row(
+    gate: @mutable |timing|::Gate,
+    label: @[u8],
+    memory: bool8,
+    count: u32,
+    trial: u64,
+    reference_start: u64,
+    reference_loop: u64,
+    os_start: u64,
+    os_loop: u64
+)
+    reaches |proc|::StandardOutput
+{
+    match count == 524288u32 || count == 8388608u32 {
+        true -> |timing|::record(gate, memory, trial, reference_loop, os_loop),
+        false -> {}
+    };
+    |console|::Console::write(label);
+    column(count as u64);
+    column(trial);
+    column(reference_start);
+    column(reference_loop);
+    column(os_start);
+    column(os_loop);
+    |console|::Console::write_line("");
 }

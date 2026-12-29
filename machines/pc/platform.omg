@@ -598,6 +598,59 @@ machine clock_room<'m>(
 // A subclock decrements a timer at most once. Hand a possible expiry,
 // a queued vector or a priority change back to normal arbitration.
 Clock<'m> satisfies |cpu|::WindowClock<System<'m>> {
+    // The first attempt is charged. Both complete spans must stay in
+    // ordinary low RAM with no physical overlap or bus observers.
+    machine repeat_copy(
+        board: @mutable System<'m>,
+        priority: u8,
+        source: u64,
+        destination: u64,
+        count: u64
+    ) -> bool8
+        reaches none
+    {
+        let size: u64 = board.memory.ram.data_bytes.length;
+        let copied: bool8 = match count >= 8u64 && count <= 4096u64 && clock_room(@$board, priority, count - 1u64) && board.memory.ram.base == 0u64
+                && source <= size && destination <= size && count <= size - source && count <= size - destination && (source -| destination >= count
+                || destination -| source >= count) && ordinary(@$board, source +% count -% 8u64) && ordinary(@$board, destination +% count -% 8u64)
+                && source >= 0x100000u64 && destination >= 0x100000u64 {
+            true -> {
+                transfer(board.memory.ram.data_bytes, source, destination, count);
+                board.deferred = board.deferred +% (count -% 1u64);
+                true
+            },
+            false -> false
+        };
+        copied
+
+        machine transfer(
+            bytes: @mutable [u8],
+            source: u64,
+            destination: u64,
+            left: u64
+        )
+            terminates by left
+            reaches none
+        {
+            // The spans are disjoint. Overlap the last two qwords
+            // within each span to cover a non-multiple of eight.
+            let offset: u64 = left -| 8u64;
+            let from: u64 = source +% offset;
+            let to: u64 = destination +% offset;
+            match bytes.length >= 8u64 && from <= bytes.length - 8u64 && to <= bytes.length - 8u64 {
+                true -> {
+                    let word: u64 = |bytes|::load_u64_le(@bytes[..], from);
+                    |bytes|::store_u64_le(bytes, to, word);
+                },
+                false -> {}
+            };
+            transition left > 8u64 {
+                true -> transfer(bytes, source, destination, left - 8u64),
+                false -> {}
+            }
+        }
+    }
+
     // issue() has bounded the full clock window and prepared deferred
     // only when both timers and interrupts can wait. Restrict the
     // whole store span to the contiguous low bank below live BARs.
@@ -1519,7 +1572,7 @@ public machine active_cached<'m>(
     };
     let pic: bool8 = system.cores.active == 0u8 && |ports|::interrupt(@board.devices);
     let grant: |cpu|::IndexedWindow = match limit >= 128u64 && limit > window && extra.length != 0u64 && !pic && (|cpu|::register_candidate(@board.processor)
-            || |cpu|::indexed_candidate(@board.processor, @extra[..])) {
+            || board.processor.rep_progress || |cpu|::indexed_candidate(@board.processor, @extra[..])) {
         true -> quiet_slice(board, system, limit, @extra[..]),
         false -> |cpu|::IndexedWindow { .. }
     };
@@ -1608,6 +1661,11 @@ machine quiet_slice<'m>(
             board.processor.cr8 = system.local.tpr >> 4u8;
             system.deferred = 1u64;
             let success: |cpu|::IndexedWindow = match {
+                board.processor.rep_progress ->
+                    |cpu|::IndexedWindow {
+                        steps: |cpu|::try_repeat_window::<System<'m>, BankedRam::<'m>, Clock::<'m>>(@mutable board.processor, system, clocks),
+                        ..
+                    },
                 |cpu|::try_register_window::<System<'m>, BankedRam::<'m>, Clock::<'m>>(@mutable board.processor, system, clocks) ->
                     |cpu|::IndexedWindow { steps: clocks, .. },
                 _ -> |cpu|::try_indexed_window::<System<'m>,

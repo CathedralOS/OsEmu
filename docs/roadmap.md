@@ -822,3 +822,49 @@ emulators to CPUs 0 and 1. The cgroup still added 45 throttled periods,
 up from 20. Median changes of +6.6% and −0.4% leave the full-boot
 effect unresolved despite the earlier [firmware interval](cathedral.md#firmware-profile)
 improvement. Preserve both checks when changing the execution path.
+
+### Forward string transfers
+
+Run [cpu-bench](../tools/cpu-bench/#forward-string-copy) from b5a1bab
+with `--movs --steady`, once with `--compare` then three times with
+`--target`. The control runner is 5fa57ff with Silicon 38fcd85.
+The new runner resumes warm REP MOVSB spans within the earlier of
+the two page boundaries. A board grant can cover up to 4,096 clocks
+if timers, external inputs and interrupt lines permit it. The memory
+ROM SHA-256 was
+`e4afddf82d1b247a344ecf74faa6d9900330ad16cbaf118ffdaccd3dfefb1e57`.
+
+On Linux x86-64 CPU 4, Omega 67a11e155d7, QEMU 10.0.13, the cgroup
+added three throttled periods across these four commands. Times below
+are milliseconds between serial markers, excluding startup and trial 0.
+
+| 64 MiB copy | Reference trials 1–5 | OsEmu trials 1–5 | Median ratio |
+| --- | --- | --- | ---: |
+| Previous OsEmu | 2448.407, 2548.475, 2457.760, 2547.475, 2376.361 | 73.884, 80.053, 82.183, 106.487, 76.489 | 0.033× |
+| TCG 1 | 147.682, 145.227, 142.336, 146.987, 235.433 | 83.699, 77.789, 86.241, 86.302, 78.873 | 0.57× |
+| TCG 2 | 159.458, 231.345, 151.181, 154.778, 155.223 | 95.510, 93.285, 74.725, 101.300, 76.543 | 0.60× |
+| TCG 3 | 146.820, 150.230, 160.345, 159.623, 237.916 | 107.848, 92.532, 79.682, 82.029, 76.149 | 0.51× |
+
+The copy median fell 96.7%. An intermediate build restricted to
+the next PIT tick took 302.619 ms against 86.104 ms for the longer
+grants in a separate comparison. Both passed the 40 cpu-replay pairs
+against the single-step large-page control, including a restore in
+the middle of REP MOVSB. The final comparison passed the paired
+gate. All three TCG commands returned 2 because arithmetic remained
+outside 2× (37.943/16.238, 33.825/14.472 and 43.525/19.617 ms).
+These results apply to a page-dependent synthetic transfer. Overlaps
+within a granted span, debug watchpoints, cold translations and MMIO
+still require ordinary execution.
+
+A separate [Debian profile](debian.md#profile-the-next-package-retrieval)
+from the partman checkpoint produced byte-identical logs, disk and
+machine checkpoints. The machine SHA-256 was
+`68ef010db5acc665ed82f16c1b029e5de72aa0145aaa22c46f9214e2a7790bda`.
+This single pair took 16.973 and 11.563 seconds including restore and
+save. The archived Cathedral GPT cold boot also matched the original
+serial and exit logs, ending at 810,321,821 retired instructions in
+28.997 seconds. These guest runs check correctness only.
+
+Silicon 8a5e1ff passed 388 x86 comparisons. All 131 PC comparisons
+passed, including the new cases for overlap, PIT and timestamp
+accounting, and a page boundary inside a large mapping.

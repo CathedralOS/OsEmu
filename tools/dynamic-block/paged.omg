@@ -1,6 +1,6 @@
 // Only the diskless, single-CPU firmware profile uses this scheduler.
-// It has scheduled input and no DMA. Never cover a PIT tick, device event,
-// instruction fetch miss, or a page boundary with a register projection.
+// The caller clips execution at input events. Only the PC can grant
+// an interval crossing PIT ticks with interrupts and DMA excluded.
 use {osemu_pc}/pc.omg;
 use {osemu_pc}/platform.omg as cold;
 use {osemu_devices}/ports.omg;
@@ -25,9 +25,15 @@ public machine grant<'m>(
         && !system.sata_dirty && !system.audio_dirty && !system.network.resample && system.io.ready == 0u32 && system.pit_edge == board.devices.pit_edge
         && (system.io.asserted & 0xffffu32) == |pic|::asserted(@board.devices.pic) && !|ports|::interrupt(@board.devices) && |ports|::a20(@board.devices)
         && !system.memory.mask_a20 && system.memory.ram.base == 0u64;
-    transition stable {
-        true -> |live|::room(board.phase, remaining),
-        false -> 0u64
+    let limit: u64 = match remaining > 1024u64 {
+        true -> 1024u64,
+        false -> remaining
+    };
+    let extended: bool8 = stable && limit >= 128u64 && |cold|::quiet_clocks(board, system, limit);
+    transition {
+        !stable -> 0u64,
+        extended -> limit,
+        _ -> |live|::room(board.phase, remaining)
     }
 }
 

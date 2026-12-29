@@ -1517,7 +1517,7 @@ public machine active_cached<'m>(
     let pic: bool8 = system.cores.active == 0u8 && |ports|::interrupt(@board.devices);
     let grant: |cpu|::IndexedWindow = match limit >= 128u64 && limit > window && extra.length != 0u64 && !pic && (|cpu|::register_candidate(@board.processor)
             || |cpu|::indexed_candidate(@board.processor, @extra[..])) {
-        true -> quiet_slice(board, system, limit, ratio, phase, @extra[..]),
+        true -> quiet_slice(board, system, limit, @extra[..]),
         false -> |cpu|::IndexedWindow { .. }
     };
     // A normal short window fills the TLB on the new page. Try to
@@ -1534,15 +1534,58 @@ public machine active_cached<'m>(
     }
 }
 
-// Register loops and validated ordinary RAM accesses may cross PIT ticks
-// before the first possible interrupt edge, with DMA stopped. A RAM
-// grant can end early at a page boundary or the loop's last trip.
+// Caller must synchronize interrupt sources and clip to external events.
+// Only register work or validated ordinary RAM can use this interval.
+// Count additional processor clocks, excluding any already charged.
+public machine quiet_clocks<'m>(
+    board: @|pc|::Pc,
+    system: @System<'m>,
+    clocks: u64
+) -> bool8
+    reaches none
+{
+    let elapsed_pit: u64 = (elapsed(board, system) +% clocks) / period(system);
+    clocks <= 1024u64 && elapsed_pit > 0u64 && !system.cores.dual && !system.timer.enabled && system.local.current == 0u32 && !system.local.nmi_pending
+        && system.local.requested == 0u8 && system.io.ready == 0u32 && !system.sata_dirty && !system.audio_dirty && !system.network.resample && (system.ac97.pcm.control & 1u32) == 0u32
+        && (system.audio.gctl & 1u32) == 0u32 && (system.usb.host.command & 1u16) == 0u16 && board.devices.com1.count == 0u64 && board.processor.code_cache.ram_start == 0u64
+        && later(|pit|::until_irq0(@board.devices.pit), elapsed_pit) && later(|ports|::rtc_deadline(@board.devices), elapsed_pit) && later(
+        |pc|::sci_deadline(board),
+        elapsed_pit
+    )
+
+    machine later(
+        deadline: u64,
+        ticks: u64
+    ) -> bool8
+        reaches none
+    {
+        deadline == 0u64 || deadline > ticks
+    }
+}
+
+// Settle only the clocks actually used from a quiet interval. A shorter
+// run may finish before the first tick or on the final loop branch.
+public machine settle_clocks<'m>(
+    board: @mutable |pc|::Pc,
+    system: @mutable System<'m>,
+    clocks: u64
+)
+    reaches none
+{
+    let ratio: u64 = period(@$system);
+    let total: u64 = elapsed(@$board, @$system) +% clocks;
+    let ticks: u64 = total / ratio;
+    match ticks > 0u64 {
+        true -> tick(board, system, ticks),
+        false -> {}
+    };
+    set_elapsed(board, system, total & (ratio -% 1u64));
+}
+
 machine quiet_slice<'m>(
     board: @mutable |pc|::Pc,
     system: @mutable System<'m>,
     limit: u64,
-    ratio: u64,
-    phase: u64,
     extra: @[|code_cache|::Entry]
 ) -> |cpu|::IndexedWindow
     reaches none
@@ -1551,17 +1594,7 @@ machine quiet_slice<'m>(
         true -> 1024u64,
         false -> limit
     };
-    let elapsed_pit: u64 = match ratio != 0u64 {
-        true -> (phase +% clocks -% 1u64) / ratio,
-        false -> 0u64
-    };
-    let quiet: bool8 = elapsed_pit > 0u64 && clocks >= 128u64 && !system.cores.dual && !system.timer.enabled && system.local.current == 0u32 && !system.local.nmi_pending
-        && system.local.requested == 0u8 && system.io.ready == 0u32 && !system.sata_dirty && !system.audio_dirty && !system.network.resample && (system.ac97.pcm.control & 1u32) == 0u32
-        && (system.audio.gctl & 1u32) == 0u32 && (system.usb.host.command & 1u16) == 0u16 && board.devices.com1.count == 0u64 && board.processor.code_cache.ram_start == 0u64
-        && later(|pit|::until_irq0(@board.devices.pit), elapsed_pit) && later(|ports|::rtc_deadline(@board.devices), elapsed_pit) && later(
-        |pc|::sci_deadline(@$board),
-        elapsed_pit
-    );
+    let quiet: bool8 = clocks >= 128u64 && quiet_clocks(@$board, @$system, clocks - 1u64);
     let grant: |cpu|::IndexedWindow = match quiet {
         true -> {
             board.processor.cr8 = system.local.tpr >> 4u8;
@@ -1578,28 +1611,11 @@ machine quiet_slice<'m>(
         false -> |cpu|::IndexedWindow { .. }
     };
     let issued: u64 = grant.steps;
-    match issued > 0u64 && ratio > 0u64 {
-        true -> {
-            let elapsed: u64 = phase +% issued -% 1u64;
-            let ticks: u64 = elapsed / ratio;
-            match ticks > 0u64 {
-                true -> tick(board, system, ticks),
-                false -> {}
-            };
-            set_elapsed(board, system, elapsed & (ratio -% 1u64));
-        },
+    match issued > 0u64 {
+        true -> settle_clocks(board, system, issued - 1u64),
         false -> {}
     };
     grant
-
-    machine later(
-        deadline: u64,
-        ticks: u64
-    ) -> bool8
-        reaches none
-    {
-        deadline == 0u64 || deadline > ticks
-    }
 }
 
 // Called after advance and synchronize, before the active CPU executes

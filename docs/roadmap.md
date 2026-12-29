@@ -543,3 +543,13 @@ passed. With four clocks before PIT wrap, the PC test refills a
 cold data translation with a three-instruction trip. The next
 1,023-clock grant and final 54 clocks preserve the exact destination
 range, PIT phase, TSC and instruction count.
+
+### Native execution through quiet timer periods
+
+The [paged translation measurements](../tools/dynamic-block/#longer-grants-through-quiet-pit-ticks)
+cover both identity and [aliased code](../tools/cpu-bench/#nonidentity-code-mapping).
+At one million steps the shared PC timer policy reduced native calls
+from 20,730 to 976. The 50-million-step snapshots matched on both
+mappings. Compilation still costs seconds. Measure the complete serial
+interval against TCG with fresh machine state and report startup separately
+before drawing conclusions from the 30–47 ms post-promotion medians.

@@ -15,6 +15,7 @@ use {system}/console/console.omg;
 use {system}/console/stderr.omg;
 use {system}/filesystem/filesystem.omg as fs;
 use {system}/time/time_host.omg;
+use {system}/time/time.omg;
 use {system}/virtual_memory/pages.omg;
 use {system}/virtual_memory/virtual_memory.omg as vm;
 use {omega}/language/core/authority/process_authority.omg as proc;
@@ -148,6 +149,7 @@ machine continue_run<'m>(
         room == 0u64 -> 0u64,
         ticket.budget > 0u64 -> {
             let n: u64 = |imports|::native_step(entry, board, 0u64, program.table.rows[0].length, program.table.rows[0].count, ticket.branch, ticket.budget);
+            |cold|::settle_clocks(board, system, n);
             program.hits = program.hits +% 1u64;
             program.native_steps = program.native_steps +% n;
             n
@@ -184,15 +186,19 @@ machine dispatch<'m>(
             // Cold mode leaves direct-entry replay disabled. The normal
             // seeded CPU comparisons still gate the projected entry.
             let check: i32 = |imports|::compare(program, handle);
-            let name: [u8; 18] = "translated_run_v2\0";
+            let name: [u8; 18] = "translated_run_v3\0";
             let fast: |imports|::Symbol in |imports|::Entry::Loaded = |imports|::Loader::lookup(handle, @name[0]);
             let left: u64 = limit -% program.steps;
+            let start: |time|::Instant = |time|::instant_now();
             let result: i32 = match {
                 check != 0i32 -> check,
                 fast.target == (0 as address) -> 6i32,
                 left > 0u64 && continue_run(@fast, board, system, program, line, left) -> 0i32,
                 _ -> 15i32
             };
+            let end: |time|::Instant = |time|::instant_now();
+            let elapsed: |time|::Duration = |time|::instant_duration_since(@end, start);
+            field("execution ns ", elapsed.seconds *% 1000000000u64 +% (elapsed.subsecond_nanoseconds as u64));
             let closed: i32 = |imports|::Loader::unload(handle);
             match closed == 0i32 {
                 true -> result,

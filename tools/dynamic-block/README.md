@@ -71,7 +71,7 @@ RFLAGS, upper register halves, RIP and wrapping retirement counters.
 | 3 | Staging failed, including a pre-existing job |
 | 4 | Compiler launch or compilation failed |
 | 5 | Library load failed |
-| 6 | Missing v2 or unexpected v1 symbol |
+| 6 | Missing checkpoint v2 or loop v3 entry, or unexpected v1 symbol |
 | 7 | Invalid row, code, budget, length or checkpoint accepted, or unexpected state change |
 | 8 | Interpreter comparison failed |
 | 9 | Unload failed |
@@ -181,11 +181,12 @@ loop (`4801c848ffc9ebf8`) exited 13.
 
 ## Native loop dispatch
 
-The current PC path also resolves `translated_run_v2`. It passes a
+The current PC path also resolves `translated_run_v3`. It passes a
 packed request and mutable arrays of 16 GPRs and one RFLAGS word.
-In both entries bits 16 and above select the catalog row and bits 8
-through 15 hold the instruction grant. The low byte holds the code
-length for checkpoint dispatch or branch opcode for loop dispatch. A
+For loop dispatch, bits 24 and above select the catalog row, bits
+8 through 23 hold the instruction grant and the low byte holds the
+branch opcode. Checkpoint dispatch retains its v2 layout with the row
+at bit 16, an eight-bit grant at bit 8 and length in the low byte. A
 scalar mutable borrow on Omega `67a11e155d7` crashed the live test
 because the export expected a descriptor. Keep both buffers as fixed
 arrays across this ABI. The PC keeps all other CPU and board
@@ -196,8 +197,8 @@ body. Each native call executes complete trips, counting the branch on
 each trip, until the condition fails or the remaining grant is too
 small. If only the body fits, or the branch fails admission, it executes
 the body once and leaves the branch to the PC. If the body itself
-cannot run, the PC advances one step and checks again. The PIT wrap
-step always stays in the PC. The host charges the actual retired count
+cannot run, the PC advances one step and checks again. Direct-entry
+runs leave PIT wrap steps to the PC. The host charges the actual retired count
 and computes the next RIP from the live branch and resulting flags.
 
 ### Measuring warmed execution
@@ -289,11 +290,13 @@ The ordinary reset and desktop applications are unchanged.
 
 A native call requires an existing executable TLB hit and exact bytes
 in ordinary RAM. The host checks A20, live video apertures, the ISA
-hole, page boundaries, segment mode and debug state. It only grants
-whole register bodies before a PIT wrap. A pending interrupt, an active
+hole, page boundaries, segment mode and debug state. The firmware
+runner can grant up to 1,024 clocks for whole register bodies. It
+uses the PC's timer and DMA checks to cross quiet PIT ticks. A
+pending interrupt, an active
 LAPIC timer, an enabled HPET or a pending device update sends execution
-to the PC. The regular PC handles all other instructions, including the
-step at each PIT wrap. Both the interpreter and the native loop stop
+to the PC. The regular PC handles all other instructions. Both
+the interpreter and the native loop stop
 for scheduled input at the specified attempt. The timeline accepts
 COM1 and PS/2 events, up to 128 bytes for the entire `--save-at`
 argument and at most ten billion steps. This profile has no SMP,
@@ -323,7 +326,7 @@ cmp "$D/replayed.osfc" "$D/direct.osfc"
 test "$(cat "$D/verdict")" = +
 ```
 
-### Firmware verification
+### Initial firmware verification with the v2 loop ABI
 
 On Linux x86-64 with release Omega `67a11e155d7`, Silicon `1a7f4a2`
 and the reset runner from OsEmu `f9b5ed9`, all ten translator tests
@@ -407,3 +410,34 @@ baseline/optimized ratios was 1.425. The optimized host was faster in
 five pairs. Large scheduling variation on this shared machine limits
 confidence in the magnitude. This experiment measures warmed direct-entry
 translation only. It does not establish boot performance or QEMU parity.
+
+### Longer grants through quiet PIT ticks
+
+With Silicon 1a7f4a2, release Omega 67a11e155d7 and the v3 projection,
+repeat the paged test on the low and high arithmetic ROMs. At step
+1,000,003 with input `5000:serial:71`, each used 976 calls for 994,986
+steps. The previous 63-clock cap needed 20,730 calls for 927,619 steps.
+Both OSFC files matched ordinary execution, including after restoring
+and advancing another 2,000,003 steps. Both restores reached COM1
+`+`. Adding `500009:serial:83` on low RAM still matched both snapshots
+and the verdict. Pending input reduced the grants to 961,127 native
+steps in 10,904 calls. A refused input at 500,009 stopped execution
+without publishing a checkpoint.
+
+To measure a longer interval, use cpu-bench's `--long --steady` or
+`--alias --steady` cpu64.rom and run each in a fresh private directory
+as above with `--reset --save-at=50336664,5000:serial:71`. Compare
+stdout to the same schedule on osemu_reset with `--ram=64`.
+The timer starts after discovery at step 5,014, loading and seed
+checks. It ends at the step budget, after COM1 `+` and before OSFC
+serialization. The first loop trip already ran during discovery.
+
+| Mapping | Execution ms, trials 1–5 | Median ms | Median wall s |
+| --- | --- | ---: | ---: |
+| Low | 31.726, 28.764, 30.312, 46.613, 24.856 | 30.312 | 2.929 |
+| Alias | 53.450, 21.969, 27.816, 59.486, 46.616 | 46.616 | 2.974 |
+
+On shared CPU 4, all 12 runs including warm-ups took 49,345 native
+calls for 50,331,642 instructions and matched the full ordinary
+snapshot (OsEmu f9b5ed9 / Silicon 73b61a0). Wall time includes
+compilation. Compare only like timing intervals with the same RAM size.

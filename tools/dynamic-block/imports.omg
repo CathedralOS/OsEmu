@@ -167,7 +167,7 @@ public machine compare(
     let missing: Symbol in Entry::Loaded = Loader::lookup(handle, @stale[0]);
     let name: [u8; 14] = "translated_v2\0";
     let entry: Symbol in Entry::Loaded = Loader::lookup(handle, @name[0]);
-    let run_name: [u8; 18] = "translated_run_v2\0";
+    let run_name: [u8; 18] = "translated_run_v3\0";
     let fast: Symbol in Entry::Loaded = Loader::lookup(handle, @run_name[0]);
     let status: i32 = match {
         missing.target != (0 as address) || entry.target == (0 as address) || fast.target == (0 as address) -> 6i32,
@@ -314,19 +314,18 @@ public machine native_step(
     reaches |unsafe|::ForeignCodeExecution
 {
     let width: u64 = |hot|::cost(count, branch);
-    let request: u64 = (slot <<% 16u64) | (grant <<% 8u64) | (branch as u64);
+    let request: u64 = (slot <<% 24u64) | (grant <<% 8u64) | (branch as u64);
     mutable flags: [u64; 1];
     flags[0] = board.processor.rflags;
     mutable gpr: [u64; 16] = board.processor.gpr;
     let steps: u64 = Kernel::run(request, @mutable gpr, @mutable flags, entry);
-    let ok: bool8 = steps > 0u64 && steps <= grant && steps <= 63u64 && width > 0u64 && steps % width == 0u64;
-    match ok && steps <= 63u64 {
+    let ok: bool8 = steps > 0u64 && steps <= grant && steps <= 1024u64 && width > 0u64 && steps % width == 0u64;
+    match ok && steps <= 1024u64 {
         true -> {
             board.processor.gpr = gpr;
             board.processor.rflags = flags[0];
             board.processor.rip = |hot|::next(board.processor.rip, length, branch, board.processor.rflags);
             board.processor.retired = board.processor.retired +% steps;
-            board.phase = board.phase +% (steps as u8);
         },
         false -> {}
     };
@@ -360,7 +359,16 @@ machine attempt(
                 false -> 0u8
             };
             match chosen {
-                true -> native_step(entry, @mutable actual.pc, slot, n, count, branch, grant),
+                true -> {
+                    let used: u64 = native_step(entry, @mutable actual.pc, slot, n, count, branch, grant);
+                    match used > 0u64 && used <= 63u64 {
+                        true -> {
+                            actual.pc.phase = actual.pc.phase +% (used as u8);
+                        },
+                        false -> {}
+                    };
+                    used
+                },
                 false -> 1u64
             }
         },

@@ -1544,3 +1544,60 @@ is smaller than the variation between runs.
 Omega agreed on 398 x86, 98 reset CPU and 135 PC comparisons. The
 [Debian disk replay](debian.md#first-writes-and-replay) also matched
 the previous CPU across the first writes to the installation disk.
+
+### Guarded read-only loops in Alpine
+
+The [earlier trace](#multiple-loads-in-a-short-x86-loop) used full
+arithmetic flags even inside the body of the loop. For a leading CMP
+or TEST followed by JZ or JNZ, compute the zero condition directly.
+Allow only register updates and pure RAM reads with no carry inputs
+inside the loop. Execute the next comparison with full flags before
+every observable stop. If a read fails, discard the speculative
+updates and replay the trace with the ordinary operations.
+
+Use the [restored checksum runs](seabios.md#replay-a-checksum-from-the-stock-live-shell)
+and file marker described above, with the e29ec60 PC, Omega 67a11e155d7
+and CPU 4. Compare to Silicon 7d612f0. Alternate the order of each pair
+and exclude the first pair per round. All serial results and diagnostic
+logs matched. Both intermediate file checkpoints, including the profile
+and the cut inside the checksum loop, matched byte for byte.
+
+| Input | Pairs after warmup | Previous median s | Candidate median s | Candidate wins | Added throttled periods |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| File 1 | 3 | 4.619 | 3.255 | 3 | 0 |
+| File 2 | 3 | 3.431 | 3.250 | 3 | 0 |
+| File 3 | 3 | 3.159 | 3.109 | 2 | 0 |
+| 8 MiB pipe | 5 | 10.326 | 10.148 | 3 | 105 |
+
+The first file round had unusually slow baseline runs. The pipe result
+was within run-to-run variation. The prototype that still computed
+flags on memory-source arithmetic had smaller gains in two file rounds
+(2.941 to 2.921 s and 3.077 to 2.829 s). Its initial single-window test
+failed on both engines. The final version compares with single stepping
+after each returned window, including an input that crosses the last
+page-contained qword after two successful speculative iterations.
+
+One run of each steady target suite passed against TCG 10.0.13.
+The 14 ratios ranged from 0.41× (MOVS) to 1.93× (long CPU), with two
+throttled periods across the seven invocations. All 40 replay pairs
+agreed with single stepping after the LEA suite.
+
+Silicon 7e12dc4 passed 399 x86 and 135 PC comparisons. Run the
+[stock live file check](../tools/boot-bench/#repeated-file-checksum)
+on CPU 4, TCG first, then 7e12dc4, then 7d612f0. Every guest reached
+all 15 markers, including all six checksum lines. The live pass column
+is the median of five intervals after warmup. All times are seconds.
+
+| Runner | Shell prompt | Live pass | Final marker | Added throttled periods |
+| --- | ---: | ---: | ---: | ---: |
+| TCG | 25.078 | 0.092540 | 25.891 | 119 |
+| 7e12dc4 | 399.655 | 2.442621 | 419.398 | 1291 |
+| 7d612f0 | 382.804 | 2.561742 | 403.400 | 11 |
+
+The candidate reduced the median live pass by 4.65% but reached the
+prompt 4.4% later and took longer overall. One boot each with different
+throttling cannot establish a startup regression or improvement.
+The candidate still took 15.94× TCG to reach the prompt and 26.40×
+for the live pass. Next measure the cost of memory reads and per-op
+dispatch on this workload. The synthetic ratios alone cannot qualify
+the system for the 2× target.

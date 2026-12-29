@@ -1,0 +1,53 @@
+use {omega}/language/core/process/program_launch.omg as launch;
+use {system}/console_process/console_process.omg as cp;
+use {omega}/language/core/authority/filesystem_authority.omg as access;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+
+// A fresh directory is mandatory. Never fall back to a previous image.
+public machine stage(
+    source: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |access|::FilesystemMetadataQuery
+{
+    mutable scratch: [u8; 4096];
+    let created: |fs|::UnitResult = blocks? |fs|::Filesystem::create_dir("job" as + |paths|::Path);
+    let copied: bool8 = created in |fs|::UnitResult::Ok && (blocks? |fs|::Filesystem::copy(
+        "kernel/build.omg" as + |paths|::Path,
+        "job/build.omg" as + |paths|::Path,
+        @mutable scratch[..],
+        4096u64
+    )) in |fs|::IoResult::Ok && (blocks? |fs|::Filesystem::copy(
+        "kernel/main.omg" as + |paths|::Path,
+        "job/main.omg" as + |paths|::Path,
+        @mutable scratch[..],
+        4096u64
+    )) in |fs|::IoResult::Ok;
+    copied && (blocks? |fs|::Filesystem::write_all("job/generated.omg" as + |paths|::Path, source)) in |fs|::UnitResult::Ok
+}
+
+public machine build_image(
+) -> bool8
+    blocks?
+    terminates?
+    reaches |launch|::ProgramLaunch
+{
+    let arguments: [@[u8]; 4] = ["build", "--build-dir", "job/image", "job/build.omg"];
+    let env: [@[u8]; 0] = [];
+    let streams: |cp|::StdioConfig = |cp|::StdioConfig {
+        stdin: |cp|::StreamMode::Null,
+        stdout: |cp|::StreamMode::Inherit,
+        stderr: |cp|::StreamMode::Inherit
+    };
+    let spawn: |cp|::SpawnOutcome = blocks? |cp|::ConsoleProcessService::spawn("./omega", @arguments[..], "", @env[..], streams);
+    let ok: bool8 = match spawn {
+        |cp|::SpawnOutcome::Ok { child } -> {
+            let result: |cp|::WaitOutcome = blocks? |cp|::ConsoleProcessService::wait(child.process);
+            result in |cp|::WaitOutcome::Ok && result.status in |cp|::ExitStatus::Exited && result.status.code == 0u32
+        },
+        _ -> false
+    };
+    ok
+}

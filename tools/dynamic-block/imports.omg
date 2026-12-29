@@ -1,0 +1,187 @@
+use oracle.omg;
+use {silicon_x86}/checkpoint.omg as save;
+use {silicon_x86}/cpu.omg;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/memory/c_layout.omg;
+use {omega}/language/core/memory/layout.omg;
+use {omega}/language/core/types/reflect.omg;
+use {omega}/language/core/memory/unsafe.omg;
+use {omega}/language/core/authority/native_execution_authority.omg as native;
+use {system}/calling/calling.omg as abi;
+use {system}/calling/platforms/linux/x86_64/calling.omg as amd;
+// dlsym returns a single address in the native return register. Keep
+// provenance on that word and keep the library live through the final call.
+public data Entry {
+    target: address;
+}
+public data Symbol = |c_layout|::CLayout<Entry>;
+public domain Entry::Loaded access |layout|::IssuedBy<|reflect|::callable(Loader::lookup)>;
+boundary trait Loader {
+    machine load(
+        name: @u8,
+        flags: i32
+    ) -> u64
+        reaches |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad;
+
+    machine lookup(
+        handle: u64,
+        name: @u8
+    ) -> Symbol in Entry::Loaded
+        reaches |unsafe|::ForeignCodeExecution;
+
+    machine unload(
+        handle: u64
+    ) -> i32
+        reaches |unsafe|::ForeignCodeExecution;
+}
+
+// The last formal chooses the callee; the preceding formals use the ordinary C ABI.
+machine plan_dispatch_last_parameter<const BasePolicy: |abi|::CallingPolicy>(
+    signature: |abi|::BoundarySignature
+) -> |abi|::BoundaryPlanResult {
+    let outcome: |abi|::BoundaryPlanResult = match signature.parameter_count == 4 && signature.native_parameter_count == signature.parameter_count {
+        true -> {
+            let dispatch_ordinal: u64 = signature.parameter_count - 1;
+            mutable forwarded_signature: |abi|::BoundarySignature = signature;
+            forwarded_signature.parameter_count = dispatch_ordinal;
+            forwarded_signature.native_parameter_count = dispatch_ordinal;
+            let native_plan: |abi|::BoundaryPlanResult = BasePolicy::plan(forwarded_signature);
+            match native_plan {
+                |abi|::BoundaryPlanResult::Accepted { plan } -> {
+                    mutable adjusted_plan: |abi|::BoundaryEntryPlan = plan;
+                    adjusted_plan.table_arguments = |abi|::TableArguments::DispatchOnly {
+                        parameter: signature.native_parameters[dispatch_ordinal].identity
+                    };
+                    |abi|::BoundaryPlanResult::Accepted { plan: adjusted_plan }
+                },
+                |abi|::BoundaryPlanResult::Rejected { reason } -> |abi|::BoundaryPlanResult::Rejected { reason: reason }
+            }
+        },
+        false ->
+            |abi|::BoundaryPlanResult::Rejected {
+                reason: |abi|::CallingPolicyRejection {
+                    reason: "expected three arguments and a symbol" as + |abi|::Utf8
+                }
+            }
+    };
+    outcome
+}
+
+X64Calling satisfies |abi|::CallingPolicy {
+    machine plan(
+        signature: |abi|::BoundarySignature
+    ) -> |abi|::BoundaryPlanResult {
+        plan_dispatch_last_parameter::<|amd|::LinuxX86_64CCalling>(signature)
+    }
+}
+
+boundary trait Kernel: |abi|::Calling<X64Calling> {
+    machine invoke(
+        request: u64,
+        image: @mutable [u8; 2048],
+        bytes: @[u8; 64],
+        table: @Symbol in Entry::Loaded
+    ) -> u64
+        reaches |unsafe|::ForeignCodeExecution;
+}
+
+machine exercise(
+    entry: @Symbol in Entry::Loaded,
+    board: @mutable |oracle|::Board,
+    length: u64,
+    count: u64,
+    remaining: u64
+) -> bool8
+    requires count > 0u64 && count <= 16u64 && length > 0u64 && length <= 64u64
+    terminates by remaining
+    reaches |unsafe|::ForeignCodeExecution
+{
+    mutable expected: |cpu|::Cpu = |cpu|::create(0u64);
+    let seed: u64 = remaining *% 0x9E3779B97F4A7C15u64;
+    |oracle|::seed(@mutable expected, 0u64, seed);
+    expected.rflags = 2u64 | (seed & 0x10ed5u64);
+    expected.retired = 0xffffffffffffffffu64 -% remaining;
+    mutable actual: [u8; 2048];
+    mutable reference: [u8; 2048];
+    let saved: bool8 = |save|::save(@expected, @mutable actual[..]) == |save|::Status::Ok;
+    let request: u64 = (count <<% 8u64) | length;
+    let ran: bool8 = saved && Kernel::invoke (request, @mutable actual, @board.bytes, entry) == 0u64;
+    let ok: bool8 = ran && |oracle|::interpret(@mutable expected, board, count, length) && |save|::save(@expected, @mutable reference[..]) == |save|::Status::Ok
+        && |slice|::bytes_equal(@reference[..], @actual[..]);
+    transition {
+        !ok -> false,
+        remaining == 0u64 -> true,
+        _ -> exercise(entry, board, length, count, remaining - 1u64)
+    }
+}
+
+machine rejects(
+    entry: @Symbol in Entry::Loaded,
+    code: @[u8; 64],
+    length: u64,
+    count: u64
+) -> bool8
+    requires count > 0u64 && count <= 16u64 && length > 0u64 && length <= 64u64
+    reaches |unsafe|::ForeignCodeExecution
+{
+    mutable image: [u8; 2048];
+    let state: |cpu|::Cpu = |cpu|::create(0u64);
+    let saved: bool8 = |save|::save(@state, @mutable image[..]) == |save|::Status::Ok;
+    let original: [u8; 2048] = image;
+    mutable changed: [u8; 64] = $code;
+    changed[length - 1u64] = changed[length - 1u64] ^ 1u8;
+    let request: u64 = (count <<% 8u64) | length;
+    let stale: u64 = Kernel::invoke (request, @mutable image, @changed, entry);
+    let short: u64 = Kernel::invoke (request -% 256u64, @mutable image, code, entry);
+    let oversized: u64 = Kernel::invoke (255u64, @mutable image, code, entry);
+    let unchanged: bool8 = |slice|::bytes_equal(@original[..], @image[..]);
+    image[0] = image[0] ^ 1u8;
+    let corrupt: u64 = Kernel::invoke (request, @mutable image, code, entry);
+    saved && stale == 1u64 && short == 1u64 && oversized == 2u64 && unchanged && corrupt == 2u64
+}
+
+machine compare(
+    handle: u64,
+    board: @mutable |oracle|::Board,
+    length: u64,
+    count: u64
+) -> i32
+    requires count > 0u64 && count <= 16u64 && length > 0u64 && length <= 64u64
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let stale: [u8; 14] = "translated_v0\0";
+    let missing: Symbol in Entry::Loaded = Loader::lookup(handle, @stale[0]);
+    let name: [u8; 14] = "translated_v1\0";
+    let entry: Symbol in Entry::Loaded = Loader::lookup(handle, @name[0]);
+    let status: i32 = match {
+        missing.target != (0 as address) || entry.target == (0 as address) -> 6i32,
+        !rejects(@entry, @board.bytes, length, count) -> 7i32,
+        !exercise(@entry, board, length, count, 255u64) -> 8i32,
+        _ -> 0i32
+    };
+    status
+}
+
+public machine verify(
+    board: @mutable |oracle|::Board,
+    length: u64,
+    count: u64
+) -> i32
+    requires count > 0u64 && count <= 16u64 && length > 0u64 && length <= 64u64
+    reaches |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad
+{
+    let path: [u8; 29] = "./job/image/libtranslated.so\0";
+    let handle: u64 = Loader::load(@path[0], 2i32);
+    let status: i32 = match handle != 0u64 {
+        true -> {
+            let comparison: i32 = compare(handle, board, length, count);
+            let code: i32 = Loader::unload(handle);
+            match code == 0 {
+                true -> comparison,
+                false -> 9i32
+            }
+        },
+        false -> 5i32
+    };
+    status
+}

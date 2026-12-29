@@ -1,0 +1,47 @@
+use imports.omg;
+use oracle.omg;
+use compile.omg;
+use hex.omg;
+use {silicon_x86_translate}/admit.omg;
+use {silicon_x86_translate}/emit.omg;
+use {system}/arguments/arguments.omg as args;
+use {omega}/language/core/authority/process_authority.omg as proc;
+use {omega}/language/core/authority/filesystem_authority.omg as access;
+use {omega}/language/core/process/program_launch.omg as launch;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {omega}/language/core/authority/native_execution_authority.omg as native;
+use {omega}/language/core/memory/unsafe.omg;
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |proc|::ProcessArguments + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |access|::FilesystemMetadataQuery + |launch|::ProgramLaunch + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad + |exit|::ProcessExit
+{
+    mutable input: [u8; 128];
+    mutable extra: [u8; 1];
+    let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable input[..]);
+    let end: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2u64, @mutable extra[..]);
+    mutable board: |oracle|::Board = |oracle|::Board { .. };
+    let length: u64 = match arg in |args|::ArgumentRead::Ok && arg.length <= 128u64 && end in |args|::ArgumentRead::End && |hex|::parse(
+            @input[..arg.length],
+            @mutable board.bytes,
+            0u64
+        ) {
+        true -> arg.length >> 1u64,
+        false -> 0u64
+    };
+    mutable out: |emit|::Module = |emit|::Module { .. };
+    let status: i32 = match length > 0u64 && length <= 64u64 {
+        false -> 1i32,
+        true -> {
+            let r: |admit|::Report = |emit|::append(@mutable out, 0u64, @board.bytes[..length]);
+            match {
+                r.status != |admit|::Status::Ok || r.count == 0u64 || r.count > 16u64 || out.used == 0u64 || out.used >= 65536u64 -> 2i32,
+                !(blocks? |compile|::stage(@out.bytes[..out.used])) -> 3i32,
+                !(blocks? |compile|::build_image()) -> 4i32,
+                _ -> |imports|::verify(@mutable board, length, r.count)
+            }
+        }
+    };
+    |exit|::ProcessExit::exit_process(status);
+}

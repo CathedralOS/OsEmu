@@ -1,0 +1,64 @@
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use {silicon_x86}/cpu.omg;
+
+// A fault-only data bus makes accidental memory accesses observable.
+public data Board {
+    bytes: [u8; 64];
+}
+Fetch satisfies |bus|::HardwareBus64<Board> {
+    machine read64(
+        board: @mutable Board,
+        access: |bus|::BusAccess64
+    ) -> |bus|::BusReadResult64
+        reaches none
+    {
+        let p: u64 = access.address;
+        transition {
+            access.kind != |bus|::BusAccessKind::InstructionFetch -> |bus|::fault_read64(|fault|::HardwareFaultKind::UnmappedRead, 0u64, 0u32),
+            p < 64u64 && access.width == |bus|::BusWidth::Byte8 -> |bus|::ok_read64(board.bytes[p] as u64, 0u32),
+            _ -> |bus|::fault_read64(|fault|::HardwareFaultKind::UnmappedInstructionFetch, 0u64, 0u32)
+        }
+    }
+
+    machine write64(
+        board: @mutable Board,
+        access: |bus|::BusAccess64,
+        value: u64
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
+    }
+}
+
+public machine seed(
+    s: @mutable |cpu|::Cpu,
+    index: u64,
+    value: u64
+)
+    requires index < 16u64
+    terminates by 16u64 - index
+    reaches none
+{
+    s.gpr[index] = value;
+    s.xmm_lo[index] = value ^ 0xa5a5u64;
+    s.xmm_hi[index] = value ^ 0x5a5au64;
+    transition index < 15u64 {
+        true -> seed(s, index + 1u64, value *% 6364136223846793005u64 +% 1442695040888963407u64),
+        false -> {}
+    }
+}
+
+public machine interpret(
+    state: @mutable |cpu|::Cpu,
+    board: @mutable Board,
+    count: u64,
+    length: u64
+) -> bool8
+    requires count > 0u64
+    reaches none
+{
+    let result: |cpu|::Exit = |cpu|::run::<Board, Fetch>(state, board, count);
+    result in |cpu|::Exit::Budget && state.rip == length
+}

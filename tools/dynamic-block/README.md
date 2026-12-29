@@ -396,13 +396,23 @@ The CPU declines split-page and noncanonical operands. The interpreter
 handles misses and faults, including page-table side effects.
 
 The projected entry receives a freshly read value. It cannot access
-guest RAM through the ABI. These blocks issue once, without branch
-fusion. Stores and following branches use the regular PC. The v2
-checkpoint entry refuses memory rows because it has no RAM input.
-Before dispatch the host compares 256 seeded projected results with
-the interpreter. Its test bus allows exactly one read of the expected
-width at linear 4096 and refuses writes. The base register is prepared
-so the instruction's displacement resolves to that address.
+guest RAM through the ABI. A block that changes its address register
+runs once. If the address is invariant and the next two live bytes
+are a short conditional jump to the start of the block, the host can
+also grant the branch and further complete trips. The PC excludes
+DMA, other CPUs and interrupt deadlines for the whole grant. Stores
+still use the regular PC. The checkpoint entry refuses memory rows
+because it has no RAM input.
+
+Before dispatch the host compares 256 seeded straight-line results
+with the interpreter. Its test bus allows exactly one read per trip
+of the expected width at linear 4096 and refuses writes. The base
+register is prepared so the displacement resolves to that address.
+For invariant bodies with room for a jump in the 64-byte verifier
+buffer, another 256 cases cover all short conditions and varying
+budgets. The interpreter executes both the body and the branch and
+determines when to exit. The host checks the instruction count and
+all 2,048 bytes of CPU state.
 
 To exercise this path use the same recipe above with
 [`cpu_bench --load`](../cpu-bench/#read-after-write) in place of
@@ -426,6 +436,31 @@ startup and compilation. Native dispatch still returns to the PC for
 the store and branch on every iteration. See the [reset runner
 comparison](../../docs/roadmap.md#forwarding-stores-to-loads) for a
 faster implementation of this workload.
+
+### Reusing an invariant RAM operand
+
+Repeat the paged firmware comparison with the 524,288-trip
+[`--invariant` ROM](../cpu-bench/#fixed-address-read-loop). Its SHA-256
+is `1830d8b399a80e744310e0f789cdba8748c0d781b344fde4731ea9e3127b0a23`.
+The back edge targets MOV at 0x6024. The initial store is outside
+the loop. With Silicon 1323c23 and release Omega 67a11e155d7, the
+host discovered this row at step 5,016. Through step 1,000,003 the
+single-use translator made 165,830 calls for 829,150 instructions.
+The repeating entry made 61 calls for 994,986 instructions. Both
+matched a single-step PC. The OSFC SHA-256 was
+`75efdb9f5601d9c0d078608172bcce5f24f356c21d8a467020bbb354c5de6a83`.
+Restoring for another 2,000,003 attempts matched uninterrupted
+single stepping with SHA-256
+`54848ec1550d28a7d1064d956380c041b44a72c520c8c876a627201d42439eb6`.
+The serial verdict was `+`.
+
+Repeat with `--load --steady` and allow 65,000,000 steps for the
+last command. Here the branch targets the store before MOV, so the
+translator again made 142,139 calls for 710,695 instructions. Both
+checkpoints matched single stepping and the guest returned `+`.
+Generated modules containing only RAM rows emitted an unused
+`guard` import warning. Both paths passed all nine host tests and
+the benchmark package passed all 18 comparisons.
 
 ### Initial firmware verification with the v2 loop ABI
 

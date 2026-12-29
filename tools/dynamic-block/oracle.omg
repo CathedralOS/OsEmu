@@ -2,7 +2,7 @@ use {silicon_core}/bus.omg;
 use {silicon_core}/fault.omg;
 use {silicon_x86}/cpu.omg;
 
-// The optional operand permits exactly one read at the seeded address.
+// The optional operand permits exactly one read per trip at the seeded address.
 public data Board {
     bytes: [u8; 64];
     width: u8;
@@ -72,4 +72,30 @@ public machine interpret(
 {
     let result: |cpu|::Exit = |cpu|::run::<Board, Fetch>(state, board, count);
     result in |cpu|::Exit::Budget && state.rip == length
+}
+
+// Run the actual conditional instruction after every body. Supply a
+// fresh read on every trip and stop at fallthrough or a short budget.
+public machine read_trips(
+    state: @mutable |cpu|::Cpu,
+    board: @mutable Board,
+    width: u8,
+    cost: u64,
+    end: u64,
+    left: u64,
+    done: u64
+) -> u64
+    requires cost > 0u64 && cost <= left
+    terminates by left
+    reaches none
+{
+    board.width = width;
+    let result: |cpu|::Exit = |cpu|::run::<Board, Fetch>(state, board, cost);
+    transition {
+        !(result in |cpu|::Exit::Budget) || board.width != 0u8 -> 0u64,
+        state.rip == end -> done +% cost,
+        state.rip == 0u64 && left - cost >= cost -> read_trips(state, board, width, cost, end, left - cost, done +% cost),
+        state.rip == 0u64 -> done +% cost,
+        _ -> 0u64
+    }
 }

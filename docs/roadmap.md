@@ -11,7 +11,7 @@ qualify a machine.
 | Workload | Evidence | Next gate |
 | --- | --- | --- |
 | Reset and ISOLINUX | [Cold boot benchmark](../tools/boot-bench/) | [Descending fills](#descending-byte-fills-in-cold-firmware) improved time to the prompt. Reach 5× TCG, then 2×. Preserve serial, exceptions, interrupt timing and checkpoints. |
-| x86 execution | [32-bit and 64-bit loops](../tools/cpu-bench/), Silicon byte-fetch oracle and guarded short decode cache | The [paired translations](#native-repeat-with-reduced-contention) beat TCG on one synthetic arithmetic loop. [Register and indexed reductions](#register-and-indexed-reductions) improved the default runner. [Ordered vector copies](#ordered-vector-copies) reached 1.20–1.28× TCG. [Batched qword updates and Linux guest RAM](#batched-qword-updates-and-linux-guest-ram) passed the six steady suites. [Protected-mode reductions](#unpaged-32-bit-register-and-indexed-loops) passed the short ROM gates. [Scaled address calculations](#reusing-decoded-address-arithmetic) passed in the default runner. [Native MOVZX](../tools/dynamic-block/#low-byte-extraction-from-alpine) passed direct-entry checks. [Guarded native loads](../tools/dynamic-block/#guarded-loads-from-paged-ram) passed replay. [Store forwarding](#forwarding-stores-to-loads) closed the gap for one loop. Reduce native returns to the PC. |
+| x86 execution | [32-bit and 64-bit loops](../tools/cpu-bench/), Silicon byte-fetch oracle and guarded short decode cache | The [paired translations](#native-repeat-with-reduced-contention) beat TCG on one synthetic arithmetic loop. [Register and indexed reductions](#register-and-indexed-reductions) improved the default runner. [Ordered vector copies](#ordered-vector-copies) reached 1.20–1.28× TCG. [Batched qword updates and Linux guest RAM](#batched-qword-updates-and-linux-guest-ram) passed the six steady suites. [Protected-mode reductions](#unpaged-32-bit-register-and-indexed-loops) passed the short ROM gates. [Scaled address calculations](#reusing-decoded-address-arithmetic) passed in the default runner. [Native MOVZX](../tools/dynamic-block/#low-byte-extraction-from-alpine) passed direct-entry checks. [Guarded native loads](../tools/dynamic-block/#guarded-loads-from-paged-ram) passed replay. [Store forwarding](#forwarding-stores-to-loads) closed the gap for one loop. [Native back edges](#native-back-edges-with-timers-and-ram) beat TCG on two loop intervals. Batch observable RAM effects safely and reduce compilation cost. |
 | Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md) | [Read loops across timer intervals](#resuming-read-loops-between-timer-deadlines) took 31.96× TCG on live file checksums. Profile data access and verify persistent writes across a power cycle. |
 | Ubuntu | [Stock BIOS menu](ubuntu-iso.md#stock-bios-boot-with-a-nocloud-disk) matched TCG outside the countdown. [OsEmu read the seed instance ID and hostname](ubuntu-iso.md#casper-and-seed-discovery). [Login, kernel and root mount matched TCG](ubuntu-iso.md#verify-the-installed-ubuntu-account) on a TCG-installed disk. | Complete installation entirely on OsEmu and verify persistence across a fresh cold boot. |
 | Debian | [BIOS menu and installer language screen](debian.md#reach-the-debian-installer) matched QEMU. The [offline installer](debian.md#configure-an-isolated-installation-from-the-shell) retrieved packages from CD and [replayed partition writes](debian.md#first-writes-and-replay). Base installation reached 48%. | Finish installation and verify boot from disk. |
@@ -1804,3 +1804,35 @@ The restored command took 9.7% and 13.1% less time. These measurements
 include restore. All 404 x86 tests agreed between Psi and native. The
 serialized CPU comparisons used identical TLB and cache settings for
 single stepping and accelerated execution.
+
+### Native back edges with timers and RAM
+
+The [native host](../tools/dynamic-block/#reusing-an-invariant-ram-operand)
+now reuses a RAM operand across a short conditional back edge if the
+entire body preserves its address. The PC checks the current load and
+code translations, exact body and branch bytes, and timer deadlines
+before each call. In 1,000,003 attempts on the fixed-address ROM the
+native call count fell from 165,830 to 61, with identical checkpoints.
+Changing the branch to include the store still requires a new read.
+
+Use the [paired native protocol](../tools/cpu-bench/#paired-translated-arithmetic)
+with Silicon 1323c23, release Omega 67a11e155d7, QEMU TCG 10.0.13 and
+the PC timer changes above. Run the three suites in order on CPU 4
+in fresh private directories. One throttled period occurred during
+timers. All positive and negative controls passed. Each column is a
+separate median in milliseconds across trials 1–5 for 8,388,608
+iterations. Total is the sum of startup and loop time in each trial
+before taking the median. It includes discovery, compilation, loading
+and verification for OsEmu.
+
+| Suite | TCG loop | Native loop | Ratio | TCG total | Native total | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| invariant | 18.352 | 6.593 | 0.36× | 54.374 | 1511.689 | 27.80× |
+| timers | 12.825 | 9.131 | 0.71× | 49.915 | 1545.943 | 30.97× |
+| load | 22.952 | 4494.158 | 195.80× | 108.440 | 6121.087 | 56.45× |
+
+Two execution intervals beat TCG. None of the totals met 2×.
+For the load case the [ordinary runner](#forwarding-stores-to-loads)
+already batches stores to one location. Extend native admission to
+cover the complete loop only when intermediate writes cannot be
+observed. Separately reduce the cost of compiling a single short body.

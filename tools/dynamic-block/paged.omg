@@ -130,13 +130,14 @@ public data Ticket {
     loaded: u64;
 }
 
-// The positive data translation authorizes only this read. Do not
-// retain the value across calls or give the library a pointer to RAM.
+// A read-only loop can reuse this projection for the duration of
+// the quiet grant if every trip uses the same effective address.
 machine operand<'m>(
     board: @|pc|::Pc,
     system: @|cold|::System<'m>,
     row: @|catalog|::Block,
     code: @[u8],
+    branch: u8,
     budget: u64
 ) -> Ticket
     reaches none
@@ -144,14 +145,23 @@ machine operand<'m>(
     let p: u64 = |guard|::load(@board.processor, row, code, budget);
     let safe: bool8 = plain(system, p);
     let ram: @[u8] = @system.memory.ram.data_bytes[..];
+    let grant: u64 = match branch != 0u8 {
+        true -> budget,
+        false -> row.count
+    };
     let result: Ticket = match {
         !safe -> Ticket { .. },
-        row.load_width == 4u8 && p < ram.length && ram.length - p >= 4u64 -> Ticket {
-                budget: row.count,
-                loaded: |bytes|::load_u32_le(ram, p) as u64,
-                ..
+        row.load_width == 4u8 && p < ram.length && ram.length - p >= 4u64 ->
+            Ticket {
+                budget: grant,
+                branch: branch,
+                loaded: |bytes|::load_u32_le(ram, p) as u64
             },
-        row.load_width == 8u8 && p < ram.length && ram.length - p >= 8u64 -> Ticket { budget: row.count, loaded: |bytes|::load_u64_le(ram, p), .. },
+        row.load_width == 8u8 && p < ram.length && ram.length - p >= 8u64 -> Ticket {
+                budget: grant,
+                branch: branch,
+                loaded: |bytes|::load_u64_le(ram, p)
+            },
         _ -> Ticket { .. }
     };
     result
@@ -170,14 +180,14 @@ public machine authorize<'m>(
     let end: u64 = address +% row.length;
     let good: bool8 = board.processor.rip == row.ip && row.count >= 2u64 && row.length <= 64u64 && address < end && end <= system.memory.ram.data_bytes.length
         && |guard|::mapped(@board.processor, address, @system.memory.ram.data_bytes[address..end], @row.bytes[..row.length], budget, row.count);
-    let branch: u8 = match good && row.load_width == 0u8 && budget > row.count && row.length +% 2u64 <= 4096u64 - (address & 4095u64) && end < system.memory.ram.data_bytes.length
-            && end + 1u64 < system.memory.ram.data_bytes.length {
+    let branch: u8 = match good && (row.load_width == 0u8 || row.load_invariant) && budget > row.count && row.length +% 2u64 <= 4096u64 - (address & 4095u64)
+            && end < system.memory.ram.data_bytes.length && end + 1u64 < system.memory.ram.data_bytes.length {
         true -> |hot|::edge(row.length, system.memory.ram.data_bytes[end], system.memory.ram.data_bytes[end + 1u64]),
         false -> 0u8
     };
     transition {
         !good -> Ticket { .. },
         row.load_width == 0u8 -> Ticket { budget: budget, branch: branch, .. },
-        _ -> operand(board, system, row, @system.memory.ram.data_bytes[address..end], budget)
+        _ -> operand(board, system, row, @system.memory.ram.data_bytes[address..end], branch, budget)
     }
 }

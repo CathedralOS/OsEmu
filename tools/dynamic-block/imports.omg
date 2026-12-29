@@ -483,13 +483,33 @@ machine exercise_load(
     mutable pc: |pc|::Pc = |pc|::power_on_with_ram(64u64);
     pc.processor = expected;
     let count: u64 = row.count;
-    let used: u64 = native_step(fast, @mutable pc, slot, row.length, count, 0u8, count, board.value);
+    // Check every short Jcc against the interpreter in addition to the
+    // straight-line cases. Vary the unused tail below one whole trip.
+    let n: u64 = row.length;
+    let branch: u8 = match remaining >= 256u64 && row.load_invariant && n > 0u64 && n <= 62u64 {
+        true -> {
+            let opcode: u8 = 0x70u8 | ((remaining & 15u64) as u8);
+            board.bytes[n] = opcode;
+            board.bytes[n + 1u64] = 0u8 -% ((n + 2u64) as u8);
+            opcode
+        },
+        false -> 0u8
+    };
+    let cost: u64 = |hot|::cost(count, branch);
+    let grant: u64 = match branch != 0u8 && cost > 0u64 {
+        true -> (2u64 +% ((remaining >> 4u64) & 7u64)) *% cost +% (remaining % cost),
+        false -> count
+    };
+    let used: u64 = native_step(fast, @mutable pc, slot, n, count, branch, grant, board.value);
+    let reference_steps: u64 = match {
+        branch != 0u8 && cost > 0u64 && cost <= grant -> |oracle|::read_trips(@mutable expected, board, row.load_width, cost, n +% 2u64, grant, 0u64),
+        branch == 0u8 && count > 0u64 && |oracle|::interpret(@mutable expected, board, count, n) -> count,
+        _ -> 0u64
+    };
     mutable actual: [u8; 2048];
     mutable reference: [u8; 2048];
-    let ok: bool8 = count > 0u64 && used == count && |oracle|::interpret(@mutable expected, board, count, row.length) && board.width == 0u8 && |save|::save(
-        @expected,
-        @mutable reference[..]
-    ) == |save|::Status::Ok && |save|::save(@pc.processor, @mutable actual[..]) == |save|::Status::Ok && |slice|::bytes_equal(@reference[..], @actual[..]);
+    let ok: bool8 = used > 0u64 && used == reference_steps && board.width == 0u8 && |save|::save(@expected, @mutable reference[..]) == |save|::Status::Ok
+        && |save|::save(@pc.processor, @mutable actual[..]) == |save|::Status::Ok && |slice|::bytes_equal(@reference[..], @actual[..]);
     transition {
         !ok -> false,
         remaining == 0u64 -> true,
@@ -516,7 +536,16 @@ machine verify_rows(
                 n == 0u64 || n > 64u64 || count == 0u64 || count > 16u64 -> 7i32,
                 !rejects(entry, slot, @board.bytes, n, count) -> 7i32,
                 table.rows[slot].load_width != 0u8 ->
-                    match exercise_load(fast, slot, @table.rows[slot], @mutable board, 255u64) {
+                    match exercise_load(
+                            fast,
+                            slot,
+                            @table.rows[slot],
+                            @mutable board,
+                            match table.rows[slot].load_invariant && n <= 62u64 {
+                                true -> 511u64,
+                                false -> 255u64
+                            }
+                        ) {
                         true -> 0i32,
                         false -> 8i32
                     },

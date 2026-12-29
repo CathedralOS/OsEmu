@@ -250,6 +250,32 @@ medians. Both miss the 2x gate.
 | cpu64-alias | 233.380 | 14.708 | 15.87 |
 | memory64-alias | 661.335 | 114.329 | 5.78 |
 
+### Dependent address calculations
+
+Use `--lea` in place of `--long`. This replaces the CPU loop with
+two address calculations, ROL, DEC and JNZ. The memory ROM remains
+the ordinary long-mode workload. The first LEA has an eight-byte
+encoding and a scaled index, like the [Debian installer example](../dynamic-block/#address-arithmetic-sampled-in-debian).
+The second uses a signed byte displacement. Both destinations are
+also inputs. Start RAX and RBX at zero with RCX holding the trip count.
+
+```asm
+loop:
+    lea rax, [rax + rcx*8 + 0x3000]
+    lea rbx, [rax + rbx*2 - 128]
+    rol rax, 7
+    dec rcx
+    jnz loop
+```
+
+The addresses are arithmetic results. The loop never dereferences
+them. The ROM checks both full registers against an Omega reference.
+Run `--lea --steady --target` for the reset runner. Use the paired
+instructions below with `--lea --steady --native` for dynamic compilation.
+Keep the startup columns since only the latter includes a fresh build.
+The CPU rows are labelled `lea64` and `native64-lea` respectively.
+The suite rewrites the same ROM paths as `--long`.
+
 ### Paired translated arithmetic
 
 `--long --steady --native` measures the [dynamic host](../dynamic-block/)

@@ -201,6 +201,42 @@ public machine install(
     verify(rom, end, reference(memory, count, Digest { .. }), memory, reject);
 }
 
+// Both destinations alias address inputs. The second calculation
+// consumes the first result before ROL changes it for the next trip.
+public machine addresses(
+    rom: @mutable [u8],
+    count: u32,
+    reject: bool8
+)
+    requires rom.length == 65536u64 && count > 0u32 && count <= 8388608u32
+    reaches none
+{
+    |base|::prefix(rom, false, count);
+    paging(rom);
+    // LEA RAX,[RAX+RCX*8+3000h] / LEA RBX,[RAX+RBX*2-128]
+    // ROL RAX,7 / DEC RCX / JNZ
+    let body: [u8; 22] = [
+        0x48, 0x8d, 0x84, 0xc8, 0, 0x30, 0, 0, 0x48, 0x8d, 0x5c, 0x58, 0x80, 0x48, 0xc1, 0xc0, 7, 0x48, 0xff, 0xc9, 0x75, 0xea
+    ];
+    _ = |slice|::copy_bytes_range(@body[..], rom, 0u64, 27u64, body.length);
+    verify(rom, 49u64, digest(count, 0u64, 0u64), false, reject);
+
+    machine digest(
+        left: u32,
+        a: u64,
+        b: u64
+    ) -> Digest
+        terminates by left
+        reaches none
+    {
+        let sum: u64 = a +% (left as u64 *% 8u64) +% 12288u64;
+        transition left > 0u32 {
+            true -> digest(left - 1u32, (sum <<% 7u64) | (sum >> 57u64), sum +% b +% b -% 128u64),
+            false -> Digest { a: a, b: b }
+        }
+    }
+}
+
 // Subtract RCX from each zeroed qword, then subtract each
 // negative value from RAX. Both phases use the same reference
 // digest and serial boundaries as the ordinary store/load pair.

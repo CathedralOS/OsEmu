@@ -1473,3 +1473,26 @@ restored file command with four alternating pairs per round.
 After excluding warmup the prototype won only one of three pairs in
 each round. Discard it. Its additional test build was stopped before
 completion and is excluded from the 397 comparisons for 4dfced1.
+
+### Dependent address calculations
+
+Use the [LEA suite](../tools/cpu-bench/#dependent-address-calculations)
+with 8,388,608 iterations. On CPU 4, run the steady target check
+with the e29ec60 PC and Silicon 4dfced1, then use the paired native
+host with Silicon 87024d0. Both use Omega 67a11e155d7 and QEMU TCG
+10.0.13. The CPU ROM SHA-256 was
+`4e105d094e1b80eac292be2870d44d57c0b55473cd0c39c9f76f4aa0db4f3e34`.
+All guest verdicts and rejection controls matched. The benchmark
+passed 15 Omega comparisons. Times below are medians in milliseconds
+over trials 1–5, excluding trial 0. Other guests shared the quota.
+
+| Runner | TCG startup | OsEmu startup | TCG loop | OsEmu loop | OsEmu / TCG loop | Added throttled periods |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Reset | 76.972 | 4.487 | 27.693 | 1215.012 | 43.87× | 1 |
+| Dynamic | 96.915 | 3794.633 | 33.565 | 23.606 | 0.70× | 6 |
+
+The reset CPU gate failed. Its memory control passed at 0.78× TCG.
+The dynamic loop beat TCG in this run but compilation and validation
+cost more than the entire reset run. For a short-lived guest even
+the faster loop loses overall. Measure the default register plan
+against the same ROM before changing the default execution tier.

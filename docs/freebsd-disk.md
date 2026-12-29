@@ -524,3 +524,41 @@ C=$("$KEYS" 5900000000 500000 'ifconfig vtnet0 inet 192.0.2.2/24 up; ping -c 2 1
 cmp "$D/joint-net.osfc" "$D/nic-end.osfc"
 cmp "$D/joint-net.osad" "$D/nic-end.osad"
 ```
+
+### Replay full MTU traffic
+
+Resume `nic` at cumulative step 5,900,000,000 on the same isolated
+network with two CPUs. Exercise 256 ICMP requests at 10 ms intervals.
+Each carries 1,472 bytes plus 8 bytes of ICMP and 20 bytes of IPv4,
+filling the 1,500 byte MTU without fragmentation. Keep the first
+120 million steps as a separate checkpoint in the second run.
+
+```sh
+PLAN=$("$KEYS" 420000000 500000 'ping -q -c 256 -i 0.01 -s 1472 192.0.2.1' --compact --enter) || exit 1
+"$RUN" --ram=1024 --load --progress=10000000 --save-at="$PLAN" \
+  --load-osad="$D/nic.osad" --save-osad="$D/echo-full.osad" \
+  <"$D/nic.osfc" >"$D/echo-full.osfc" 2>"$D/echo-full.log"
+"$RUN" --ram=1024 --load --progress=10000000 --save-at="120000000,${PLAN#*,}" \
+  --load-osad="$D/nic.osad" --save-osad="$D/echo-mid.osad" \
+  <"$D/nic.osfc" >"$D/echo-mid.osfc" 2>"$D/echo-mid.log"
+"$RUN" --ram=1024 --load --progress=10000000 --save-at=300000000 \
+  --load-osad="$D/echo-mid.osad" --save-osad="$D/echo-end.osad" \
+  <"$D/echo-mid.osfc" >"$D/echo-end.osfc" 2>"$D/echo-end.log"
+cmp "$D/echo-full.osfc" "$D/echo-end.osfc"
+cmp "$D/echo-full.osad" "$D/echo-end.osad"
+cmp <(grep -E '^(progress|AP1 steps)' "$D/echo-full.log") \
+    <(grep -hE '^(progress|AP1 steps)' "$D/echo-mid.log" "$D/echo-end.log")
+"$RUN" --ram=1024 --load --frame=1 --load-osad="$D/echo-full.osad" \
+  <"$D/echo-full.osfc" >"$D/echo-full.ppm" 2>"$D/echo-full-frame.log" || test "$?" = 1
+```
+
+On OsEmu d4662b5 and Silicon 24deb1d, device totals progressed
+from 4 TX / 3 RX to 88 / 87 at the cut and 260 / 259 at the end,
+with no missed frames or PIIX errors. FreeBSD reported 256 transmitted,
+256 received and 0.0% loss. Its mean guest round trip was 0.341 ms.
+This measures the local peer only. All 42 samples for both CPUs and
+both final files matched at step 6,320,000,000. For this source disk
+the OSFC SHA-256 was
+`d9eb5360619554dafb83875d6a7c214863b40ecaf03bd0728e031a01b13f5399`
+and the OSAD SHA-256 was
+`1ddb5fdf624435777135bdaf033be4bb40b83ecf37ed2c62661c6f5281589025`.

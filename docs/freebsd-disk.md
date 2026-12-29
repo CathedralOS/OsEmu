@@ -335,3 +335,119 @@ The controller reported zero DMA errors. The cold OsEmu run took
 459.806 seconds including the scheduled login, commands and checkpoint
 output on a shared host. This is a compatibility check. No equivalent
 QEMU timing interval was measured.
+
+## Fresh disk and compact keyboard replay
+
+Boot Disc 1 with a fresh blank disk. This run used `13df339` with
+Silicon `e73bca5` from the reset vector. The first checkpoint did
+not use a disk rescan or the earlier recovery images.
+
+```sh
+CMD=$("$KEYS" 3870000000 200000 'geom disk list' --delay=3835000000 --enter) || exit 1
+MENU='3800000000:key:116:1:1,3804000000:key:116:1:0,3808000000:key:90:0:1,3812000000:key:90:0:0'
+"$UPDATED" --ram=1024 --piix-dma --boot=cd --progress=10000000 \
+  --save-at="3870000000,$MENU,${CMD#*,}" --sparse=8,4096 \
+  --save-osad="$D/fresh-geom.osad" --map-iso "$ISO" "$D/vars.fd" \
+  <"$D/display.rom" >"$D/fresh-geom.osfc" 2>"$D/fresh-geom.log"
+```
+
+The disk and machine checkpoint matched the earlier two-stage
+`geom` run byte for byte. Inspect the frame for the correct blank
+ada0 and Disc 1 before preparing the destructive installer script.
+Use this pair to repeat the seven 15-million-step inputs above,
+keeping fresh output names. The final checkpoint was at step
+3,975,000,000. To verify the same keyboard traffic without six
+intermediate save/restore cycles, use the [compact format](../tools/key-plan/)
+from `0112645` with a reset runner containing its timeline changes.
+
+```sh
+K=build/compact/key_plan
+P0=$("$K" 105000000 200000 'cat >/tmp/p' --enter --compact) || exit 1
+P1=$("$K" 105000000 200000 'PARTITIONS="ada0 {' --delay=15000000 --compact) || exit 1
+P2=$("$K" 105000000 200000 ' auto freebsd-ufs / }"' --delay=30000000 --enter --compact) || exit 1
+P3=$("$K" 105000000 200000 'export BSDINSTALL_' --delay=45000000 --compact) || exit 1
+P4=$("$K" 105000000 200000 'PKG_REPOS_DIR=' --delay=60000000 --compact) || exit 1
+P5=$("$K" 105000000 200000 '/usr/freebsd-packages/repos/' --delay=75000000 --enter --compact) || exit 1
+P6=$("$K" 105000000 200000 'export COMPONENTS=' --delay=90000000 --enter --compact) || exit 1
+PLAN="$P0,${P1#*,},${P2#*,},${P3#*,},${P4#*,},${P5#*,},${P6#*,}"
+"$COMPACT" --ram=1024 --load --save-at="$PLAN" --map-iso "$ISO" \
+  --load-osad="$D/fresh-geom.osad" --save-osad="$D/compact-p6.osad" \
+  <"$D/fresh-geom.osfc" >"$D/compact-p6.osfc" 2>"$D/compact-p6.log"
+cmp "$D/fresh-p6.osfc" "$D/compact-p6.osfc"
+cmp "$D/fresh-p6.osad" "$D/compact-p6.osad"
+```
+
+The 1,284-byte plan matched both outputs with the timeline change
+isolated on the same CPU and device revisions. In both runs the guest
+was still reading the installer preamble. Ctrl+D and the installation
+command are separate inputs.
+
+## Repeat the installation without recovery
+
+Continue the verified seven-input `fresh-p6` pair above with the same
+`13df339` runner and Silicon `e73bca5`. The `combined-p6` replay with
+`0112645` and Silicon `fdf99e2` also matched both files, but was not
+used in this installation.
+
+```sh
+PLAN=$("$KEYS" 15500000000 200000 'bsdinstall script /tmp/p' --delay=5000000 --enter) || exit 1
+CTRL_D='0:key:20:0:1,200000:key:35:0:1,400000:key:35:0:0,600000:key:20:0:0'
+"$UPDATED" --ram=1024 --load --progress=10000000 \
+  --save-at="15500000000,$CTRL_D,${PLAN#*,}" \
+  --load-osad="$D/fresh-p6.osad" --save-osad="$D/fresh-installed.osad" \
+  --map-iso "$ISO" <"$D/fresh-p6.osfc" >"$D/fresh-installed.osfc" 2>"$D/fresh-installed.log"
+"$UPDATED" --ram=1024 --load --frame=1 --load-osad="$D/fresh-installed.osad" \
+  --map-iso "$ISO" <"$D/fresh-installed.osfc" >"$D/fresh-installed.ppm" 2>"$D/fresh-installed-frame.log"
+```
+
+At step 19,475,000,000 the guest had completed config, entropy and
+umount, printed `Installation Completed` and returned to the shell.
+The run from the script preamble through checkpoint output took
+1,216.249 seconds on the shared host. The controller reported 7,214
+allocated pages, `0x06c0b7b8` DMA bytes read, `0x3b414000` written and
+zero errors. The progress interval was ten million steps. The final
+step count includes time idle at the shell.
+
+```sh
+PLAN=$("$KEYS" 1200000000 250000 'sync;poweroff' --enter) || exit 1
+"$UPDATED" --ram=1024 --load --progress=10000000 --frame="$PLAN" \
+  --load-osad="$D/fresh-installed.osad" --disk-out="$D/fresh-export.osad" \
+  --map-iso "$ISO" <"$D/fresh-installed.osfc" >"$D/fresh-export.ppm" 2>"$D/fresh-export.log"
+cmp "$D/fresh-installed.osad" "$D/fresh-export.osad"
+```
+
+The shutdown returned status 0 with `ACPI power off` and zero DMA
+errors. The 451 MiB export matched the checkpoint disk. Its SHA-256
+was `1252e01708e2f37adaeef716635e68f32fb05f083008463984586cdb6df3c5d9`.
+This compares the disk before and after shutdown in a single run.
+Independent installations produced different disk hashes.
+
+Use the same 4,400,000,000-step login and command schedule as for
+`ownboot`. Substitute `fresh-export.osad` for `osinstalled.osad` and
+`fresh-login` for `ownboot`. The cold run had no optical media or
+input RAM checkpoint. The prompt on ttyv0 accepted root and the two
+commands. FreeBSD 15.2-RELEASE GENERIC amd64 reported `/dev/ada0s1a`
+mounted at /, 7.7G total, 441M used and 6.7G available. The controller
+reported zero DMA errors. This completes a repeat from blank disk
+to installed login on a single revision.
+
+## Two-core reference for the new export
+
+Boot a temporary snapshot with a legacy VirtIO Ethernet card and
+no network backend. The QEMU warning about the NIC having no peer
+is expected.
+
+```sh
+build/osad/osad_raw --to-raw "$D/fresh-export.osad" "$D/fresh.raw"
+qemu-system-x86_64 -machine pc,accel=tcg,smm=off -m 1024 \
+  -smp 2,sockets=1,cores=2,threads=1 -nic none \
+  -device virtio-net-pci,disable-modern=on,addr=4,mac=02:00:00:00:00:01 \
+  -vga std -serial file:"$D/qdual.serial" -display none -boot order=c \
+  -bios "$ROM" -drive file="$D/fresh.raw",format=raw,if=ide,index=0,snapshot=on \
+  -no-reboot -monitor stdio
+```
+
+Use the monitor to send Enter at the loader, log in as root and run
+`sysctl hw.ncpu` and `ifconfig vtnet0`. QEMU 10.0.13 TCG showed a
+clean root filesystem, two CPUs, and active vtnet0 with the expected
+MAC and MTU 1500. No packet transfer was tested in this reference.

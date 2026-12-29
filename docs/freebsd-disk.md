@@ -584,3 +584,46 @@ matching `head -c 1472 /dev/zero | cksum` on the host. The device
 reported 261 TX, 260 RX and zero missed frames. Both runs reached
 6,660,000,000 steps with zero PIIX DMA errors. The only network
 endpoint was the in-memory peer. This test covers a single datagram.
+
+### Replay a sequence through UDP echo
+
+Restore the same `echo-full` checkpoint as the single datagram test.
+FreeBSD writes the numbers 1 through 64, each followed by a newline.
+One netcat process reads the pipe. The pipe can combine writes, so
+check the received byte stream independently of the frame count.
+Use Bash for the comparison below. Set `RUN` to the reset runner with
+Silicon 24deb1d and `NEXT` to the one with Silicon 4dfced1. Both
+use the PC devices from OsEmu e29ec60.
+
+```sh
+set -e
+PLAN=$("$KEYS" 750000000 500000 'for i in $(jot 64); do echo $i; sleep .01; done | nc -u -w 1 192.0.2.1 7 | cksum' --compact --enter)
+"$RUN" --ram=1024 --load --progress=10000000 --save-at="$PLAN" \
+  --load-osad="$D/echo-full.osad" --save-osad="$D/udp-series.osad" \
+  <"$D/echo-full.osfc" >"$D/udp-series.osfc" 2>"$D/udp-series.log"
+"$RUN" --ram=1024 --load --frame=1 --load-osad="$D/udp-series.osad" \
+  <"$D/udp-series.osfc" >"$D/udp-series.ppm" 2>"$D/udp-series-frame.log" || test "$?" = 1
+seq 1 64 | cksum
+"$NEXT" --ram=1024 --load --progress=10000000 --save-at="200000000,${PLAN#*,}" \
+  --load-osad="$D/echo-full.osad" --save-osad="$D/udp-cut.osad" \
+  <"$D/echo-full.osfc" >"$D/udp-cut.osfc" 2>"$D/udp-cut.log"
+"$NEXT" --ram=1024 --load --progress=10000000 --save-at=550000000 \
+  --load-osad="$D/udp-cut.osad" --save-osad="$D/udp-replay.osad" \
+  <"$D/udp-cut.osfc" >"$D/udp-replay.osfc" 2>"$D/udp-replay.log"
+cmp "$D"/udp-{series,replay}.osfc
+cmp "$D"/udp-{series,replay}.osad
+cmp <(grep -E '^(progress|AP1 steps)' "$D/udp-series.log") \
+    <(grep -hE '^(progress|AP1 steps)' "$D"/udp-{cut,replay}.log)
+```
+
+FreeBSD and the host both reported `4034460882 183`. From a starting
+260 TX and 259 RX, VirtIO reached 293 / 292 at the cut and 323 / 322
+at the end. No frames were missed. The peer is local and in memory.
+The split run on Silicon 4dfced1 reproduced all 75 paired CPU
+samples, the full machine image and the sparse disk from the
+uninterrupted 24deb1d run. At step 7,070,000,000 both builds reported
+zero PIIX errors. The final SHA-256 values were
+`b33d1373c8eb5ffd7357bd674ab5971121ab99c696705c72d6296691e21aa98d`
+for OSFC and
+`0dfad796f376771c7f4ea8ca62e136ae988d0de562ec2bf7e79c414c079aa8db`
+for OSAD.

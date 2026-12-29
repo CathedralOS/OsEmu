@@ -78,6 +78,7 @@ RFLAGS, upper register halves, RIP and wrapping retirement counters.
 | 11 | Native dispatch, reference execution or state comparison failed |
 | 12 | Unexpected PC exit, missing native execution or mismatched final state |
 | 13 | PC execution budget exhausted |
+| 14 | Timed PC execution or pairwise final state check failed |
 
 Default block mode excludes paging, memory operations, interrupts and PC board
 integration. Serialization on every call deliberately exercises the
@@ -127,7 +128,7 @@ timeout -k 5 300 ./host/x86_dynamic --pc b9640000004801c848ffc975f8f4
 ```
 
 The program sets ECX to 100, adds RCX into RAX, decrements RCX,
-branches back until zero and halts. The initializer, branch and HLT
+branches back until zero and halts. The initializer and HLT
 remain interpreted. Inspect the reported entry RIP, promotion step,
 number of native calls and total step count. A passing run requires
 native execution and matching HLT exits.
@@ -138,7 +139,7 @@ block on subsequent matching visits. It checks live code bytes, pending
 PIC requests, CPU mode and debug conditions before each call. A block
 must fit the remaining budget and stop before the next PIT phase wrap.
 Other steps use the ordinary PC machine, including timer arbitration,
-memory operations and branches. Exact OSCP checkpoints of CPU, device
+memory operations and unfused branches. Exact OSCP checkpoints of CPU, device
 state, PC clock phase and guest RAM must agree after every native
 interval and at HLT.
 
@@ -146,9 +147,9 @@ This validation mode accepts at most 64 initial bytes, executes at most
 4,096 steps and selects one block. It stops on unsupported events and
 does not integrate native translation into the reset or desktop runner.
 The extra reference PC, compiler and checkpoint comparisons are part of
-the proof. Do not use this tool for emulator throughput measurements.
+the proof. Total runtime includes compilation and verification.
 
-### Live verification results
+### Earlier single-body verification results (OsEmu c910970)
 
 Omega `67a11e155d7` and Silicon `a7b4e99` passed four host tests in Psi
 and native execution. The standalone chain example also passed after the
@@ -170,3 +171,71 @@ The following controls also ran. Immediate halt (`f4`), a single pass
 before compiling. A loop ending with UD2
 (`b9030000004801c848ffc975f80f0b`) exited 12. An unbounded register
 loop (`4801c848ffc9ebf8`) exited 13.
+
+## Native loop dispatch
+
+The current PC path also resolves `translated_run_v1`. It passes a
+packed request and mutable arrays of 16 GPRs and one RFLAGS word. A
+scalar mutable borrow on Omega `67a11e155d7` crashed the live test
+because the export expected a descriptor. Keep both buffers as fixed
+arrays across this ABI. The PC keeps all other CPU and board
+state. The host first guards the entire register body as above, then
+reads up to two fresh bytes after the body from the same page. Silicon
+can fuse any short conditional branch targeting the start of that exact
+body. Each native call executes complete trips, counting the branch on
+each trip, until the condition fails or the remaining grant is too
+small. If only the body fits, or the branch fails admission, it executes
+the body once and leaves the branch to the PC. If the body itself
+cannot run, the PC advances one step and checks again. The PIT wrap
+step always stays in the PC. The host charges the actual retired count
+and computes the next RIP from the live branch and resulting flags.
+
+### Measuring warmed execution
+
+Use `--time` in place of `--pc`. Run each command in a separate fresh
+directory as above. A host executable from the first directory can be
+reused with a relative path.
+
+```sh
+timeout -k 5 300 ./host/x86_dynamic --time b9e80300004801c848ffc975f8f4
+timeout -k 5 300 ./host/x86_dynamic --time b9e803000001c831c3ffc975f8f4
+```
+
+After the full intermediate checkpoint proof, the tool warms up one
+pair and sums 64 measured pairs, alternating execution order. Each
+pair uses two fresh direct-entry PCs. The ordinary path gives the PC
+its entire remaining budget. The translated path includes checking the
+promotion step, instruction bytes, execution context and event budget,
+as well as all interpreted steps. Each pair must reach HLT on the
+expected step and have identical final OSCP bytes. The monotonic
+timers exclude discovery, compilation, loading, PC initialization and
+state comparisons. This measures a warmed register loop on a direct-entry
+PC. It does not estimate boot time, compilation break-even or QEMU parity.
+
+### Verified dispatch and timing results
+
+With Silicon `e73bca5` and Omega `67a11e155d7`, five host tests passed
+on Psi and native execution. The standalone chain, all three live cases
+and all five live negative controls from the earlier verification also
+passed. The first two live cases now use 7 calls for 97 native bodies
+and 1 call for 14 bodies. The self-modifying guest still executes one
+native body before falling back.
+
+Two additional `--time` programs passed all intermediate and final
+checks, including the 65 pairs per input.
+
+| Program | Purpose | Calls | Native steps | Total steps |
+| --- | --- | ---: | ---: | ---: |
+| `b9150000004801c848ffc975f8f4` | Last JNZ at PIT wrap, HLT one step later | 2 | 59 | 65 |
+| `b8f0ffffffb9e5030000c1c00311c8ffc97ff7f4` | ROL, ADC consuming carry, DEC, signed JG | 63 | 3,736 | 3,991 |
+
+The two 1,000-trip examples above each ran three times in alternation,
+pinned to CPU 2 on a shared Xeon Platinum 8573C cloud worker. Each used
+63 native calls. Times are total milliseconds per 64 measured runs in
+collection order. The speedup is the median paired ratio. Scheduling
+noise was substantial.
+
+| Body | Native steps / total | Ordinary ms | Translated ms | Speedup |
+| --- | --- | --- | --- | ---: |
+| 64-bit ADD, DEC, JNZ | 2,891 / 3,002 | 36.023, 34.511, 45.965 | 4.109, 2.486, 8.428 | 8.77× |
+| 32-bit ADD, XOR, DEC, JNZ | 3,748 / 4,002 | 39.916, 38.344, 51.380 | 5.137, 4.221, 7.712 | 7.77× |

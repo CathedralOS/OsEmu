@@ -1,3 +1,4 @@
+use {silicon_x86_translate}/loop.omg as hot;
 use generated.omg;
 use {silicon_x86}/cpu.omg;
 use {silicon_x86}/checkpoint.omg;
@@ -21,4 +22,30 @@ public machine translated_v1(
         _ -> 3u64
     };
     status
+}
+
+// The trusted host validates live bytes, RIP, CPU context and clocks.
+// The compiled body can only mutate GPRs and flags in this projection.
+public machine translated_run_v1(
+    request: u64,
+    gpr: @mutable [u64; 16],
+    flags: @mutable [u64; 1]
+) -> u64
+    reaches none
+{
+    let budget: u64 = request >> 8u64;
+    let branch: u8 = (request & 255u64) as u8;
+    mutable s: |hot|::Registers = |hot|::Registers { gpr: $gpr, rflags: flags[0] };
+    let steps: u64 = match budget <= 63u64 {
+        true -> |generated|::run_0(@mutable s, branch, budget),
+        false -> 0u64
+    };
+    match steps != 0u64 {
+        true -> {
+            $gpr = s.gpr;
+            flags[0] = s.rflags;
+        },
+        false -> {}
+    };
+    steps
 }

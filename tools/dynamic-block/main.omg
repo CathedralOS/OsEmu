@@ -1,3 +1,4 @@
+use {system}/time/time_host.omg;
 use {system}/console/console.omg;
 use {silicon_execution}/source_writer.omg as writer;
 use live.omg;
@@ -19,17 +20,18 @@ use {omega}/language/core/memory/unsafe.omg;
 public machine main()
     blocks?
     terminates?
-    reaches |proc|::StandardOutput + |proc|::ProcessArguments + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |access|::FilesystemMetadataQuery + |launch|::ProgramLaunch + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad + |exit|::ProcessExit
+    reaches |time_host|::TimeHost + |proc|::StandardOutput + |proc|::ProcessArguments + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |access|::FilesystemMetadataQuery + |launch|::ProgramLaunch + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad + |exit|::ProcessExit
 {
     mutable input: [u8; 128];
     mutable extra: [u8; 1];
     let first: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable input[..]);
-    let enabled: bool8 = first in |args|::ArgumentRead::Ok && first.length == 4u64 && |slice|::bytes_equal(@input[..4], "--pc");
+    let timed: bool8 = first in |args|::ArgumentRead::Ok && first.length == 6u64 && |slice|::bytes_equal(@input[..6], "--time");
+    let enabled: bool8 = timed || first in |args|::ArgumentRead::Ok && first.length == 4u64 && |slice|::bytes_equal(@input[..4], "--pc");
     let index: u64 = match enabled {
         true -> 2u64,
         false -> 1u64
     };
-    mutable program: |live|::Program = |live|::Program { enabled: enabled, .. };
+    mutable program: |live|::Program = |live|::Program { enabled: enabled, timed: timed, .. };
     let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(index, @mutable input[..]);
     let end: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(index +% 1u64, @mutable extra[..]);
     mutable board: |oracle|::Board = |oracle|::Board { .. };
@@ -69,6 +71,15 @@ public machine main()
             field("entry RIP ", program.entry);
             field("promotion step ", program.promoted);
             field("native blocks ", program.hits);
+            field("native steps ", program.native_steps);
+            field("native body executions ", program.iterations);
+            match timed {
+                true -> {
+                    field("ordinary ns ", program.reference_ns);
+                    field("translated ns ", program.translated_ns);
+                },
+                false -> {}
+            };
             field("total steps ", program.steps);
         },
         false -> {}

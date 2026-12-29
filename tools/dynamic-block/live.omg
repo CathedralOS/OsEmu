@@ -1,3 +1,4 @@
+use {silicon_x86_translate}/loop.omg as hot;
 // The direct-entry machine maps a single flat page. The corresponding
 // RAM profile is checkpointable without external assets or devices.
 use {osemu_pc}/pc.omg;
@@ -16,6 +17,11 @@ public data Program {
     enabled: bool8;
     promoted: u64;
     hits: u64;
+    native_steps: u64;
+    iterations: u64;
+    timed: bool8;
+    reference_ns: u64;
+    translated_ns: u64;
     steps: u64;
     entry: u64;
 }
@@ -180,4 +186,44 @@ public machine same(
     let n: u64 = snapshot(actual, done, @mutable left);
     let k: u64 = snapshot(expected, done, @mutable right);
     n > 0u64 && n == k && n <= 8192u64 && |slice|::bytes_equal(@left[..n], @right[..n])
+}
+
+// Use the current edge bytes every time. Declining a branch leaves it
+// to the normal PC interpreter after the register body.
+public machine back_edge(
+    m: @Machine,
+    length: u64
+) -> u8
+    reaches none
+{
+    let ip: u64 = m.pc.processor.rip;
+    let edge: u64 = ip +% length;
+    transition ip <= edge && edge <= 4094u64 {
+        true -> |hot|::edge(length, m.page[edge], m.page[edge + 1u64]),
+        false -> 0u8
+    }
+}
+
+public machine room(
+    phase: u8,
+    remaining: u64
+) -> u64
+    reaches none
+{
+    let ticks: u64 = 63u64 -| (phase as u64);
+    transition ticks < remaining {
+        true -> ticks,
+        false -> remaining
+    }
+}
+
+public machine ordinary(
+    m: @mutable Machine,
+    remaining: u64
+) -> |pc|::Advance
+    requires remaining > 0u64
+    reaches none
+{
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable m.page[..] };
+    |pc|::active_slice(@mutable m.pc, @mutable ram, remaining)
 }

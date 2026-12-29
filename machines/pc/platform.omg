@@ -1521,7 +1521,7 @@ public machine active_cached<'m>(
     }
 }
 
-// Called after advance and synchronize, before a single CPU executes
+// Called after advance and synchronize, before the active CPU executes
 // unpaged code. No PIC request may be pending, even if IF is clear
 // (a guest STI could expose it). Stop before the low phase wraps.
 // The timers are stopped, so deferred stays at one until MMIO cancels
@@ -1535,7 +1535,11 @@ public machine bootstrap_budget<'m>(
     ensures result > 0u64 && result <= limit && result <= 64u64
     reaches none
 {
-    let quiet: bool8 = limit > 1u64 && !system.cores.dual && board.phase < 63u8 && !system.timer.enabled && system.local.current == 0u32 && !system.local.nmi_pending
+    // In SMP the caller already caps limit at the remaining quantum.
+    // Neither LAPIC may change state before returning to the scheduler.
+    let peer: bool8 = !system.cores.dual || (system.cores.peer.current == 0u32 && system.cores.peer.requested == 0u8 && !system.cores.peer.nmi_pending
+        && system.cores.signal in |cluster|::Signal::None);
+    let quiet: bool8 = limit > 1u64 && peer && board.phase < 63u8 && !system.timer.enabled && system.local.current == 0u32 && !system.local.nmi_pending
         && system.local.requested == 0u8 && system.io.ready == 0u32 && !|ports|::interrupt(@board.devices);
     let room: u64 = 64u64 -% (board.phase as u64);
     system.deferred = match quiet {

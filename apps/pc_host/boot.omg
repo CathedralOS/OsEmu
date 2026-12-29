@@ -138,6 +138,7 @@ machine unpaged<'m>(
     let address: u64 = |reset|::linear(@$state);
     let available: bool8 = |cold|::bootstrap_word(@$memory, address, @mutable word);
     let budget: u64 = limit - done;
+    let before: u64 = state.cpu.retired;
     let pair: bool8 = available && budget >= 2u64 && (address & 4095u64) <= 4080u64 && |reset|::wants_pair(state, word, budget) && |cold|::bootstrap_word(
         @$memory,
         address +% 8u64,
@@ -161,8 +162,12 @@ machine unpaged<'m>(
         false -> fetch(state, memory, word, second, available, pair, budget)
     };
     let steps: u64 = done + run.steps;
+    // The scheduler synchronizes both TSCs at each exit. A partial
+    // REP or a pending port input spends a clock without retiring.
+    // End the grant before any later instruction can observe that clock.
+    let aligned: bool8 = !memory.cores.dual || state.cpu.retired -% before == run.steps;
     transition {
-        steps < limit && run.reason in |cpu|::Exit::Budget && memory.deferred != 0u64 && !state.long_mode && !state.cpu.paged ->
+        steps < limit && aligned && !state.pause_hint && run.reason in |cpu|::Exit::Budget && memory.deferred != 0u64 && !state.long_mode && !state.cpu.paged ->
             unpaged(board, state, memory, limit, steps),
         _ -> |cpu|::Window { reason: run.reason, steps: steps }
     }

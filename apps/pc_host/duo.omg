@@ -249,7 +249,13 @@ public machine issue<'m>(
     let action: |cluster|::Signal = |cluster|::take(@mutable memory.cores, @mutable memory.local);
     signal(pair, action);
     let halted: bool8 = result.event in |pc|::Event::Stop && result.event.reason in |cpu|::Exit::Halted;
-    let change: bool8 = result.steps >= budget || halted || !(action in |cluster|::Signal::None);
+    // A fixed quantum can repeatedly hide a released lock from a
+    // spinning peer. Offer the peer the next turn on a retired PAUSE.
+    // Neither core is halted and no additional clocks are charged.
+    let pause: bool8 = bsp.pause_hint || pair.boot.pause_hint;
+    bsp.pause_hint = false;
+    pair.boot.pause_hint = false;
+    let change: bool8 = result.steps >= budget || halted || pause || !(action in |cluster|::Signal::None);
     // An observer or checkpoint can split an idle interval anywhere.
     // With no execution, neither CPU has consumed any of its next turn.
     pair.remaining = match {

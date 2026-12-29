@@ -451,3 +451,60 @@ Use the monitor to send Enter at the loader, log in as root and run
 `sysctl hw.ncpu` and `ifconfig vtnet0`. QEMU 10.0.13 TCG showed a
 clean root filesystem, two CPUs, and active vtnet0 with the expected
 MAC and MTU 1500. No packet transfer was tested in this reference.
+
+## Exercise the installed system with two CPUs and Ethernet
+
+Use the same firmware and exported UFS disk as the preceding reference.
+The [bootstrap scheduler](smp.md#check-seabios-spin-lock-progress) must
+allow the secondary CPU to acquire the firmware lock. Use fresh output
+names. There is no CD or external network.
+
+```sh
+"$RUN" --ram=1024 --piix-dma --net --smp=2 --progress=10000000 \
+  --save-at=5200000000 --sparse=8,4096 --save-osad="$D/pause-net.osad" \
+  "$D/vars.fd" "$D/fresh-export.osad" <"$D/display.rom" \
+  >"$D/pause-net.osfc" 2>"$D/pause-net.log"
+KEYS=build/compact/key_plan
+A=$("$KEYS" 700000000 500000 root --compact --delay=0 --enter) || exit 1
+B=$("$KEYS" 700000000 500000 'sysctl hw.ncpu; ifconfig vtnet0' --compact --delay=145000000 --enter) || exit 1
+C=$("$KEYS" 700000000 500000 'ifconfig vtnet0 inet 192.0.2.2/24 up; ping -c 2 192.0.2.1' --compact --delay=300000000 --enter) || exit 1
+PLAN="$A,${B#*,},${C#*,}"
+"$RUN" --ram=1024 --load --progress=10000000 --save-at="$PLAN" \
+  --load-osad="$D/pause-net.osad" --save-osad="$D/nic.osad" \
+  <"$D/pause-net.osfc" >"$D/nic.osfc" 2>"$D/nic.log"
+"$RUN" --ram=1024 --load --frame=1 --load-osad="$D/nic.osad" \
+  <"$D/nic.osfc" >"$D/nic.ppm" 2>"$D/nic-frame.log"
+```
+
+The initial save reached the ttyv0 login prompt. FreeBSD had
+started AP1 at physical address `0x9e000` and brought both CPUs
+into long mode. The restored session printed `hw.ncpu: 2`, active
+vtnet0 with MAC `02:00:00:00:00:01` and MTU 1500, matching the
+TCG reference. Both 56-byte ICMP payloads returned from the
+[isolated peer](net.md), with zero packet loss. The device reported
+four transmitted frames, three received and zero misses. PIIX
+reported zero DMA errors. This tests local traffic only.
+
+Repeat the same schedule with a cut after the device received two
+frames. At the cut the guest console had echoed the command and
+the device had transmitted three frames. Resume for the remaining
+320 million steps with no new input.
+
+```sh
+"$RUN" --ram=1024 --load --progress=10000000 --save-at="380000000,${PLAN#*,}" \
+  --load-osad="$D/pause-net.osad" --save-osad="$D/nic-mid.osad" \
+  <"$D/pause-net.osfc" >"$D/nic-mid.osfc" 2>"$D/nic-mid.log"
+"$RUN" --ram=1024 --load --progress=10000000 --save-at=320000000 \
+  --load-osad="$D/nic-mid.osad" --save-osad="$D/nic-end.osad" \
+  <"$D/nic-mid.osfc" >"$D/nic-end.osfc" 2>"$D/nic-end.log"
+cmp "$D/nic.osfc" "$D/nic-end.osfc"
+cmp "$D/nic.osad" "$D/nic-end.osad"
+```
+
+Both comparisons passed at step 5,900,000,000 on the scheduler
+prototype. The SHA-256 values for this run were
+`877dffb3ea14ddbdea8abd2b2971996d6370a8b8fca7148c349cd6380fd2c125`
+for OSFC and
+`86875626757db07f9980dc75350c333f9b42a5fa86ffacf7ce69d7c83f3ffc04`
+for OSAD. Use the same source disk for both runs. Fresh installations
+can have different filesystem contents.

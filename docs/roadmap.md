@@ -14,8 +14,8 @@ qualify a machine.
 | x86 execution | [32-bit and 64-bit loops](../tools/cpu-bench/), Silicon byte-fetch oracle and guarded short decode cache | Reuse hot blocks, validate full state at exits and measure compilation cost. The [typed native fixture](../tools/native-block/) checks register projection only. Silicon `70d326c` adds a separate native compiler proof with full CPU checkpoint comparisons. |
 | Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md) | Compare time to shell, a fixed command and a restored command. Verify persistent writes across a power cycle. |
 | Ubuntu | [Live media](ubuntu-iso.md) | Reproduce unattended installation on a disposable disk and reboot it. |
-| Debian | [Two menu frames](debian.md) matched QEMU, [kernel entered long mode with IDE attached](debian.md#start-the-text-installer-with-an-ide-disk) | Reach Linux installer userspace, install to a disk and reboot. |
-| FreeBSD | [Installer shell and replay](freebsd.md#reach-the-installer-and-run-a-command), [offline UFS installation, cold boots on OsEmu and TCG, persistent file](freebsd-disk.md) | Repeat from blank media on a single revision without recovery. Exercise the installed network and a second core. |
+| Debian | [BIOS menu and installer language screen](debian.md#reach-the-debian-installer) matched QEMU | [Installer shell sees both drives](debian.md#inspect-storage-from-busybox). Install to disk and reboot. |
+| FreeBSD | [Installer shell and replay](freebsd.md#reach-the-installer-and-run-a-command), [offline UFS installation, cold boots on OsEmu and TCG, persistent file](freebsd-disk.md) | [Repeated from blank media on one revision](freebsd-disk.md#repeat-the-installation-without-recovery). [Two CPUs and isolated ICMP with replay](freebsd-disk.md#exercise-the-installed-system-with-two-cpus-and-ethernet). Verify a sustained transfer. |
 | Windows | Track each boot stage separately | Use verified stock media. Compare first divergence at firmware, bootloader, kernel, installer, installed boot and desktop. |
 | Cathedral | [Kernel](cathedral.md), [desktop](bundle.md) | Exercise a current kernel, persistent workspace and user input after replay. Keep archived and current image results separate. |
 | PC devices | [Two CPUs](smp.md), [isolated networking](net.md) | Compare IRQ counts, DMA output, block throughput, input and frame traces with QEMU. Add audio and USB workloads. |
@@ -307,3 +307,30 @@ buffers in `16be564`. The FreeBSD replay from `pre-write` again matched
 all 50 progress samples and both output files. That replay checked
 correctness only. The microbenchmark does not establish a speedup
 for the whole installation.
+
+### Resume register loops across clock boundaries
+
+Silicon `62eac40` retains validated register loops across grants.
+With the [steady CPU benchmark](../tools/cpu-bench/), median arithmetic
+time fell 38.0% at low placement and 37.0% at extended placement. Memory
+took 6.6% longer at low placement and 13.2% less time at extended
+placement. Keep testing both placements. All 40 checkpoint pairs
+passed at each placement and 379 x86 tests agreed on Psi and native.
+
+In a separate low-placement comparison, OsEmu took 361.927 ms for
+arithmetic and 1214.342 ms for memory. QEMU 10.0.13 TCG took 16.394 ms
+and 86.779 ms respectively. These are still 22.1× and 14.0× TCG time.
+Measure the cost of validating and entering a block against the cost
+of executing its body before extending this path to more instructions.
+
+### Firmware and optical input
+
+[Debian optical PIO](debian.md#time-the-optical-transfer) took 56.7%
+less elapsed time over a fixed 30,000,001-step interval. Checkpoints
+and disk contents matched through the first billion steps after Enter.
+[Two-core SeaBIOS](smp.md#check-seabios-spin-lock-progress) progressed
+past the firmware lock with the PAUSE hint now in Silicon `1f8a000`. With
+[quiet grants](../tools/boot-bench/#measured-bootstrap-batching), median
+time to the Alpine prompt fell from 6.386 to 3.452 seconds. The
+remaining gap is 14.3× on two CPUs and 11.6× on one. Validate both
+reset processors across a checkpoint before either enters long mode.

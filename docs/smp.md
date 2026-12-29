@@ -125,3 +125,44 @@ The resumed image after 17,001 more steps matched an uninterrupted
 47,001-step run. The AP timer then woke AP1, the two processors printed
 `TB` and the guest exited at 47,317. A save at step 14,399, before
 AP1 entered long mode, returned 2 and emitted zero bytes on stdout.
+
+## Check SeaBIOS spin-lock progress
+
+Use the [display firmware and variable image](freebsd-disk.md#media-and-disk)
+with no disk attached. This fixed budget tests processor discovery before
+the BIOS tries to load a guest. Status 1 with `budget exhausted` is
+expected. Inspect the log for the CPU count and both instruction pointers.
+
+```sh
+D=build/freebsd
+"$RUN" --ram=1024 --piix-dma --net --smp=2 --progress=1000000 \
+  --steps=10000000 "$D/vars.fd" <"$D/display.rom" \
+  >"$D/discovery.serial" 2>"$D/discovery.log"
+grep -E 'Found .*cpu\(s\)|^AP1 steps|budget exhausted' "$D/discovery.log"
+```
+
+In this ROM the BSP clears a shared word at `0xf4af8`, executes
+PAUSE and tries to claim bit zero with LOCK BTS. The AP spins on
+the same word. A 256-step quantum can repeatedly hide the entire
+unlocked interval from the AP. The original scheduler and a build
+that only batched quiet bootstrap instructions produced identical
+logs through ten million steps. The BSP was at `0xedb48` and the
+AP at `0xfd086` after 4,785,408 AP steps.
+
+On a dual CPU machine, retiring PAUSE in the reset processor now
+ends the current grant and offers the other CPU a turn. This costs
+no extra guest clocks. The scheduler consumes the hint before a
+checkpoint can observe it. The next turn and remaining budget use
+the existing checkpoint fields. This applies to the bootstrap
+processor implementation, including AP startup before long mode.
+
+With the hint, the same test printed
+`Found 2 cpu(s) max supported 2 cpu(s)`. AP1 halted after 673 steps
+with its next instruction at `0xfd0a9`. This check is sensitive to
+the firmware build. The scheduler has no ROM address checks.
+
+The longer grants require quiet timers on both CPUs, no pending
+peer request, NMI or startup signal, and the normal PC interrupt
+and clock checks. They end at the scheduler limit or earlier. A
+partial REP or port input that spends more clocks than it retires
+instructions returns to the scheduler to synchronize both TSCs.

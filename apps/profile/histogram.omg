@@ -17,7 +17,68 @@ public data Bank {
     reductions: u64;
 }
 
+// A snapshot of short-decode availability at the sampled boundary.
+// These are mutually exclusive observations, not execution counters.
+public data Route {
+    case Unavailable;
+    case Missing;
+    case Primary;
+    case Direct;
+    case Scalar;
+    case Memory;
+    case General;
+}
+
+public data Mix {
+    total: u64;
+    unavailable: u64;
+    missing: u64;
+    primary: u64;
+    direct: u64;
+    scalar: u64;
+    memory: u64;
+    general: u64;
+}
+
+public machine classify(
+    mix: @mutable Mix,
+    route: Route
+)
+    reaches none
+{
+    match mix.total < 0xffff_ffff_ffff_ffffu64 {
+        true -> {
+            mix.total = mix.total + 1u64;
+            match route {
+                Route::Unavailable -> {
+                    mix.unavailable = mix.unavailable +% 1u64;
+                },
+                Route::Missing -> {
+                    mix.missing = mix.missing +% 1u64;
+                },
+                Route::Primary -> {
+                    mix.primary = mix.primary +% 1u64;
+                },
+                Route::Direct -> {
+                    mix.direct = mix.direct +% 1u64;
+                },
+                Route::Scalar -> {
+                    mix.scalar = mix.scalar +% 1u64;
+                },
+                Route::Memory -> {
+                    mix.memory = mix.memory +% 1u64;
+                },
+                Route::General -> {
+                    mix.general = mix.general +% 1u64;
+                }
+            };
+        },
+        false -> {}
+    };
+}
+
 public data Profile {
+    mix: Mix;
     pcs: Bank;
     pages: Bank;
     samples: u64;
@@ -304,6 +365,20 @@ public machine report(
     field(" pc_error=", p.pcs.reductions);
     field(" page_error=", p.pages.reductions);
     |stderr|::ErrorConsole::write_line("");
+    match p.mix.total > 0u64 {
+        true -> {
+            field("profile long_mode=", p.mix.total);
+            field(" unavailable=", p.mix.unavailable);
+            field(" missing=", p.mix.missing);
+            field(" primary=", p.mix.primary);
+            field(" direct=", p.mix.direct);
+            field(" scalar=", p.mix.scalar);
+            field(" memory=", p.mix.memory);
+            field(" general=", p.mix.general);
+            |stderr|::ErrorConsole::write_line("");
+        },
+        false -> {}
+    };
     rows(@p.pages, true, CAPACITY, 12u64);
     rows(@p.pcs, false, CAPACITY, 12u64);
 }

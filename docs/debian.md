@@ -507,3 +507,33 @@ lowercase hexadecimal characters. Treat the key events and all guest
 artifacts as sensitive. Continue without input for 2,000,000,000
 steps. At 117,430,000,000 steps the installer offered US time zones
 with Eastern highlighted. The disk still matched `username`.
+
+### Long-mode decode availability
+
+From the time zone menu use
+`--save-at=3000000000,0:key:90:0:1,4000000:key:90:0:0`.
+Resume twice more for 6,000,000,000 steps each with no input.
+Name the first of the two six-billion-step results `discoverdisk`.
+At cumulative step 132,430,000,000 tty1 still showed a blue screen.
+PIIX DMA reported 36,157,926 bytes read with no writes or errors.
+The primary disk matched `username`. The installer was still
+running and no partition table had been written.
+
+Measure from cumulative step 126,430,000,000 with Silicon dbffe40,
+OsEmu 98d1e3e and the same build with the new profiler.
+
+```sh
+"$RUN" --ram=1024 --load --profile --progress=10000000 \
+  --save-at=200000000 --load-osad="$D/discoverdisk.osad" \
+  --save-osad="$D/$N.osad" --map-iso "$ISO" \
+  <"$D/discoverdisk.osfc" >"$D/$N.osfc" 2>"$D/$N.log"
+```
+
+Both OSFCs, both OSADs and the logs excluding the additional
+`profile long_mode=` line matched byte for byte. Three user pages
+accounted for 2,485 of 3,045 samples. The [decode snapshot](../apps/profile/)
+reported 2,074 direct, 367 scalar, 533 memory and 23 general secondary
+matches. Another 39 matched the primary bank alone, nine lacked a
+matching short decode and none were unavailable. A larger secondary
+bank could therefore improve coverage by at most 1.6 percentage points
+in this interval. These samples do not measure host CPU time.

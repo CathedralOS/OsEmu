@@ -29,6 +29,25 @@ can cover multiple instructions or only part of one. A read-only
 TLB and reads the current page tables without setting accessed or
 dirty bits. It returns zero for a short or unavailable word.
 
+When a reset run samples long mode, the extra `profile long_mode=`
+row partitions those boundaries by availability of a matching decode
+of at most eight bytes. Compare the same runner and cache setup.
+
+* `unavailable` means inspection supplied fewer than eight bytes.
+* `missing` means neither bank has a matching short decode. This
+  includes long instructions and cold or absent caches.
+* `primary` means only the CPU's inline bank matches.
+* For a matching secondary entry, `direct` counts specialized
+  dispatches, `scalar` counts other scalar instructions, `memory`
+  counts remaining instructions with a RAM selector and `general`
+  counts the rest. These categories use the same priority as the
+  clocked execution window.
+
+These are snapshots before the next instruction. A match does not
+guarantee that the processor will use the entry. Interrupts, TLB
+checks or device mappings may still change the execution path. Cache
+warmth can differ across restores even when guest state agrees.
+
 In a resumed Alpine i686 boot, 143 of 158 samples over ten million
 steps were on page `0xc3457000` with CR3 `0x01916000`. This was
 after boot driver initialization. Profiling plus progress reports

@@ -29,6 +29,7 @@ use {osemu_profile}/histogram.omg;
 use {osemu_inspect}/window.omg;
 use {silicon_x86}/cpu.omg;
 use {silicon_x86}/code_cache.omg;
+use {silicon_x86}/decode.omg;
 use {silicon_x86_reset}/reset.omg;
 use {system}/console/console.omg;
 use {system}/filesystem/filesystem.omg as fs;
@@ -1763,7 +1764,8 @@ machine observe<'a>(
     samples: @mutable |histogram|::Profile,
     state: @|reset|::State,
     board: @|pc|::Pc,
-    map: @|physical|::Map<'a>
+    map: @|physical|::Map<'a>,
+    extra: @[|code_cache|::Entry]
 )
     reaches none
 {
@@ -1773,7 +1775,11 @@ machine observe<'a>(
         false -> 0u64
     };
     match state.long_mode {
-        true -> |histogram|::sample(samples, board.processor.rip, board.processor.cr3, word),
+        true -> {
+            let route: |histogram|::Route = residency(@board.processor, extra, word, view.count >= 8u64);
+            |histogram|::classify(@mutable samples.mix, route);
+            |histogram|::sample(samples, board.processor.rip, board.processor.cr3, word);
+        },
         false -> |histogram|::sample(samples, |reset|::linear(state), state.cpu.cr3, word)
     };
 }
@@ -1865,8 +1871,8 @@ machine execute<'m, 's>(
     match stop.profiling && |histogram|::advance(@mutable stop.samples, steps) {
         true ->
             match stop.dual && pair.dispatched == 1u8 {
-                true -> observe(@mutable stop.samples, @pair.boot, @pair.ap, @memory.memory),
-                false -> observe(@mutable stop.samples, @$state, @$board, @memory.memory)
+                true -> observe(@mutable stop.samples, @pair.boot, @pair.ap, @memory.memory, @extra[..]),
+                false -> observe(@mutable stop.samples, @$state, @$board, @memory.memory, @extra[..])
             },
         false -> {}
     };
@@ -1975,4 +1981,33 @@ machine execute<'m, 's>(
         |stderr|::ErrorConsole::write_line("");
         1i32
     }
+}
+
+// Observe only. Do not probe a bus, walk a new page, publish a decode
+// or change the processor's replacement state.
+machine residency(
+    cpu: @|cpu|::Cpu,
+    extra: @[|code_cache|::Entry],
+    word: u64,
+    available: bool8
+) -> |histogram|::Route
+    reaches none
+{
+    let slot: u64 = |code_cache|::extra_slot(cpu.rip);
+    let primary: u64 = |code_cache|::slot(cpu.rip);
+    let route: |histogram|::Route = match {
+        !available -> |histogram|::Route::Unavailable,
+        slot < extra.length && |code_cache|::complete(@extra[slot], word) -> {
+            let d: @|decode|::Instruction = @extra[slot].instruction;
+            match {
+                d.dispatch != |decode|::Dispatch::General -> |histogram|::Route::Direct,
+                d.scalar -> |histogram|::Route::Scalar,
+                d.ram != 0u8 -> |histogram|::Route::Memory,
+                _ -> |histogram|::Route::General
+            }
+        },
+        |code_cache|::complete(@cpu.code_cache.entries[primary], word) -> |histogram|::Route::Primary,
+        _ -> |histogram|::Route::Missing
+    };
+    route
 }

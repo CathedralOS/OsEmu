@@ -253,3 +253,17 @@ READ=$("$KEYS" 4175000000 250000 'cat /root/proof' --delay=4090000000 --enter) |
 "$RUN" --ram=1024 --load --frame=1 --load-osad="$D/rebooted.osad" \
   <"$D/rebooted.osfc" >"$D/rebooted.ppm" 2>"$D/rebooted-frame.log"
 ```
+
+The power-cycle check passed with OsEmu `6caa31a` and Silicon
+`e73bca5`. Firmware booted only the exported OSAD, FreeBSD logged
+in on ttyv0 and the screen at 4,175,000,000 steps showed
+
+```text
+root@:~ # cat /root/proof
+73192
+root@:~ #
+```
+
+The boot reported zero DMA errors. This proves a file created inside
+OsEmu survived a guest shutdown and a fresh boot on the same emulator.
+The initial OS installation for this test was performed by QEMU TCG.

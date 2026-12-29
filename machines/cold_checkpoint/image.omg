@@ -29,6 +29,7 @@ use {osemu_pc}/physical.omg;
 use {osemu_hpet}/checkpoint.omg as hp;
 use {osemu_virtio_blk}/virtio_blk.omg as blk;
 use virtio.omg;
+use envelope_hash.omg;
 use transport.omg;
 use {osemu_nvme}/state.omg as nvme;
 use partner.omg;
@@ -242,7 +243,7 @@ public machine inspect(
         requires src.length >= FIXED
         reaches none
     {
-        let sealed: bool8 = |b|::load_u64_le(src, 0u64) == |codec|::fnv1a_hash_bytes(@src[8..]);
+        let sealed: bool8 = |b|::load_u64_le(src, 0u64) == |envelope_hash|::digest(@src[8..]);
         let d: |payload|::Layout = topology(src);
         let bsp: |processor|::Summary = processor_summary(src);
         mutable controller: |uhci|::Device = |uhci|::pair(h.tablet, h.keyboard);
@@ -580,7 +581,7 @@ machine seal<'m>(
     |b|::store_u64_le(out, 104u64, system.memory.rom.target);
     |b|::store_u64_le(out, 112u64, |payload|::measure_mode(@system.disk, detached));
     |b|::store_u64_le(out, 120u64, (recent & 0xFFFFFFFFFFu64) | (|ethernet|::measure(@system.network) <<% 40u64));
-    let sum: u64 = |codec|::fnv1a_hash_bytes(@out[8..]);
+    let sum: u64 = |envelope_hash|::digest(@out[8..]);
     |b|::store_u64_le(out, 0u64, sum);
     Status::Ok
 }
@@ -684,7 +685,7 @@ machine restore_candidate<'m>(
         h.dual != dual || system.cores.dual != dual || board.processor.dual_core != dual || board.processor.apic_id != 0u8 -> Status::Machine,
         !supported(@$system) || h.ram != system.memory.ram.data_bytes.length || h.vram != system.vram.length || h.vars != system.memory.rom.vars.length || h.code != system.memory.rom.code.length ->
             Status::Machine,
-        |b|::load_u64_le(src, 0u64) != |codec|::fnv1a_hash_bytes(@src[8..]) -> Status::Checksum,
+        |b|::load_u64_le(src, 0u64) != |envelope_hash|::digest(@src[8..]) -> Status::Checksum,
         h.nvme != system.express.present || h.nvme_msi != system.express.msi.present || h.nvme_msix != system.express.msix.present || ((h.boot != 0u8 || h.nvme) && !topology(src).valid) ->
             Status::Storage,
         |b|::load_u64_le(src, 56u64) != system.disc.length || |b|::load_u64_le(src, 64u64) != |codec|::fnv1a_hash_bytes(system.disc) -> Status::Disc,

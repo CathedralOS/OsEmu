@@ -1,0 +1,48 @@
+use {silicon_core}/binary_codec.omg as codec;
+use {omega}/language/core/collections/byte_observation.omg as b;
+
+public machine digest(
+    bytes: @[u8]
+) -> u64
+    reaches none
+{
+    process(bytes, 0u64, |codec|::FNV1A_OFFSET_BASIS_64)
+
+    machine process(
+        bytes: @[u8],
+        pos: u64,
+        hash: u64
+    ) -> u64
+        requires pos <= bytes.length
+        terminates by bytes.length - pos
+        reaches none
+    {
+        let next: u64 = match {
+            bytes.length - pos >= 8u64 -> chunk(hash, |b|::load_u64_le(bytes, pos)),
+            pos < bytes.length -> |codec|::fnv1a_step_byte(hash, bytes[pos]),
+            _ -> hash
+        };
+        transition {
+            bytes.length - pos >= 8u64 -> process(bytes, pos + 8u64, next),
+            pos < bytes.length -> process(bytes, pos + 1u64, next),
+            _ -> hash
+        }
+    }
+}
+
+// Zero-filled guest memory is common in OSFC. XOR by zero leaves the
+// accumulator unchanged, so eight successive zero bytes multiply it by
+// the eighth power of the FNV prime modulo 2^64.
+machine chunk(
+    hash: u64,
+    word: u64
+) -> u64
+    reaches none
+{
+    let p2: u64 = |codec|::FNV1A_PRIME_64 *% |codec|::FNV1A_PRIME_64;
+    let p4: u64 = p2 *% p2;
+    transition word == 0u64 {
+        true -> hash *% (p4 *% p4),
+        false -> |codec|::fnv1a_hash_u64(hash, word)
+    }
+}

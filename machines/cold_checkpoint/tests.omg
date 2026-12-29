@@ -1,4 +1,5 @@
 use image.omg;
+use envelope_hash.omg;
 use partner.omg;
 use {silicon_x86}/cpu.omg;
 use {silicon_x86}/checkpoint.omg as processor;
@@ -1063,4 +1064,30 @@ machine test_resume()
     expect(system.timer.enabled && system.timer.counter == 18u64 && system.timer.phase == 1020u64);
     expect(system.memory.ram.data_bytes[0] == 0u8 && system.memory.ram.data_bytes[8191] == 52u8);
     expect(system.vram[9] == 42u8 && system.memory.rom.vars[42] == 55u8);
+}
+
+machine test_envelope_hash()
+    satisfies ColdTests::run
+{
+    mutable data: [u8; 65];
+    |b|::store_u64_le(@mutable data[..], 9u64, 0xFFEEDDCCBBAA9988u64);
+    data[33] = 1u8;
+    data[48] = 128u8;
+    |b|::store_u64_le(@mutable data[..], 57u64, 0x0123456789ABCDEFu64);
+    _ = prefixes(@data[1..], 64u64);
+
+    machine prefixes(
+        bytes: @[u8],
+        length: u64
+    ) -> bool8
+        requires length <= bytes.length
+        crashes? Trap
+        terminates by length
+    {
+        expect(|envelope_hash|::digest(@bytes[..length]) == |codec|::fnv1a_hash_bytes(@bytes[..length]));
+        transition length > 0u64 {
+            true -> prefixes(bytes, length - 1u64),
+            false -> true
+        }
+    }
 }

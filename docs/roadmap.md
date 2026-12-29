@@ -14,7 +14,7 @@ qualify a machine.
 | x86 execution | [32-bit and 64-bit loops](../tools/cpu-bench/), Silicon byte-fetch oracle and guarded short decode cache | The [paired translations](#native-repeat-with-reduced-contention) beat TCG on one synthetic arithmetic loop. [Register and indexed reductions](#register-and-indexed-reductions) improved the default runner. [Ordered vector copies](#ordered-vector-copies) reached 1.20–1.28× TCG. [Batched qword updates and Linux guest RAM](#batched-qword-updates-and-linux-guest-ram) passed the six steady suites. [Protected-mode reductions](#unpaged-32-bit-register-and-indexed-loops) passed the short ROM gates. [Scaled address calculations](#reusing-decoded-address-arithmetic) passed in the default runner. [Native MOVZX](../tools/dynamic-block/#low-byte-extraction-from-alpine) passed direct-entry checks. [Guarded native loads](../tools/dynamic-block/#guarded-loads-from-paged-ram) passed replay. [Store forwarding](#forwarding-stores-to-loads) closed the gap for one loop. Reduce native returns to the PC. |
 | Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md) | [Guarded read loops](#guarded-read-only-loops-in-alpine) took 26.40× TCG on live file checksums. Profile data access and verify persistent writes across a power cycle. |
 | Ubuntu | [Stock BIOS menu](ubuntu-iso.md#stock-bios-boot-with-a-nocloud-disk) matched TCG outside the countdown. [OsEmu read the seed instance ID and hostname](ubuntu-iso.md#casper-and-seed-discovery). [Login, kernel and root mount matched TCG](ubuntu-iso.md#verify-the-installed-ubuntu-account) on a TCG-installed disk. | Complete installation entirely on OsEmu and verify persistence across a fresh cold boot. |
-| Debian | [BIOS menu and installer language screen](debian.md#reach-the-debian-installer) matched QEMU. The [offline installer](debian.md#configure-an-isolated-installation-from-the-shell) retrieved packages from CD and [replayed partition writes](debian.md#first-writes-and-replay). Base installation reached 6%. | Finish installation and verify boot from disk. |
+| Debian | [BIOS menu and installer language screen](debian.md#reach-the-debian-installer) matched QEMU. The [offline installer](debian.md#configure-an-isolated-installation-from-the-shell) retrieved packages from CD and [replayed partition writes](debian.md#first-writes-and-replay). Base installation reached 48%. | Finish installation and verify boot from disk. |
 | FreeBSD | [Installer shell and replay](freebsd.md#reach-the-installer-and-run-a-command), [offline UFS installation, cold boots on OsEmu and TCG, persistent file](freebsd-disk.md) | [Repeated from blank media on one revision](freebsd-disk.md#repeat-the-installation-without-recovery). [Two CPUs and isolated ICMP with replay](freebsd-disk.md#exercise-the-installed-system-with-two-cpus-and-ethernet). [Replayed 256 full MTU echoes](freebsd-disk.md#replay-full-mtu-traffic). [UDP echo](freebsd-disk.md#send-a-full-udp-datagram) matched the host checksum. [Numbered UDP stream](freebsd-disk.md#replay-a-sequence-through-udp-echo) matched across a CPU revision and restore. Check queue saturation next. |
 | Windows | Track each boot stage separately | Use verified stock media. Compare first divergence at firmware, bootloader, kernel, installer, installed boot and desktop. |
 | Cathedral | [Current firmware return from GPT](cathedral.md#cold-firmware-return-from-gpt), [archived kernel replay and timing](cathedral.md#linux-x86-64-kernel-replay-and-cold-timing), [archived desktop replay and persistent workspace](bundle.md#linux-x86-64-desktop-replay) | Exercise the current kernel and investigate the one-unit matrix budget difference on reopen. Keep archived and current image results separate. |
@@ -1663,3 +1663,66 @@ guarded read-only loop. The Alpine file profile, cut and serial output
 matched e7a7033. With the same file marker and alternating AB and BA
 order, five pairs after warmup took median 2.864 s before and 2.872 s
 after. Four pairs got slower. The experiment was discarded.
+
+### Resuming read loops between timer deadlines
+
+Silicon dd8ce9b remembers two addresses after a successful read loop.
+It can resume at an instruction boundary inside that loop. The CPU
+checks the translations, instruction bytes and back edge again, then
+executes the remaining suffix with full flags. A refused clock grant
+also rolls back the suffix. No addresses are added to OSFC.
+
+The PC can grant more than one PIT interval when the LAPIC has
+more counts remaining than requested clocks and HPET cannot reach
+a comparator. Stopped timers also qualify. Advance both controllers
+by the actual clocks used, excluding the first attempt already charged.
+The other quiet interval conditions still apply, including DMA, input,
+interrupt, CPU count and memory mapping.
+
+Using the file marker and 8 MiB pipe from the earlier Alpine tests,
+compare OsEmu 0730db2 and Silicon e7a7033 against this PC and dd8ce9b.
+Pin the runners to CPU 4 with release Omega 67a11e155d7. Alternate AB
+and BA starting with AB in the first round and BA in the next two.
+Exclude the first pair. Each cell is the median time in seconds across
+the five remaining pairs, including restore.
+
+| Input | Previous | Candidate | Candidate wins | Throttled periods added |
+| --- | ---: | ---: | ---: | ---: |
+| File, round 1 | 2.750 | 2.456 | 5 | 0 |
+| File, round 2 | 2.829 | 2.310 | 5 | 2 |
+| Pipe | 9.085 | 8.781 | 4 | 273 |
+
+The file median fell 10.7% and 18.3%. The smaller pipe difference
+is inconclusive. All serial output and diagnostic logs matched.
+Both intermediate file checkpoints, progress samples and the profile
+matched. The cut inside the loop again had SHA-256
+`00ca04cfc12ac3b026599fc120cf69c5015809557a3ec4fd6b8ad79f41385e28`.
+
+All 403 CPU and 136 PC tests agreed between Psi and native. The tests
+cover a declined grant after a partial trip, stale branch bytes, an
+entry inside an instruction, active timer advancement and refusal at
+timer deadlines. Replaying the installed [Ubuntu username](ubuntu-iso.md#verify-the-installed-ubuntu-account)
+to 30 million steps also matched the earlier frame byte for byte.
+
+The steady TCG tests used the verified runner on CPU 4. Each cell
+below is the OsEmu/QEMU ratio of medians for the two ROMs in order
+at 8,388,608 iterations. Both ratios must be at most 2.00.
+
+| Suite | First run | Reduced contention |
+| --- | --- | --- |
+| load | 1.34 / 0.91 | 1.26 / 0.96 |
+| long | 1.80 / 0.89 | 1.83 / 0.91 |
+| high | 1.95 / 0.94 | 1.59 / 0.84 |
+| lea | 1.57 / 0.99 | 1.39 / 1.00 |
+| phases | 0.62 / 1.50 | 0.70 / 1.65 |
+| copy | 2.65 / 0.65 | 1.98 / 0.90 |
+| movs | 1.81 / 0.39 | 1.62 / 0.33 |
+| update | 0.72 / 1.69 | 0.89 / 2.08 |
+
+The first run incurred 108 throttled periods, including replay after
+load. All 40 replay comparisons matched single stepping. Sharing a
+core among background guests removed throttling in the second run.
+Each run missed one timing gate. Three further rounds of update, copy
+and long added three throttled periods and passed all nine gates.
+The repeated copy arithmetic control took 1.30–1.78× and subtract-mix
+took 1.51–1.62×. Keep the two misses in view for regression testing.

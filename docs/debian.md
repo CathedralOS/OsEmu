@@ -643,3 +643,9 @@ base system” at 6% and “Validating tzdata”. PIIX reported 92,668,582
 bytes read, 231,419,904 written and zero errors. The sparse disk held
 3,533 pages. The frame SHA-256 was
 `31032917ad10dc8c32f1e8c16fb40ac9ac84a381d8ffb8046b1859f334e2511f`.
+
+After another 50,000,000,000 steps without input, tty1 displayed
+“Unpacking the base system...” at 48%. At step 267,360,000,000 PIIX
+reported 101,630,630 bytes read, 705,884,160 written and zero errors.
+The disk held 7,826 sparse pages. The frame SHA-256 was
+`49627e374afe246d54fadc869591f321ea066661cac7db50569724de73d78944`.

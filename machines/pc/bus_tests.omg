@@ -2630,6 +2630,45 @@ machine test_bootstrap_copy()
     expect(|cold|::read(@mutable system, transaction(261u64, |bus|::BusWidth::Word32)).value == 0x55667788u64);
 }
 
+machine test_read_loop_timer_grant()
+    satisfies BusTests::run
+{
+    mutable low: LowPages = LowPages { .. };
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    system.memory.ram = |mem|::Ram { base: 0u64, data_bytes: @mutable low.ram[..] };
+    mutable board: |pc|::Pc = |pc|::power_on();
+    mutable bank: [|code_cache|::Entry; 32];
+    // CMP RSI,RDX / JZ end / MOV EAX,[RSI] / INC RSI / JMP back.
+    write_mmio(@mutable system, 0u64, 0x1003u64);
+    write_mmio(@mutable system, 0x1000u64, 0x83u64);
+    write_mmio(@mutable system, 0x10000u64, 0x74d63948u64);
+    write_mmio(@mutable system, 0x10004u64, 0x48068b07u64);
+    write_mmio(@mutable system, 0x10008u64, 0xf4ebc6ffu64);
+    board.processor.rip = 0x10000u64;
+    board.processor.gpr[2] = 0x21000u64;
+    board.processor.gpr[6] = 0x20000u64;
+    board.processor.paged = true;
+    board.processor.code_cache.enabled = true;
+    |cpu|::set_tlb(@mutable board.processor, true);
+    let warm: |pc|::Advance = |cold|::active_cached(@mutable board, @mutable system, 63u64, @mutable bank[..]);
+    expect(warm.steps == 63u64 && board.processor.rip == 0x10007u64 && |cpu|::read_candidate(@board.processor));
+    system.local.initial = 4096u32;
+    system.local.current = 4096u32;
+    system.local.divide = 11u32;
+    system.timer.enabled = true;
+    system.timer.counter = 1u64;
+    let extended: |pc|::Advance = |cold|::active_cached(@mutable board, @mutable system, 512u64, @mutable bank[..]);
+    expect(extended.steps == 512u64 && board.processor.rip == 0x10000u64 && board.processor.retired == 575u64);
+    expect(board.processor.gpr[6] == 0x20073u64 && board.phase == 63u8);
+    expect(system.timer.counter == 97u64 && system.local.current == 3584u32 && system.deferred == 0u64);
+    system.timer.timers[0].target = 100u32;
+    expect(!|cold|::quiet_clocks(@board, @system, 512u64));
+    system.timer.enabled = false;
+    system.local.current = 512u32;
+    expect(!|cold|::quiet_clocks(@board, @system, 512u64));
+}
+
 machine test_indexed_pit_grant()
     satisfies BusTests::run
 {

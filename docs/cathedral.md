@@ -139,3 +139,71 @@ With OsEmu `b1ad038` and Silicon `99679b3`, the last progress sample
 before the stop was at 650 million steps. OsEmu exited 0. The entire
 438-byte normalized prefix through the expected disk entry status
 matched TCG, including the firmware screen control sequences.
+
+## Linux x86-64 kernel replay and cold timing
+
+Use the build instructions above with the following archived sources.
+The kernel and builder source trees matched the Git archive. This
+profile exercises the older kernel independently of the current
+firmware entry check.
+
+| Component | Revision |
+| --- | --- |
+| Cathedral | d01215f64b54ce8514bf9e3b31e00ef7e2f64879 |
+| Guest Omega and library | 1b54846801d4ff2e1ac0455d5722eb91abae9dc9 |
+| Host Omega | 67a11e155d7 |
+| Silicon | 38fcd85 |
+| OsEmu | 2ba57b6 (direct), 9ece6b0 with the PC grant changes from 2ba57b6 (reset) |
+
+The kernel builder passed its self-test. The EFI and 64 MiB GPT disk
+SHA-256 digests were respectively
+`02a497edc1823ca8aaf9a35444b6eee16f10fed7b5db7ebdc77bf773c05ea9ac`
+and `d4ef68a18f6bfd4fcc0c8a28a4bcb80504d4a260fe7b6ded827832fcfb533fba`.
+Use the 4 MiB OVMF pair above. Set EFI to the built omega-program.exe,
+CODE and VARS to firmware paths and QEMU to qemu-system-x86_64.
+
+```sh
+D=$(mktemp -d build/cathedral.XXXXXX)
+omega build --compare-tests --build-dir build/boot-check tools/boot-check/build.omg
+build/esp/osemu_esp <"$EFI" >"$D/kernel.raw"
+build/efi/osemu_efi <"$EFI" >"$D/direct.serial" 2>"$D/direct.log"
+build/reset/osemu_reset --ram=256 --steps=3000000000 "$VARS" "$D/kernel.raw" \
+  <"$CODE" >"$D/cold.serial" 2>"$D/cold.log"
+cp "$VARS" "$D/vars.fd"
+rc=0
+"$QEMU" -machine pc,accel=tcg,smm=off -cpu Haswell -m 256 -nic none \
+  -vga std -display none -serial file:"$D/tcg.serial" -monitor none -no-reboot \
+  -device isa-debug-exit,iobase=0xf4,iosize=4 \
+  -drive if=pflash,format=raw,readonly=on,file="$CODE" \
+  -drive if=pflash,format=raw,file="$D/vars.fd" \
+  -drive file="$D/kernel.raw",if=ide,index=0,format=raw,snapshot=on || rc=$?
+test "$rc" = 33
+for mode in direct cold tcg; do
+  sed -n '/Hello from Omega/,$p' "$D/$mode.serial" >"$D/$mode.guest"
+  build/boot-check/boot_check --full <"$D/$mode.guest" || exit 1
+done
+build/reset/osemu_reset --ram=256 --save-at=840000000 "$VARS" "$D/kernel.raw" \
+  <"$CODE" >"$D/guest.osfc" 2>"$D/save.log"
+build/reset/osemu_reset --ram=256 --load --steps=100000000 \
+  <"$D/guest.osfc" >"$D/resume.serial" 2>"$D/resume.log"
+sed -n '/Hello from Omega/,/Mapping checked/p' "$D/save.log" >"$D/rejoined"
+cat "$D/resume.serial" >>"$D/rejoined"
+cmp "$D/cold.guest" "$D/rejoined"
+grep 'debug exit 0x10 retired=0x00000000304c879d' "$D/resume.log"
+```
+
+All three passed 27/27 through the Ring 3 fault. Only the owned-memory
+line differed, reporting 223 MiB directly, 168 MiB from OsEmu reset and
+167 MiB from TCG. Direct entry retired 159,646,518 instructions. The
+118,801,016-byte checkpoint resumed after Mapping checked. Rejoining
+the guest transcript gave identical bytes and both reset paths retired
+810,321,821 instructions.
+
+Time fresh processes through debug exit on CPU 4 with the other guests
+on CPUs 0 and 1. Use fresh QEMU variables per trial. After the initial
+validation runs, the order was OsEmu/TCG, TCG/OsEmu, OsEmu/TCG.
+The cgroup recorded seven additional throttled periods. OsEmu took
+25.897, 25.172 and 26.789 seconds. QEMU 10.0.13 took 3.509, 3.355 and
+3.342 seconds. The median ratio was **7.72×**. All repeated OsEmu
+transcripts matched including firmware output. All TCG guest
+transcripts matched. This includes startup, OVMF, disk and kernel work.

@@ -2621,36 +2621,58 @@ machine test_bootstrap_copy()
 machine test_indexed_pit_grant()
     satisfies BusTests::run
 {
+    // Conventional RAM gathers words. Ordinary RAM can lend a page
+    // in either traversal order, with the same clock boundaries.
+    indexed_pit(0x20000u64, false);
+    indexed_pit(0x100000u64, false);
+    indexed_pit(0x101000u64, true);
+}
+
+machine indexed_pit(
+    base: u64,
+    ascending: bool8
+)
+    crashes? Trap
+{
     mutable low: LowPages = LowPages { .. };
     mutable storage: ColdStorage = ColdStorage { .. };
     mutable system: |cold|::System = fixture(@mutable storage);
     system.memory.ram = |mem|::Ram { base: 0u64, data_bytes: @mutable low.ram[..] };
     mutable board: |pc|::Pc = |pc|::power_on();
     mutable bank: [|code_cache|::Entry; 32];
-    // ADD RAX,[RSI+RCX*8] / ADD RBX,RAX / DEC RCX / JNZ back.
+    // ADD RAX,[RSI+RCX*8] / ADD RBX,RAX / INC or DEC RCX / JNZ back.
+    let unit: u64 = match ascending {
+        true -> 0u64 -% 1u64,
+        false -> 1u64
+    };
+    let tail: u64 = match ascending {
+        true -> 0xf475c1ffu64,
+        false -> 0xf475c9ffu64
+    };
     write_mmio(@mutable system, 0u64, 0x1003u64);
     write_mmio(@mutable system, 0x1000u64, 0x83u64);
     write_mmio(@mutable system, 0x10000u64, 0xce040348u64);
     write_mmio(@mutable system, 0x10004u64, 0x48c30148u64);
-    write_mmio(@mutable system, 0x10008u64, 0xf475c9ffu64);
-    write_mmio(@mutable system, 0x20320u64, 7u64);
+    write_mmio(@mutable system, 0x10008u64, tail);
+    // Exactly 100 trips remain when the only nonzero word is read.
+    write_mmio(@mutable system, base +% unit *% 800u64, 7u64);
     board.processor.rip = 0x10000u64;
     board.processor.gpr[0] = 0u64;
-    board.processor.gpr[1] = 480u64;
+    board.processor.gpr[1] = unit *% 480u64;
     board.processor.gpr[3] = 0u64;
-    board.processor.gpr[6] = 0x20000u64;
+    board.processor.gpr[6] = base;
     board.processor.paged = true;
     board.processor.code_cache.enabled = true;
     |cpu|::set_tlb(@mutable board.processor, true);
     let warm: |pc|::Advance = |cold|::active_cached(@mutable board, @mutable system, 60u64, @mutable bank[..]);
-    expect(warm.steps == 60u64 && board.processor.gpr[1] == 465u64);
+    expect(warm.steps == 60u64 && board.processor.gpr[1] == unit *% 465u64);
     board.devices.pit.system.period = 64u64;
     board.devices.pit.system.reload = 64u64;
     board.devices.pit.system.mode = 2u8;
     board.devices.pit.system.null_count = false;
     let first: |pc|::Advance = |cold|::active_cached(@mutable board, @mutable system, 1536u64, @mutable bank[..]);
     expect(first.steps == 1536u64 && board.phase == 60u8 && board.devices.pit.system.phase == 24u64);
-    expect(board.processor.gpr[1] == 81u64 && board.processor.gpr[0] == 7u64);
+    expect(board.processor.gpr[1] == unit *% 81u64 && board.processor.gpr[0] == 7u64);
     let rest: |pc|::Advance = |cold|::active_cached(@mutable board, @mutable system, 1536u64, @mutable bank[..]);
     expect(rest.steps == 324u64 && board.phase == 0u8 && board.devices.pit.system.phase == 30u64);
     expect(board.processor.gpr[1] == 0u64 && board.processor.gpr[3] == 700u64 && board.processor.rip == 0x1000cu64);

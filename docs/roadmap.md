@@ -11,7 +11,7 @@ qualify a machine.
 | Workload | Evidence | Next gate |
 | --- | --- | --- |
 | Reset and ISOLINUX | [Cold boot benchmark](../tools/boot-bench/) | Reach 5× TCG, then 2×. Preserve serial, exceptions, interrupt timing and checkpoints. |
-| x86 execution | [32-bit and 64-bit loops](../tools/cpu-bench/), Silicon byte-fetch oracle and guarded short decode cache | The [paired translations](#native-repeat-with-reduced-contention) beat TCG on one synthetic arithmetic loop. Reduce startup costs and measure memory and real firmware workloads.
+| x86 execution | [32-bit and 64-bit loops](../tools/cpu-bench/), Silicon byte-fetch oracle and guarded short decode cache | The [paired translations](#native-repeat-with-reduced-contention) beat TCG on one synthetic arithmetic loop. [Register and indexed reductions](#register-and-indexed-reductions) improved the default runner. Address unaligned vectors and cold startup next. |
 | Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md) | Compare time to shell, a fixed command and a restored command. Verify persistent writes across a power cycle. |
 | Ubuntu | [Stock BIOS menu](ubuntu-iso.md#stock-bios-boot-with-a-nocloud-disk) matched TCG outside the countdown. [OsEmu reached live systemd startup and QEMU read both seed files](ubuntu-iso.md#casper-and-seed-discovery). | Check OsEmu cloud-init discovery, install on a disposable disk and reboot it. |
 | Debian | [BIOS menu and installer language screen](debian.md#reach-the-debian-installer) matched QEMU. The [offline installer](debian.md#configure-an-isolated-installation-from-the-shell) retrieved packages from CD. | Verify partitioning, installation and boot from disk. |
@@ -868,3 +868,56 @@ serial and exit logs, ending at 810,321,821 retired instructions in
 Silicon 8a5e1ff passed 388 x86 comparisons. All 131 PC comparisons
 passed, including the new cases for overlap, PIT and timestamp
 accounting, and a page boundary inside a large mapping.
+
+### Register and indexed reductions
+
+Use the reset runner from a22bba2 with Silicon 8a5e1ff as the
+baseline. The candidate with Silicon ba7b51c selects the feedback operator once per
+additive loop. For indexed qword reads, the PC can lend Silicon
+a read-only RAM span. Silicon folds in guest order into temporary
+registers and commits only after the clock grant. Unavailable
+spans still use individual peeks. The last register tail always
+runs with live flags.
+
+Run [cpu-bench](../tools/cpu-bench/) on CPU 4 with Omega 67a11e155d7
+and QEMU 10.0.13 TCG. Run three rounds of `--phases`, `--long`,
+`--high` with `--steady --compare`, then three with `--steady --target`
+including `--movs`. Repeat separately for `--alias` and finish with
+one `--copy --steady --target`. Other active emulators and compilers
+shared CPUs 0 and 1. The cgroup added ten throttled periods in the
+first suite and zero in the second.
+
+Each cell reports three runs in order. Each number is the median
+of trials 1–5 at 8,388,608 iterations in milliseconds, rounded after
+testing. Ratios divide candidate time by TCG time within each run.
+The two sets of candidate times come from separate comparisons.
+
+| Loop | Previous | Candidate vs previous | TCG | Candidate vs TCG | Ratio |
+| --- | --- | --- | --- | --- | --- |
+| Arithmetic | 32.19, 33.30, 31.33 | 24.53, 23.45, 23.32 | 13.67, 13.86, 13.45 | 23.32, 24.71, 23.52 | 1.71, 1.78, 1.75 |
+| Memory | 93.46, 101.37, 91.19 | 69.76, 68.51, 70.60 | 61.94, 60.61, 64.35 | 70.75, 74.98, 83.60 | 1.14, 1.24, 1.30 |
+| Arithmetic high | 29.98, 31.97, 33.84 | 23.53, 35.35, 24.56 | 13.35, 14.08, 13.47 | 24.68, 24.96, 27.09 | 1.85, 1.77, 2.01 |
+| Memory high | 94.89, 94.01, 94.02 | 72.67, 69.93, 70.47 | 72.93, 68.69, 63.17 | 72.73, 83.33, 70.49 | 1.00, 1.21, 1.12 |
+| Arithmetic alias | 31.27, 32.03, 35.42 | 24.57, 23.61, 24.87 | 13.69, 12.94, 14.00 | 24.51, 23.19, 23.45 | 1.79, 1.79, 1.68 |
+| Memory alias | 91.26, 90.68, 93.92 | 126.91, 66.34, 70.14 | 62.17, 58.86, 66.60 | 71.85, 71.87, 72.37 | 1.16, 1.22, 1.09 |
+| Store | 41.07, 41.99, 41.90 | 40.82, 42.30, 48.47 | 42.85, 45.61, 41.86 | 43.74, 42.35, 43.51 | 1.02, 0.93, 1.04 |
+| Load and mix | 52.99, 50.52, 49.18 | 28.60, 30.53, 31.76 | 18.83, 18.48, 19.66 | 31.13, 27.60, 28.97 | 1.65, 1.49, 1.47 |
+
+Nine of twelve paired comparisons passed. Three exceeded the 10%
+limit on one loop each (high arithmetic 2, stores 3, alias memory 1).
+All three missed workloads passed in both other rounds. Fourteen of
+fifteen TCG commands including MOVSB passed the 2× gate. The MOVSB
+medians were 77.54, 70.72 and 70.72 ms against 141.78, 138.05 and
+156.35 ms. The separate unaligned MOVUPS copy still took 494.06 ms
+against 52.96 ms (9.33×). All timings exclude startup.
+
+Before switching mappings in round one, run each standard-size
+smoke command and [cpu-replay](../tools/cpu-replay/) with the
+one-step control. All 130 pairs matched, including restores.
+The Debian partman profile again matched the baseline log, sparse
+disk and machine image. The timing gates apply only to synthetic
+loops. Neither cold firmware nor a full installation qualifies yet.
+
+All 388 Silicon x86 and 131 PC comparisons passed on Psi and native,
+including the three indexed PIT cases with conventional RAM and
+both directions in extended RAM.

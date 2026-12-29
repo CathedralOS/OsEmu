@@ -226,3 +226,51 @@ second banner. This reproduced the first difference at byte 155.
 Other captures contained cursor positions within the banner. The
 CSV records the first raw difference even if later bytes realign.
 It does not certify identical serial behavior across emulators.
+
+## Boot the stock Alpine ISO to a shell
+
+Use the same `bios.bin`, stock Alpine virt 3.22.2 x86-64 `alpine.iso`,
+`qemu` and `candidate` links as above. These modes run one new guest
+per invocation, with 512 MiB, one CPU, no NIC or writable disk and the
+RTC set to 2026-12-28. They leave the ISO unchanged. These longer runs
+are independent of the short ROM checks. Use the same host CPU and
+avoid concurrent benchmark runs. The TCG mode replaces the diagnostic
+file `build/bench/shell.serial` on each invocation.
+
+```sh
+timeout -k 5 5400 build/boot-bench/boot_bench --shell-tcg >build/bench/tcg-shell.csv
+timeout -k 5 5400 build/boot-bench/boot_bench --shell >build/bench/osemu-shell.csv
+```
+
+Each row gives the stage and cumulative host microseconds since just
+before process creation. Require exit 0 and all nine stages. Taking
+differences of consecutive timestamps avoids including previous stages.
+
+| Stage | Required serial output |
+| ---: | --- |
+| 0 | ISOLINUX line starting with `boot:` |
+| 1 | `localhost login:` |
+| 2 | Root shell prompt |
+| 3 | Architecture line `x86_64` |
+| 4 | Alpine release line `3.22.2` |
+| 5 | Arithmetic result `BIOS-42` |
+| 6 | Second shell prompt |
+| 7 | POSIX checksum and length `3018728591 1048576` |
+| 8 | Completion marker `RUN-72` |
+
+The driver enters `virt console=ttyS0,115200 nokaslr` at the boot
+prompt and logs into the live system as root. It runs these commands
+in sequence. The expected answers do not occur in the command echo.
+
+```sh
+uname -m; cat /etc/alpine-release; echo BIOS-$((6*7))
+dd if=/dev/zero bs=4096 count=256 2>/dev/null | cksum; echo RUN-$((9*8))
+```
+
+Report time to stage 2 separately from the command interval (stage 8
+minus stage 6). The latter includes serial input, process creation,
+the pipe, checksum and output. QEMU uses a host-driven serial pipe,
+while OsEmu uses its deterministic dialog and a 14-billion-step cap.
+The reader limits output to 256 KiB. Use an external timeout for a
+silent guest. If the run stops after stage 0, inspect the TCG serial
+log for a lost boot selection. Discard incomplete runs.

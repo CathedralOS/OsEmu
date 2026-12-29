@@ -12,7 +12,7 @@ qualify a machine.
 | --- | --- | --- |
 | Reset and ISOLINUX | [Cold boot benchmark](../tools/boot-bench/) | [Descending fills](#descending-byte-fills-in-cold-firmware) improved time to the prompt. Reach 5× TCG, then 2×. Preserve serial, exceptions, interrupt timing and checkpoints. |
 | x86 execution | [32-bit and 64-bit loops](../tools/cpu-bench/), Silicon byte-fetch oracle and guarded short decode cache | The [paired translations](#native-repeat-with-reduced-contention) beat TCG on one synthetic arithmetic loop. [Register and indexed reductions](#register-and-indexed-reductions) improved the default runner. [Ordered vector copies](#ordered-vector-copies) reached 1.20–1.28× TCG. [Batched qword updates and Linux guest RAM](#batched-qword-updates-and-linux-guest-ram) passed the six steady suites. [Protected-mode reductions](#unpaged-32-bit-register-and-indexed-loops) passed the short ROM gates. Address cold boot next. |
-| Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md) | Compare time to shell, a fixed command and a restored command. Verify persistent writes across a power cycle. |
+| Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md) | [Shell and checksum baseline](#live-alpine-shell-and-checksum). Profile restored execution and verify persistent writes across a power cycle. |
 | Ubuntu | [Stock BIOS menu](ubuntu-iso.md#stock-bios-boot-with-a-nocloud-disk) matched TCG outside the countdown. [OsEmu reached live systemd startup and QEMU read both seed files](ubuntu-iso.md#casper-and-seed-discovery). | Check OsEmu cloud-init discovery, install on a disposable disk and reboot it. |
 | Debian | [BIOS menu and installer language screen](debian.md#reach-the-debian-installer) matched QEMU. The [offline installer](debian.md#configure-an-isolated-installation-from-the-shell) retrieved packages from CD. | Verify partitioning, installation and boot from disk. |
 | FreeBSD | [Installer shell and replay](freebsd.md#reach-the-installer-and-run-a-command), [offline UFS installation, cold boots on OsEmu and TCG, persistent file](freebsd-disk.md) | [Repeated from blank media on one revision](freebsd-disk.md#repeat-the-installation-without-recovery). [Two CPUs and isolated ICMP with replay](freebsd-disk.md#exercise-the-installed-system-with-two-cpus-and-ethernet). [Replayed 256 full MTU echoes](freebsd-disk.md#replay-full-mtu-traffic). Check transport and multi-queue traffic next. |
@@ -1330,3 +1330,35 @@ OsEmu serial streams agreed throughout. TCG differed in one, three
 and one measured trials, respectively. No difference was cursor-only.
 The small first result did not establish a repeatable benefit. The
 combined implementation regressed both rounds. Neither was retained.
+
+### Live Alpine shell and checksum
+
+The [stock shell benchmark](../tools/boot-bench/#boot-the-stock-alpine-iso-to-a-shell)
+on CPU 4 used OsEmu d4662b5, Silicon 24deb1d, Omega 67a11e155d7,
+QEMU TCG 10.0.13 and the ISO above. The 256 KiB SeaBIOS SHA-256 was
+`fc6d2ea888862e6b26d53fb877ab712324726eb8f44eb6baf076c64a31f1c3fb`.
+All four timed runs from reset passed all nine checks. The diagnostic
+TCG build also passed on CPU 2, excluded from the table. Earlier
+experiments without a TCG serial log stalled at boot selection.
+Use the external timeout and retain the log when diagnosing failures.
+
+| Run in order | Shell s | 1 MiB checksum command s | Added throttled periods |
+| --- | ---: | ---: | ---: |
+| TCG | 23.895579 | 0.084056 | 1 |
+| OsEmu | 381.868495 | 2.582747 | 979 |
+| TCG | 25.567582 | 0.056108 | 110 |
+| TCG | 22.838007 | 0.056566 | 104 |
+
+These cold runs had no warmup. Other guest and compiler work ran on
+different CPUs under a shared quota. The single OsEmu observation was
+16.0× the TCG median to the root prompt and 45.7× for the checksum
+interval. This is an initial measurement. Repeat in alternating order
+before attributing smaller changes to a code revision. Profile the
+restored command separately from startup and measure replay costs.
+
+A separate protected-mode prototype joined a leading conditional
+exit to the following register block. All seven fixed-work checks in
+the preceding section matched. On the short 128 MiB boot benchmark
+the median rose from 2.265 to 2.371 seconds over seven pairs with
+242 additional throttled periods. Only two pairs improved. The
+prototype was discarded.

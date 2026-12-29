@@ -2100,3 +2100,78 @@ added throttled periods. The changes of 0.7% and 1.3% were small
 compared with run-to-run variation. Keep the existing all-or-nothing
 read profile. The next useful measurement is the frequency and
 cost of misses across a complete guest workload.
+
+### Indexed scalar copies and two kernel placements
+
+An experimental build on Silicon 96d8c0f added a fast path for
+indexed MOV or MOVZX, a matching store, ADD, CMP and JNE. It
+preserved overlapping transfers in guest order. It limited runs to
+current read and write translations, page boundaries, clock grants
+and ordinary RAM disjoint from the executing frame. A first version
+regressed the early 50 million steps twice. The revision considered
+copies after the ordinary register scan failed at a store.
+
+Start from the [120 million step checkpoint](seabios.md#replay-kernel-decompression-from-the-live-iso).
+Compare the default runner and the revision with release Omega
+67a11e155d7. For the first replay advance 500,000,007 steps. To get
+the second starting point restore that output and advance another
+600,000,000 steps with profiling and 10 million step progress.
+Time the next 280,000,007 steps from there. The same five instructions
+appeared at `0x359cc40` and `0xffffffff81598140`.
+
+For both replays the full OSFC, profile and progress matched, as did
+the checkpoint and log after restoring for another 1,000,003 steps.
+A separate instrumented build counted 1,091,854 grants for 26,312,890
+steps early and 658,313 grants for 15,563,920 later. The average
+grant covered fewer than five iterations. All 412 experimental x86
+comparisons and all 136 PC comparisons passed on Psi and native.
+Checkpoint comparisons also passed on all six
+standard, phased and update [replay ROMs](../tools/cpu-replay/).
+
+Pin to CPU 4. Alternate six pairs with no profiling, progress or
+checkpoint output. Drop the first pair. Columns give median seconds
+including restore, candidate wins and added throttled periods.
+
+| Interval | First | Default | Candidate | Wins | Throttled |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Early | Default | 9.775 | 9.533 | 3/5 | 565 |
+| Early | Candidate | 9.336 | 9.212 | 3/5 | 2 |
+| Late | Default | 9.235 | 9.197 | 3/5 | 173 |
+| Late | Candidate | 9.030 | 9.557 | 1/5 | 250 |
+| Late, compiler paused | Candidate | 9.555 | 9.486 | 1/5 | 0 |
+
+Keep the default dispatch. The early gain was small and the candidate
+lost four of five pairs in the last two rounds. A future implementation
+should amortize dispatch over more of the surrounding code.
+
+### Default reset runner after span support
+
+Run [cpu-bench](../tools/cpu-bench/) from 0974924 with Silicon 96d8c0f,
+release Omega 67a11e155d7 and QEMU TCG 10.0.13 on Linux x86-64 CPU 4.
+The unprofiled reset executable was built during the 8cb6613 work.
+Use `--target` alone for protected mode. For the remaining rows use
+the named switch followed by `--steady --target`. Each suite passed
+all guest verdicts and both timing checks. The values are the ratios
+of OsEmu to TCG median loop times for the longer workloads, trials
+1–5. They exclude process startup and the warmup. The reference and
+candidate ran sequentially with other jobs on separate cores. The
+host added 96 throttled periods across the run.
+
+| Suite | First loop | Second loop |
+| --- | ---: | ---: |
+| Protected | 1.178 | 0.812 |
+| long | 1.649 | 0.820 |
+| high | 1.800 | 0.880 |
+| alias | 1.706 | 0.902 |
+| lea | 1.697 | 0.877 |
+| invariant | 1.121 | 0.880 |
+| timers | 1.520 | 0.879 |
+| load | 1.170 | 0.795 |
+| phases | 0.613 | 1.506 |
+| update | 0.721 | 1.585 |
+| copy | 1.818 | 0.943 |
+| movs | 1.771 | 0.384 |
+
+Twelve of 24 medians beat TCG. Several suites reuse control loops.
+Treat these as regression checks. The [cold guest test](#profiled-cold-boot-and-live-checksums)
+still shows a much larger gap.

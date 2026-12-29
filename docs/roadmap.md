@@ -759,3 +759,33 @@ CPU record matched.
 
 Silicon f9f20e7 passed 388 x86 comparisons. The PC suite passed all
 127 comparisons with the cold store test crossing into another leaf.
+
+### Longer grants after large data translations
+
+With large pages available, retry 4,096 quiet clocks and 512 words
+of read scratch against 1,024 and 128. Keep the 1,024-clock fallback
+if the longer grant would run into a device deadline. The native
+runner retains its separate 16,384 limit. Use the same benchmark
+protocol. All nine A/B commands and all 90 checkpoint comparisons
+passed against the shorter windows.
+
+| Workload | Pair 1 | Pair 2 | Pair 3 | OsEmu | TCG | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Low arithmetic | 47.149 / 39.618 | 52.467 / 36.856 | 52.599 / 39.729 | 40.469 | 14.084 | 2.87× |
+| Extended arithmetic | 46.385 / 36.777 | 51.243 / 37.135 | 57.675 / 43.278 | | | |
+| Stores | 53.919 / 49.257 | 53.912 / 50.076 | 51.641 / 54.133 | 46.728 | 51.204 | 0.91× |
+| Reads and arithmetic | 78.457 / 56.479 | 84.390 / 66.362 | 72.056 / 54.561 | 55.584 | 20.647 | 2.69× |
+| Low full memory | 130.071 / 103.622 | 130.724 / 109.114 | 141.522 / 117.135 | 102.179 | 67.046 | 1.52× |
+| Extended full memory | 169.953 / 108.516 | 127.541 / 102.769 | 142.754 / 108.800 | | | |
+
+The low full memory and store medians passed the live 2× TCG
+threshold. Both target commands returned 2 because arithmetic and
+the separate read phase still missed it. These are synthetic loops
+on the ordinary PC runner. The result does not establish parity on
+operating system workloads.
+
+Silicon 38fcd85 passed 388 x86 comparisons. All 127 PC comparisons
+passed with the extended read test. A subsequent four-case run also
+passed with a 40-tick PIT deadline in the store test, forcing a
+4,096-clock request down to 1,024 and retiring 1,023 clocks of
+complete trips.

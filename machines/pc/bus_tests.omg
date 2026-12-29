@@ -2472,3 +2472,38 @@ machine dual_interrupt_ownership()
     expect(system.local.requested == 0u8 && system.cores.peer.requested == 0u8 && system.io.id == 0x02000000u32);
     expect(system.sata.msi.present && !system.sata.msi.enabled);
 }
+
+machine test_register_pit_deadline()
+    satisfies BusTests::run
+{
+    mutable low: LowPages = LowPages { .. };
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    system.memory.ram = |mem|::Ram { base: 0u64, data_bytes: @mutable low.ram[..] };
+    mutable board: |pc|::Pc = |pc|::power_on();
+    mutable bank: [|code_cache|::Entry; 32];
+    // ADD EAX,ECX / DEC ECX / JNZ back.
+    write_mmio(@mutable system, 0u64, 0x1003u64);
+    write_mmio(@mutable system, 0x1000u64, 0x83u64);
+    write_mmio(@mutable system, 0x10000u64, 0xC9FFC801u64);
+    write_mmio(@mutable system, 0x10004u64, 0xFA75u64);
+    board.processor.rip = 0x10000u64;
+    board.processor.gpr[0] = 0u64;
+    board.processor.gpr[1] = 1000u64;
+    board.processor.paged = true;
+    board.processor.code_cache.enabled = true;
+    |cpu|::set_tlb(@mutable board.processor, true);
+    let warm: |pc|::Advance = |cold|::active_cached(@mutable board, @mutable system, 60u64, @mutable bank[..]);
+    expect(warm.steps == 60u64 && board.processor.gpr[1] == 980u64 && board.processor.register_cache.count == 2u64);
+    board.devices.pit.system.period = 6u64;
+    board.devices.pit.system.reload = 6u64;
+    board.devices.pit.system.mode = 2u8;
+    board.devices.pit.system.null_count = false;
+    let burst: |pc|::Advance = |cold|::active_cached(@mutable board, @mutable system, 255u64, @mutable bank[..]);
+    expect(burst.steps == 255u64 && board.phase == 59u8 && system.pit_group == 0u8 && board.devices.pit.system.phase == 4u64);
+    expect(board.processor.gpr[0] == 99540u64 && board.processor.gpr[1] == 895u64 && board.processor.rip == 0x10000u64);
+    expect(board.processor.retired == 315u64 && |cpu|::timestamp(@board.processor) == 315u64 && system.deferred == 0u64);
+    // Two more PIT ticks would signal IRQ0. Keep the short window.
+    let clipped: |pc|::Advance = |cold|::active_cached(@mutable board, @mutable system, 255u64, @mutable bank[..]);
+    expect(clipped.steps == 4u64 && board.phase == 63u8 && board.devices.pit.system.phase == 4u64);
+}

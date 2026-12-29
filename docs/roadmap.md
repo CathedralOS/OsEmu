@@ -13,8 +13,8 @@ qualify a machine.
 | Reset and ISOLINUX | [Cold boot benchmark](../tools/boot-bench/) | Reach 5× TCG, then 2×. Preserve serial, exceptions, interrupt timing and checkpoints. |
 | x86 execution | [32-bit and 64-bit loops](../tools/cpu-bench/), Silicon byte-fetch oracle and guarded short decode cache | Reuse hot blocks, validate full state at exits and measure compilation cost. The [typed native fixture](../tools/native-block/) checks register projection only. Silicon `70d326c` adds a separate native compiler proof with full CPU checkpoint comparisons. |
 | Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md) | Compare time to shell, a fixed command and a restored command. Verify persistent writes across a power cycle. |
-| Ubuntu | [Live media](ubuntu-iso.md) | Reproduce unattended installation on a disposable disk and reboot it. |
-| Debian | [BIOS menu and installer language screen](debian.md#reach-the-debian-installer) matched QEMU | [Installer shell sees both drives](debian.md#inspect-storage-from-busybox). Install to disk and reboot. |
+| Ubuntu | [Stock BIOS menu](ubuntu-iso.md#stock-bios-boot-with-a-nocloud-disk) matched TCG outside the countdown. Linux entered long mode. | Check cloud-init discovery, install on a disposable disk and reboot it. |
+| Debian | [BIOS menu and installer language screen](debian.md#reach-the-debian-installer) matched QEMU. The [offline installer](debian.md#configure-an-isolated-installation-from-the-shell) retrieved packages from CD. | Verify partitioning, installation and boot from disk. |
 | FreeBSD | [Installer shell and replay](freebsd.md#reach-the-installer-and-run-a-command), [offline UFS installation, cold boots on OsEmu and TCG, persistent file](freebsd-disk.md) | [Repeated from blank media on one revision](freebsd-disk.md#repeat-the-installation-without-recovery). [Two CPUs and isolated ICMP with replay](freebsd-disk.md#exercise-the-installed-system-with-two-cpus-and-ethernet). Verify a sustained transfer. |
 | Windows | Track each boot stage separately | Use verified stock media. Compare first divergence at firmware, bootloader, kernel, installer, installed boot and desktop. |
 | Cathedral | [Kernel](cathedral.md), [desktop](bundle.md) | Exercise a current kernel, persistent workspace and user input after replay. Keep archived and current image results separate. |
@@ -332,5 +332,48 @@ and disk contents matched through the first billion steps after Enter.
 past the firmware lock with the PAUSE hint now in Silicon `1f8a000`. With
 [quiet grants](../tools/boot-bench/#measured-bootstrap-batching), median
 time to the Alpine prompt fell from 6.386 to 3.452 seconds. The
-remaining gap is 14.3× on two CPUs and 11.6× on one. Validate both
-reset processors across a checkpoint before either enters long mode.
+remaining gap is 14.3× on two CPUs and 11.6× on one. [Restoring both
+processors during startup](smp.md#resume-during-startup) reproduced
+the uninterrupted 20-million-step Alpine image byte for byte.
+
+### Register-only execution across PIT ticks
+
+For a warmed register loop Silicon `80d23c5` can accept an entire interval or
+decline it without executing an instruction. The PC allows up to 1,024
+attempts only when no device can interrupt, transfer data or observe
+the interval. A stale translation, changed instruction or approaching
+loop exit returns to the usual short window. The PC advances the PIT
+and related devices by the elapsed ticks, keeping only the residual
+phase. The first prototype missed the phase reduction. OSFC correctly
+refused the inconsistent state. The following results use the fix.
+
+The baseline used OsEmu `25ff96d` with Silicon `1f8a000`. The candidate
+added only the longer register window path. Use release Omega
+`67a11e155d7` and the [CPU benchmark](../tools/cpu-bench/) pinned to
+CPU 4. The guest on that CPU was paused. Builds and another guest
+continued on other CPUs. Run `--long --steady --compare`, then
+`--high --steady --compare`, checking [replay](../tools/cpu-replay/)
+after each placement. Use `--long --steady --target` separately with
+QEMU 10.0.13 TCG. Values are median milliseconds for 8,388,608
+iterations over five trials after warm-up.
+
+| Placement and workload | Before | After | Change | Target run | TCG | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Low arithmetic | 375.685 | 181.579 | −51.7% | 197.424 | 14.953 | 13.2× |
+| Low memory | 1213.363 | 1121.717 | −7.6% | 1304.978 | 89.212 | 14.6× |
+| Extended arithmetic | 358.852 | 183.751 | −48.8% | | | |
+| Extended memory | 1209.714 | 1208.034 | −0.1% | | | |
+
+Both paired comparisons passed, with 40 checkpoint comparisons per
+placement. Both TCG timing gates failed. Measure memory access and
+arithmetic dispatch separately. The longer interval only applies to
+register work, so these runs do not establish a memory speedup.
+
+A separate cold-entry regression exposed a missed promotion. Filling
+the TLB at the loop head left its first decode in the primary bank.
+Subsequent primary hits bypassed the caller-owned bank indefinitely.
+Silicon `a355b8f` copies an entry to the second bank on a validated hit.
+All 381 x86 and 125 PC comparisons passed with this change. The PC
+test warmed the loop in 60 steps, crossed four quiet PIT ticks in 255
+more steps and stopped the next grant after four steps before the
+next tick. The timing table above predates the cold-entry change.

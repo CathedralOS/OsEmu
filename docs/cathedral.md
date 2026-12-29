@@ -140,6 +140,59 @@ before the stop was at 650 million steps. OsEmu exited 0. The entire
 438-byte normalized prefix through the expected disk entry status
 matched TCG, including the firmware screen control sequences.
 
+## Current Cathedral APIC mode probe
+
+The [standalone EFI probe](https://github.com/CathedralOS/Cathedral/blob/fcfec05182eb4f98b3d646d950f62b2b2030bed8/tools/checks/devices/edu-register/apic-mode/main.omg)
+reads IA32_APIC_BASE with RDMSR (selector 0x1b). It returns EFI_SUCCESS
+only for 0xfee00900, the bootstrap processor with xAPIC enabled at
+0xfee00000. Every other value returns EFI_UNSUPPORTED. This checks CPU
+state while boot services are available. It does not exercise interrupt
+delivery or the kernel.
+
+Use the unmodified Cathedral fcfec051 checkout for `CATHEDRAL` and
+the **guest** compiler and matching library from Omega 1b54846801d.
+That SDK supports the probe's original UEFI import paths and its
+checked MSR read. Keep the host tools on their development SDK.
+Use the same CODE, VARS and QEMU as the GPT arrival check above.
+
+```sh
+D=$(mktemp -d build/apic.XXXXXX)
+OMEGA_LIBRARY_ROOT="$GUEST_LIB" "$GUEST_OMEGA" build --target uefi_x86_64 \
+  --build-dir "$D/guest" "$CATHEDRAL/tools/checks/devices/edu-register/apic-mode/build.omg"
+EFI="$D/guest/omega-program.exe"
+build/efi/osemu_efi <"$EFI" 2>"$D/direct.log" || test "$?" = 1
+grep '^EFI returned 0x8000000000000003 retired=' "$D/direct.log"
+build/esp/osemu_esp <"$EFI" >"$D/apic.raw"
+build/reset/osemu_reset --ram=256 --progress=10000000 --steps=1100000000 \
+  '--dialog=BdsDxe: starting Boot0000 "UiApp"' "$VARS" "$D/apic.raw" <"$CODE" \
+  >"$D/cold.serial" 2>"$D/cold.log"
+cp "$VARS" "$D/vars.fd"
+timeout -k 5 180 "$QEMU" -machine pc,accel=tcg,smm=off -cpu Haswell \
+  -m 256 -nic none -vga std -display none -serial file:"$D/qcold.serial" \
+  -monitor none -no-reboot -drive if=pflash,format=raw,readonly=on,file="$CODE" \
+  -drive if=pflash,format=raw,file="$D/vars.fd" \
+  -drive file="$D/apic.raw",if=ide,index=0,format=raw,snapshot=on || test "$?" = 124
+sed 's/OsEmu PIO Disk CATHEDRAL-LAB-DATA /QEMU HARDDISK QM00001 /g' \
+  "$D/cold.serial" >"$D/normalized"
+test "$(stat -c%s "$D/normalized")" = 468
+cmp -n 468 "$D/normalized" "$D/qcold.serial"
+```
+
+The 1,536-byte EFI and 64 MiB disk had SHA-256 digests
+`c9869cc9651c5b305af82b89c07f9529fa512ab120c94a31d962b1d0b9cf0de7`
+and `fd5f759acd45eb4c09cd569b239a8bc648da5e4a71157650c905e4ea5083d664`.
+The direct loader from the arrival check uses an APIC-disabled CPU.
+It returned EFI_UNSUPPORTED after 79 retired instructions, providing
+a negative control. The reset runner enables the local APIC.
+
+The cold run used the reset code from OsEmu e92700c and Silicon
+dd8ce9b. Both OsEmu and QEMU TCG 10.0.13 started the disk entry and
+returned to the OVMF UI without a failed-start line. This is the
+firmware's success path. OVMF does not print a numeric success code.
+OsEmu exited 0 after the 650-million-step progress sample. All 468
+normalized serial bytes through the UiApp marker matched TCG. Stop
+QEMU once that marker appears or let the timeout stop it in the menu.
+
 ## Linux x86-64 kernel replay and cold timing
 
 Use the build instructions above with the following archived sources.

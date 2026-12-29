@@ -114,3 +114,14 @@ timing check failed. A zero median fails either gate.
 
 Omit both flags for measurement alone. In either mode the outer timeout
 is important because a hung guest may never send its serial marker.
+
+## Extended RAM control
+
+Pass `--high` in place of `--long` to run the same 64-bit loops at
+0x106000. This keeps the code inside the same identity-mapped 2 MiB
+page and leaves the data addresses unchanged. Only the destination of
+the boot copy and the far jump differ. Compare the `cpu64-high` and
+`memory64-high` rows with the ordinary long-mode results to distinguish
+conventional RAM acceleration from general CPU changes. Both modes
+rewrite the same 64-bit ROM filenames. Archive the digests before
+switching. Both timing gates work with either mapping.

@@ -109,6 +109,7 @@ public machine install(
     rom: @mutable [u8],
     memory: bool8,
     count: u32,
+    high: bool8,
     reject: bool8
 )
     requires rom.length == 65536u64 && count > 0u32 && count <= 524288u32
@@ -116,6 +117,15 @@ public machine install(
 {
     |base|::prefix(rom, memory, count);
     paging(rom);
+    // Relocate the REP MOVSD destination and far jump together. Stay
+    // within the first large page and below the data at 2 MiB.
+    match high {
+        true -> {
+            |bytes|::store_u32_le(rom, 0xe051u64, 0x106000u32);
+            |bytes|::store_u32_le(rom, 0xe097u64, 0x106000u32);
+        },
+        false -> {}
+    };
     // REX.W ADD RAX,RCX / XOR RAX,RBX / ROL RAX,7 / ADD RBX,RAX / DEC RCX / JNZ
     let cpu: [u8; 18] = [
         0x48, 1, 0xc8, 0x48, 0x31, 0xd8, 0x48, 0xc1, 0xc0, 7, 0x48, 1, 0xc3, 0x48, 0xff, 0xc9, 0x75, 0xee

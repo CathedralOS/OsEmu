@@ -333,9 +333,10 @@ hole, page boundaries, segment mode and debug state. The firmware
 runner can grant up to 16,384 clocks for whole register bodies. It
 uses the PC timer and DMA checks to cross quiet PIT ticks. If a
 deadline conflicts, it tries 1,024 clocks before falling back to
-the interval before the next PIT tick. A
-pending interrupt, an active
-LAPIC timer, an enabled HPET or a pending device update sends execution
+the interval before the next PIT tick. Each interval must end before
+any HPET comparator match or possible LAPIC timer expiry. Even a
+masked timer must advance by the number of clocks actually executed.
+A pending interrupt, HPET pulse or pending device update sends execution
 to the PC. The regular PC handles all other instructions. Both
 the interpreter and the native loop stop
 for scheduled input at the specified attempt. The timeline accepts
@@ -366,6 +367,22 @@ cmp "$D/replayed.osfc" "$D/direct.osfc"
 "$RUN" --ram=64 --load --steps=52000000 <"$D/replayed.osfc" >"$D/verdict"
 test "$(cat "$D/verdict")" = +
 ```
+
+### Checkpoint with both timer counters running
+
+Repeat the commands above with the [timer suite](../cpu-bench/#running-timers)
+after `--timers --steady --target`. The CPU ROM SHA-256 was
+`2529db22451824b6a26fd6c29f0ead09c0db8de9aaf2a39438cb251c41ab9c66`.
+At step 1,000,003, the LAPIC current count had fallen from 268,435,456
+to 267,937,040. HPET was enabled at counter 186,906 and phase 192.
+The native host executed 994,986 instructions in 61 calls. Its OSFC
+matched the reset runner and single stepping with SHA-256
+`0cf372ef68d88f2d61a0ed194ac9a8cdceb9f8800d9599950b56ef0b3be9ed66`.
+After restoring for 2,000,003 additional attempts the OSFC again
+matched uninterrupted single stepping with SHA-256
+`f2cc970a1a4461b88f45b0eb28c30729e394284efccffe9193b5167c118dbf8a`.
+The serial verdict was `+`. This comparison used the integrated host
+with Silicon 1323c23 and release Omega 67a11e155d7.
 
 ### Guarded loads from paged RAM
 

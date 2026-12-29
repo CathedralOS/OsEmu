@@ -1658,6 +1658,17 @@ public machine active_cached<'m>(
     }
 }
 
+// The normal scheduler handles the clock that could signal either
+// controller. The LAPIC decrements at most once per processor clock.
+public machine quiet_timers<'m>(
+    system: @System<'m>,
+    clocks: u64
+) -> bool8
+    reaches none
+{
+    (system.local.current == 0u32 || (system.local.current as u64) > clocks) && |hpet|::quiet(@system.timer, clocks, system.pit_shift)
+}
+
 // Caller must synchronize interrupt sources and clip to external events.
 // Only register work or validated ordinary RAM can use this interval.
 // Count additional processor clocks, excluding any already charged.
@@ -1669,11 +1680,13 @@ public machine quiet_clocks<'m>(
     reaches none
 {
     let elapsed_pit: u64 = (elapsed(board, system) +% clocks) / period(system);
-    clocks <= 16384u64 && elapsed_pit > 0u64 && !system.cores.dual && |hpet|::quiet(@system.timer, clocks, system.pit_shift) && (system.local.current == 0u32
-        || (system.local.current as u64) > clocks) && !system.local.nmi_pending && system.local.requested == 0u8 && system.io.ready == 0u32 && !system.sata_dirty
-        && !system.audio_dirty && !system.network.resample && (system.ac97.pcm.control & 1u32) == 0u32 && (system.audio.gctl & 1u32) == 0u32 && (system.usb.host.command & 1u16) == 0u16
-        && board.devices.com1.count == 0u64 && board.processor.code_cache.ram_start == 0u64 && later(|pit|::until_irq0(@board.devices.pit), elapsed_pit)
-        && later(|ports|::rtc_deadline(@board.devices), elapsed_pit) && later(|pc|::sci_deadline(board), elapsed_pit)
+    clocks <= 16384u64 && elapsed_pit > 0u64 && !system.cores.dual && quiet_timers(system, clocks) && !system.local.nmi_pending && system.local.requested == 0u8
+        && system.io.ready == 0u32 && !system.sata_dirty && !system.audio_dirty && !system.network.resample && (system.ac97.pcm.control & 1u32) == 0u32
+        && (system.audio.gctl & 1u32) == 0u32 && (system.usb.host.command & 1u16) == 0u16 && board.devices.com1.count == 0u64 && board.processor.code_cache.ram_start == 0u64
+        && later(|pit|::until_irq0(@board.devices.pit), elapsed_pit) && later(|ports|::rtc_deadline(@board.devices), elapsed_pit) && later(
+        |pc|::sci_deadline(board),
+        elapsed_pit
+    )
 
     machine later(
         deadline: u64,
@@ -1866,11 +1879,7 @@ machine issue<'m>(
     // per further attempt. A pending vector requires normal arbitration.
     let limit: u64 = budget - done;
     system.deferred = match limit >= 2u64 && !pic && !system.local.nmi_pending && !system.sata_dirty && system.local.requested == 0u8 && system.io.ready == 0u32
-            && (system.local.current == 0u32 || (system.local.current as u64) >= limit) && (!system.timer.enabled || |hpet|::quiet(
-            @system.timer,
-            limit -% 1u64,
-            system.pit_shift
-        )) {
+            && quiet_timers(@$system, limit - 1u64) {
         true -> 1u64,
         false -> 0u64
     };

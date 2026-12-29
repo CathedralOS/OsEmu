@@ -22,22 +22,24 @@ public machine grant<'m>(
 ) -> u64
     reaches none
 {
-    let stable: bool8 = system.deferred == 0u64 && system.pit_shift == 0u8 && !system.cores.dual && !system.timer.enabled && system.timer.status == 0u8
-        && system.timer.pulses == 0u8 && system.local.current == 0u32 && !system.local.nmi_pending && system.local.requested == 0u8 && board.processor.cr8 == (system.local.tpr >> 4u8)
-        && !system.sata_dirty && !system.audio_dirty && !system.network.resample && system.io.ready == 0u32 && system.pit_edge == board.devices.pit_edge
-        && (system.io.asserted & 0xffffu32) == |pic|::asserted(@board.devices.pic) && !|ports|::interrupt(@board.devices) && |ports|::a20(@board.devices)
-        && !system.memory.mask_a20 && system.memory.ram.base == 0u64;
+    let stable: bool8 = system.deferred == 0u64 && system.pit_shift == 0u8 && !system.cores.dual && system.timer.status == 0u8 && system.timer.pulses == 0u8
+        && !system.local.nmi_pending && system.local.requested == 0u8 && board.processor.cr8 == (system.local.tpr >> 4u8) && !system.sata_dirty
+        && !system.audio_dirty && !system.network.resample && system.io.ready == 0u32 && system.pit_edge == board.devices.pit_edge && (system.io.asserted & 0xffffu32) == |pic|::asserted(@board.devices.pic)
+        && !|ports|::interrupt(@board.devices) && |ports|::a20(@board.devices) && !system.memory.mask_a20 && system.memory.ram.base == 0u64;
     let limit: u64 = match remaining > 16384u64 {
         true -> 16384u64,
         false -> remaining
     };
     let extended: bool8 = stable && limit >= 128u64 && |cold|::quiet_clocks(board, system, limit);
     let shorter: bool8 = stable && !extended && limit > 1024u64 && |cold|::quiet_clocks(board, system, 1024u64);
+    let room: u64 = |live|::room(board.phase, remaining);
+    let short: bool8 = stable && !extended && !shorter && |cold|::quiet_timers(system, room);
     transition {
         !stable -> 0u64,
         extended -> limit,
         shorter -> 1024u64,
-        _ -> |live|::room(board.phase, remaining)
+        short -> room,
+        _ -> 0u64
     }
 }
 

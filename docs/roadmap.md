@@ -1742,3 +1742,65 @@ pass changed by less than 1% from the earlier 2.442621 s result.
 The restored speedup has yet to produce a clear gain in a cold run.
 The background builds and guests throttled the two runners unequally.
 Repeat both in isolation before drawing conclusions about boot time.
+
+### Timer costs on x86 register and memory loops
+
+Use the [running timers ROMs](../tools/cpu-bench/#running-timers)
+from 32e9b78 with Silicon dd8ce9b. All 17 harness tests passed on
+Psi and native. On CPU 4 the a436bfa reset runner took 38.659 ms
+against TCG's 13.161 ms for arithmetic (2.94×) and 96.566 ms against
+62.258 ms for memory (1.55×). Both controllers were running. A fixed
+HPET limit of 1,024 clocks forced the PC to recheck timers frequently,
+even with all three comparators far from the current counter.
+
+Check the fractional phase and all three comparator distances for up
+to 16,384 clocks. This covers the 4,096-clock reset grant and the
+longer native firmware budget. A comparator at the endpoint disallows
+that grant. The five HPET tests include a wrapping counter, nonzero
+phase and a disabled comparator. All passed on Psi and native.
+
+With release Omega 67a11e155d7, alternate `--timers --steady --compare`
+against a436bfa and `--timers --steady --target` against QEMU TCG
+10.0.13. Each pair shows the median milliseconds per runner at
+8,388,608 iterations, after the warmup trial. The second time in each
+pair is the candidate with the shared PC timer check and longer HPET
+limit. CPU 4 ran all six suites and the subsequent replay with one
+additional throttled period total.
+
+| Round | Arithmetic before / after | Memory before / after | Arithmetic TCG / after | Memory TCG / after |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 41.584 / 27.800 | 108.429 / 62.622 | 12.779 / 24.842 | 56.704 / 52.414 |
+| 2 | 36.028 / 24.757 | 91.176 / 55.090 | 12.557 / 24.222 | 62.681 / 54.225 |
+| 3 | 36.736 / 23.429 | 96.470 / 59.486 | 12.333 / 24.087 | 58.141 / 54.656 |
+
+Arithmetic time fell 31–36% and memory time fell 38–42%.
+All three target runs passed at 1.93–1.95× and 0.87–0.94× TCG
+respectively. Both builds passed the 40 single-step replay comparisons.
+The arithmetic result has little margin and these loops do not test
+delivery of a timer interrupt inside a general operating system.
+
+### Compact operations for read-only loops
+
+Compare Silicon dd8ce9b with 3ef3bea on the same a436bfa PC before
+the HPET change. Silicon lowers the validated loop for one grant.
+It can combine shifts with binary reads and narrow a result across
+independent operations. A register consumed by an address or another
+instruction prevents the corresponding combination. The original
+clock cost, translations and RAM bounds still apply.
+
+Repeat the restored Alpine file comparison above on CPU 4. Use six
+alternating pairs with the first excluded, starting with the old
+build in round 1 and the new build in round 2. Both builds matched
+at the profile and the cut checkpoints, including all diagnostic logs.
+The cut SHA-256 remained
+`00ca04cfc12ac3b026599fc120cf69c5015809557a3ec4fd6b8ad79f41385e28`.
+
+| Round | Previous median s | Candidate median s | Wins | Added throttled periods |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 2.478 | 2.238 | 5/5 | 190 |
+| 2 | 2.466 | 2.143 | 5/5 | 151 |
+
+The restored command took 9.7% and 13.1% less time. These measurements
+include restore. All 404 x86 tests agreed between Psi and native. The
+serialized CPU comparisons used identical TLB and cache settings for
+single stepping and accelerated execution.

@@ -787,6 +787,25 @@ machine test_board_restart()
     expect(system.disk.drive.media.length > 1u64 && system.disk.drive.media[1] == 42u8);
 }
 
+machine test_hpet_user_timecounter()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    system.timer.counter = 0x123456789abcdef0u64;
+    mutable reg: |bus|::BusAccess64 = transaction(0xfed000f0u64, |bus|::BusWidth::Word32);
+    reg.privilege = |bus|::BusPrivilege::User;
+    reg.kind = |bus|::BusAccessKind::DataRead;
+    expect(|cold|::read(@mutable system, reg).value == 0x9abcdef0u64);
+    reg.address = 0xfed000f4u64;
+    expect(|cold|::read(@mutable system, reg).value == 0x12345678u64);
+    reg.kind = |bus|::BusAccessKind::InstructionFetch;
+    expect(|cold|::read(@mutable system, reg).fault_kind == |fault|::HardwareFaultKind::MmuPermissionViolation);
+    reg.kind = |bus|::BusAccessKind::DataWrite;
+    expect(|cold|::write(@mutable system, reg, 0u64).fault_kind == |fault|::HardwareFaultKind::MmuPermissionViolation);
+    expect(system.timer.counter == 0x123456789abcdef0u64);
+}
+
 machine test_hpet_wake_and_clear()
     satisfies BusTests::run
 {

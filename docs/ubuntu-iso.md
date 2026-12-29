@@ -452,6 +452,15 @@ The raw PPM SHA-256 was
 PIIX DMA reported 65,420,190 bytes read, no writes and no errors.
 The seed disk was unchanged. Installation remains unverified.
 
+Continue the same runner for another 20,000,000,000 steps, using
+`udev` as input and `services` as output. Render with OsEmu 8502efd
+and Silicon e2f8f8f. At 66,120,000,000 steps the console showed
+snapd's AppArmor profiles loaded, a successful resolved retry
+and systemd-update-done starting. The PPM SHA-256 was
+`dc4b8de83a24cff8ace33ef1750d394fc19cde093ce1dfab3ff8918c300c0325`.
+PIIX DMA reported 85,515,166 bytes read, zero writes and zero
+errors. The three allocated pages still matched the seed.
+
 ### QEMU seed control
 
 On QEMU, use `sendkey ret` at the menu and `sendkey alt-f2` after
@@ -512,6 +521,11 @@ Subiquity began applying the autoinstall configuration and logged
 network setup, filesystem probing and the start of the install
 handler. These are progress markers. Verify actual disk writes and
 a cold boot before claiming an installed system.
+
+The install handler then reported a failure running `netplan apply`.
+On tty2 a subsequent `sudo netplan apply` returned zero. A second
+`sudo snap restart subiquity` succeeded and tty1 again showed
+`waiting for cloud-init...`.
 
 ## Measure descending byte transfers
 

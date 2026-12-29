@@ -480,3 +480,22 @@ Send `1000000000,0:key:90:0:1,4000000:key:90:0:0` to save
 `netcfg`. At step 111,830,000,000 the installer displayed the
 hostname prompt with `debian` in the field despite the earlier
 `orbit` selection. The primary disk remained blank.
+
+### Reach account setup
+
+Use the same runner. For each Return use key 90 down at step 0 and
+up at step 4,000,000 of the indicated interval. Check tty1 after each
+answer. The installer asked for credentials interactively.
+
+| Input | Output | Steps | Action |
+| --- | --- | ---: | --- |
+| netcfg | hostname | 500,000,000 | Accept debian with Return |
+| hostname | users | 1,500,000,000 | Wait for the root password dialog |
+| users | lockroot | 200,000,000 | Return on the empty field |
+| lockroot | confirmroot | 300,000,000 | Confirm empty with Return |
+| confirmroot | fullname | 300,000,000 | Use `key_plan 300000000 3000000 Test --compact --enter` |
+| fullname | username | 200,000,000 | Accept test with Return |
+
+At step 114,830,000,000 tty1 prompted for the new user's password.
+PIIX DMA still reported 34,736,486 bytes read, zero written and
+zero errors. The primary disk matched `netcfg` byte for byte.

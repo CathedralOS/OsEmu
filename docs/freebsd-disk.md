@@ -627,3 +627,66 @@ zero PIIX errors. The final SHA-256 values were
 for OSFC and
 `0dfad796f376771c7f4ea8ca62e136ae988d0de562ec2bf7e79c414c079aa8db`
 for OSAD.
+
+### Burst traffic and guest delivery
+
+Tested with OsEmu 8cb6613 and Silicon 96d8c0f.
+
+Use the same two-CPU `echo-full` checkpoint and isolated peer as above.
+Compare two runs of 512 full-MTU pings. The first preloads all packets
+before reading replies. The second requests 1 ms between sends. Use
+the default reset build for `RUN` and [the profiled reset build](../tools/read-profile/README.md#compile-straight-line-spans)
+for `NEXT`. A build with a different profile must be able to continue
+the same execution. Use Bash and the same compact keyboard planner.
+
+```bash
+set -eu
+resume_net() {
+    "$1" --ram=1024 --load --progress=10000000 --save-at="$4" \
+      --load-osad="$D/$2.osad" --save-osad="$D/$3.osad" \
+      <"$D/$2.osfc" >"$D/$3.osfc" 2>"$D/$3.log"
+}
+burst=$("$KEYS" 350000000 500000 'ping -q -l 512 -c 512 -s 1472 -t 4 192.0.2.1' --compact --enter)
+paced=$("$KEYS" 350000000 400000 'ping -q -c 512 -s 1472 -i 0.001 -t 4 192.0.2.1' --compact --enter)
+resume_net "$RUN" echo-full burst "$burst"
+resume_net "$RUN" echo-full paced "$paced"
+stats=$("$KEYS" 240000000 400000 'netstat -s -p icmp; netstat -I vtnet0 -b; ping -h' --compact --enter)
+resume_net "$RUN" burst icmpstats "$stats"
+for name in burst paced icmpstats; do
+    "$RUN" --ram=1024 --load --frame=1 --load-osad="$D/$name.osad" \
+      <"$D/$name.osfc" >"$D/$name.ppm" 2>"$D/$name-frame.log" || test "$?" = 1
+done
+
+resume_net "$NEXT" echo-full burst-cut "50000000,${burst#*,}"
+resume_net "$NEXT" burst-cut burst-in 10000000
+resume_net "$NEXT" burst-in burst-replay 290000000
+cmp "$D"/burst{,-replay}.osfc
+cmp "$D"/burst{,-replay}.osad
+cmp <(grep -E '^(progress|AP1 steps)' "$D/burst.log") \
+    <(grep -hE '^(progress|AP1 steps)' "$D"/burst-{cut,in,replay}.log)
+```
+
+| Send mode | Guest ping replies | VirtIO TX / RX at finish | Missed |
+| --- | ---: | ---: | ---: |
+| Preload 512 | 42 / 512 | 772 / 771 | 0 |
+| Paced | 512 / 512 | 772 / 771 | 0 |
+
+In the preload run FreeBSD counted 770 ICMP echo replies, exactly
+the 258 earlier replies plus all 512 new ones. The interface reported
+771 input packets, zero input errors and zero input drops. The loss
+seen by ping occurs after ICMP accounting. These observations do not
+identify the specific socket or application limit. Use a paced control
+and check both guest and device counters before attributing packet
+loss to VirtIO. A burst larger than the 128-descriptor queue does not
+prove the ring filled.
+
+At 50 million steps the device still reported 260 TX and 259 RX.
+At 60 million it reported 691 TX and 690 RX, with 431 of the new
+replies delivered. Restoring there reproduced all 35 paired CPU
+samples and both complete images at cumulative step 6,670,000,000.
+The uninterrupted and restored runs had zero PIIX DMA errors.
+The final SHA-256 values were
+`deedda603a11724b095bcf825033da4b60aaa9216213fd52a901bce3b9be8453`
+for OSFC and
+`c3f5b88c2b6afe5e247da52171c9f7dd794d5da82a7fcc8539291614918a95e5`
+for OSAD.

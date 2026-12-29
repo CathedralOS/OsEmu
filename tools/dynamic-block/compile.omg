@@ -6,6 +6,7 @@ use {system}/console_process/console_process.omg as cp;
 use {omega}/language/core/authority/filesystem_authority.omg as access;
 use {system}/filesystem/filesystem.omg as fs;
 use {system}/filesystem/filesystem_host.omg as paths;
+use {omega}/language/core/collections/slice.omg;
 
 // A fresh directory is mandatory. Never fall back to a previous image.
 public machine stage(
@@ -81,7 +82,7 @@ machine generate(
     transition {
         !ok -> false,
         slot < |catalog|::CAPACITY && slot +% 1u64 < table.size -> generate(out, table, slot + 1u64),
-        _ -> |emit|::dispatch(out, table.size)
+        _ -> finish(out, table)
     }
 }
 
@@ -100,8 +101,52 @@ machine publish(
     ok
 }
 
+// A trusted prebuilt job is read-only. Compare generated source and
+// both templates before loading. The module must independently match
+// the freshly discovered instruction bytes before its first execution.
+machine same(
+    path: @[u8] in |paths|::Path,
+    expected: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    mutable buffer: [u8; 65536];
+    let read: |fs|::IoResult = blocks? |fs|::Filesystem::read_all(path, @mutable buffer[..], 65536u64);
+    read in |fs|::IoResult::Ok && read.count == expected.length && read.count < 65536u64 && |slice|::bytes_equal(@buffer[..read.count], expected)
+}
+
+machine template(
+    source: @[u8] in |paths|::Path,
+    staged: @[u8] in |paths|::Path
+) -> bool8
+    blocks?
+    terminates?
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    mutable buffer: [u8; 16384];
+    let read: |fs|::IoResult = blocks? |fs|::Filesystem::read_all(source, @mutable buffer[..], 16384u64);
+    read in |fs|::IoResult::Ok && read.count > 0u64 && read.count < 16384u64 && blocks? same(staged, @buffer[..read.count])
+}
+
+machine existing(
+    module: @|emit|::Module
+) -> bool8
+    blocks?
+    terminates?
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    let n: u64 = module.used;
+    n > 0u64 && n < 65536u64 && (blocks? same("job/generated.omg" as + |paths|::Path, @module.bytes[..n])) && (blocks? template(
+        "kernel/main.omg" as + |paths|::Path,
+        "job/main.omg" as + |paths|::Path
+    )) && (blocks? template("kernel/build.omg" as + |paths|::Path, "job/build.omg" as + |paths|::Path))
+}
+
 public machine translate(
-    table: @|catalog|::Table
+    table: @|catalog|::Table,
+    prebuilt: bool8
 ) -> i32
     blocks?
     terminates?
@@ -110,9 +155,20 @@ public machine translate(
     mutable out: |emit|::Module = |emit|::Module { .. };
     let status: i32 = match {
         !generate(@mutable out, table, 0u64) -> 2i32,
+        prebuilt && table.size == 1u64 && (blocks? existing(@out)) -> 0i32,
+        prebuilt -> 17i32,
         !(blocks? publish(@out)) -> 3i32,
         !(blocks? build_image()) -> 4i32,
         _ -> 0i32
     };
     status
+}
+
+machine finish(
+    out: @mutable |emit|::Module,
+    table: @|catalog|::Table
+) -> bool8
+    reaches none
+{
+    |emit|::dispatch(out, table.size) && |emit|::identity(out, table)
 }

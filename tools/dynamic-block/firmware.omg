@@ -41,6 +41,7 @@ machine field(
 }
 
 data Timeline {
+    prebuilt: bool8;
     profile: bool8;
     interactive: bool8;
     replied: bool8;
@@ -268,7 +269,10 @@ machine dispatch<'m>(
         true -> {
             // Cold mode leaves direct-entry replay disabled. The normal
             // seeded CPU comparisons still gate the projected entry.
-            let check: i32 = |imports|::compare(program, handle);
+            let check: i32 = match program.table.size == 1u64 && |imports|::matches(@program.table.rows[0], handle) {
+                true -> |imports|::compare(program, handle),
+                false -> 18i32
+            };
             let name: [u8; 18] = "translated_run_v5\0";
             let fast: |imports|::Symbol in |imports|::Entry::Loaded = |imports|::Loader::lookup(handle, @name[0]);
             let left: u64 = limit -% program.steps;
@@ -339,7 +343,7 @@ machine machine_run(
             field("promotion step ", program.steps);
             field("linear RIP ", board.processor.rip);
             field("physical fetch ", |paged|::fetch(@board, @system));
-            blocks? |compile|::translate(@program.table)
+            blocks? |compile|::translate(@program.table, line.prebuilt)
         },
         _ -> 10i32
     };
@@ -383,13 +387,14 @@ machine ingest(
 
 public machine run(
     text: @[u8],
-    paired: bool8
+    paired: bool8,
+    prebuilt: bool8
 ) -> i32
     blocks?
     terminates?
     reaches |proc|::StandardInput + |proc|::StandardError + |proc|::StandardOutput + |vm|::OsPageMemory + |time_host|::TimeHost + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |access|::FilesystemMetadataQuery + |launch|::ProgramLaunch + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad
 {
-    mutable line: Timeline = Timeline { profile: paired, .. };
+    mutable line: Timeline = Timeline { profile: paired, prebuilt: prebuilt, .. };
     mutable program: |live|::Program = |live|::Program { .. };
     let valid: bool8 = |schedule|::parse(text, @mutable line.plan);
     let result: i32 = match |pages|::allocate_bytes(8388608u64) {

@@ -694,3 +694,37 @@ at 100 iterations, the host promoted RIP 5 at step 6. Nine native
 calls retired 464 of 502 steps. Intermediate, restore and halt checks
 passed. The full Alpine loop still needs memory operands and an
 interior conditional branch before it can run in this translator.
+
+## Reusing a trusted firmware module
+
+After a successful single-block firmware compile, rerun the same command
+in the same private directory with `--prebuilt` in place of `--reset`
+or `--paired-prebuilt` in place of `--paired`. For example, after the
+checkpoint recipe above, run from OsEmu with the original D and ROM.
+
+```sh
+(cd "$D" && ./host/x86_dynamic --prebuilt --save-at=1000003,5000:serial:71) <"$ROM" >"$D/reused.osfc"
+cmp "$D/native.osfc" "$D/reused.osfc"
+```
+
+This skips the compiler. The host rediscovers the block, regenerates
+its source in memory and compares it and both kernel templates byte
+for byte with the job files. Generated source must be shorter than
+64 KiB and each template shorter than 16 KiB. The loaded library must
+export `translated_match_v1` and match the requested projection and
+exact instruction bytes. Seeded interpreter comparisons and live
+dispatch guards still run. The job stays read-only. There is no
+automatic fallback to compiling or reusing an image.
+
+| Exit | Cause |
+| --- | --- |
+| 3 | Fresh compilation could not stage a new job, including an existing directory |
+| 17 | Prebuilt source or template checks failed |
+| 5 | Image could not be loaded |
+| 18 | Loaded image failed the identity check, including a missing match entry |
+
+Only reuse jobs you built yourself in a directory you exclusively
+control. Library loading can run initializers before checking identity.
+These checks detect accidental mismatches and provide no authentication.
+Start a new job after changing the compiler, libraries, templates or
+execution semantics. Never accept a job from the guest or another user.

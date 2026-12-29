@@ -1867,3 +1867,41 @@ only memory rows still warn about an unused guard import.
 Compilation and verification dominate the total. Preserve the cold
 figures when measuring any reuse. Separately test general guest code
 where stores are observable and cannot be combined.
+
+### Trusted module reuse
+
+With Silicon ab992bc's identity emitter, run the
+[paired protocol](../tools/cpu-bench/#measuring-module-reuse) on CPU 4
+using release Omega 67a11e155d7 and QEMU TCG 10.0.13. For each suite
+run one fresh generation and three passes reusing the same private
+jobs. Each starts a new process. As above, total is the median of
+per-trial startup plus loop time in ms across five measured trials
+of 8,388,608 iterations. No cgroup throttling was recorded.
+
+| Suite | Pass | TCG loop | OsEmu loop | TCG total | OsEmu total | Total ratio |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| load | fresh | 21.043 | 6.985 | 62.321 | 1637.964 | 26.28× |
+| load | reuse 1 | 22.230 | 6.922 | 58.249 | 41.752 | 0.72× |
+| load | reuse 2 | 21.947 | 6.724 | 64.768 | 42.318 | 0.65× |
+| load | reuse 3 | 24.928 | 6.668 | 60.315 | 40.999 | 0.68× |
+| timers | fresh | 12.525 | 9.800 | 49.029 | 1509.127 | 30.78× |
+| timers | reuse 1 | 12.904 | 11.010 | 48.298 | 41.572 | 0.86× |
+| timers | reuse 2 | 15.577 | 10.226 | 52.354 | 40.231 | 0.77× |
+| timers | reuse 3 | 15.260 | 10.469 | 61.635 | 40.987 | 0.66× |
+| invariant | fresh | 18.913 | 6.831 | 60.743 | 1579.652 | 26.01× |
+| invariant | reuse 1 | 18.375 | 6.677 | 54.286 | 40.204 | 0.74× |
+| invariant | reuse 2 | 19.115 | 6.692 | 54.057 | 40.321 | 0.75× |
+| invariant | reuse 3 | 19.791 | 6.672 | 54.807 | 41.237 | 0.75× |
+
+All controls passed. With the compiler link removed, the load checkpoint
+at 1,000,003 matched both fresh generation and single stepping. Restoring
+it to 3,000,006 matched uninterrupted single stepping and the guest
+finished with the expected verdict. Changed templates, generated source,
+an unrelated loop, a missing library, a previous ABI and a different
+current library failed with no checkpoint output. Direct and PC smoke
+tests passed. Psi and native agreed on 21 translator, nine host and
+18 benchmark tests.
+
+Reuse is opt-in for trusted single-block jobs. These specialized
+ROM results exclude the original compilation cost on reuse. They
+do not predict performance on a general-purpose kernel.

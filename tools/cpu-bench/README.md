@@ -330,7 +330,7 @@ entire record against single stepping at the same attempt.
 
 `--long --steady --native` measures the [dynamic host](../dynamic-block/)
 against TCG. Substitute `--high` or `--alias` for the other code
-placements. This mode covers arithmetic only. Follow the host's trust
+placements. See also the load, invariant and timer suites above. Follow the host's trust
 requirements and use a fresh private directory per suite. Keep the
 directory depth shown so the compiler can find Silicon.
 
@@ -391,3 +391,19 @@ timeout -k 3 300 build/cpu-bench/cpu_bench --update --steady --target >build/upd
 The standard run generates `update64.rom` for
 [checkpoint comparison](../cpu-replay/). Steady uses
 `update-steady64.rom` and preserves the standard image.
+
+## Measuring module reuse
+
+Keep the [paired trial directories](#paired-translated-arithmetic)
+private and unchanged. Immediately after a successful fresh run, repeat
+it from the same directory using the same suite with `--prebuilt` in
+place of `--native`, for example
+
+```sh
+timeout -k 5 600 "$root/build/pair-tool/cpu_bench" --long --steady --prebuilt >warm.csv
+```
+
+The `prebuilt64` rows include both boots, source and library checks,
+and interpreter validation in startup. Each trial starts a new process.
+Report fresh and reused totals separately. Follow the
+[trust and invalidation requirements](../dynamic-block/#reusing-a-trusted-firmware-module).

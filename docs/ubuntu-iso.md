@@ -527,6 +527,13 @@ reported `running`. The two failed units were polkit and udisks2.
 The disk still matched the original seed. The PPM SHA-256 was
 `a606bd4a2240906f840b38f5374be1ad30d704cdf435c684f496f70b2e25c4bf`.
 
+At 147,470,000,000 steps, `systemctl list-jobs --no-pager` listed
+10 jobs. Both snapd.service and snapd.seeded.service were running.
+cloud-final.service and cloud-init.target were waiting. The end of
+`/var/log/cloud-init.log` recorded a successful modules-config stage.
+The disk still matched the seed. The PPM SHA-256 was
+`1732d5e6705949b12e5c1dd0f6704caa734d3c8daf06850528a3c64335783bda`.
+
 ### QEMU seed control
 
 On QEMU, use `sendkey ret` at the menu and `sendkey alt-f2` after
@@ -656,6 +663,52 @@ successful journal flush, swap activation and the local filesystems
 target. PIIX DMA reported 64,291,840 bytes read, 8,163,328 bytes written
 and zero errors. The resulting disk held 33,645 pages. This boot used
 neither an ISO nor a kernel override. The installer itself ran in QEMU.
+
+Continue the installed guest with the same CPU and PC.
+
+```sh
+"$RUN" --ram=3072 --load --progress=10000000 --save-at=35000000000 \
+  --load-osad="$D/osdisk15.osad" --save-osad="$D/osdisk50.osad" \
+  <"$D/osdisk15.osfc" >"$D/osdisk50.osfc" 2>"$D/osdisk50.log"
+"$RUN" --ram=3072 --load --frame=1 --load-osad="$D/osdisk50.osad" \
+  <"$D/osdisk50.osfc" >"$D/osdisk50.ppm" 2>"$D/osdisk50-frame.log" || test "$?" = 1
+```
+
+At 50 billion steps tty1 displayed `Ubuntu 24.04.4 LTS orbit tty1`
+and `orbit login:`. Cloud-init 25.2 reported completion after 722.06
+guest seconds. PIIX DMA totals were 164,361,216 bytes read and
+32,661,504 written with zero errors. The disk held 33,672 pages.
+The PPM SHA-256 was
+`71ebfa30f9845fcf27717ff71e4458c65fb38709e5a4dd2a14c8eaaa6d99eb40`.
+
+### Verify the installed Ubuntu account
+
+Restore `osdisk50` and send three compact keyboard groups to tty1.
+All times below are relative to that restore. Use a disposable password
+on an isolated host. Command arguments, key schedules and checkpoints
+can reveal credentials. Keep them private and disable shell tracing.
+
+| Text followed by Enter | First edge | Gap between edges |
+| --- | ---: | ---: |
+| `test` | 5,000,000 | 400,000 |
+| Disposable seed password | 30,000,000 | 200,000 |
+| `id;uname -r;findmnt -n -o source /` | 3,500,000,000 | 400,000 |
+
+Check the username alone first. At 30 million steps the console
+displayed the password prompt. At 70 million steps the same run
+reported a login timeout. The guest clock advances through idle time.
+Use the [group format](../tools/key-plan/) and replace the leading
+step count with `3000000000+5000000000+6700000000` for a multi-frame
+capture. Pass this plan to `--frame` with the same RAM, OSFC and OSAD
+as above. No ISO or installation seed is attached.
+
+The first frame showed the `test@orbit:~$` prompt. The second showed
+UID 1000 and GID 1000 for test, kernel `6.8.0-100-generic`, root
+device `/dev/sda2` and a new prompt. All three results matched TCG.
+The second 1280 × 800 PPM, including its header, had SHA-256
+`0dd6ca0e1e79f31b5676d20866f8511708ad3c7437d30a2f09a4a4bf5f7d021c`.
+This checks the installed system through login. It does not exercise
+the full installation process on OsEmu.
 
 ## Measure descending byte transfers
 

@@ -172,6 +172,27 @@ The default measured chain copies 4 MiB. The steady chain copies
 and split accesses together. It does not measure independent streams
 or the guest's general-purpose memcpy implementation.
 
+## Forward string copy
+
+Replace `--copy` above with `--movs` to run the arithmetic control
+and one long-mode `CLD; REP MOVSB`. The `movs64` iteration column
+counts qwords for consistency with `copy64`. RCX counts bytes. The
+short control copies 2 KiB, the normal workload 4 MiB and the steady
+workload 64 MiB.
+
+The source starts at 2 MiB + 1 and the destination starts 4,096
+bytes higher. Each successive page depends on the preceding stores.
+The guest plants two distinct qwords in the first page and checks
+the last 16 output bytes at a fixed address. A whole-range memmove
+would lose the markers on the long transfers. The negative control
+changes one expected word. The same COM1 and debug exit checks apply.
+
+Both long transfers remain in progress through the final
+[cpu-replay](../cpu-replay/) checkpoint. Generate the protected-mode
+ROMs first, then run `cpu_bench --movs` to replace `mem64.rom`.
+Compare against a reset build limited to one instruction per PC
+slice. Regenerate the standard ROMs before running other suites.
+
 ## Separate store and load timings
 
 Run `--phases` in place of `--long` to time the two passes of

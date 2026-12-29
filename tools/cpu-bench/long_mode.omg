@@ -286,6 +286,92 @@ public machine copy_chain(
     verify(rom, 85u64, seed, true, reject);
 }
 
+// REP MOVSB from 2 MiB + 1 to one page higher. Each successive
+// page consumes the previous page's output. Plant the two markers
+// in the first page so they land in the last 16 destination bytes.
+public machine move_chain(
+    rom: @mutable [u8],
+    count: u32,
+    reject: bool8
+)
+    requires rom.length == 65536u64 && count >= 2u32 && count <= 8388608u32 && count % 2u32 == 0u32
+    reaches none
+{
+    |base|::prefix(rom, true, count);
+    |bytes|::store_u32_le(rom, 19u64, count * 8u32);
+    paging(rom);
+    extend_map(rom, 4u64);
+    let seed: Digest = Digest { a: 0x0102030405060708u64, b: 0xfefdfcfbfaf9f8f7u64 };
+    let code: [u8; 57] = [
+        // MOV ESI,seed / MOVABS RAX / MOV [RSI],RAX / MOVABS RBX / MOV [RSI+8],RBX
+        0xbe,
+        0,
+        0,
+        0,
+        0,
+        0x48,
+        0xb8,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0x48,
+        0x89,
+        6,
+        0x48,
+        0xbb,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0x48,
+        0x89,
+        0x5e,
+        8,
+        // Reload ESI and EDI, CLD / REP MOVSB. Read back from a fixed address.
+        0xbe,
+        1,
+        0,
+        0x20,
+        0,
+        0xbf,
+        1,
+        0x10,
+        0x20,
+        0,
+        0xfc,
+        0xf3,
+        0xa4,
+        0xbe,
+        0,
+        0,
+        0,
+        0,
+        0x48,
+        0x8b,
+        6,
+        0x48,
+        0x8b,
+        0x5e,
+        8
+    ];
+    _ = |slice|::copy_bytes_range(@code[..], rom, 0u64, 27u64, code.length);
+    let end: u32 = count * 8u32 - 16u32;
+    |bytes|::store_u32_le(rom, 28u64, 0x200001u32 + end % 4096u32);
+    |bytes|::store_u64_le(rom, 34u64, seed.a);
+    |bytes|::store_u64_le(rom, 47u64, seed.b);
+    |bytes|::store_u32_le(rom, 73u64, 0x201001u32 + end);
+    verify(rom, 84u64, seed, true, reject);
+}
+
 machine verify(
     rom: @mutable [u8],
     end: u64,

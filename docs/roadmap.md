@@ -1305,3 +1305,28 @@ accounted for 157 samples in the original profile.
 
 All 98 x86 reset and 133 PC comparisons passed on Psi and native.
 The PC host and reset applications built with zero registered comparisons.
+
+### Rejected shift and memory comparison experiments
+
+Against d4662b5 / 24deb1d, allow implicit-count 32-bit shifts
+in register blocks and skip flags overwritten by nonzero shifts.
+Then try combining CMP or TEST on a base-plus-disp8 RAM operand
+with up to two following conditional jumps. The second build passed
+100 Silicon reset comparisons, including both branch outcomes and
+short grants. Each variant matched the previous log and machine bytes
+at 1,000,000, 3,500,003, 5,000,000, 10,000,000, 13,999,999, 15,000,000
+and 20,000,000 cold steps.
+
+Using the same Alpine setup as above, the median seconds to prompt
+after one warmup were as follows. Each round used seven pairs on CPU 4.
+
+| Change | TCG | Previous | Candidate | Faster pairs | Added throttled periods |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Shifts | 0.197 | 2.278 | 2.251 | 5/7 | 4 |
+| Both | 0.199 | 2.127 | 2.292 | 1/7 | 7 |
+| Both, repeat | 0.189 | 2.189 | 2.253 | 2/7 | 0 |
+
+OsEmu serial streams agreed throughout. TCG differed in one, three
+and one measured trials, respectively. No difference was cursor-only.
+The small first result did not establish a repeatable benefit. The
+combined implementation regressed both rounds. Neither was retained.

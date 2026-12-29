@@ -2083,3 +2083,20 @@ above the 2× target. The previous cold test measured 18.47× and
 throttling differed, so these comparisons cannot isolate the effect
 of compilation. Next measure time spent outside the decompressor and
 the cost of abandoning long read loops at translation boundaries.
+
+### Keeping a prefix after a late read miss
+
+A private generated module on Silicon 41f8df5 returned the number
+of complete iterations on a late data miss, leaving its register
+results for the exact trace walker. Compare against the unchanged
+generated [file checksum loop](#profile-guided-read-loops-in-the-regular-pc).
+Both checkpoints matched, along with the diagnostic and serial
+streams. The final output was `2739676990 6469696 /tmp/bench`.
+
+On CPU 4, alternate six pairs and discard the first. The median fell
+from 2.018 to 2.004 seconds with two wins. Reversing the starting
+order gave 2.162 to 2.133 seconds with four wins. Neither round
+added throttled periods. The changes of 0.7% and 1.3% were small
+compared with run-to-run variation. Keep the existing all-or-nothing
+read profile. The next useful measurement is the frequency and
+cost of misses across a complete guest workload.

@@ -1,5 +1,7 @@
 use net_peer.omg as peer;
 use net.omg;
+use net_state.omg;
+use virtio.omg;
 use {osemu_core}/memory.omg as mem;
 use {osemu_devices}/pic.omg;
 use {silicon_x86}/cpu.omg;
@@ -382,6 +384,7 @@ machine arp_interrupt()
     mutable ram: [u8; 32768];
     mutable board: |pc|::Pc = |pc|::direct_linux(0u64, 1024u64);
     mutable link: |net|::Link = |net|::isolated();
+    link.device.pair.banks = |virtio|::banks();
     board.pci.address = 0x8000_2004u32;
     put(@mutable board, @mutable ram[..], @mutable link, 0xcfcu16, 2u8, 5u32);
     put(@mutable board, @mutable ram[..], @mutable link, 0xc048u16, 4u8, 1u32);
@@ -410,11 +413,46 @@ machine arp_interrupt()
     ram[0x600f] = 0xccu8;
     put(@mutable board, @mutable ram[..], @mutable link, 0xc050u16, 2u8, 1u32);
     check(link.tx == 2u64 && link.rx == 1u64 && link.missed == 1u64 && ram[0x600f] == 0xccu8);
+    // Take the network snapshot with RX exhausted and TX IRQ pending.
+    // Replay against the same guest descriptors and PIC state.
+    mutable saved: [u8; 56];
+    check(|net_state|::save(@link, 32768u64, @mutable saved[..]));
+    mutable replay: |net|::Link = |net|::cold(true);
+    check(|net_state|::restore(@mutable replay, 32768u64, @saved[..]));
+    check(replay.tx == 2u64 && replay.rx == 1u64 && replay.missed == 1u64 && replay.device.pair.isr == 1u8);
+    mutable shadow: |pc|::Pc = |pc|::direct_linux(0u64, 1024u64);
+    shadow.devices.pic = board.devices.pic;
+    mutable other: [u8; 32768] = ram;
+    refill(@mutable board, @mutable ram[..], @mutable link, input);
+    refill(@mutable shadow, @mutable other[..], @mutable replay, input);
+    check(|slice|::bytes_equal(@ram[..], @other[..]));
+    mutable after: [u8; 56];
+    check(|net_state|::save(@link, 32768u64, @mutable saved[..]));
+    check(|net_state|::save(@replay, 32768u64, @mutable after[..]));
+    check(|slice|::bytes_equal(@saved[..], @after[..]));
     // Ignore a request for an unrelated address without routing it.
-    ram[0x3802] = 3u8;
+    ram[0x3802] = 4u8;
     ram[0x5033] = 9u8;
     put(@mutable board, @mutable ram[..], @mutable link, 0xc050u16, 2u8, 1u32);
-    check(link.tx == 3u64 && link.rx == 1u64 && link.missed == 1u64);
+    check(link.tx == 4u64 && link.rx == 2u64 && link.missed == 1u64);
+
+    machine refill(
+        board: @mutable |pc|::Pc,
+        ram: @mutable [u8],
+        link: @mutable |net|::Link,
+        input: |cpu|::Exit
+    )
+        requires ram.length == 32768u64
+        crashes? Trap
+    {
+        check(|net|::dispatch(board, ram, link, input) in |pc|::Event::Continue);
+        check((board.processor.gpr[0] & 255u64) == 1u64 && (|pic|::asserted(@board.devices.pic) & 0x400u32) == 0u32);
+        ram[0x1802] = 2u8;
+        ram[0x3802] = 3u8;
+        put(board, ram, link, 0xc050u16, 2u8, 1u32);
+        check(link.tx == 3u64 && link.rx == 2u64 && link.missed == 1u64 && ram[0x600f] == 1u8);
+        check(ram[0x2002] == 2u8 && ram[0x4002] == 3u8 && (|pic|::asserted(@board.devices.pic) & 0x400u32) != 0u32);
+    }
 
     machine arp(
         p: @mutable [u8]

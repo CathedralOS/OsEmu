@@ -129,3 +129,11 @@ Reposting only descriptor 7 with interrupts enabled permits exactly
 one delivery, writes used slot zero and raises an interrupt that the
 guest can acknowledge. Compare the [two-CPU FreeBSD burst](../../docs/freebsd-disk.md#burst-traffic-and-guest-delivery)
 for a guest workload where the device never ran out of credit.
+
+The PC suite's `arp_interrupt` test also saves the network state after
+a second ARP request has completed TX with no receive credit and the
+interrupt pending. It restores onto a fresh adapter with the same RAM
+and PIC state. Acknowledging the interrupt and reposting a buffer must
+deliver the next reply on both paths. The complete RAM and serialized
+network state must agree after the refill. Run from OsEmu with
+`omega build --compare-tests machines/pc/build.omg`.

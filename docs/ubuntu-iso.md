@@ -395,6 +395,41 @@ frame SHA-256 was
 `a563ce7510978f0c56527b1a4e98c64b002d64ef525f10e1e306b2aaaed6b999`.
 The original disk still contained only its three populated seed pages.
 
+### Casper and seed discovery
+
+Continue from the Linux checkpoint with OsEmu `c9e53ab` and Silicon
+`80d23c5` on the same host.
+
+```sh
+"$RUN" --ram=3072 --load --progress=10000000 --save-at=6500000000 \
+  --load-osad="$D/linux.osad" --save-osad="$D/casper.osad" \
+  --map-iso "$ISO" <"$D/linux.osfc" >"$D/casper.osfc"
+"$RUN" --ram=3072 --load --frame=1 --load-osad="$D/casper.osad" \
+  --map-iso "$ISO" <"$D/casper.osfc" >"$D/casper.ppm" || test "$?" = 1
+```
+
+At 11,120,000,000 cumulative steps the console showed four loop
+devices, an overlay mount, completion of the SSL certificate and
+preseed steps and `Begin: Adding live session user...`. The frame
+SHA-256 was `56add54df50d031316a6d9a853962cf53545f4e234a3ef31f03e08b65e58f798`.
+PIIX DMA reported 20,208,446 bytes read, zero written and zero errors.
+
+On QEMU, use `sendkey ret` at the menu and `sendkey alt-f2` after
+the live system starts. Check just the following fields at the shell
+to avoid exposing the password hash.
+
+```sh
+cat /var/lib/cloud/data/instance-id
+sudo grep hostname /var/lib/cloud/instance/user-data.txt
+```
+
+QEMU returned `iid-osemu-disposable` and `hostname: orbit`. This
+verifies discovery of both files by cloud-init in the QEMU guest.
+The live system listed a failed `snapd.seeded.service` and both
+Subiquity services subsequently appeared active in `snap services`.
+The shell checks alone establish neither installer acceptance nor
+seed discovery in OsEmu.
+
 ## Measure descending byte transfers
 
 During this stock BIOS boot, samples after the Enter key clustered at

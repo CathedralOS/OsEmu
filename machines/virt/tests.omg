@@ -46,21 +46,21 @@ machine disk_checkpoint()
     mutable ram: [u8; 8192];
     mutable disk: [u8; 512];
     mutable out: [u8; 7288];
-    mutable c: |cpu|::Cpu = |cpu|::create(0x40200000u64);
+    mutable cpu_val: |cpu|::Cpu = |cpu|::create(0x40200000u64);
     disk[511] = 27u8;
     ram[8191] = 31u8;
-    mutable b: |board|::Board = |board|::disk(@mutable ram[..], @mutable disk[..], true);
-    b.uart_phase = 11u64;
-    check(|snapshot|::measure(@b) == out.length);
-    check(|snapshot|::save(@c, @b, 17u64, 0x0A7E202320u64, @mutable out[..]));
+    mutable bus_val: |board|::Board = |board|::disk(@mutable ram[..], @mutable disk[..], true);
+    bus_val.uart_phase = 11u64;
+    check(|snapshot|::measure(@bus_val) == out.length);
+    check(|snapshot|::save(@cpu_val, @bus_val, 17u64, 0x0A7E202320u64, @mutable out[..]));
     check(|snapshot|::inspect(@out[..]).recent == 0x0A7E202320u64);
     check(|snapshot|::inspect(@out[..]).step == 17u64);
     mutable saved: |cpu|::Cpu = |cpu|::create(0u64);
     let entry: |snapshot|::Catalog = |snapshot|::catalog_cpu(@out[..], @mutable saved);
-    check(saved.pc == c.pc && saved.pc != 0u64);
-    check(entry.valid && entry.version == 1u8 && entry.pc == c.pc && entry.info.step == 17u64);
+    check(saved.pc == cpu_val.pc && saved.pc != 0u64);
+    check(entry.valid && entry.version == 1u8 && entry.pc == cpu_val.pc && entry.info.step == 17u64);
     check(entry.pages == 1u64 && entry.ram_offset == entry.payload +% 512u64 && entry.info.disk == 512u64);
-    check(!|snapshot|::catalog_cpu(@out[..39], @mutable saved).valid && saved.pc == c.pc);
+    check(!|snapshot|::catalog_cpu(@out[..39], @mutable saved).valid && saved.pc == cpu_val.pc);
     out[40] = out[40] ^ 1u8;
     let bad: u64 = |codec|::fnv1a_hash_bytes(@out[..7280]);
     |bytes|::store_u64_le(@mutable out[..], 7280u64, bad);
@@ -72,18 +72,18 @@ machine disk_checkpoint()
     mutable drive: [u8; 512];
     drive[511] = 1u8;
     next[0] = 13u8;
-    c.pc = 7u64;
+    cpu_val.pc = 7u64;
     mutable restored: |board|::Board = |board|::disk(@mutable next[..], @mutable drive[..], true);
     out[7287] = out[7287] ^ 1u8;
     check(!|snapshot|::catalog(@out[..]).valid);
-    check(!|snapshot|::restore(@mutable c, @mutable restored, @out[..]));
-    check(c.pc == 7u64 && restored.uart_phase == 0u64 && restored.ram.data_bytes.length > 0u64 && restored.ram.data_bytes[0] == 13u8);
+    check(!|snapshot|::restore(@mutable cpu_val, @mutable restored, @out[..]));
+    check(cpu_val.pc == 7u64 && restored.uart_phase == 0u64 && restored.ram.data_bytes.length > 0u64 && restored.ram.data_bytes[0] == 13u8);
     out[7287] = out[7287] ^ 1u8;
-    check(|snapshot|::restore(@mutable c, @mutable restored, @out[..]));
-    check(c.pc == 0x40200000u64 && restored.uart_phase == 11u64);
+    check(|snapshot|::restore(@mutable cpu_val, @mutable restored, @out[..]));
+    check(cpu_val.pc == 0x40200000u64 && restored.uart_phase == 11u64);
     check(restored.ram.data_bytes.length == 8192u64 && restored.ram.data_bytes[0] == 0u8 && restored.ram.data_bytes[8191] == 31u8);
     mutable again: [u8; 7288];
-    check(|snapshot|::save(@c, @restored, 17u64, 0x0A7E202320u64, @mutable again[..]));
+    check(|snapshot|::save(@cpu_val, @restored, 17u64, 0x0A7E202320u64, @mutable again[..]));
     check(again[3175] == 27u8);
 }
 
@@ -94,19 +94,19 @@ machine external_checkpoint()
     mutable disk: [u8; 2048];
     mutable out: [u8; 6832];
     mutable again: [u8; 6832];
-    mutable c: |cpu|::Cpu = |cpu|::create(|board|::RAM);
+    mutable cpu_val: |cpu|::Cpu = |cpu|::create(|board|::RAM);
     ram[8191] = 31u8;
     disk[0] = 1u8;
     disk[2047] = 7u8;
     let hash: u64 = |codec|::fnv1a_hash_bytes(@disk[..]);
-    mutable b: |board|::Board = |board|::disk(@mutable ram[..], @mutable disk[..], true);
-    b.external_media = true;
-    check(|snapshot|::measure(@b) == 0u64);
-    b.scaled = true;
-    b.cpu_phase = 5u64;
-    |board|::install_rtc(@mutable b);
-    check(|snapshot|::measure(@b) == out.length);
-    check(|snapshot|::save(@c, @b, 37u64, 0x0A2320u64, @mutable out[..]));
+    mutable bus_val: |board|::Board = |board|::disk(@mutable ram[..], @mutable disk[..], true);
+    bus_val.external_media = true;
+    check(|snapshot|::measure(@bus_val) == 0u64);
+    bus_val.scaled = true;
+    bus_val.cpu_phase = 5u64;
+    |board|::install_rtc(@mutable bus_val);
+    check(|snapshot|::measure(@bus_val) == out.length);
+    check(|snapshot|::save(@cpu_val, @bus_val, 37u64, 0x0A2320u64, @mutable out[..]));
     let info: |snapshot|::Info = |snapshot|::inspect(@out[..]);
     check(info.valid && info.external_media && info.read_only && info.disk == 2048u64);
     let entry: |snapshot|::Catalog = |snapshot|::catalog(@out[..]);
@@ -133,24 +133,24 @@ machine external_checkpoint()
     mutable wrong: |board|::Board = |board|::disk(@mutable sentinel[..], @mutable other[..], true);
     wrong.scaled = true;
     wrong.external_media = true;
-    c.pc = 7u64;
-    check(!|snapshot|::restore(@mutable c, @mutable wrong, @out[..]));
-    check(c.pc == 7u64 && !wrong.rtc.present && wrong.ram.data_bytes.length == 8192u64 && wrong.ram.data_bytes[0] == 19u8);
+    cpu_val.pc = 7u64;
+    check(!|snapshot|::restore(@mutable cpu_val, @mutable wrong, @out[..]));
+    check(cpu_val.pc == 7u64 && !wrong.rtc.present && wrong.ram.data_bytes.length == 8192u64 && wrong.ram.data_bytes[0] == 19u8);
     mutable next: [u8; 8192];
     mutable media: [u8; 2048];
     media[0] = 1u8;
     media[2047] = 7u8;
     mutable dest: |board|::Board = |board|::disk(@mutable next[..], @mutable media[..], true);
     dest.scaled = true;
-    check(!|snapshot|::restore(@mutable c, @mutable dest, @out[..]));
+    check(!|snapshot|::restore(@mutable cpu_val, @mutable dest, @out[..]));
     dest.external_media = true;
     out[6831] = out[6831] ^ 1u8;
-    check(!|snapshot|::restore(@mutable c, @mutable dest, @out[..]));
+    check(!|snapshot|::restore(@mutable cpu_val, @mutable dest, @out[..]));
     out[6831] = out[6831] ^ 1u8;
-    check(|snapshot|::restore(@mutable c, @mutable dest, @out[..]));
-    check(c.pc == |board|::RAM && dest.rtc.present && dest.cpu_phase == 5u64);
+    check(|snapshot|::restore(@mutable cpu_val, @mutable dest, @out[..]));
+    check(cpu_val.pc == |board|::RAM && dest.rtc.present && dest.cpu_phase == 5u64);
     check(dest.ram.data_bytes.length == 8192u64 && dest.ram.data_bytes[8191] == 31u8);
-    check(|snapshot|::save(@c, @dest, 37u64, 0x0A2320u64, @mutable again[..]));
+    check(|snapshot|::save(@cpu_val, @dest, 37u64, 0x0A2320u64, @mutable again[..]));
     check(|slice|::bytes_equal(@again[..], @out[..]));
     // The same OSAV restores with immutable media and re-encodes identically.
     mutable mapped_ram: [u8; 8192];
@@ -162,8 +162,8 @@ machine external_checkpoint()
     mapped.scaled = true;
     check(|snapshot|::measure(@mapped) == 0u64);
     mapped.external_media = true;
-    check(|snapshot|::restore(@mutable c, @mutable mapped, @out[..]));
-    check(|snapshot|::save(@c, @mapped, 37u64, 0x0A2320u64, @mutable again[..]));
+    check(|snapshot|::restore(@mutable cpu_val, @mutable mapped, @out[..]));
+    check(|snapshot|::save(@cpu_val, @mapped, 37u64, 0x0A2320u64, @mutable again[..]));
     check(|slice|::bytes_equal(@again[..], @out[..]));
 }
 
@@ -172,10 +172,10 @@ machine external_read_only()
 {
     mutable ram: [u8; 4096];
     mutable disk: [u8; 2048];
-    mutable b: |board|::Board = |board|::disk(@mutable ram[..], @mutable disk[..], false);
-    b.scaled = true;
-    b.external_media = true;
-    check(|snapshot|::measure(@b) == 0u64);
+    mutable bus_val: |board|::Board = |board|::disk(@mutable ram[..], @mutable disk[..], false);
+    bus_val.scaled = true;
+    bus_val.external_media = true;
+    check(|snapshot|::measure(@bus_val) == 0u64);
 }
 
 machine clock_checkpoint()
@@ -185,36 +185,36 @@ machine clock_checkpoint()
     mutable disk: [u8; 512];
     mutable out: [u8; 7336];
     mutable again: [u8; 7336];
-    mutable c: |cpu|::Cpu = |cpu|::create(0x40200000u64);
+    mutable cpu_val: |cpu|::Cpu = |cpu|::create(0x40200000u64);
     disk[511] = 27u8;
     ram[8191] = 31u8;
-    mutable b: |board|::Board = |board|::disk(@mutable ram[..], @mutable disk[..], true);
-    |board|::install_rtc(@mutable b);
-    |clock|::write(@mutable b.rtc, 8u64, 15u32);
-    |clock|::write(@mutable b.rtc, 4u64, 17u32);
-    |clock|::write(@mutable b.rtc, 16u64, 1u32);
-    |board|::tick(@mutable c, @mutable b, 2u64 * |clock|::HZ + 137u64);
-    check(|snapshot|::measure(@b) == out.length);
-    check(|snapshot|::save(@c, @b, 12u64, 0u64, @mutable out[..]));
+    mutable bus_val: |board|::Board = |board|::disk(@mutable ram[..], @mutable disk[..], true);
+    |board|::install_rtc(@mutable bus_val);
+    |clock|::write(@mutable bus_val.rtc, 8u64, 15u32);
+    |clock|::write(@mutable bus_val.rtc, 4u64, 17u32);
+    |clock|::write(@mutable bus_val.rtc, 16u64, 1u32);
+    |board|::tick(@mutable cpu_val, @mutable bus_val, 2u64 * |clock|::HZ + 137u64);
+    check(|snapshot|::measure(@bus_val) == out.length);
+    check(|snapshot|::save(@cpu_val, @bus_val, 12u64, 0u64, @mutable out[..]));
     check(out[4] == 2u8 && |snapshot|::inspect(@out[..]).rtc);
     check(out[3223] == 27u8);
     mutable next: [u8; 8192];
     mutable drive: [u8; 512];
     mutable restored: |board|::Board = |board|::disk(@mutable next[..], @mutable drive[..], true);
-    c.pc = 7u64;
+    cpu_val.pc = 7u64;
     // Give a corrupt fractional second an otherwise correct checksum.
     |bytes|::store_u64_le(@mutable out[..], 2688u64, |clock|::HZ);
     let bad: u64 = |codec|::fnv1a_hash_bytes(@out[..7328]);
     |bytes|::store_u64_le(@mutable out[..], 7328u64, bad);
-    check(!|snapshot|::restore(@mutable c, @mutable restored, @out[..]));
-    check(c.pc == 7u64 && !restored.rtc.present && restored.ram.data_bytes.length == 8192u64 && restored.ram.data_bytes[8191] == 0u8);
+    check(!|snapshot|::restore(@mutable cpu_val, @mutable restored, @out[..]));
+    check(cpu_val.pc == 7u64 && !restored.rtc.present && restored.ram.data_bytes.length == 8192u64 && restored.ram.data_bytes[8191] == 0u8);
     |bytes|::store_u64_le(@mutable out[..], 2688u64, 137u64);
     let good: u64 = |codec|::fnv1a_hash_bytes(@out[..7328]);
     |bytes|::store_u64_le(@mutable out[..], 7328u64, good);
-    check(|snapshot|::restore(@mutable c, @mutable restored, @out[..]));
+    check(|snapshot|::restore(@mutable cpu_val, @mutable restored, @out[..]));
     check(restored.rtc.present && restored.rtc.phase == 137u64 && restored.rtc.counter == 17u32);
     check(restored.rtc.alarm == 17u32 && restored.rtc.load == 15u32 && |clock|::interrupt(@restored.rtc));
-    check(|snapshot|::save(@c, @restored, 12u64, 0u64, @mutable again[..]));
+    check(|snapshot|::save(@cpu_val, @restored, 12u64, 0u64, @mutable again[..]));
     check(|slice|::bytes_equal(@again[..], @out[..]));
 }
 
@@ -225,15 +225,15 @@ machine scaled_checkpoint()
     mutable next: [u8; 8192];
     mutable out: [u8; 6776];
     mutable with_rtc: [u8; 6824];
-    mutable c: |cpu|::Cpu = |cpu|::create(|board|::RAM);
+    mutable cpu_val: |cpu|::Cpu = |cpu|::create(|board|::RAM);
     ram[8191] = 42u8;
-    mutable b: |board|::Board = |board|::create(@mutable ram[..]);
+    mutable bus_val: |board|::Board = |board|::create(@mutable ram[..]);
     mutable dest: |board|::Board = |board|::create(@mutable next[..]);
-    b.scaled = true;
-    |board|::advance_cpu(@mutable c, @mutable b, 47u64);
-    check(b.cpu_phase == 15u64 && c.sys.clock.count == 2u64);
-    check(|snapshot|::measure(@b) == out.length);
-    check(|snapshot|::save(@c, @b, 47u64, 0x1234567890u64, @mutable out[..]));
+    bus_val.scaled = true;
+    |board|::advance_cpu(@mutable cpu_val, @mutable bus_val, 47u64);
+    check(bus_val.cpu_phase == 15u64 && cpu_val.sys.clock.count == 2u64);
+    check(|snapshot|::measure(@bus_val) == out.length);
+    check(|snapshot|::save(@cpu_val, @bus_val, 47u64, 0x1234567890u64, @mutable out[..]));
     let info: |snapshot|::Info = |snapshot|::inspect(@out[..]);
     check(out[4] == 3u8 && info.valid && info.scaled && !info.rtc && info.cpu_phase == 15u64 && info.recent == 0x1234567890u64);
     out[4] = 1u8;
@@ -242,21 +242,21 @@ machine scaled_checkpoint()
     out[32] = out[32] | 64u8;
     check(!|snapshot|::inspect(@out[..]).valid);
     out[32] = out[32] ^ 64u8;
-    check(|snapshot|::restore(@mutable c, @mutable dest, @out[..]));
+    check(|snapshot|::restore(@mutable cpu_val, @mutable dest, @out[..]));
     check(dest.scaled && !dest.rtc.present && dest.cpu_phase == 15u64);
-    |board|::advance_cpu(@mutable c, @mutable dest, 1u64);
-    check(dest.cpu_phase == 0u64 && c.sys.clock.count == 3u64);
+    |board|::advance_cpu(@mutable cpu_val, @mutable dest, 1u64);
+    check(dest.cpu_phase == 0u64 && cpu_val.sys.clock.count == 3u64);
     |board|::install_rtc(@mutable dest);
-    |board|::advance_cpu(@mutable c, @mutable dest, 35u64);
-    check(|snapshot|::save(@c, @dest, 83u64, 0u64, @mutable with_rtc[..]));
+    |board|::advance_cpu(@mutable cpu_val, @mutable dest, 35u64);
+    check(|snapshot|::save(@cpu_val, @dest, 83u64, 0u64, @mutable with_rtc[..]));
     check(with_rtc[4] == 3u8 && |snapshot|::inspect(@with_rtc[..]).rtc);
-    check(|snapshot|::restore(@mutable c, @mutable b, @with_rtc[..]));
-    check(b.scaled && b.cpu_phase == 3u64 && b.rtc.present && b.rtc.phase == 2u64);
-    b.cpu_phase = 16u64;
-    check(|snapshot|::measure(@b) == 0u64);
-    b.cpu_phase = 3u64;
-    b.scaled = false;
-    check(|snapshot|::measure(@b) == 0u64);
+    check(|snapshot|::restore(@mutable cpu_val, @mutable bus_val, @with_rtc[..]));
+    check(bus_val.scaled && bus_val.cpu_phase == 3u64 && bus_val.rtc.present && bus_val.rtc.phase == 2u64);
+    bus_val.cpu_phase = 16u64;
+    check(|snapshot|::measure(@bus_val) == 0u64);
+    bus_val.cpu_phase = 3u64;
+    bus_val.scaled = false;
+    check(|snapshot|::measure(@bus_val) == 0u64);
 }
 
 machine clock_alarm()
@@ -265,61 +265,61 @@ machine clock_alarm()
     mutable ram: [u8; 32];
     |bytes|::store_u32_le(@mutable ram[..], 0u64, 0x14000000u32); // B .
     mutable state: |cpu|::Cpu = |cpu|::create(|board|::RAM);
-    mutable b: |board|::Board = |board|::create(@mutable ram[..]);
-    mutable a: |bus|::BusAccess64 = |bus|::BusAccess64 {
+    mutable bus_val: |board|::Board = |board|::create(@mutable ram[..]);
+    mutable addr_val: |bus|::BusAccess64 = |bus|::BusAccess64 {
         address: |board|::RTC,
         width: |bus|::BusWidth::Word32,
         kind: |bus|::BusAccessKind::DataRead,
         privilege: |bus|::BusPrivilege::Supervisor,
         ..
     };
-    check(|board|::read(@mutable b, a).fault_kind == |fault|::HardwareFaultKind::UnmappedRead);
-    |board|::install_rtc(@mutable b);
-    check(|board|::read(@mutable b, a).value == |clock|::EPOCH as u64);
-    a.kind = |bus|::BusAccessKind::InstructionFetch;
-    check(|board|::read(@mutable b, a).fault_kind == |fault|::HardwareFaultKind::UnmappedInstructionFetch);
-    a.kind = |bus|::BusAccessKind::DataWrite;
-    a.address = |board|::RTC + 4u64;
-    check(|board|::write(@mutable b, a, (|clock|::EPOCH as u64) + 2u64).fault_kind == |fault|::HardwareFaultKind::None);
-    a.address = |board|::RTC + 16u64;
-    check(|board|::write(@mutable b, a, 1u64).fault_kind == |fault|::HardwareFaultKind::None);
-    check(|gic|::write(@mutable b.controller, 0x822u64, 1u64, 1u64));
-    check(|gic|::write(@mutable b.controller, 0x104u64, 4u64, 4u64));
-    check(|gic|::write(@mutable b.controller, 0u64, 4u64, 1u64));
-    check(|gic|::write(@mutable b.controller, 0x10000u64, 4u64, 1u64));
-    check(|gic|::write(@mutable b.controller, 0x10004u64, 4u64, 255u64));
+    check(|board|::read(@mutable bus_val, addr_val).fault_kind == |fault|::HardwareFaultKind::UnmappedRead);
+    |board|::install_rtc(@mutable bus_val);
+    check(|board|::read(@mutable bus_val, addr_val).value == |clock|::EPOCH as u64);
+    addr_val.kind = |bus|::BusAccessKind::InstructionFetch;
+    check(|board|::read(@mutable bus_val, addr_val).fault_kind == |fault|::HardwareFaultKind::UnmappedInstructionFetch);
+    addr_val.kind = |bus|::BusAccessKind::DataWrite;
+    addr_val.address = |board|::RTC + 4u64;
+    check(|board|::write(@mutable bus_val, addr_val, (|clock|::EPOCH as u64) + 2u64).fault_kind == |fault|::HardwareFaultKind::None);
+    addr_val.address = |board|::RTC + 16u64;
+    check(|board|::write(@mutable bus_val, addr_val, 1u64).fault_kind == |fault|::HardwareFaultKind::None);
+    check(|gic|::write(@mutable bus_val.controller, 0x822u64, 1u64, 1u64));
+    check(|gic|::write(@mutable bus_val.controller, 0x104u64, 4u64, 4u64));
+    check(|gic|::write(@mutable bus_val.controller, 0u64, 4u64, 1u64));
+    check(|gic|::write(@mutable bus_val.controller, 0x10000u64, 4u64, 1u64));
+    check(|gic|::write(@mutable bus_val.controller, 0x10004u64, 4u64, 255u64));
     state.deliver_exceptions = true;
     state.sys.daif = 0u64;
-    |board|::tick(@mutable state, @mutable b, 2u64 * |clock|::HZ - 17u64);
-    check(|board|::window(@mutable state, @mutable b, 100u64) == 17u64);
-    check(|board|::window(@mutable state, @mutable b, 100u64) == 0u64 && |gic|::highest(@b.controller) == 34u64);
-    a.address = |board|::RTC + 28u64;
-    _ = |board|::write(@mutable b, a, 1u64);
-    check(!|board|::synchronize(@state, @mutable b));
-    a.address = |board|::RTC + 4u64;
-    _ = |board|::write(@mutable b, a, (|clock|::EPOCH as u64) + 3u64);
-    check(|board|::wake(@mutable state, @mutable b));
-    check(state.sys.clock.count == 3u64 * |clock|::HZ && |gic|::highest(@b.controller) == 34u64);
+    |board|::tick(@mutable state, @mutable bus_val, 2u64 * |clock|::HZ - 17u64);
+    check(|board|::window(@mutable state, @mutable bus_val, 100u64) == 17u64);
+    check(|board|::window(@mutable state, @mutable bus_val, 100u64) == 0u64 && |gic|::highest(@bus_val.controller) == 34u64);
+    addr_val.address = |board|::RTC + 28u64;
+    _ = |board|::write(@mutable bus_val, addr_val, 1u64);
+    check(!|board|::synchronize(@state, @mutable bus_val));
+    addr_val.address = |board|::RTC + 4u64;
+    _ = |board|::write(@mutable bus_val, addr_val, (|clock|::EPOCH as u64) + 3u64);
+    check(|board|::wake(@mutable state, @mutable bus_val));
+    check(state.sys.clock.count == 3u64 * |clock|::HZ && |gic|::highest(@bus_val.controller) == 34u64);
 }
 
 machine save_devices()
     satisfies VirtTests::run
 {
     mutable ram: [u8; 32];
-    mutable b: |board|::Board = |board|::create(@mutable ram[..]);
-    b.uart_phase = 124u64;
-    b.uart.fifo[15] = 0xF3u8;
-    b.controller.priority[63] = 0xE0u8;
-    b.transport.ring.sequence = 65534u16;
-    b.transport.ring.isr = 1u8;
+    mutable bus_val: |board|::Board = |board|::create(@mutable ram[..]);
+    bus_val.uart_phase = 124u64;
+    bus_val.uart.fifo[15] = 0xF3u8;
+    bus_val.controller.priority[63] = 0xE0u8;
+    bus_val.transport.ring.sequence = 65534u16;
+    bus_val.transport.ring.isr = 1u8;
     mutable buf: [u8; 440];
-    check(|registers|::save(@b, @mutable buf[..]));
-    mutable d: |registers|::Devices = |registers|::Devices { .. };
-    check(|registers|::load(@mutable d, @buf[..]));
-    check(d.phase == 124u64 && d.controller.priority[63] == 0xE0u8 && d.uart.fifo[15] == 0xF3u8);
-    check(d.transport.ring.sequence == 65534u16 && d.transport.ring.isr == 1u8);
+    check(|registers|::save(@bus_val, @mutable buf[..]));
+    mutable dev_val: |registers|::Devices = |registers|::Devices { .. };
+    check(|registers|::load(@mutable dev_val, @buf[..]));
+    check(dev_val.phase == 124u64 && dev_val.controller.priority[63] == 0xE0u8 && dev_val.uart.fifo[15] == 0xF3u8);
+    check(dev_val.transport.ring.sequence == 65534u16 && dev_val.transport.ring.isr == 1u8);
     buf[0] = 125u8;
-    check(!|registers|::load(@mutable d, @buf[..]));
+    check(!|registers|::load(@mutable dev_val, @buf[..]));
 }
 
 machine boot()
@@ -327,30 +327,30 @@ machine boot()
 {
     mutable ram: [u8; 512];
     |smoke|::image(@mutable ram[..]);
-    mutable b: |board|::Board = |board|::create(@mutable ram[..]);
-    b.ram.base = |board|::ENTRY;
+    mutable bus_val: |board|::Board = |board|::create(@mutable ram[..]);
+    bus_val.ram.base = |board|::ENTRY;
     mutable state: |cpu|::Cpu = |cpu|::create(|board|::ENTRY);
-    run(@mutable state, @mutable b, "A64:*", 40u64);
+    run(@mutable state, @mutable bus_val, "A64:*", 40u64);
     check(state.retired == 35u64 && state.x[0] == 0x84000008u64 && state.sp == |board|::ENTRY + 512u64);
 
-    machine run<'a>(
+    machine run<'addr_val>(
         state: @mutable |cpu|::Cpu,
-        b: @mutable |board|::Board<'a>,
+        bus_val: @mutable |board|::Board<'addr_val>,
         expected: @[u8],
         left: u64
     )
         terminates by left
         crashes? Trap
     {
-        let event: |board|::Event = |board|::step(state, b);
-        let hit: bool8 = b.pending;
-        check(!hit || (expected.length > 0u64 && expected[0] == b.byte));
-        b.pending = false;
+        let event: |board|::Event = |board|::step(state, bus_val);
+        let hit: bool8 = bus_val.pending;
+        check(!hit || (expected.length > 0u64 && expected[0] == bus_val.byte));
+        bus_val.pending = false;
         transition {
             event in |board|::Event::Off -> check(expected.length == 0u64),
             !(event in |board|::Event::Continue) || left == 0u64 -> check(false),
-            hit && expected.length > 0u64 -> run(state, b, @expected[1..], left - 1u64),
-            _ -> run(state, b, expected, left - 1u64)
+            hit && expected.length > 0u64 -> run(state, bus_val, @expected[1..], left - 1u64),
+            _ -> run(state, bus_val, expected, left - 1u64)
         }
     }
 }
@@ -359,25 +359,25 @@ machine device_refusals()
     satisfies VirtTests::run
 {
     mutable ram: [u8; 64];
-    mutable b: |board|::Board = |board|::create(@mutable ram[..]);
-    mutable a: |bus|::BusAccess64 = |bus|::BusAccess64 {
+    mutable bus_val: |board|::Board = |board|::create(@mutable ram[..]);
+    mutable addr_val: |bus|::BusAccess64 = |bus|::BusAccess64 {
         address: |board|::UART,
         width: |bus|::BusWidth::Word32,
         kind: |bus|::BusAccessKind::InstructionFetch,
         privilege: |bus|::BusPrivilege::Supervisor,
         ..
     };
-    _ = |serial|::write(@mutable b.uart, 0x30u64, 0x301u32);
-    check(|serial|::receive(@mutable b.uart, 74u8));
-    check(|board|::read(@mutable b, a).fault_kind == |fault|::HardwareFaultKind::UnmappedInstructionFetch);
-    a.kind = |bus|::BusAccessKind::DataRead;
-    a.width = |bus|::BusWidth::Doubleword64;
-    check(|board|::read(@mutable b, a).fault_kind == |fault|::HardwareFaultKind::UnmappedRead);
-    a.width = |bus|::BusWidth::Byte8;
-    check(|board|::read(@mutable b, a).value == 74u64 && b.uart.count == 0u8);
-    a.kind = |bus|::BusAccessKind::DataWrite;
-    check(|board|::write(@mutable b, a, 0x142u64).fault_kind == |fault|::HardwareFaultKind::None);
-    check(|board|::write(@mutable b, a, 0x77u64).fault_kind == |fault|::HardwareFaultKind::BusLockup && b.byte == 66u8);
+    _ = |serial|::write(@mutable bus_val.uart, 0x30u64, 0x301u32);
+    check(|serial|::receive(@mutable bus_val.uart, 74u8));
+    check(|board|::read(@mutable bus_val, addr_val).fault_kind == |fault|::HardwareFaultKind::UnmappedInstructionFetch);
+    addr_val.kind = |bus|::BusAccessKind::DataRead;
+    addr_val.width = |bus|::BusWidth::Doubleword64;
+    check(|board|::read(@mutable bus_val, addr_val).fault_kind == |fault|::HardwareFaultKind::UnmappedRead);
+    addr_val.width = |bus|::BusWidth::Byte8;
+    check(|board|::read(@mutable bus_val, addr_val).value == 74u64 && bus_val.uart.count == 0u8);
+    addr_val.kind = |bus|::BusAccessKind::DataWrite;
+    check(|board|::write(@mutable bus_val, addr_val, 0x142u64).fault_kind == |fault|::HardwareFaultKind::None);
+    check(|board|::write(@mutable bus_val, addr_val, 0x77u64).fault_kind == |fault|::HardwareFaultKind::BusLockup && bus_val.byte == 66u8);
 }
 
 machine firmware_reset()
@@ -389,16 +389,16 @@ machine firmware_reset()
     // Initial two branches of the QEMU AArch64 reset trace.
     |bytes|::store_u32_le(@mutable rom[..], 0u64, 0x14000400u32);
     |bytes|::store_u32_le(@mutable rom[..], 4096u64, 0x14001032u32);
-    mutable b: |board|::Board = |board|::create(@mutable ram[..]);
-    b.flash = |nor|::Socket::Pair {
+    mutable bus_val: |board|::Board = |board|::create(@mutable ram[..]);
+    bus_val.flash = |nor|::Socket::Pair {
         code: @rom[..],
         variables: @mutable vars[..],
         state: |nor|::State { phase: |nor|::Phase::Array, .. }
     };
     mutable state: |cpu|::Cpu = |cpu|::create(0u64);
-    check(|board|::step(@mutable state, @mutable b) in |board|::Event::Continue && state.pc == 0x1000u64);
-    check(|board|::step(@mutable state, @mutable b) in |board|::Event::Continue && state.pc == 0x50C8u64);
-    check(state.retired == 2u64 && |snapshot|::measure(@b) == 0u64);
+    check(|board|::step(@mutable state, @mutable bus_val) in |board|::Event::Continue && state.pc == 0x1000u64);
+    check(|board|::step(@mutable state, @mutable bus_val) in |board|::Event::Continue && state.pc == 0x50C8u64);
+    check(state.retired == 2u64 && |snapshot|::measure(@bus_val) == 0u64);
     mutable access: |bus|::BusAccess64 = |bus|::BusAccess64 {
         address: 0u64,
         width: |bus|::BusWidth::Word32,
@@ -406,20 +406,20 @@ machine firmware_reset()
         privilege: |bus|::BusPrivilege::Supervisor,
         ..
     };
-    check(|board|::write(@mutable b, access, 0u64).fault_kind == |fault|::HardwareFaultKind::UnmappedWrite);
+    check(|board|::write(@mutable bus_val, access, 0u64).fault_kind == |fault|::HardwareFaultKind::UnmappedWrite);
     access.kind = |bus|::BusAccessKind::InstructionFetch;
-    check(|board|::read(@mutable b, access).value == 0x14000400u64);
+    check(|board|::read(@mutable bus_val, access).value == 0x14000400u64);
     access.address = 4097u64;
-    check(|board|::read(@mutable b, access).fault_kind == |fault|::HardwareFaultKind::UnmappedInstructionFetch);
+    check(|board|::read(@mutable bus_val, access).fault_kind == |fault|::HardwareFaultKind::UnmappedInstructionFetch);
     access.address = |nor|::BANK + 8u64;
     access.kind = |bus|::BusAccessKind::DataWrite;
-    check(|board|::write(@mutable b, access, 0x900090u64).fault_kind == |fault|::HardwareFaultKind::None);
+    check(|board|::write(@mutable bus_val, access, 0x900090u64).fault_kind == |fault|::HardwareFaultKind::None);
     access.kind = |bus|::BusAccessKind::DataRead;
-    check(|board|::read(@mutable b, access).value == 0u64);
+    check(|board|::read(@mutable bus_val, access).value == 0u64);
     access.kind = |bus|::BusAccessKind::DataWrite;
-    check(|board|::write(@mutable b, access, 0xE800E8u64).fault_kind == |fault|::HardwareFaultKind::None);
+    check(|board|::write(@mutable bus_val, access, 0xE800E8u64).fault_kind == |fault|::HardwareFaultKind::None);
     access.kind = |bus|::BusAccessKind::DataRead;
-    check(|board|::read(@mutable b, access).value == 0x800080u64);
+    check(|board|::read(@mutable bus_val, access).value == 0x800080u64);
 }
 
 machine firmware_checkpoint()
@@ -484,26 +484,26 @@ machine buffered_flash_program()
     mutable vars: [u8; 256];
     |slice|::fill_bytes(@mutable vars[..], 255u8);
     vars[128] = 15u8;
-    mutable s: |nor|::State = |nor|::State { phase: |nor|::Phase::Array, .. };
-    check(|nor|::program(@mutable s, @mutable vars[..], 128u64, 0xE800E8u32));
-    check(|nor|::program(@mutable s, @mutable vars[..], 128u64, 0x10001u32));
-    check(|nor|::program(@mutable s, @mutable vars[..], 128u64, 0x12345678u32));
-    check(|nor|::program(@mutable s, @mutable vars[..], 132u64, 0xAABBCCDDu32));
-    check(s.phase in |nor|::Phase::Confirm && vars[128] == 15u8 && vars[132] == 255u8);
-    check(|nor|::program(@mutable s, @mutable vars[..], 0u64, 0xD000D0u32));
-    check(s.phase in |nor|::Phase::Status && s.error == 0u64);
+    mutable state_val: |nor|::State = |nor|::State { phase: |nor|::Phase::Array, .. };
+    check(|nor|::program(@mutable state_val, @mutable vars[..], 128u64, 0xE800E8u32));
+    check(|nor|::program(@mutable state_val, @mutable vars[..], 128u64, 0x10001u32));
+    check(|nor|::program(@mutable state_val, @mutable vars[..], 128u64, 0x12345678u32));
+    check(|nor|::program(@mutable state_val, @mutable vars[..], 132u64, 0xAABBCCDDu32));
+    check(state_val.phase in |nor|::Phase::Confirm && vars[128] == 15u8 && vars[132] == 255u8);
+    check(|nor|::program(@mutable state_val, @mutable vars[..], 0u64, 0xD000D0u32));
+    check(state_val.phase in |nor|::Phase::Status && state_val.error == 0u64);
     check(|bytes|::load_u32_le(@vars[..], 128u64) == 0x12345608u32 && |bytes|::load_u32_le(@vars[..], 132u64) == 0xAABBCCDDu32);
-    check(|nor|::program(@mutable s, @mutable vars[..], 0u64, 0xFF00FFu32));
-    check(s.phase in |nor|::Phase::Array && vars[127] == 255u8 && vars[136] == 255u8);
-    check(!|nor|::program(@mutable s, @mutable vars[..], 0u64, 0x00E8u32));
-    check(!|nor|::program(@mutable s, @mutable vars[..], 2u64, 0xE800E8u32));
-    check(|nor|::program(@mutable s, @mutable vars[..], 124u64, 0xE800E8u32));
-    check(|nor|::program(@mutable s, @mutable vars[..], 124u64, 0x10001u32));
-    check(s.error != 0u64 && vars[124] == 255u8 && vars[128] == 8u8);
-    check(|nor|::program(@mutable s, @mutable vars[..], 0u64, 0x500050u32) && s.error == 0u64);
-    check(|nor|::program(@mutable s, @mutable vars[..], 0u64, 0x200020u32));
-    check(|nor|::program(@mutable s, @mutable vars[..], 0u64, 0xD000D0u32));
-    check(s.error != 0u64 && vars[128] == 8u8);
+    check(|nor|::program(@mutable state_val, @mutable vars[..], 0u64, 0xFF00FFu32));
+    check(state_val.phase in |nor|::Phase::Array && vars[127] == 255u8 && vars[136] == 255u8);
+    check(!|nor|::program(@mutable state_val, @mutable vars[..], 0u64, 0x00E8u32));
+    check(!|nor|::program(@mutable state_val, @mutable vars[..], 2u64, 0xE800E8u32));
+    check(|nor|::program(@mutable state_val, @mutable vars[..], 124u64, 0xE800E8u32));
+    check(|nor|::program(@mutable state_val, @mutable vars[..], 124u64, 0x10001u32));
+    check(state_val.error != 0u64 && vars[124] == 255u8 && vars[128] == 8u8);
+    check(|nor|::program(@mutable state_val, @mutable vars[..], 0u64, 0x500050u32) && state_val.error == 0u64);
+    check(|nor|::program(@mutable state_val, @mutable vars[..], 0u64, 0x200020u32));
+    check(|nor|::program(@mutable state_val, @mutable vars[..], 0u64, 0xD000D0u32));
+    check(state_val.error != 0u64 && vars[128] == 8u8);
 }
 
 machine psci_conduit()
@@ -515,22 +515,22 @@ machine psci_conduit()
     |bytes|::store_u32_le(@mutable ram[..], 8u64, 0xD4000002u32);
     |bytes|::store_u32_le(@mutable ram[..], 12u64, 0xD4000002u32);
     |bytes|::store_u32_le(@mutable ram[..], 16u64, 0xD4000002u32);
-    mutable b: |board|::Board = |board|::create(@mutable ram[..]);
+    mutable bus_val: |board|::Board = |board|::create(@mutable ram[..]);
     mutable state: |cpu|::Cpu = |cpu|::create(|board|::RAM);
     state.x[0] = 0x84000000u64;
-    check(|board|::step(@mutable state, @mutable b) in |board|::Event::Continue);
+    check(|board|::step(@mutable state, @mutable bus_val) in |board|::Event::Continue);
     check(state.retired == 1u64 && state.pc == |board|::RAM + 4u64 && state.x[0] == 2u64);
     state.x[0] = 0x84000004u64;
     state.x[1] = 2u64;
-    check(|board|::step(@mutable state, @mutable b) in |board|::Event::Continue && state.x[0] == 0xFFFFFFFFFFFFFFFEu64);
+    check(|board|::step(@mutable state, @mutable bus_val) in |board|::Event::Continue && state.x[0] == 0xFFFFFFFFFFFFFFFEu64);
     state.x[0] = 0x12345678u64;
-    check(|board|::step(@mutable state, @mutable b) in |board|::Event::Stop && state.retired == 2u64);
+    check(|board|::step(@mutable state, @mutable bus_val) in |board|::Event::Stop && state.retired == 2u64);
     state.x[0] = 0x80000000u64;
-    check(|board|::step(@mutable state, @mutable b) in |board|::Event::Continue && state.x[0] == 0xFFFFFFFFFFFFFFFFu64);
+    check(|board|::step(@mutable state, @mutable bus_val) in |board|::Event::Continue && state.x[0] == 0xFFFFFFFFFFFFFFFFu64);
     state.x[0] = 0x84000050u64;
-    check(|board|::step(@mutable state, @mutable b) in |board|::Event::Continue && state.x[0] == 0xFFFFFFFFFFFFFFFFu64);
+    check(|board|::step(@mutable state, @mutable bus_val) in |board|::Event::Continue && state.x[0] == 0xFFFFFFFFFFFFFFFFu64);
     state.x[0] = 0x84000009u64;
-    check(|board|::step(@mutable state, @mutable b) in |board|::Event::Reset);
+    check(|board|::step(@mutable state, @mutable bus_val) in |board|::Event::Reset);
 }
 
 machine firmware_restart()
@@ -546,46 +546,46 @@ machine firmware_restart()
     vars[5] = 44u8;
     boot[14] = 55u8;
     |bytes|::store_u32_le(@mutable code[..], 0u64, 0xD4000002u32);
-    mutable b: |board|::Board = |board|::disk(@mutable ram[..], @mutable boot[..], true);
-    mutable c: |cpu|::Cpu = |board|::firmware_cpu();
-    c.x[0] = 0x84000009u64;
-    check(!|board|::restart(@mutable c, @mutable b) && c.x[0] == 0x84000009u64);
-    b.flash = |nor|::Socket::Pair {
+    mutable bus_val: |board|::Board = |board|::disk(@mutable ram[..], @mutable boot[..], true);
+    mutable cpu_val: |cpu|::Cpu = |board|::firmware_cpu();
+    cpu_val.x[0] = 0x84000009u64;
+    check(!|board|::restart(@mutable cpu_val, @mutable bus_val) && cpu_val.x[0] == 0x84000009u64);
+    bus_val.flash = |nor|::Socket::Pair {
         code: @code[..],
         variables: @mutable vars[..],
         state: |nor|::State { phase: |nor|::Phase::Erase, .. }
     };
-    b.target = |mmio|::attach_target(@mutable arena[..], layout);
-    b.scaled = true;
-    b.cpu_phase = 7u64;
-    b.uart_phase = 92u64;
-    b.transport.ring.isr = 1u8;
-    b.target_transport.ring.sequence = 41u16;
-    |board|::install_rtc(@mutable b);
-    |board|::install_acpi(@mutable b);
-    |fw_cfg|::select(@mutable b.cfg, 0x2200u64);
-    check(|fw_cfg|::read(@mutable b.cfg, 4u64) == 1u64);
-    b.rtc.phase = 100u64;
-    b.rtc.enabled = true;
-    b.rtc.raw = true;
-    c.retired = 27u64;
-    c.sys.clock.count = 280u64;
-    c.sys.clock.virtual.control = 1u64;
-    c.exclusive_bytes = 8u64;
-    check(|board|::step(@mutable c, @mutable b) in |board|::Event::Reset);
-    b.pending = true;
-    b.byte = 42u8;
-    check(|board|::restart(@mutable c, @mutable b));
-    check(b.cfg.present && b.cfg.selector == 0u16 && b.cfg.cursor == 0u64 && b.cfg.tables.dsdt == 274u64);
-    check(c.pc == 0u64 && c.x[0] == 0u64 && c.nzcv == 0x40000000u64 && c.exclusive_bytes == 0u64);
-    check(c.retired == 27u64 && c.cycles == 1u64 && c.sys.clock.count == 280u64 && c.sys.clock.virtual.control == 0u64);
-    check(b.cpu_phase == 7u64 && b.scaled && b.uart_phase == 92u64 && !b.pending && b.byte == 0u8);
-    check(b.rtc.counter == |clock|::EPOCH && b.rtc.phase == 100u64 && !b.rtc.enabled && !b.rtc.raw);
-    check(b.ram.data_bytes.length == 4096u64 && b.ram.data_bytes[4095] == 33u8);
-    check(b.flash in |nor|::Socket::Pair && b.flash.state.phase in |nor|::Phase::Array && b.flash.variables.length == 128u64 && b.flash.variables[5] == 44u8);
-    check(b.transport.ring.isr == 0u8 && b.target_transport.ring.sequence == 0u16);
-    check(b.socket in |mmio|::Socket::Disk && b.socket.image.storage.length == 512u64 && b.socket.image.storage[14] == 55u8);
-    check(b.target in |mmio|::Socket::Disk && b.target.layout.sectors == 256u64);
+    bus_val.target = |mmio|::attach_target(@mutable arena[..], layout);
+    bus_val.scaled = true;
+    bus_val.cpu_phase = 7u64;
+    bus_val.uart_phase = 92u64;
+    bus_val.transport.ring.isr = 1u8;
+    bus_val.target_transport.ring.sequence = 41u16;
+    |board|::install_rtc(@mutable bus_val);
+    |board|::install_acpi(@mutable bus_val);
+    |fw_cfg|::select(@mutable bus_val.cfg, 0x2200u64);
+    check(|fw_cfg|::read(@mutable bus_val.cfg, 4u64) == 1u64);
+    bus_val.rtc.phase = 100u64;
+    bus_val.rtc.enabled = true;
+    bus_val.rtc.raw = true;
+    cpu_val.retired = 27u64;
+    cpu_val.sys.clock.count = 280u64;
+    cpu_val.sys.clock.virtual.control = 1u64;
+    cpu_val.exclusive_bytes = 8u64;
+    check(|board|::step(@mutable cpu_val, @mutable bus_val) in |board|::Event::Reset);
+    bus_val.pending = true;
+    bus_val.byte = 42u8;
+    check(|board|::restart(@mutable cpu_val, @mutable bus_val));
+    check(bus_val.cfg.present && bus_val.cfg.selector == 0u16 && bus_val.cfg.cursor == 0u64 && bus_val.cfg.tables.dsdt == 274u64);
+    check(cpu_val.pc == 0u64 && cpu_val.x[0] == 0u64 && cpu_val.nzcv == 0x40000000u64 && cpu_val.exclusive_bytes == 0u64);
+    check(cpu_val.retired == 27u64 && cpu_val.cycles == 1u64 && cpu_val.sys.clock.count == 280u64 && cpu_val.sys.clock.virtual.control == 0u64);
+    check(bus_val.cpu_phase == 7u64 && bus_val.scaled && bus_val.uart_phase == 92u64 && !bus_val.pending && bus_val.byte == 0u8);
+    check(bus_val.rtc.counter == |clock|::EPOCH && bus_val.rtc.phase == 100u64 && !bus_val.rtc.enabled && !bus_val.rtc.raw);
+    check(bus_val.ram.data_bytes.length == 4096u64 && bus_val.ram.data_bytes[4095] == 33u8);
+    check(bus_val.flash in |nor|::Socket::Pair && bus_val.flash.state.phase in |nor|::Phase::Array && bus_val.flash.variables.length == 128u64 && bus_val.flash.variables[5] == 44u8);
+    check(bus_val.transport.ring.isr == 0u8 && bus_val.target_transport.ring.sequence == 0u16);
+    check(bus_val.socket in |mmio|::Socket::Disk && bus_val.socket.image.storage.length == 512u64 && bus_val.socket.image.storage[14] == 55u8);
+    check(bus_val.target in |mmio|::Socket::Disk && bus_val.target.layout.sectors == 256u64);
 }
 
 machine reset2_types()
@@ -595,20 +595,20 @@ machine reset2_types()
     |bytes|::store_u32_le(@mutable ram[..], 0u64, 0xD4000002u32);
     |bytes|::store_u32_le(@mutable ram[..], 4u64, 0xD4000002u32);
     |bytes|::store_u32_le(@mutable ram[..], 8u64, 0xD4000002u32);
-    mutable b: |board|::Board = |board|::create(@mutable ram[..]);
-    mutable c: |cpu|::Cpu = |cpu|::create(|board|::RAM);
-    c.x[0] = 0xC4000012u64;
-    c.x[1] = 1u64;
-    check(|board|::step(@mutable c, @mutable b) in |board|::Event::Continue && c.x[0] == 0xFFFFFFFFFFFFFFFEu64);
-    c.x[0] = 0x84000012u64;
-    c.x[1] = 0x80000000u64;
-    check(|board|::step(@mutable c, @mutable b) in |board|::Event::Continue && c.x[0] == 0xFFFFFFFFFFFFFFFEu64);
-    c.x[0] = 0xC4000012u64;
-    c.x[1] = 0u64;
-    check(|board|::step(@mutable c, @mutable b) in |board|::Event::Reset);
-    c.x[0] = 0x84000012u64;
-    c.x[1] = 0x123400000000u64;
-    check(|board|::step(@mutable c, @mutable b) in |board|::Event::Reset && c.retired == 2u64);
+    mutable bus_val: |board|::Board = |board|::create(@mutable ram[..]);
+    mutable cpu_val: |cpu|::Cpu = |cpu|::create(|board|::RAM);
+    cpu_val.x[0] = 0xC4000012u64;
+    cpu_val.x[1] = 1u64;
+    check(|board|::step(@mutable cpu_val, @mutable bus_val) in |board|::Event::Continue && cpu_val.x[0] == 0xFFFFFFFFFFFFFFFEu64);
+    cpu_val.x[0] = 0x84000012u64;
+    cpu_val.x[1] = 0x80000000u64;
+    check(|board|::step(@mutable cpu_val, @mutable bus_val) in |board|::Event::Continue && cpu_val.x[0] == 0xFFFFFFFFFFFFFFFEu64);
+    cpu_val.x[0] = 0xC4000012u64;
+    cpu_val.x[1] = 0u64;
+    check(|board|::step(@mutable cpu_val, @mutable bus_val) in |board|::Event::Reset);
+    cpu_val.x[0] = 0x84000012u64;
+    cpu_val.x[1] = 0x123400000000u64;
+    check(|board|::step(@mutable cpu_val, @mutable bus_val) in |board|::Event::Reset && cpu_val.retired == 2u64);
 }
 
 machine timer_vector()
@@ -617,55 +617,55 @@ machine timer_vector()
     mutable ram: [u8; 1024];
     |bytes|::store_u32_le(@mutable ram[..], 0u64, 0xD503207Fu32); // WFI
     |bytes|::store_u32_le(@mutable ram[..], 640u64, 0xD503201Fu32); // NOP at VBAR+0x280
-    mutable b: |board|::Board = |board|::create(@mutable ram[..]);
+    mutable bus_val: |board|::Board = |board|::create(@mutable ram[..]);
     mutable state: |cpu|::Cpu = |cpu|::create(|board|::RAM);
     state.deliver_exceptions = true;
     state.sys.daif = 0u64;
     state.sys.vbar = |board|::RAM;
-    check(!|board|::wake(@mutable state, @mutable b));
-    put(@mutable b, 0u64, 1u64);
-    put(@mutable b, 0x10000u64, 1u64);
-    put(@mutable b, 0x10004u64, 255u64);
-    put(@mutable b, 0x100u64, 0x08000000u64);
+    check(!|board|::wake(@mutable state, @mutable bus_val));
+    put(@mutable bus_val, 0u64, 1u64);
+    put(@mutable bus_val, 0x10000u64, 1u64);
+    put(@mutable bus_val, 0x10004u64, 255u64);
+    put(@mutable bus_val, 0x100u64, 0x08000000u64);
     state.sys.clock.physical.control = 1u64;
     state.sys.clock.physical.compare = 10u64;
     state.sys.clock.virtual.control = 1u64;
     state.sys.clock.virtual.compare = 25u64;
-    check(|board|::window(@mutable state, @mutable b, 50u64) == 0u64); // WFI needs ordinary wake handling
+    check(|board|::window(@mutable state, @mutable bus_val, 50u64) == 0u64); // WFI needs ordinary wake handling
     check(state.pc == |board|::RAM && state.sys.clock.count == 0u64);
-    let wait: |board|::Event = |board|::step(@mutable state, @mutable b);
+    let wait: |board|::Event = |board|::step(@mutable state, @mutable bus_val);
     check(wait in |board|::Event::Stop && wait.reason in |cpu|::Exit::Waiting && state.pc == |board|::RAM + 4u64);
-    check(|board|::wake(@mutable state, @mutable b) && state.sys.clock.count == 25u64);
-    check(|board|::step(@mutable state, @mutable b) in |board|::Event::Continue);
+    check(|board|::wake(@mutable state, @mutable bus_val) && state.sys.clock.count == 25u64);
+    check(|board|::step(@mutable state, @mutable bus_val) in |board|::Event::Continue);
     check(state.sys.elr == |board|::RAM + 4u64 && state.pc == |board|::RAM + 644u64 && state.retired == 2u64);
-    let a: |bus|::BusAccess64 = |bus|::BusAccess64 {
+    let addr_val: |bus|::BusAccess64 = |bus|::BusAccess64 {
         address: |board|::GIC + 0x1000Cu64,
         width: |bus|::BusWidth::Word32,
         kind: |bus|::BusAccessKind::DataRead,
         privilege: |bus|::BusPrivilege::Supervisor,
         ..
     };
-    check(|board|::read(@mutable b, a).value == 27u64);
-    check(|board|::read(@mutable b, a).value == 1023u64);
+    check(|board|::read(@mutable bus_val, addr_val).value == 27u64);
+    check(|board|::read(@mutable bus_val, addr_val).value == 1023u64);
     state.sys.clock.virtual.control = 0u64;
-    put(@mutable b, 0x10010u64, 27u64);
-    check(!|board|::synchronize(@state, @mutable b));
+    put(@mutable bus_val, 0x10010u64, 27u64);
+    check(!|board|::synchronize(@state, @mutable bus_val));
 
-    machine put<'a>(
-        b: @mutable |board|::Board<'a>,
+    machine put<'addr_val>(
+        bus_val: @mutable |board|::Board<'addr_val>,
         off: u64,
         value: u64
     )
         crashes? Trap
     {
-        let a: |bus|::BusAccess64 = |bus|::BusAccess64 {
+        let addr_val: |bus|::BusAccess64 = |bus|::BusAccess64 {
             address: |board|::GIC +% off,
             width: |bus|::BusWidth::Word32,
             kind: |bus|::BusAccessKind::DataWrite,
             privilege: |bus|::BusPrivilege::Supervisor,
             ..
         };
-        check(|board|::write(b, a, value).fault_kind == |fault|::HardwareFaultKind::None);
+        check(|board|::write(bus_val, addr_val, value).fault_kind == |fault|::HardwareFaultKind::None);
     }
 }
 
@@ -673,25 +673,25 @@ machine partial_uart_wake()
     satisfies VirtTests::run
 {
     mutable ram: [u8; 64];
-    mutable b: |board|::Board = |board|::create(@mutable ram[..]);
+    mutable bus_val: |board|::Board = |board|::create(@mutable ram[..]);
     mutable state: |cpu|::Cpu = |cpu|::create(|board|::RAM);
-    _ = |serial|::write(@mutable b.uart, 0x30u64, 0x301u32);
-    _ = |serial|::write(@mutable b.uart, 0x2Cu64, 16u32);
-    _ = |serial|::write(@mutable b.uart, 0x38u64, 0x50u32);
-    _ = |serial|::write(@mutable b.uart, 0x24u64, 13u32);
-    _ = |serial|::write(@mutable b.uart, 0x28u64, 1u32);
-    check(|serial|::receive(@mutable b.uart, 62u8));
-    check(|board|::window(@mutable state, @mutable b, 20000u64) == 0u64);
-    check(|gic|::write(@mutable b.controller, 0x821u64, 1u64, 1u64));
-    check(|gic|::write(@mutable b.controller, 0x104u64, 4u64, 2u64));
-    check(|gic|::write(@mutable b.controller, 0u64, 4u64, 1u64));
-    check(|gic|::write(@mutable b.controller, 0x10000u64, 4u64, 1u64));
-    check(|gic|::write(@mutable b.controller, 0x10004u64, 4u64, 255u64));
-    |board|::tick(@mutable state, @mutable b, 123u64);
-    check(!|board|::synchronize(@state, @mutable b));
-    check(|board|::wake(@mutable state, @mutable b));
-    check(state.sys.clock.count == 17355u64 && |gic|::highest(@b.controller) == 33u64);
-    check(|serial|::read(@mutable b.uart, 0u64).value == 62u32 && !|board|::synchronize(@state, @mutable b));
+    _ = |serial|::write(@mutable bus_val.uart, 0x30u64, 0x301u32);
+    _ = |serial|::write(@mutable bus_val.uart, 0x2Cu64, 16u32);
+    _ = |serial|::write(@mutable bus_val.uart, 0x38u64, 0x50u32);
+    _ = |serial|::write(@mutable bus_val.uart, 0x24u64, 13u32);
+    _ = |serial|::write(@mutable bus_val.uart, 0x28u64, 1u32);
+    check(|serial|::receive(@mutable bus_val.uart, 62u8));
+    check(|board|::window(@mutable state, @mutable bus_val, 20000u64) == 0u64);
+    check(|gic|::write(@mutable bus_val.controller, 0x821u64, 1u64, 1u64));
+    check(|gic|::write(@mutable bus_val.controller, 0x104u64, 4u64, 2u64));
+    check(|gic|::write(@mutable bus_val.controller, 0u64, 4u64, 1u64));
+    check(|gic|::write(@mutable bus_val.controller, 0x10000u64, 4u64, 1u64));
+    check(|gic|::write(@mutable bus_val.controller, 0x10004u64, 4u64, 255u64));
+    |board|::tick(@mutable state, @mutable bus_val, 123u64);
+    check(!|board|::synchronize(@state, @mutable bus_val));
+    check(|board|::wake(@mutable state, @mutable bus_val));
+    check(state.sys.clock.count == 17355u64 && |gic|::highest(@bus_val.controller) == 33u64);
+    check(|serial|::read(@mutable bus_val.uart, 0u64).value == 62u32 && !|board|::synchronize(@state, @mutable bus_val));
 }
 
 machine ram_timer_window()
@@ -701,35 +701,35 @@ machine ram_timer_window()
     |bytes|::store_u32_le(@mutable ram[..], 0u64, 0x91000400u32); // ADD x0,x0,#1
     |bytes|::store_u32_le(@mutable ram[..], 4u64, 0x17FFFFFFu32); // B -4
     |bytes|::store_u32_le(@mutable ram[..], 640u64, 0xD503201Fu32);
-    mutable b: |board|::Board = |board|::create(@mutable ram[..]);
+    mutable bus_val: |board|::Board = |board|::create(@mutable ram[..]);
     mutable state: |cpu|::Cpu = |cpu|::create(|board|::RAM);
-    b.uart_phase = 124u64;
-    b.pending = true;
-    check(|board|::window(@mutable state, @mutable b, 100u64) == 0u64);
-    b.pending = false;
+    bus_val.uart_phase = 124u64;
+    bus_val.pending = true;
+    check(|board|::window(@mutable state, @mutable bus_val, 100u64) == 0u64);
+    bus_val.pending = false;
     state.deliver_exceptions = true;
     state.sys.daif = 0u64;
     state.sys.vbar = |board|::RAM;
-    check(|gic|::write(@mutable b.controller, 0u64, 4u64, 1u64));
-    check(|gic|::write(@mutable b.controller, 0x10000u64, 4u64, 1u64));
-    check(|gic|::write(@mutable b.controller, 0x10004u64, 4u64, 255u64));
-    check(|gic|::write(@mutable b.controller, 0x100u64, 4u64, 0x08000000u64));
+    check(|gic|::write(@mutable bus_val.controller, 0u64, 4u64, 1u64));
+    check(|gic|::write(@mutable bus_val.controller, 0x10000u64, 4u64, 1u64));
+    check(|gic|::write(@mutable bus_val.controller, 0x10004u64, 4u64, 255u64));
+    check(|gic|::write(@mutable bus_val.controller, 0x100u64, 4u64, 0x08000000u64));
     state.sys.clock.virtual.control = 1u64;
     state.sys.clock.virtual.compare = 17u64;
-    check(|board|::window(@mutable state, @mutable b, 100u64) == 17u64);
+    check(|board|::window(@mutable state, @mutable bus_val, 100u64) == 17u64);
     check(state.x[0] == 9u64 && state.retired == 17u64 && state.pc == |board|::RAM + 4u64);
-    check(state.sys.clock.count == 17u64 && b.uart_phase == 65u64);
-    check(|board|::window(@mutable state, @mutable b, 100u64) == 0u64);
-    check(|gic|::highest(@b.controller) == 27u64);
+    check(state.sys.clock.count == 17u64 && bus_val.uart_phase == 65u64);
+    check(|board|::window(@mutable state, @mutable bus_val, 100u64) == 0u64);
+    check(|gic|::highest(@bus_val.controller) == 27u64);
     // DAIF.I prevents delivery, but the pending PPI can still wake WFI.
     // Ordinary RAM instructions run until the guest unmasks the IRQ.
     state.sys.daif = 0x80u64;
-    check(|board|::wake(@mutable state, @mutable b) && state.sys.clock.count == 17u64);
-    check(|board|::window(@mutable state, @mutable b, 4u64) == 4u64);
+    check(|board|::wake(@mutable state, @mutable bus_val) && state.sys.clock.count == 17u64);
+    check(|board|::window(@mutable state, @mutable bus_val, 4u64) == 4u64);
     check(state.x[0] == 11u64 && state.sys.clock.count == 21u64);
     state.sys.daif = 0u64;
-    check(|board|::window(@mutable state, @mutable b, 4u64) == 0u64);
-    check(|board|::step(@mutable state, @mutable b) in |board|::Event::Continue);
+    check(|board|::window(@mutable state, @mutable bus_val, 4u64) == 0u64);
+    check(|board|::step(@mutable state, @mutable bus_val) in |board|::Event::Continue);
     check(state.sys.elr == |board|::RAM + 4u64 && state.pc == |board|::RAM + 644u64 && state.retired == 22u64);
 }
 
@@ -818,27 +818,27 @@ machine scaled_timer_window()
     mutable ram: [u8; 32];
     |bytes|::store_u32_le(@mutable ram[..], 0u64, 0x14000000u32); // B .
     mutable state: |cpu|::Cpu = |cpu|::create(|board|::RAM);
-    mutable b: |board|::Board = |board|::create(@mutable ram[..]);
-    b.scaled = true;
-    |board|::install_rtc(@mutable b);
+    mutable bus_val: |board|::Board = |board|::create(@mutable ram[..]);
+    bus_val.scaled = true;
+    |board|::install_rtc(@mutable bus_val);
     state.sys.clock.virtual.control = 1u64;
     state.sys.clock.virtual.compare = 4u64;
-    check(|gic|::write(@mutable b.controller, 0u64, 4u64, 1u64));
-    check(|gic|::write(@mutable b.controller, 0x10000u64, 4u64, 1u64));
-    check(|gic|::write(@mutable b.controller, 0x10004u64, 4u64, 255u64));
-    check(|gic|::write(@mutable b.controller, 0x100u64, 4u64, 0x08000000u64));
+    check(|gic|::write(@mutable bus_val.controller, 0u64, 4u64, 1u64));
+    check(|gic|::write(@mutable bus_val.controller, 0x10000u64, 4u64, 1u64));
+    check(|gic|::write(@mutable bus_val.controller, 0x10004u64, 4u64, 255u64));
+    check(|gic|::write(@mutable bus_val.controller, 0x100u64, 4u64, 0x08000000u64));
     state.deliver_exceptions = true;
     state.sys.daif = 0u64;
-    check(|board|::window(@mutable state, @mutable b, 27u64) == 27u64);
-    check(state.sys.clock.count == 1u64 && b.cpu_phase == 11u64 && b.rtc.phase == 1u64 && b.uart_phase == 48u64);
-    check(|board|::window(@mutable state, @mutable b, 100u64) == 37u64);
-    check(state.sys.clock.count == 4u64 && b.cpu_phase == 0u64 && b.rtc.phase == 4u64 && b.uart_phase == 67u64);
-    check(|board|::window(@mutable state, @mutable b, 100u64) == 0u64 && |gic|::highest(@b.controller) == 27u64);
+    check(|board|::window(@mutable state, @mutable bus_val, 27u64) == 27u64);
+    check(state.sys.clock.count == 1u64 && bus_val.cpu_phase == 11u64 && bus_val.rtc.phase == 1u64 && bus_val.uart_phase == 48u64);
+    check(|board|::window(@mutable state, @mutable bus_val, 100u64) == 37u64);
+    check(state.sys.clock.count == 4u64 && bus_val.cpu_phase == 0u64 && bus_val.rtc.phase == 4u64 && bus_val.uart_phase == 67u64);
+    check(|board|::window(@mutable state, @mutable bus_val, 100u64) == 0u64 && |gic|::highest(@bus_val.controller) == 27u64);
     check(state.retired == 64u64);
     state.sys.clock.virtual.compare = 10u64;
-    |board|::advance_cpu(@mutable state, @mutable b, 3u64);
-    check(|board|::wake(@mutable state, @mutable b));
-    check(state.sys.clock.count == 10u64 && b.rtc.phase == 10u64 && b.uart_phase == 105u64 && b.cpu_phase == 3u64);
+    |board|::advance_cpu(@mutable state, @mutable bus_val, 3u64);
+    check(|board|::wake(@mutable state, @mutable bus_val));
+    check(state.sys.clock.count == 10u64 && bus_val.rtc.phase == 10u64 && bus_val.uart_phase == 105u64 && bus_val.cpu_phase == 3u64);
     check(state.retired == 64u64);
 }
 
@@ -853,31 +853,31 @@ machine target_binding()
     sector[0] = 42u8;
     check(|sparse|::write(@mutable arena[..], @mutable layout, 177u64, @sector[..]));
     layout.exhausted = true;
-    mutable b: |board|::Board = |board|::create(@mutable ram[..]);
-    b.target = |mmio|::attach_target(@mutable arena[..], layout);
-    b.target_transport.ring.sequence = 17u16;
-    b.target_transport.ring.isr = 1u8;
-    check(|registers|::save_target(@b, @mutable record[..]));
-    let t: |registers|::Target = |registers|::load_target(@b, @record[..]);
-    check(t.valid && t.transport.ring.sequence == 17u16 && t.transport.ring.isr == 1u8 && t.exhausted);
-    check(!|registers|::load_target(@b, @record[..2151]).valid);
+    mutable bus_val: |board|::Board = |board|::create(@mutable ram[..]);
+    bus_val.target = |mmio|::attach_target(@mutable arena[..], layout);
+    bus_val.target_transport.ring.sequence = 17u16;
+    bus_val.target_transport.ring.isr = 1u8;
+    check(|registers|::save_target(@bus_val, @mutable record[..]));
+    let timer_val: |registers|::Target = |registers|::load_target(@bus_val, @record[..]);
+    check(timer_val.valid && timer_val.transport.ring.sequence == 17u16 && timer_val.transport.ring.isr == 1u8 && timer_val.exhausted);
+    check(!|registers|::load_target(@bus_val, @record[..2151]).valid);
     record[16] = 32u8; // a writable target cannot negotiate read-only
     check(!|registers|::decode_target(@record[..]).valid);
-    check(!|registers|::load_target(@b, @record[..]).valid);
+    check(!|registers|::load_target(@bus_val, @record[..]).valid);
     record[16] = 0u8;
     record[96] = 2u8;
-    check(!|registers|::load_target(@b, @record[..]).valid);
+    check(!|registers|::load_target(@bus_val, @record[..]).valid);
     record[96] = 1u8;
     record[104] = record[104] ^ 1u8;
-    check(!|registers|::load_target(@b, @record[..]).valid);
+    check(!|registers|::load_target(@bus_val, @record[..]).valid);
     record[104] = record[104] ^ 1u8;
-    match b.target in |mmio|::Socket::Disk && b.target.image.storage.length > 8u64 {
+    match bus_val.target in |mmio|::Socket::Disk && bus_val.target.image.storage.length > 8u64 {
         true -> {
-            b.target.image.storage[8] = 255u8;
+            bus_val.target.image.storage[8] = 255u8;
         },
         false -> {}
     };
-    check(!|registers|::load_target(@b, @record[..]).valid);
+    check(!|registers|::load_target(@bus_val, @record[..]).valid);
 }
 
 machine target_aperture()
@@ -886,36 +886,36 @@ machine target_aperture()
     mutable ram: [u8; 4096];
     mutable disk: [u8; 2048];
     mutable arena: [u8; 65544];
-    mutable b: |board|::Board = |board|::disk(@mutable ram[..], @mutable disk[..], true);
-    mutable a: |bus|::BusAccess64 = |bus|::BusAccess64 {
+    mutable bus_val: |board|::Board = |board|::disk(@mutable ram[..], @mutable disk[..], true);
+    mutable addr_val: |bus|::BusAccess64 = |bus|::BusAccess64 {
         address: |board|::TARGET,
         width: |bus|::BusWidth::Word32,
         kind: |bus|::BusAccessKind::DataRead,
         privilege: |bus|::BusPrivilege::Supervisor,
         ..
     };
-    check(|board|::read(@mutable b, a).fault_kind == |fault|::HardwareFaultKind::UnmappedRead);
+    check(|board|::read(@mutable bus_val, addr_val).fault_kind == |fault|::HardwareFaultKind::UnmappedRead);
     let layout: |sparse|::Layout = |sparse|::create(@mutable arena[..], 256u64);
-    b.target = |mmio|::attach_target(@mutable arena[..], layout);
-    check(|board|::read(@mutable b, a).value == 0x74726976u64);
-    a.address = |board|::TARGET + 256u64;
-    check(|board|::read(@mutable b, a).value == 256u64);
-    a.address = |board|::VIRTIO + 256u64;
-    check(|board|::read(@mutable b, a).value == 4u64);
-    a.address = |board|::TARGET + 0x40u64;
-    a.kind = |bus|::BusAccessKind::DataWrite;
-    check(|board|::write(@mutable b, a, 1u64).fault_kind == |fault|::HardwareFaultKind::None);
+    bus_val.target = |mmio|::attach_target(@mutable arena[..], layout);
+    check(|board|::read(@mutable bus_val, addr_val).value == 0x74726976u64);
+    addr_val.address = |board|::TARGET + 256u64;
+    check(|board|::read(@mutable bus_val, addr_val).value == 256u64);
+    addr_val.address = |board|::VIRTIO + 256u64;
+    check(|board|::read(@mutable bus_val, addr_val).value == 4u64);
+    addr_val.address = |board|::TARGET + 0x40u64;
+    addr_val.kind = |bus|::BusAccessKind::DataWrite;
+    check(|board|::write(@mutable bus_val, addr_val, 1u64).fault_kind == |fault|::HardwareFaultKind::None);
     mutable state: |cpu|::Cpu = |cpu|::create(|board|::RAM);
-    _ = |board|::synchronize(@state, @mutable b);
-    check(b.controller.pins == 0x2000000000000u64 && !b.transport.ring.broken);
-    a.address = |board|::VIRTIO + 0x64u64;
-    _ = |board|::write(@mutable b, a, 2u64);
-    _ = |board|::synchronize(@state, @mutable b);
-    check(b.controller.pins == 0x2000000000000u64);
-    a.address = |board|::TARGET + 0x64u64;
-    _ = |board|::write(@mutable b, a, 2u64);
-    _ = |board|::synchronize(@state, @mutable b);
-    check(b.controller.pins == 0u64);
+    _ = |board|::synchronize(@state, @mutable bus_val);
+    check(bus_val.controller.pins == 0x2000000000000u64 && !bus_val.transport.ring.broken);
+    addr_val.address = |board|::VIRTIO + 0x64u64;
+    _ = |board|::write(@mutable bus_val, addr_val, 2u64);
+    _ = |board|::synchronize(@state, @mutable bus_val);
+    check(bus_val.controller.pins == 0x2000000000000u64);
+    addr_val.address = |board|::TARGET + 0x64u64;
+    _ = |board|::write(@mutable bus_val, addr_val, 2u64);
+    _ = |board|::synchronize(@state, @mutable bus_val);
+    check(bus_val.controller.pins == 0u64);
 }
 
 machine virtio_aperture()
@@ -923,146 +923,146 @@ machine virtio_aperture()
 {
     mutable ram: [u8; 512];
     mutable disk: [u8; 2048];
-    mutable b: |board|::Board = |board|::disk(@mutable ram[..], @mutable disk[..], true);
-    mutable a: |bus|::BusAccess64 = |bus|::BusAccess64 {
+    mutable bus_val: |board|::Board = |board|::disk(@mutable ram[..], @mutable disk[..], true);
+    mutable addr_val: |bus|::BusAccess64 = |bus|::BusAccess64 {
         address: |board|::VIRTIO,
         width: |bus|::BusWidth::Word32,
         kind: |bus|::BusAccessKind::DataRead,
         privilege: |bus|::BusPrivilege::Supervisor,
         ..
     };
-    check(|board|::read(@mutable b, a).value == 0x74726976u64);
-    a.address = |board|::VIRTIO + 8u64;
-    check(|board|::read(@mutable b, a).value == 2u64);
-    a.address = |board|::VIRTIO + 256u64;
-    check(|board|::read(@mutable b, a).value == 4u64);
-    a.kind = |bus|::BusAccessKind::InstructionFetch;
-    check(|board|::read(@mutable b, a).fault_kind == |fault|::HardwareFaultKind::UnmappedInstructionFetch);
-    a.address = |board|::VIRTIO + 0x40u64;
-    a.kind = |bus|::BusAccessKind::DataWrite;
-    check(|board|::write(@mutable b, a, 1u64).fault_kind == |fault|::HardwareFaultKind::None);
+    check(|board|::read(@mutable bus_val, addr_val).value == 0x74726976u64);
+    addr_val.address = |board|::VIRTIO + 8u64;
+    check(|board|::read(@mutable bus_val, addr_val).value == 2u64);
+    addr_val.address = |board|::VIRTIO + 256u64;
+    check(|board|::read(@mutable bus_val, addr_val).value == 4u64);
+    addr_val.kind = |bus|::BusAccessKind::InstructionFetch;
+    check(|board|::read(@mutable bus_val, addr_val).fault_kind == |fault|::HardwareFaultKind::UnmappedInstructionFetch);
+    addr_val.address = |board|::VIRTIO + 0x40u64;
+    addr_val.kind = |bus|::BusAccessKind::DataWrite;
+    check(|board|::write(@mutable bus_val, addr_val, 1u64).fault_kind == |fault|::HardwareFaultKind::None);
     mutable state: |cpu|::Cpu = |cpu|::create(|board|::RAM);
-    _ = |board|::synchronize(@state, @mutable b);
-    check(b.controller.pins == 0x1000000000000u64);
-    a.address = |board|::VIRTIO + 0x64u64;
-    _ = |board|::write(@mutable b, a, 2u64);
-    _ = |board|::synchronize(@state, @mutable b);
-    check(b.controller.pins == 0u64);
+    _ = |board|::synchronize(@state, @mutable bus_val);
+    check(bus_val.controller.pins == 0x1000000000000u64);
+    addr_val.address = |board|::VIRTIO + 0x64u64;
+    _ = |board|::write(@mutable bus_val, addr_val, 2u64);
+    _ = |board|::synchronize(@state, @mutable bus_val);
+    check(bus_val.controller.pins == 0u64);
 }
 
 machine firmware_config_mmio()
     satisfies VirtTests::run
 {
     mutable ram: [u8; 32];
-    mutable b: |board|::Board = |board|::create(@mutable ram[..]);
-    mutable a: |bus|::BusAccess64 = |bus|::BusAccess64 {
+    mutable bus_val: |board|::Board = |board|::create(@mutable ram[..]);
+    mutable addr_val: |bus|::BusAccess64 = |bus|::BusAccess64 {
         address: |fw_cfg|::BASE,
         width: |bus|::BusWidth::Word32,
         kind: |bus|::BusAccessKind::DataRead,
         privilege: |bus|::BusPrivilege::Supervisor,
         ..
     };
-    check(|board|::read(@mutable b, a).fault_kind == |fault|::HardwareFaultKind::UnmappedRead);
-    |board|::install_acpi(@mutable b);
-    check(|board|::read(@mutable b, a).value == 0x554d4551u64); // QEMU
-    check(|board|::read(@mutable b, a).value == 0u64 && b.cfg.cursor == 4u64);
-    a.address = |fw_cfg|::BASE + 8u64;
-    a.kind = |bus|::BusAccessKind::DataWrite;
-    check(|board|::write(@mutable b, a, 0x1900u64).fault_kind == |fault|::HardwareFaultKind::UnmappedWrite);
-    check(b.cfg.cursor == 4u64);
-    a.width = |bus|::BusWidth::Halfword16;
-    check(|board|::write(@mutable b, a, 0x1900u64).fault_kind == |fault|::HardwareFaultKind::None);
-    check(b.cfg.selector == 0x19u16 && b.cfg.cursor == 0u64);
-    a.address = |fw_cfg|::BASE;
-    a.kind = |bus|::BusAccessKind::InstructionFetch;
-    check(|board|::read(@mutable b, a).fault_kind == |fault|::HardwareFaultKind::UnmappedInstructionFetch && b.cfg.cursor == 0u64);
-    a.kind = |bus|::BusAccessKind::DataRead;
-    a.width = |bus|::BusWidth::Word32;
-    check(|board|::read(@mutable b, a).value == 0x03000000u64);
-    a.width = |bus|::BusWidth::Doubleword64;
-    check(|board|::read(@mutable b, a).value == 0x0000200024000000u64);
-    check(|board|::read(@mutable b, a).value == 0x697063612f637465u64); // etc/acpi
-    b.cfg.cursor = 68u64;
-    check(|board|::read(@mutable b, a).value == 0x00002100ec040000u64);
-    b.cfg.cursor = 132u64;
-    check(|board|::read(@mutable b, a).value == 0x0000220000090000u64);
-    |fw_cfg|::select(@mutable b.cfg, 0x19u64); // wrong byte order
-    check(|board|::read(@mutable b, a).value == 0u64 && b.cfg.cursor == 0u64);
+    check(|board|::read(@mutable bus_val, addr_val).fault_kind == |fault|::HardwareFaultKind::UnmappedRead);
+    |board|::install_acpi(@mutable bus_val);
+    check(|board|::read(@mutable bus_val, addr_val).value == 0x554d4551u64); // QEMU
+    check(|board|::read(@mutable bus_val, addr_val).value == 0u64 && bus_val.cfg.cursor == 4u64);
+    addr_val.address = |fw_cfg|::BASE + 8u64;
+    addr_val.kind = |bus|::BusAccessKind::DataWrite;
+    check(|board|::write(@mutable bus_val, addr_val, 0x1900u64).fault_kind == |fault|::HardwareFaultKind::UnmappedWrite);
+    check(bus_val.cfg.cursor == 4u64);
+    addr_val.width = |bus|::BusWidth::Halfword16;
+    check(|board|::write(@mutable bus_val, addr_val, 0x1900u64).fault_kind == |fault|::HardwareFaultKind::None);
+    check(bus_val.cfg.selector == 0x19u16 && bus_val.cfg.cursor == 0u64);
+    addr_val.address = |fw_cfg|::BASE;
+    addr_val.kind = |bus|::BusAccessKind::InstructionFetch;
+    check(|board|::read(@mutable bus_val, addr_val).fault_kind == |fault|::HardwareFaultKind::UnmappedInstructionFetch && bus_val.cfg.cursor == 0u64);
+    addr_val.kind = |bus|::BusAccessKind::DataRead;
+    addr_val.width = |bus|::BusWidth::Word32;
+    check(|board|::read(@mutable bus_val, addr_val).value == 0x03000000u64);
+    addr_val.width = |bus|::BusWidth::Doubleword64;
+    check(|board|::read(@mutable bus_val, addr_val).value == 0x0000200024000000u64);
+    check(|board|::read(@mutable bus_val, addr_val).value == 0x697063612f637465u64); // etc/acpi
+    bus_val.cfg.cursor = 68u64;
+    check(|board|::read(@mutable bus_val, addr_val).value == 0x00002100ec040000u64);
+    bus_val.cfg.cursor = 132u64;
+    check(|board|::read(@mutable bus_val, addr_val).value == 0x0000220000090000u64);
+    |fw_cfg|::select(@mutable bus_val.cfg, 0x19u64); // wrong byte order
+    check(|board|::read(@mutable bus_val, addr_val).value == 0u64 && bus_val.cfg.cursor == 0u64);
 }
 
 machine firmware_config_position()
     satisfies VirtTests::run
 {
-    mutable d: |fw_cfg|::Device = |fw_cfg|::Device { .. };
+    mutable dev_val: |fw_cfg|::Device = |fw_cfg|::Device { .. };
     mutable dst: [u8; 8];
-    check(!|fw_cfg|::save(@d, @mutable dst[..]));
-    |fw_cfg|::install(@mutable d, true, true);
-    |fw_cfg|::select(@mutable d, 0x2100u64);
-    check(|fw_cfg|::read(@mutable d, 2u64) == 0x5344u64);
-    check(|fw_cfg|::save(@d, @mutable dst[..]));
+    check(!|fw_cfg|::save(@dev_val, @mutable dst[..]));
+    |fw_cfg|::install(@mutable dev_val, true, true);
+    |fw_cfg|::select(@mutable dev_val, 0x2100u64);
+    check(|fw_cfg|::read(@mutable dev_val, 2u64) == 0x5344u64);
+    check(|fw_cfg|::save(@dev_val, @mutable dst[..]));
     let state: |fw_cfg|::Position = |fw_cfg|::decode(@dst[..]);
     check(state.valid && state.selector == 0x21u16 && state.cursor == 2u64);
-    check(!|fw_cfg|::decode(@dst[..7]).valid && !|fw_cfg|::save(@d, @mutable dst[..7]));
+    check(!|fw_cfg|::decode(@dst[..7]).valid && !|fw_cfg|::save(@dev_val, @mutable dst[..7]));
     dst[7] = 1u8;
     check(!|fw_cfg|::decode(@dst[..]).valid);
-    d.cursor = |acpi|::SIZE + 1u64;
-    check(!|fw_cfg|::save(@d, @mutable dst[..]));
-    d.cursor = |acpi|::SIZE;
-    check(|fw_cfg|::save(@d, @mutable dst[..]) && |fw_cfg|::decode(@dst[..]).valid);
-    d.selector = 0xffffu16;
-    check(!|fw_cfg|::save(@d, @mutable dst[..]));
-    d.cursor = 0u64;
-    check(|fw_cfg|::save(@d, @mutable dst[..]) && |fw_cfg|::decode(@dst[..]).valid);
+    dev_val.cursor = |acpi|::SIZE + 1u64;
+    check(!|fw_cfg|::save(@dev_val, @mutable dst[..]));
+    dev_val.cursor = |acpi|::SIZE;
+    check(|fw_cfg|::save(@dev_val, @mutable dst[..]) && |fw_cfg|::decode(@dst[..]).valid);
+    dev_val.selector = 0xffffu16;
+    check(!|fw_cfg|::save(@dev_val, @mutable dst[..]));
+    dev_val.cursor = 0u64;
+    check(|fw_cfg|::save(@dev_val, @mutable dst[..]) && |fw_cfg|::decode(@dst[..]).valid);
 }
 
 machine acpi_namespace()
     satisfies VirtTests::run
 {
-    mutable t: |acpi|::Tables = |acpi|::Tables { .. };
-    |acpi|::build(@mutable t, true, true);
-    check(t.dsdt == 274u64 && |bytes|::load_u32_le(@t.blob[..], 4u64) == 274u32);
-    check(|slice|::bytes_equal(@t.blob[58..66], "ACPI0007"));
-    check(|slice|::bytes_equal(@t.blob[87..95], "ARMH0011"));
-    check(t.blob[117] == 0x86u8 && t.blob[129] == 0x89u8);
-    check(|bytes|::load_u32_le(@t.blob[..], 121u64) == |board|::UART as u32 && |bytes|::load_u32_le(@t.blob[..], 134u64) == 33u32);
-    check(|slice|::bytes_equal(@t.blob[154..162], "LNRO0005") && |slice|::bytes_equal(@t.blob[221..229], "LNRO0005"));
-    check(|bytes|::load_u32_le(@t.blob[..], 188u64) == |board|::VIRTIO as u32 && |bytes|::load_u32_le(@t.blob[..], 201u64) == 48u32);
-    check(|bytes|::load_u32_le(@t.blob[..], 255u64) == |board|::TARGET as u32 && |bytes|::load_u32_le(@t.blob[..], 268u64) == 49u32);
-    check(t.blob[|acpi|::FADT + 129u64] == 3u8 && t.blob[|acpi|::FADT + 114u64] == 16u8);
-    check(|bytes|::load_u64_le(@t.blob[..], |acpi|::MADT + 52u64) == |board|::GIC);
-    check(|bytes|::load_u64_le(@t.blob[..], |acpi|::MADT + 100u64) == |board|::GIC + 0x10000u64);
-    check(|bytes|::load_u32_le(@t.blob[..], |acpi|::GTDT + 64u64) == 27u32);
-    check(|bytes|::load_u64_le(@t.blob[..], |acpi|::SPCR + 44u64) == |board|::UART);
-    check(|bytes|::load_u64_le(@t.root[..], 24u64) == |acpi|::XSDT);
-    check(|bytes|::load_u64_le(@t.blob[..], |acpi|::XSDT + 36u64) == |acpi|::FADT);
-    |acpi|::build(@mutable t, false, true);
-    check(t.dsdt == 207u64 && |slice|::bytes_equal(@t.blob[144..148], "VR01"));
-    check(|bytes|::load_u32_le(@t.blob[..], 201u64) == 49u32 && t.blob[207] == 0u8);
-    |acpi|::build(@mutable t, false, false);
-    check(t.dsdt == 140u64 && t.blob[140] == 0u8);
+    mutable timer_val: |acpi|::Tables = |acpi|::Tables { .. };
+    |acpi|::build(@mutable timer_val, true, true);
+    check(timer_val.dsdt == 274u64 && |bytes|::load_u32_le(@timer_val.blob[..], 4u64) == 274u32);
+    check(|slice|::bytes_equal(@timer_val.blob[58..66], "ACPI0007"));
+    check(|slice|::bytes_equal(@timer_val.blob[87..95], "ARMH0011"));
+    check(timer_val.blob[117] == 0x86u8 && timer_val.blob[129] == 0x89u8);
+    check(|bytes|::load_u32_le(@timer_val.blob[..], 121u64) == |board|::UART as u32 && |bytes|::load_u32_le(@timer_val.blob[..], 134u64) == 33u32);
+    check(|slice|::bytes_equal(@timer_val.blob[154..162], "LNRO0005") && |slice|::bytes_equal(@timer_val.blob[221..229], "LNRO0005"));
+    check(|bytes|::load_u32_le(@timer_val.blob[..], 188u64) == |board|::VIRTIO as u32 && |bytes|::load_u32_le(@timer_val.blob[..], 201u64) == 48u32);
+    check(|bytes|::load_u32_le(@timer_val.blob[..], 255u64) == |board|::TARGET as u32 && |bytes|::load_u32_le(@timer_val.blob[..], 268u64) == 49u32);
+    check(timer_val.blob[|acpi|::FADT + 129u64] == 3u8 && timer_val.blob[|acpi|::FADT + 114u64] == 16u8);
+    check(|bytes|::load_u64_le(@timer_val.blob[..], |acpi|::MADT + 52u64) == |board|::GIC);
+    check(|bytes|::load_u64_le(@timer_val.blob[..], |acpi|::MADT + 100u64) == |board|::GIC + 0x10000u64);
+    check(|bytes|::load_u32_le(@timer_val.blob[..], |acpi|::GTDT + 64u64) == 27u32);
+    check(|bytes|::load_u64_le(@timer_val.blob[..], |acpi|::SPCR + 44u64) == |board|::UART);
+    check(|bytes|::load_u64_le(@timer_val.root[..], 24u64) == |acpi|::XSDT);
+    check(|bytes|::load_u64_le(@timer_val.blob[..], |acpi|::XSDT + 36u64) == |acpi|::FADT);
+    |acpi|::build(@mutable timer_val, false, true);
+    check(timer_val.dsdt == 207u64 && |slice|::bytes_equal(@timer_val.blob[144..148], "VR01"));
+    check(|bytes|::load_u32_le(@timer_val.blob[..], 201u64) == 49u32 && timer_val.blob[207] == 0u8);
+    |acpi|::build(@mutable timer_val, false, false);
+    check(timer_val.dsdt == 140u64 && timer_val.blob[140] == 0u8);
 }
 
 machine acpi_linker()
     satisfies VirtTests::run
 {
-    mutable d: |fw_cfg|::Device = |fw_cfg|::Device { .. };
-    |fw_cfg|::install(@mutable d, true, false);
-    |fw_cfg|::select(@mutable d, 0x2200u64);
-    check(|fw_cfg|::read(@mutable d, 4u64) == 1u64);
-    d.cursor = 60u64;
-    check(|fw_cfg|::read(@mutable d, 8u64) == 0x100000040u64);
-    d.cursor = 2u64 * 128u64;
-    check(|fw_cfg|::read(@mutable d, 4u64) == 2u64);
-    d.cursor = 2u64 * 128u64 + 116u64;
-    check(|fw_cfg|::read(@mutable d, 4u64) == |acpi|::FADT + 140u64 && |fw_cfg|::read(@mutable d, 1u64) == 8u64);
-    d.cursor = 7u64 * 128u64 + 116u64;
-    check(|fw_cfg|::read(@mutable d, 4u64) == |acpi|::XSDT + 68u64);
-    d.cursor = 8u64 * 128u64 + 116u64;
-    check(|fw_cfg|::read(@mutable d, 4u64) == 24u64);
-    d.cursor = 9u64 * 128u64 + 60u64;
-    check(|fw_cfg|::read(@mutable d, 8u64) == 9u64 && |fw_cfg|::read(@mutable d, 4u64) == 207u64);
-    d.cursor = 16u64 * 128u64 + 60u64;
-    check(|fw_cfg|::read(@mutable d, 8u64) == 8u64 && |fw_cfg|::read(@mutable d, 4u64) == 20u64);
-    d.cursor = 17u64 * 128u64 + 60u64;
-    check(|fw_cfg|::read(@mutable d, 8u64) == 32u64 && |fw_cfg|::read(@mutable d, 4u64) == 36u64);
+    mutable dev_val: |fw_cfg|::Device = |fw_cfg|::Device { .. };
+    |fw_cfg|::install(@mutable dev_val, true, false);
+    |fw_cfg|::select(@mutable dev_val, 0x2200u64);
+    check(|fw_cfg|::read(@mutable dev_val, 4u64) == 1u64);
+    dev_val.cursor = 60u64;
+    check(|fw_cfg|::read(@mutable dev_val, 8u64) == 0x100000040u64);
+    dev_val.cursor = 2u64 * 128u64;
+    check(|fw_cfg|::read(@mutable dev_val, 4u64) == 2u64);
+    dev_val.cursor = 2u64 * 128u64 + 116u64;
+    check(|fw_cfg|::read(@mutable dev_val, 4u64) == |acpi|::FADT + 140u64 && |fw_cfg|::read(@mutable dev_val, 1u64) == 8u64);
+    dev_val.cursor = 7u64 * 128u64 + 116u64;
+    check(|fw_cfg|::read(@mutable dev_val, 4u64) == |acpi|::XSDT + 68u64);
+    dev_val.cursor = 8u64 * 128u64 + 116u64;
+    check(|fw_cfg|::read(@mutable dev_val, 4u64) == 24u64);
+    dev_val.cursor = 9u64 * 128u64 + 60u64;
+    check(|fw_cfg|::read(@mutable dev_val, 8u64) == 9u64 && |fw_cfg|::read(@mutable dev_val, 4u64) == 207u64);
+    dev_val.cursor = 16u64 * 128u64 + 60u64;
+    check(|fw_cfg|::read(@mutable dev_val, 8u64) == 8u64 && |fw_cfg|::read(@mutable dev_val, 4u64) == 20u64);
+    dev_val.cursor = 17u64 * 128u64 + 60u64;
+    check(|fw_cfg|::read(@mutable dev_val, 8u64) == 32u64 && |fw_cfg|::read(@mutable dev_val, 4u64) == 36u64);
 }

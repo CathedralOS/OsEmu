@@ -4,6 +4,7 @@ use {silicon_core}/bus.omg;
 use {silicon_core}/fault.omg;
 use {silicon_x86}/cpu.omg;
 use {silicon_x86}/code_cache.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
 use {osemu_devices}/ports.omg;
 use {osemu_fw_cfg}/fw_cfg.omg;
 use {osemu_lapic}/lapic.omg;
@@ -714,6 +715,32 @@ Clock<'m> satisfies |cpu|::WindowClock<System<'m>> {
 // disables this range for masked A20 and nonzero RAM bases. PCI and
 // A20 writes end the active slice before another transfer can occur.
 BankedRam<'m> satisfies |cpu|::CodeMemory<System<'m>> {
+    // Validate both halves against the same bank before modifying RAM.
+    machine poke_pair(
+        board: @mutable System<'m>,
+        address: u64,
+        lo: u64,
+        hi: u64
+    ) -> bool8
+        reaches none
+    {
+        let offset: u64 = match address >= TOP {
+            true -> address -% (TOP - |physical|::LOW_END),
+            false -> address
+        };
+        let length: u64 = board.memory.ram.data_bytes.length;
+        let bank: bool8 = address <= 0xa0000u64 - 16u64 || (address >= 0x100000u64 && address <= |physical|::LOW_END - 16u64) || address >= TOP;
+        let stored: bool8 = match bank && offset < length && length - offset >= 16u64 {
+            true -> {
+                |bytes|::store_u64_le(board.memory.ram.data_bytes, offset, lo);
+                |bytes|::store_u64_le(board.memory.ram.data_bytes, offset + 8u64, hi);
+                true
+            },
+            false -> false
+        };
+        stored
+    }
+
     machine peek(
         board: @System<'m>,
         address: u64,

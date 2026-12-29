@@ -276,3 +276,34 @@ the unprofiled `13df339` run. The sampler assigned 3,830–3,831
 of 7,628 samples to page `0x8291f7000` with CR3 `0x3bd8000`.
 The busiest individual PC accounted for at most 40 samples. Evaluate
 decode reuse across the page before specializing any one loop.
+
+### Unaligned vector moves
+
+The hot FreeBSD page above includes MOVUPS loads and stores. The PC
+now accepts a complete 16-byte RAM write after checking the bank and
+both endpoints. Silicon checks the page and permissions and keeps
+split accesses on the bus. The [copy benchmark](../tools/cpu-bench/#unaligned-copy-chain)
+at `b4e72f4` tests the instruction pair directly.
+
+The baseline used OsEmu `b79f82a` and Silicon `5eb665f`. The candidate
+added the PC pair write and the x86 changes from Silicon `5b6bb27`.
+Both builds excluded concurrent bootstrap work. Use release Omega
+`67a11e155d7`, CPU 4, `--copy --steady`, first with `--compare` and then
+`--target` against QEMU 10.0.13 TCG. Other emulators and Omega builds
+were paused. An unrelated compiler build continued on another CPU.
+Each value below is the median loop duration in milliseconds over five
+trials after a warm-up.
+
+| Workload | Before | After | Change | Target run | TCG | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Arithmetic | 443.893 | 473.324 | +6.6% | 446.904 | 13.924 | 32.1× |
+| Unaligned copy, 64 MiB | 1716.338 | 557.719 | −67.5% | 527.969 | 52.901 | 10.0× |
+
+The arithmetic samples overlapped (424–527 ms before and 452–558 ms
+after). Both comparisons met the 10% regression threshold and both
+TCG targets failed. Every measured copy pair improved. All 40 replay
+checks passed with the steady copy ROM and the larger checkpoint
+buffers in `16be564`. The FreeBSD replay from `pre-write` again matched
+all 50 progress samples and both output files. That replay checked
+correctness only. The microbenchmark does not establish a speedup
+for the whole installation.

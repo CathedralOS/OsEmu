@@ -453,3 +453,30 @@ configuring ethdetect, hw-detect and a running `depmod -a`. The log
 alone could not distinguish module processing from a wait for input.
 PIIX DMA reported 33,706,278 bytes read, no writes and no errors.
 The blank sparse primary disk still matched `modules` byte for byte.
+
+### Continue without an Ethernet adapter
+
+Keep the same media and restore the `processes` checkpoint.
+Switch to tty4 to follow the installer log. Then check the actual
+question on tty1 before sending Return.
+
+| Input | Output | Save plan |
+| --- | --- | --- |
+| processes | depmod | `15000000000,0:key:17:0:1,2000000:key:12:0:1,4000000:key:12:0:0,6000000:key:17:0:0` |
+| depmod | nicprompt | `110000000,0:key:17:0:1,2000000:key:5:0:1,4000000:key:5:0:0,6000000:key:17:0:0` |
+| nicprompt | nonic | `500000000,0:key:90:0:1,4000000:key:90:0:0` |
+
+The log reported the loopback interface and no missing firmware in
+loaded modules. At 108,330,000,000 steps the network hardware dialog
+offered a driver list with `no ethernet card` selected. Return
+dismissed it. At 108,830,000,000 steps the installer showed an
+empty blue surface. PIIX DMA reported 34,736,486 bytes read, zero
+written and zero errors. The primary disk still matched `processes`.
+
+Switch to OsEmu 8502efd and Silicon e2f8f8f. Continue from `nonic`
+for 2,000,000,000 steps to `offline`. The installer reported
+`No network interfaces detected` with Continue highlighted.
+Send `1000000000,0:key:90:0:1,4000000:key:90:0:0` to save
+`netcfg`. At step 111,830,000,000 the installer displayed the
+hostname prompt with `debian` in the field despite the earlier
+`orbit` selection. The primary disk remained blank.

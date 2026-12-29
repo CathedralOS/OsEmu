@@ -507,6 +507,12 @@ with Africa/Abidjan. Running `sudo snap restart subiquity` reported
 an OsEmu-only problem. It does not establish the cause or a
 successful installation.
 
+On tty1 after the service restart the timezone handler completed.
+Subiquity began applying the autoinstall configuration and logged
+network setup, filesystem probing and the start of the install
+handler. These are progress markers. Verify actual disk writes and
+a cold boot before claiming an installed system.
+
 ## Measure descending byte transfers
 
 During this stock BIOS boot, samples after the Enter key clustered at

@@ -1496,3 +1496,51 @@ The dynamic loop beat TCG in this run but compilation and validation
 cost more than the entire reset run. For a short-lived guest even
 the faster loop loses overall. Measure the default register plan
 against the same ROM before changing the default execution tier.
+
+### Reusing decoded address arithmetic
+
+Repeat the [address workload](#dependent-address-calculations) on CPU 4
+with the same ROM digest, compiler and TCG. Use Silicon 7d612f0 for the candidate and the e29ec60 PC for both
+reset binaries. Alternate the reference and candidate using
+`--lea --steady --target` for TCG and `--lea --steady --compare`
+for Silicon 4dfced1. Each cell gives the median loop time in milliseconds
+over trials 1–5. Compare only within a row. The earlier 1215 ms result
+came from a different run.
+
+| Runner | Round | Reference | Candidate | Candidate / reference | Memory ratio |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| TCG | 1 | 21.739 | 25.833 | 1.19× | 0.85× |
+| TCG | 2 | 14.160 | 22.638 | 1.60× | 0.90× |
+| TCG | 3 | 14.844 | 20.622 | 1.39× | 0.89× |
+| 4dfced1 | 1 | 616.604 | 21.105 | 0.034× | 0.85× |
+| 4dfced1 | 2 | 659.027 | 21.241 | 0.032× | 0.91× |
+| 4dfced1 | 3 | 633.911 | 21.045 | 0.033× | 0.78× |
+
+The first prototype recomputed the scaled counter every iteration and
+took 2.19–2.39× TCG. Advancing it by a constant increment and skipping
+multiplication by one reduced the dependency chain. This path requires
+no runtime compiler. The guest still checks both results and rejects a
+corrupt result. The address case in the ROM is synthetic. No installer
+speedup follows from this comparison.
+
+Run [cpu-replay](../tools/cpu-replay/) against single stepping after the
+LEA run, before replacing the 64-bit ROMs. All 40 pairs agreed. The
+six remaining steady target checks also passed. Loop ratios to TCG
+in suite order were long 1.65/0.87, high 1.40/0.89, phases 0.66/1.32,
+copy 1.50/0.89, MOVS 1.77/0.40 and update 0.56/1.49. The host added
+52 throttled periods across the 12 benchmarks and replay. An earlier
+prototype run sharing the quota with both installers missed the CPU
+threshold in copy and MOVS and the load threshold in update. Pinning
+the installers away from CPU 4 and reducing concurrent CPU use helped
+limit contention. These are individual passes, not stable upper bounds.
+
+Repeat the [restored file test](#multiple-loads-in-a-short-x86-loop).
+Both intermediate checkpoints and logs matched 4dfced1 byte for byte.
+The cut at step `0x1bb727d84` still falls in the checksum loop. Four
+alternating pairs produced the same checksum and serial output. After
+warmup, median time was 3.299 s before and 3.277 s after. That difference
+is smaller than the variation between runs.
+
+Omega agreed on 398 x86, 98 reset CPU and 135 PC comparisons. The
+[Debian disk replay](debian.md#first-writes-and-replay) also matched
+the previous CPU across the first writes to the installation disk.

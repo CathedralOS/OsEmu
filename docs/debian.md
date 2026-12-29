@@ -574,3 +574,65 @@ matched only the primary bank. The sequence at `0x7fd6efbabcd8`
 and `0x7fd6efbabcdf` contained MOV, SHL and a scaled LEA. Silicon
 87024d0 added it to the native translation verifier. These installer
 measurements used the normal reset runner.
+
+### Guided partitioning on a disposable disk
+
+Starting at 166,660,000,000 steps, continue with no input for
+5,000,000,000 and then 25,000,000,000 steps. The partitioner went
+from 39% to the method selection screen. At 196,660,000,000 steps
+the primary disk still had zero allocated pages. The menu PPM SHA-256
+was `4fa609ed3b6733cef9a34799449074e6fb4bfc0f512be0da7fb2b14214189390`.
+
+Keep the original disk checkpoints. Each run reads the preceding OSFC
+and OSAD and writes a fresh pair. Use only the blank 8 GiB test disk.
+For each row send Enter with
+`--save-at=STEPS,0:key:90:0:1,4000000:key:90:0:0` and inspect tty1.
+
+| Starting selection | Steps | Result |
+| --- | ---: | --- |
+| Guided – use entire disk | 500000000 | One ATA OsEmu PIO Disk at sda |
+| 8.6 GB disk | 1500000000 | Scheme selection |
+| All files in one partition | 3000000000 | Proposed ext4 root and swap |
+
+At 201,660,000,000 steps the preview showed an 8.1 GB primary root
+partition and 503.3 MB of logical swap. The PPM SHA-256 was
+`a66c10381731662afcb32073a5eb95e7f8c3c25594611c8f28cfda8551112390`.
+No pages had been allocated on the disk.
+
+### First writes and replay
+
+Select “Finish partitioning and write changes to disk” with the same
+Enter schedule for 700,000,000 steps. Continue 2,000,000,000 steps
+without input. The confirmation screen defaults to No. At this point
+the OSAD SHA-256 was
+`24ab3348e81b321190bb0284d7758521e89604a0e42bbb4ff3d7eb8f410959b5`.
+The disk still had zero allocated pages.
+
+On this disposable image only, select Yes with Left and Enter. Keep the
+same two input files and separate destinations for both runners.
+
+```sh
+set -e
+umask 077
+PLAN='3000000000,0:key:107:1:1,4000000:key:107:1:0,20000000:key:90:0:1,24000000:key:90:0:0'
+for name in baseline candidate
+do
+  "build/bench/$name" --ram=1024 --load --progress=10000000 \
+    --save-at="$PLAN" --load-osad="$D/confirmpart.osad" \
+    --save-osad="$D/$name.osad" --map-iso "$ISO" \
+    <"$D/confirmpart.osfc" >"$D/$name.osfc" 2>"$D/$name.log"
+done
+for ext in log osfc osad
+do
+  cmp "$D/baseline.$ext" "$D/candidate.$ext"
+done
+```
+
+Using the e29ec60 PC with Silicon 4dfced1 and the 7d612f0 address loop
+candidate, the 300 progress samples, entire log, machine and disk
+matched. At step 207,360,000,000 the controller reported 51,352,230
+bytes read, 199,819,264 written and zero errors. The 8 GiB disk used
+3,063 sparse pages. The OSAD SHA-256 was
+`69d82b8f33e653fb640662c3bb8e513fc554b796e955322d62e38815d63177b9`.
+This verifies writes across a replay of the installer. It does not
+establish that the disk is bootable.

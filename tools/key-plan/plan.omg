@@ -17,12 +17,13 @@ public data Options {
     delay: u64;
     delayed: bool8;
     enter: bool8;
+    compact: bool8;
 }
 
 public data Plan {
     count: u64;
-    scan: [u8; 64];
-    down: [bool8; 64];
+    scan: [u8; 512];
+    down: [bool8; 512];
 }
 
 public data Status {
@@ -69,6 +70,10 @@ public machine option(
     reaches none
 {
     let valid: bool8 = match {
+        !cfg.compact && |slice|::bytes_equal(text, "--compact") -> {
+            cfg.compact = true;
+            true
+        },
         !cfg.enter && |slice|::bytes_equal(text, "--enter") -> {
             cfg.enter = true;
             true
@@ -91,7 +96,7 @@ machine push(
     reaches none
 {
     let i: u64 = plan.count;
-    match i < 64u64 {
+    match i < 512u64 {
         true -> {
             plan.scan[i] = scan;
             plan.down[i] = down;
@@ -99,7 +104,7 @@ machine push(
         },
         false -> {}
     };
-    i < 64u64
+    i < 512u64
 }
 
 // Keep Shift depressed across contiguous shifted characters. Always
@@ -149,11 +154,11 @@ public machine prepare(
     plan.count = 0u64;
     let result: Status = keys(plan, text, 0u64, false);
     let ok: bool8 = !cfg.enter || (result in Status::Ready && push(plan, 0x5au8, true) && push(plan, 0x5au8, false));
-    // A valid delay and at most 63 gaps of 10^12 attempts fit in u64.
+    // A valid delay and at most 511 gaps of 10^12 attempts fit in u64.
     let end: u64 = cfg.delay +% ((plan.count -| 1u64) *% cfg.gap);
     transition {
         !(result in Status::Ready) -> result,
-        !ok -> Status::TooMany,
+        !ok || (!cfg.compact && plan.count > 64u64) -> Status::TooMany,
         plan.count == 0u64 -> Status::Empty,
         cfg.steps > MAX || cfg.delay > MAX || cfg.gap > MAX || cfg.gap == 0u64 || end >= cfg.steps -> Status::Timing,
         _ -> Status::Ready

@@ -8,7 +8,7 @@ From the OsEmu root on Linux x86-64, run
 
 ```sh
 omega build --compare-tests --build-dir build/key-plan tools/key-plan/build.omg
-build/key-plan/key_plan STEPS GAP TEXT [--delay=N] [--enter]
+build/key-plan/key_plan STEPS GAP TEXT [--delay=N] [--enter] [--compact]
 ```
 
 Quote the text as a single shell argument. For example, to replay
@@ -36,10 +36,17 @@ at 44,000,000. The remaining 36,000,000 steps let the guest respond.
   argument with `--enter` presses Enter alone. For example,
   `build/key-plan/key_plan 30000000 1000000 'echo "$PATH"' --delay=500000 --enter`
   types the dollar sign and quotes literally for the guest shell.
-* A plan holds at most 64 events. Each character and optional Enter
+* A conventional plan holds at most 64 events. Each character and optional Enter
   costs two events. Each run of shifted characters costs two more.
   Unsupported input, invalid timing or exceeding capacity returns
   status 1 with a diagnostic on stderr and no plan on stdout.
+* `--compact` emits one [keyboard group](../../docs/reset-frame.md)
+  for the cold reset runner. This permits up to 256 printable characters
+  and 512 key events. The controller still receives one event at a time.
+  For instance, `key_plan 100 3 A --compact --enter --delay=5` prints
+  `100,5:keys:3:+018+028-028-018+090-090`. Multiple groups can share
+  one schedule if the total expanded event count stays within 512
+  and the next delay follows the preceding group's final edge.
 
 The schedule describes keyboard input only. To compare with QEMU, use
 the same guest prompt, layout and key sequence. Inspect guest output

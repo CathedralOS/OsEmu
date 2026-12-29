@@ -12,7 +12,7 @@ public data Plan {
     count: u64;
     cursor: u64;
     remaining: u64;
-    items: [|wire|::Event; 64];
+    items: [|wire|::Event; 512];
     // Intermediate frame boundaries in absolute attempts. The final
     // frame remains the normal stop limit, including early guest exits.
     frames: [u64; 63];
@@ -232,7 +232,7 @@ machine configure(
     transition {
         limit == INVALID || limit == 0u64 || (!extended && limit > 10000000000u64) -> false,
         end == text.length -> true,
-        _ -> entries(text, end + 1u64, plan, 0u64, 0u64, extended)
+        _ -> entries(text, end + 1u64, plan, 0u64, extended)
     }
 
     machine frames(
@@ -269,7 +269,6 @@ machine configure(
         start: u64,
         plan: @mutable Plan,
         index: u64,
-        last: u64,
         extended: bool8
     ) -> bool8
         requires start <= text.length && index < 64u64
@@ -277,13 +276,70 @@ machine configure(
         reaches none
     {
         let end: u64 = |slice|::find_byte(text, 44u8, start);
-        let e: |wire|::Event = match start < end && end <= text.length {
-            true -> event(@text[start..end], false),
-            false -> |wire|::Event { .. }
+        let valid: bool8 = match start < end && end <= text.length {
+            true -> append(@text[start..end], plan, extended),
+            false -> false
         };
-        let valid: bool8 = |wire|::valid(e) && (|wire|::input(e) || (extended && |wire|::cold_input(e))) && e.step < plan.limit && (index == 0u64
-            || last < e.step);
-        match valid {
+        transition {
+            !valid -> false,
+            end == text.length -> true,
+            end < text.length && index < 63u64 -> entries(text, end + 1u64, plan, index + 1u64, extended),
+            _ -> false
+        }
+    }
+
+    machine append(
+        text: @[u8],
+        plan: @mutable Plan,
+        extended: bool8
+    ) -> bool8
+        reaches none
+    {
+        let a: u64 = separator(text, 0u64);
+        let b: u64 = separator(text, a +% 1u64);
+        let c: u64 = separator(text, b +% 1u64);
+        let compact: bool8 = extended && a < b && b < c && c < text.length && |slice|::bytes_equal(@text[a + 1u64..b], "keys");
+        let ok: bool8 = match compact && c < text.length {
+            true -> keys(text, c + 1u64, plan, decimal(text, 0u64, a), decimal(text, b +% 1u64, c)),
+            false -> push(plan, event(text, false), extended)
+        };
+        ok
+    }
+
+    // Each edge is a direction and a three-digit decimal scan code.
+    // Expand before execution so deadlines and refusal match single keys.
+    machine keys(
+        text: @[u8],
+        pos: u64,
+        plan: @mutable Plan,
+        step: u64,
+        gap: u64
+    ) -> bool8
+        requires pos <= text.length
+        terminates by text.length - pos
+        reaches none
+    {
+        let scan: u64 = decimal(text, pos +% 1u64, pos +% 4u64);
+        let ok: bool8 = gap > 0u64 && gap < INVALID && text.length - pos >= 4u64 && pos < text.length && (text[pos] == 43u8 || text[pos] == 45u8)
+            && scan <= 255u64 && push(plan, |wire|::key(step, scan as u8, false, text[pos] == 43u8), true);
+        transition {
+            !ok || text.length - pos < 4u64 -> false,
+            text.length - pos == 4u64 -> true,
+            _ -> keys(text, pos + 4u64, plan, step +% gap, gap)
+        }
+    }
+
+    machine push(
+        plan: @mutable Plan,
+        e: |wire|::Event,
+        extended: bool8
+    ) -> bool8
+        reaches none
+    {
+        let index: u64 = plan.count;
+        let valid: bool8 = |wire|::valid(e) && (|wire|::input(e) || (extended && |wire|::cold_input(e))) && e.step < plan.limit && index < 512u64
+            && (index == 0u64 || plan.items[index - 1u64].step < e.step);
+        match valid && index < 512u64 {
             true -> {
                 plan.items[index] = e;
                 plan.count = index + 1u64;
@@ -296,12 +352,7 @@ machine configure(
             },
             false -> {}
         };
-        transition {
-            !valid -> false,
-            end == text.length -> true,
-            end < text.length && index < 63u64 -> entries(text, end + 1u64, plan, index + 1u64, e.step, extended),
-            _ -> false
-        }
+        valid
     }
 }
 
@@ -338,12 +389,12 @@ public machine deliver_cold(
     reaches none
 {
     let i: u64 = plan.cursor;
-    let ok: bool8 = i < plan.count && i < 64u64 && |events|::inject_cold(board, usb, plan.items[i]);
+    let ok: bool8 = i < plan.count && i < 512u64 && |events|::inject_cold(board, usb, plan.items[i]);
     let next: u64 = i +% 1u64;
     match ok {
         true -> {
             plan.cursor = next;
-            plan.remaining = match next < plan.count && next < 64u64 {
+            plan.remaining = match next < plan.count && next < 512u64 {
                 true -> plan.limit -% plan.items[next].step,
                 false -> 0u64
             };

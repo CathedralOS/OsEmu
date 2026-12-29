@@ -55,6 +55,31 @@ machine emit(
     }
 }
 
+machine compact(
+    events: @|plan|::Plan,
+    i: u64
+)
+    requires i < 512u64
+    terminates by 512u64 - i
+    reaches |proc|::StandardOutput
+{
+    let code: u8 = events.scan[i];
+    let token: [u8; 4] = [
+        match events.down[i] {
+            true -> 43u8,
+            false -> 45u8
+        },
+        48u8 + code / 100u8,
+        48u8 + (code / 10u8) % 10u8,
+        48u8 + code % 10u8
+    ];
+    |console|::Console::write(@token[..]);
+    transition i < 511u64 && i + 1u64 < events.count {
+        true -> compact(events, i + 1u64),
+        false -> |console|::Console::write_line("")
+    }
+}
+
 machine numeric(
     index: u64
 ) -> u64
@@ -87,26 +112,38 @@ public machine main()
     reaches |proc|::ProcessArguments + |proc|::StandardOutput + |proc|::StandardError + |exit|::ProcessExit
 {
     mutable cfg: |plan|::Options = |plan|::Options { steps: numeric(1u64), gap: numeric(2u64), .. };
-    mutable text: [u8; 32];
+    mutable text: [u8; 256];
     mutable extra: [u8; 1];
     mutable events: |plan|::Plan = |plan|::Plan { .. };
     let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(3u64, @mutable text[..]);
-    let end: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(6u64, @mutable extra[..]);
-    let valid: bool8 = cfg.steps <= |plan|::MAX && cfg.gap <= |plan|::MAX && optional(@mutable cfg, 4u64) && optional(@mutable cfg, 5u64) && end in |args|::ArgumentRead::End;
-    let status: |plan|::Status = match arg in |args|::ArgumentRead::Ok && arg.length <= 32u64 && valid {
+    let end: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(7u64, @mutable extra[..]);
+    let valid: bool8 = cfg.steps <= |plan|::MAX && cfg.gap <= |plan|::MAX && optional(@mutable cfg, 4u64) && optional(@mutable cfg, 5u64) && optional(
+        @mutable cfg,
+        6u64
+    ) && end in |args|::ArgumentRead::End;
+    let status: |plan|::Status = match arg in |args|::ArgumentRead::Ok && arg.length <= 256u64 && valid {
         true -> |plan|::prepare(@cfg, @text[..arg.length], @mutable events),
         false -> |plan|::Status::Empty
     };
     match status {
         |plan|::Status::Ready -> {
             number(cfg.steps);
-            emit(@cfg, @events, 0u64);
+            match cfg.compact {
+                true -> {
+                    |console|::Console::write(",");
+                    number(cfg.delay);
+                    |console|::Console::write(":keys:");
+                    number(cfg.gap);
+                    |console|::Console::write(":");
+                    compact(@events, 0u64);
+                },
+                false -> emit(@cfg, @events, 0u64)
+            };
         },
         |plan|::Status::Unsupported -> |stderr|::ErrorConsole::write_line("Only printable US ASCII characters are supported."),
-        |plan|::Status::TooMany -> |stderr|::ErrorConsole::write_line("The command exceeds 64 key events."),
+        |plan|::Status::TooMany -> |stderr|::ErrorConsole::write_line("Key event limit exceeded (64 normally or 512 with --compact)."),
         |plan|::Status::Timing -> |stderr|::ErrorConsole::write_line("Use a positive gap and leave at least one step after the last key event."),
-        |plan|::Status::Empty ->
-            |stderr|::ErrorConsole::write_line("usage: key_plan STEPS GAP TEXT [--delay=N] [--enter] (max 32 printable characters, 64 events)")
+        |plan|::Status::Empty -> |stderr|::ErrorConsole::write_line("usage: key_plan STEPS GAP TEXT [--delay=N] [--enter] [--compact]")
     };
     match !(status in |plan|::Status::Ready) {
         true -> |exit|::ProcessExit::exit_process(1i32),

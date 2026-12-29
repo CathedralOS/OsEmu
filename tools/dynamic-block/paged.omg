@@ -1,0 +1,115 @@
+// Only the diskless, single-CPU firmware profile uses this scheduler.
+// It has scheduled input and no DMA. Never cover a PIT tick, device event,
+// instruction fetch miss, or a page boundary with a register projection.
+use {osemu_pc}/pc.omg;
+use {osemu_pc}/platform.omg as cold;
+use {osemu_devices}/ports.omg;
+use {osemu_devices}/pic.omg;
+use {silicon_x86_translate}/guard.omg;
+use {silicon_x86_translate}/catalog.omg;
+use {silicon_x86_translate}/admit.omg;
+use {silicon_x86_translate}/loop.omg as hot;
+use {silicon_x86}/decode.omg;
+use {silicon_x86}/tlb.omg;
+use live.omg;
+
+public machine grant<'m>(
+    board: @|pc|::Pc,
+    system: @|cold|::System<'m>,
+    remaining: u64
+) -> u64
+    reaches none
+{
+    let stable: bool8 = system.deferred == 0u64 && system.pit_shift == 0u8 && !system.cores.dual && !system.timer.enabled && system.timer.status == 0u8
+        && system.timer.pulses == 0u8 && system.local.current == 0u32 && !system.local.nmi_pending && system.local.requested == 0u8 && board.processor.cr8 == (system.local.tpr >> 4u8)
+        && !system.sata_dirty && !system.audio_dirty && !system.network.resample && system.io.ready == 0u32 && system.pit_edge == board.devices.pit_edge
+        && (system.io.asserted & 0xffffu32) == |pic|::asserted(@board.devices.pic) && !|ports|::interrupt(@board.devices) && |ports|::a20(@board.devices)
+        && !system.memory.mask_a20 && system.memory.ram.base == 0u64;
+    transition stable {
+        true -> |live|::room(board.phase, remaining),
+        false -> 0u64
+    }
+}
+
+// The live VGA BARs can truncate the usable bank. Decline the entire
+// ISA aperture even with PAM shadowing enabled.
+public machine fetch<'m>(
+    board: @|pc|::Pc,
+    system: @|cold|::System<'m>
+) -> u64
+    reaches none
+{
+    let address: u64 = |guard|::executable(@board.processor);
+    let end: u64 = (address | 4095u64) +% 1u64;
+    let size: u64 = system.memory.ram.data_bytes.length;
+    let high: u64 = |cold|::ram_window(@system.video, size);
+    transition address < end && end <= size && end <= high && (end <= 0xa0000u64 || address >= 0x100000u64) {
+        true -> address,
+        false -> |tlb|::MISS
+    }
+}
+
+public machine promote<'m>(
+    board: @|pc|::Pc,
+    system: @|cold|::System<'m>,
+    program: @mutable |live|::Program,
+    remaining: u64
+) -> bool8
+    reaches none
+{
+    let budget: u64 = grant(board, system, remaining);
+    let address: u64 = fetch(board, system);
+    let left: u64 = 4096u64 - (address & 4095u64);
+    let length: u64 = match left > 64u64 {
+        true -> 64u64,
+        false -> left
+    };
+    let end: u64 = address +% length;
+    mutable ops: [|decode|::Instruction; 16];
+    let accepted: bool8 = match budget >= 2u64 && address < end && end <= system.memory.ram.data_bytes.length {
+        true -> {
+            let scan: |admit|::Report = |admit|::scan(@system.memory.ram.data_bytes[address..end], @mutable ops);
+            let size: u64 = scan.offset;
+            let bytes: @[u8] = @system.memory.ram.data_bytes[address..end];
+            scan.count >= 2u64 && size > 0u64 && size <= bytes.length && |guard|::mapped(
+                @board.processor,
+                address,
+                @bytes[..size],
+                @bytes[..size],
+                budget,
+                scan.count
+            ) && |catalog|::insert(@mutable program.table, board.processor.rip, program.steps, @bytes[..size])
+        },
+        false -> false
+    };
+    accepted
+}
+
+public data Ticket {
+    budget: u64;
+    branch: u8;
+}
+
+public machine authorize<'m>(
+    board: @|pc|::Pc,
+    system: @|cold|::System<'m>,
+    row: @|catalog|::Block,
+    remaining: u64
+) -> Ticket
+    reaches none
+{
+    let budget: u64 = grant(board, system, remaining);
+    let address: u64 = fetch(board, system);
+    let end: u64 = address +% row.length;
+    let good: bool8 = board.processor.rip == row.ip && row.count >= 2u64 && row.length <= 64u64 && address < end && end <= system.memory.ram.data_bytes.length
+        && |guard|::mapped(@board.processor, address, @system.memory.ram.data_bytes[address..end], @row.bytes[..row.length], budget, row.count);
+    let branch: u8 = match good && budget > row.count && row.length +% 2u64 <= 4096u64 - (address & 4095u64) && end < system.memory.ram.data_bytes.length
+            && end + 1u64 < system.memory.ram.data_bytes.length {
+        true -> |hot|::edge(row.length, system.memory.ram.data_bytes[end], system.memory.ram.data_bytes[end + 1u64]),
+        false -> 0u8
+    };
+    transition good {
+        true -> Ticket { budget: budget, branch: branch },
+        false -> Ticket { .. }
+    }
+}

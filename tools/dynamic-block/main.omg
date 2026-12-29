@@ -1,3 +1,5 @@
+use firmware.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
 use {silicon_x86_translate}/catalog.omg;
 use {system}/time/time_host.omg;
 use {system}/console/console.omg;
@@ -8,8 +10,6 @@ use imports.omg;
 use oracle.omg;
 use compile.omg;
 use hex.omg;
-use {silicon_x86_translate}/admit.omg;
-use {silicon_x86_translate}/emit.omg;
 use {system}/arguments/arguments.omg as args;
 use {omega}/language/core/authority/process_authority.omg as proc;
 use {omega}/language/core/authority/filesystem_authority.omg as access;
@@ -21,14 +21,15 @@ use {omega}/language/core/memory/unsafe.omg;
 public machine main()
     blocks?
     terminates?
-    reaches |time_host|::TimeHost + |proc|::StandardOutput + |proc|::ProcessArguments + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |access|::FilesystemMetadataQuery + |launch|::ProgramLaunch + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad + |exit|::ProcessExit
+    reaches |proc|::StandardInput + |proc|::StandardError + |vm|::OsPageMemory + |time_host|::TimeHost + |proc|::StandardOutput + |proc|::ProcessArguments + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |access|::FilesystemMetadataQuery + |launch|::ProgramLaunch + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad + |exit|::ProcessExit
 {
     mutable input: [u8; 128];
     mutable extra: [u8; 1];
     let first: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable input[..]);
+    let reset: bool8 = first in |args|::ArgumentRead::Ok && first.length == 7u64 && |slice|::bytes_equal(@input[..7], "--reset");
     let timed: bool8 = first in |args|::ArgumentRead::Ok && first.length == 6u64 && |slice|::bytes_equal(@input[..6], "--time");
     let enabled: bool8 = timed || first in |args|::ArgumentRead::Ok && first.length == 4u64 && |slice|::bytes_equal(@input[..4], "--pc");
-    let index: u64 = match enabled {
+    let index: u64 = match enabled || reset {
         true -> 2u64,
         false -> 1u64
     };
@@ -50,20 +51,26 @@ public machine main()
             |live|::discover(@mutable program, @mutable board.bytes),
         _ -> 0u64
     };
-    mutable out: |emit|::Module = |emit|::Module { .. };
-    let status: i32 = match length > 0u64 && length <= 64u64 {
-        false ->
+    let status: i32 = match {
+        reset && arg in |args|::ArgumentRead::Ok && arg.length > 10u64 && arg.length <= 128u64 && |slice|::bytes_equal(@input[..10], "--save-at=") && end in |args|::ArgumentRead::End ->
+            blocks? |firmware|::run(@input[10u64..arg.length]),
+        reset -> 1i32,
+        length == 0u64 || length > 64u64 ->
             match enabled && parsed > 0u64 {
                 true -> 10i32,
                 false -> 1i32
             },
-        true -> {
+        _ -> {
             let admitted: bool8 = enabled || |catalog|::insert(@mutable program.table, 0u64, 0u64, @board.bytes[..length]);
             match {
-                !admitted || !generate(@mutable out, @program.table, 0u64) -> 2i32,
-                !(blocks? stage(@out)) -> 3i32,
-                !(blocks? |compile|::build_image()) -> 4i32,
-                _ -> |imports|::verify(@mutable program)
+                !admitted -> 2i32,
+                _ -> {
+                    let result: i32 = blocks? |compile|::translate(@program.table);
+                    match result == 0i32 {
+                        true -> |imports|::verify(@mutable program),
+                        false -> result
+                    }
+                }
             }
         }
     };
@@ -100,42 +107,4 @@ machine field(
     let count: u64 = |writer|::append_dec_u64(@mutable digits[..], 0u64, value);
     |console|::Console::write(name);
     |console|::Console::write_line(@digits[..count]);
-}
-
-machine generate(
-    out: @mutable |emit|::Module,
-    table: @|catalog|::Table,
-    slot: u64
-) -> bool8
-    requires slot <= |catalog|::CAPACITY
-    terminates by |catalog|::CAPACITY - slot
-    reaches none
-{
-    let ok: bool8 = match slot < table.size && slot < |catalog|::CAPACITY {
-        true -> {
-            let n: u64 = table.rows[slot].length;
-            n > 0u64 && n <= 64u64 && |emit|::append(out, slot, @table.rows[slot].bytes[..n]).status == |admit|::Status::Ok
-        },
-        false -> false
-    };
-    transition {
-        !ok -> false,
-        slot < |catalog|::CAPACITY && slot +% 1u64 < table.size -> generate(out, table, slot + 1u64),
-        _ -> |emit|::dispatch(out, table.size)
-    }
-}
-
-machine stage(
-    out: @|emit|::Module
-) -> bool8
-    blocks?
-    terminates?
-    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |access|::FilesystemMetadataQuery
-{
-    let length: u64 = out.used;
-    let ok: bool8 = match length > 0u64 && length < 65536u64 {
-        true -> blocks? |compile|::stage(@out.bytes[..length]),
-        false -> false
-    };
-    ok
 }

@@ -1,7 +1,8 @@
 # Runtime x86-64 translation and dispatch
 
 This Linux x86-64 experiment accepts one register block or a short
-direct-entry PC program as a hex string.
+direct-entry PC program as a hex string. An optional
+[firmware mode](#paged-firmware-mode) accepts a raw reset ROM from stdin.
 It uses Silicon's x86 translator to produce typed Omega source, launches
 the Omega compiler, loads the resulting shared library into the same
 process and compares its results with the Silicon interpreter. The
@@ -19,10 +20,10 @@ The working directory is part of the trust boundary.
 
 Only the guest instruction bytes vary. The compiler path, arguments,
 template names, output paths, library path and symbol names are fixed.
-Silicon admits up to 16 complete flat long-mode register operations
+Silicon admits up to 16 complete long-mode register operations per block
 and emits source from fixed templates and decimal integer literals.
-In the default mode unsupported operations fail before staging. The host creates a new
-`job` directory and declines to reuse one, including after a failed
+In the default mode unsupported operations fail before staging. The host
+creates a new `job` directory and declines to reuse one, including after a failed
 build. A compiler failure prevents loading.
 
 ## Run
@@ -79,6 +80,8 @@ RFLAGS, upper register halves, RIP and wrapping retirement counters.
 | 12 | Unexpected PC exit, missing native execution or mismatched final state |
 | 13 | PC execution budget exhausted |
 | 14 | Timed PC execution or pairwise final state check failed |
+| 15 | Firmware stopped early or made no native progress |
+| 16 | Host memory allocation failed |
 
 Default block mode excludes paging, memory operations, interrupts and PC board
 integration. Serialization on every call deliberately exercises the
@@ -270,3 +273,137 @@ The earlier self-modifying input still used just one native body
 before returning to the interpreter. It halted after 21 steps.
 Malformed hex, a memory operand, an immediate HLT, a single-pass
 program and a NOP loop all declined before staging.
+
+## Paged firmware mode
+
+`--reset --save-at=N[,STEP:serial:BYTE,...]` boots one CPU with 64 MiB RAM, 16 MiB video RAM,
+an erased 4 KiB VARS sector and no disks. Stdin supplies a raw,
+4 KiB aligned CODE image up to 8 MiB minus one sector. The application
+uses the PC host's firmware handoff and cold PC devices. It pauses at
+the first eligible repeated paged RIP, compiles one block in a fresh
+private directory, checks the generated library against the interpreter
+over 256 seeds and continues from the same live machine. The compiler
+consumes no guest time. A successful run writes an OSFC checkpoint on
+stdout. Serial output, translation counts and diagnostics use stderr.
+The ordinary reset and desktop applications are unchanged.
+
+A native call requires an existing executable TLB hit and exact bytes
+in ordinary RAM. The host checks A20, live video apertures, the ISA
+hole, page boundaries, segment mode and debug state. It only grants
+whole register bodies before a PIT wrap. A pending interrupt, an active
+LAPIC timer, an enabled HPET or a pending device update sends execution
+to the PC. The regular PC handles all other instructions, including the
+step at each PIT wrap. Both the interpreter and the native loop stop
+for scheduled input at the specified attempt. The timeline accepts
+COM1 and PS/2 events, up to 128 bytes for the entire `--save-at`
+argument and at most ten billion steps. This profile has no SMP,
+disk or network DMA. A run without an eligible block returns 10.
+
+First prepare the [CPU benchmark](../cpu-bench/) with `--long`.
+Its COM1 handshake requires a byte after the guest prints `C`.
+The plan below sends `G` at step 5,000 on both runs. Run from the
+OsEmu root using the same trust assumptions as above.
+
+```sh
+set -e
+umask 077
+D=$(mktemp -d build/paged.XXXXXX)
+cp -R tools/dynamic-block/kernel "$D/"
+ln -s "$(command -v omega)" "$D/omega"
+omega build --compare-tests --build-dir "$D/host" tools/dynamic-block/build.omg
+ROM=build/cpu-bench/cpu64.rom
+RUN=build/reset/osemu_reset
+(cd "$D" && ./host/x86_dynamic --reset --save-at=1000003,5000:serial:71) <"$ROM" >"$D/native.osfc"
+"$RUN" --ram=64 --save-at=1000003,5000:serial:71 <"$ROM" >"$D/control.osfc"
+cmp "$D/native.osfc" "$D/control.osfc"
+"$RUN" --ram=64 --load --save-at=2000003 <"$D/native.osfc" >"$D/replayed.osfc"
+"$RUN" --ram=64 --save-at=3000006,5000:serial:71 <"$ROM" >"$D/direct.osfc"
+cmp "$D/replayed.osfc" "$D/direct.osfc"
+"$RUN" --ram=64 --load --steps=52000000 <"$D/replayed.osfc" >"$D/verdict"
+test "$(cat "$D/verdict")" = +
+```
+
+### Firmware verification
+
+On Linux x86-64 with release Omega `67a11e155d7`, Silicon `1a7f4a2`
+and the reset runner from OsEmu `f9b5ed9`, all ten translator tests
+and seven host tests passed in Psi and native execution.
+The low and extended arithmetic images from `--long` and `--high`
+promoted at step 5,014. Both ran 927,619 instructions in 20,730
+native calls by step 1,000,003. Both OSFC comparisons in the recipe
+passed for each image. Both restored guests emitted `+`.
+
+With the low image, append `,500009:serial:83` to each cold schedule.
+This run took 20,731 native calls and 927,613 native steps, matched
+both checkpoints and emitted `+`. Instead appending
+`,500009:key:90:0:1,500501:key:90:0:0` caused both applications to
+refuse input at step 500,009. The native host returned 15 with empty
+stdout. This ROM leaves the keyboard unconfigured.
+
+The steady low ROM from `--long --steady` had SHA-256
+`8f932dc4badbd4fac291decd72be51caae5a3264b1809730de1bff23422626d6`.
+Using the same handshake and CPU 4 on a shared host, the runners
+produced identical snapshots at steps 1,000,003 and 50,000,003.
+The latter had SHA-256
+`e950e229f49ce2d72264baf980e91c612692908e6d9ba089afccf7728f199b5c`.
+It covered 46,609,911 native steps in 1,041,563 calls. Single wall
+times including fresh compilation and verification were 3.083 and
+4.262 seconds. The ordinary runner took 0.034 and 0.287 seconds.
+This verifies execution across translation and input boundaries.
+The cost of compilation and frequent exits still dominates.
+
+## Compiled counted loops
+
+The Silicon emitter
+can omit flag calculations between complete trips of an independent
+INC or DEC loop. A live JNZ and a grant for at least two complete
+trips are required. The last trip still executes the full flag writers.
+
+For the comparison use OsEmu `50bc150`, release Omega `67a11e155d7`
+and Linux x86-64. Build the baseline host with Silicon `21b197c`.
+For the candidate change only Silicon's `processors/x86-translate`
+to the implementation at `162e4ea`. Use a fresh private directory
+per invocation as above. For example, after building the candidate
+in `build/optimized`, run the first input with
+
+```sh
+taskset -c 0 timeout -k 5 900 ../optimized/x86_dynamic --time b8f0ffffffb9580200004801c84831d848c1c0074801c348ffc975eef4
+```
+
+| Mode | Input | Native / total steps | Calls | Result |
+| --- | --- | ---: | ---: | --- |
+| --time | b8f0ffffffb9580200004801c84831d848c1c0074801c348ffc975eef4 | 3353 / 3603 | 76 | ADD, XOR, ROL 64 by 7, ADD, DEC, JNZ |
+| --pc | b8f0ffffffb99cffffffc1c827ffc175f9b96400000011c8ffc975fab96400000001c8ffc97ffaf4 | 859 / 905 | 22 | ROR 32 by 39, INC, JNZ plus ADC and JG control loops |
+| --pc | b9150000004801c848ffc975f8f4 | 59 / 65 | 2 | JNZ at PIT wrap |
+| --pc | b96400000031c001c1ffc975f8f4 | 372 / 402 | 7 | Earlier counter write, generic execution |
+| --pc | b8ffffffffb964000000c1c020ffc975f9f4 | 287 / 303 | 6 | ROL 32 by 32, masked count zero |
+
+Every row returned 0. The host checks 256 seeded straight-line CPU
+checkpoints per translated block, then compares the live loop against
+one-step PC execution at each native return, including first-use OSCP
+restore and the final halted state. The three-block mixed case emitted
+prefix_0 and prefix_2 only. ADC stayed generic. The live JG disables
+the prefix in row 2 at dispatch. The alias case emitted no prefix.
+
+### Warmed rotate loop
+
+Each invocation used one warm-up pair and 64 measured pairs as
+described above. The seven pairs of invocations ran on CPU 0 with
+the baseline first in odd rows. Both hosts retired 562 native bodies
+in 76 calls per program. Times exclude compilation and loading.
+
+| Pair | Baseline translated ms | Optimized translated ms |
+| ---: | ---: | ---: |
+| 1 | 21.866 | 19.864 |
+| 2 | 26.225 | 16.738 |
+| 3 | 55.871 | 104.324 |
+| 4 | 31.626 | 15.148 |
+| 5 | 10.779 | 25.013 |
+| 6 | 33.243 | 23.325 |
+| 7 | 32.805 | 14.334 |
+
+Medians were 31.626 and 19.864 ms. The median of the seven paired
+baseline/optimized ratios was 1.425. The optimized host was faster in
+five pairs. Large scheduling variation on this shared machine limits
+confidence in the magnitude. This experiment measures warmed direct-entry
+translation only. It does not establish boot performance or QEMU parity.

@@ -1,3 +1,9 @@
+use paged.omg;
+use {silicon_x86}/cpu.omg;
+use {silicon_x86}/tlb.omg;
+use {osemu_pc}/assembly.omg;
+use {osemu_pc}/pc.omg;
+use {osemu_pc}/platform.omg as cold;
 use live.omg;
 use {omega}/language/core/collections/slice.omg;
 use hex.omg;
@@ -115,4 +121,61 @@ machine two_promotions()
     _ = |live|::step(@mutable b);
     check(|live|::reload(@mutable a, 1u64) && |live|::same(@mutable a, @mutable b, 1u64));
     check(a.pc.processor.gpr[1] == 3u64 && a.pc.processor.rip == 5u64);
+}
+
+machine firmware_clocks()
+    satisfies BlockTests::run
+{
+    mutable ram: [u8; 16384];
+    mutable rom: [u8; 4096];
+    mutable vars: [u8; 4096];
+    mutable video: [u8; 262144];
+    mutable media: [u8; 1];
+    mutable second: [u8; 1];
+    let loop: [u8; 6] = [1, 0xc8, 0xff, 0xc9, 0x75, 0xfa];
+    _ = |slice|::copy_bytes_range(@loop [..], @mutable ram[..], 0u64, 8192u64, 6u64);
+    mutable s: |cold|::System = |assembly|::bind(
+        |assembly|::Profile { .. },
+        @rom[..],
+        @mutable vars[..],
+        @mutable ram[..],
+        @mutable video[..],
+        @mutable media[..0],
+        "",
+        @mutable second[..0]
+    );
+    mutable b: |pc|::Pc = |pc|::power_on_with_ram(64u64);
+    b.processor.rip = 0x100000u64;
+    b.processor.paged = true;
+    b.processor.cr3 = 0x1000u64;
+    |cpu|::set_tlb(@mutable b.processor, true);
+    let code: |tlb|::Key = |tlb|::key(b.processor.rip, true, false, false, true, true);
+    mutable p: |live|::Program = |live|::Program { .. };
+    check(!|paged|::promote(@b, @s, @mutable p, 64u64));
+    |tlb|::insert(@mutable b.processor.cache, b.processor.cr3, code, 8192u64);
+    |cold|::synchronize(@b, @mutable s);
+    check(|paged|::promote(@b, @s, @mutable p, 64u64));
+    check(|paged|::authorize(@b, @s, @p.table.rows[0], 64u64).branch == 0x75u8);
+    b.phase = 61u8;
+    check(|paged|::authorize(@b, @s, @p.table.rows[0], 64u64).budget == 2u64);
+    check(|paged|::authorize(@b, @s, @p.table.rows[0], 64u64).branch == 0u8);
+    b.phase = 62u8;
+    check(|paged|::authorize(@b, @s, @p.table.rows[0], 64u64).budget == 0u64);
+    b.phase = 0u8;
+    s.timer.enabled = true;
+    check(|paged|::grant(@b, @s, 64u64) == 0u64);
+    s.timer.enabled = false;
+    s.local.current = 1u32;
+    check(|paged|::grant(@b, @s, 64u64) == 0u64);
+    s.local.current = 0u32;
+    s.local.nmi_pending = true;
+    check(|paged|::grant(@b, @s, 64u64) == 0u64);
+    s.local.nmi_pending = false;
+    match s.memory.ram.data_bytes.length > 8192u64 {
+        true -> {
+            s.memory.ram.data_bytes[8192] = 0x31u8;
+        },
+        false -> check(false)
+    };
+    check(|paged|::authorize(@b, @s, @p.table.rows[0], 64u64).budget == 0u64);
 }

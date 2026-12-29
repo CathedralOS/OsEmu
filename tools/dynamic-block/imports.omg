@@ -22,7 +22,7 @@ public data Entry {
 }
 public data Symbol = |c_layout|::CLayout<Entry>;
 public domain Entry::Loaded access |layout|::IssuedBy<|reflect|::callable(Loader::lookup)>;
-boundary trait Loader {
+public boundary trait Loader {
     machine load(
         name: @u8,
         flags: i32
@@ -157,7 +157,7 @@ machine rejects(
     saved && unknown == 1u64 && stale == 1u64 && short == 1u64 && oversized == 2u64 && unchanged && corrupt == 2u64
 }
 
-machine compare(
+public machine compare(
     program: @mutable |live|::Program,
     handle: u64
 ) -> i32
@@ -302,9 +302,9 @@ machine replay(
 
 // The admission check has validated the current register body. A branch
 // extends it only when both bytes are live in the same executable page.
-machine native_step(
+public machine native_step(
     entry: @Symbol in Entry::Loaded,
-    actual: @mutable |live|::Machine,
+    board: @mutable |pc|::Pc,
     slot: u64,
     length: u64,
     count: u64,
@@ -316,17 +316,17 @@ machine native_step(
     let width: u64 = |hot|::cost(count, branch);
     let request: u64 = (slot <<% 16u64) | (grant <<% 8u64) | (branch as u64);
     mutable flags: [u64; 1];
-    flags[0] = actual.pc.processor.rflags;
-    mutable gpr: [u64; 16] = actual.pc.processor.gpr;
+    flags[0] = board.processor.rflags;
+    mutable gpr: [u64; 16] = board.processor.gpr;
     let steps: u64 = Kernel::run(request, @mutable gpr, @mutable flags, entry);
     let ok: bool8 = steps > 0u64 && steps <= grant && steps <= 63u64 && width > 0u64 && steps % width == 0u64;
     match ok && steps <= 63u64 {
         true -> {
-            actual.pc.processor.gpr = gpr;
-            actual.pc.processor.rflags = flags[0];
-            actual.pc.processor.rip = |hot|::next(actual.pc.processor.rip, length, branch, actual.pc.processor.rflags);
-            actual.pc.processor.retired = actual.pc.processor.retired +% steps;
-            actual.pc.phase = actual.pc.phase +% (steps as u8);
+            board.processor.gpr = gpr;
+            board.processor.rflags = flags[0];
+            board.processor.rip = |hot|::next(board.processor.rip, length, branch, board.processor.rflags);
+            board.processor.retired = board.processor.retired +% steps;
+            board.phase = board.phase +% (steps as u8);
         },
         false -> {}
     };
@@ -360,7 +360,7 @@ machine attempt(
                 false -> 0u8
             };
             match chosen {
-                true -> native_step(entry, actual, slot, n, count, branch, grant),
+                true -> native_step(entry, @mutable actual.pc, slot, n, count, branch, grant),
                 false -> 1u64
             }
         },

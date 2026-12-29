@@ -1,3 +1,6 @@
+use {silicon_x86_translate}/catalog.omg;
+use {silicon_x86_translate}/admit.omg;
+use {silicon_x86_translate}/emit.omg;
 use {omega}/language/core/process/program_launch.omg as launch;
 use {system}/console_process/console_process.omg as cp;
 use {omega}/language/core/authority/filesystem_authority.omg as access;
@@ -38,7 +41,7 @@ public machine build_image(
     let env: [@[u8]; 0] = [];
     let streams: |cp|::StdioConfig = |cp|::StdioConfig {
         stdin: |cp|::StreamMode::Null,
-        stdout: |cp|::StreamMode::Inherit,
+        stdout: |cp|::StreamMode::Null,
         stderr: |cp|::StreamMode::Inherit
     };
     let spawn: |cp|::SpawnOutcome = blocks? |cp|::ConsoleProcessService::spawn("./omega", @arguments[..], "", @env[..], streams);
@@ -50,4 +53,59 @@ public machine build_image(
         _ -> false
     };
     ok
+}
+
+machine generate(
+    out: @mutable |emit|::Module,
+    table: @|catalog|::Table,
+    slot: u64
+) -> bool8
+    requires slot <= |catalog|::CAPACITY
+    terminates by |catalog|::CAPACITY - slot
+    reaches none
+{
+    let ok: bool8 = match slot < table.size && slot < |catalog|::CAPACITY {
+        true -> {
+            let n: u64 = table.rows[slot].length;
+            n > 0u64 && n <= 64u64 && |emit|::append(out, slot, @table.rows[slot].bytes[..n]).status == |admit|::Status::Ok
+        },
+        false -> false
+    };
+    transition {
+        !ok -> false,
+        slot < |catalog|::CAPACITY && slot +% 1u64 < table.size -> generate(out, table, slot + 1u64),
+        _ -> |emit|::dispatch(out, table.size)
+    }
+}
+
+machine publish(
+    out: @|emit|::Module
+) -> bool8
+    blocks?
+    terminates?
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |access|::FilesystemMetadataQuery
+{
+    let length: u64 = out.used;
+    let ok: bool8 = match length > 0u64 && length < 65536u64 {
+        true -> blocks? stage(@out.bytes[..length]),
+        false -> false
+    };
+    ok
+}
+
+public machine translate(
+    table: @|catalog|::Table
+) -> i32
+    blocks?
+    terminates?
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |access|::FilesystemMetadataQuery + |launch|::ProgramLaunch
+{
+    mutable out: |emit|::Module = |emit|::Module { .. };
+    let status: i32 = match {
+        !generate(@mutable out, table, 0u64) -> 2i32,
+        !(blocks? publish(@out)) -> 3i32,
+        !(blocks? build_image()) -> 4i32,
+        _ -> 0i32
+    };
+    status
 }

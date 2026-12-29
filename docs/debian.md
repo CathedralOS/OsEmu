@@ -420,3 +420,36 @@ were 12.503, 13.681 and 14.447 seconds. The experimental path took
 14.636, 14.378 and 15.295 seconds. All three user CPU times also
 increased. The change was discarded. These times include checkpoint
 loading, ISO validation and output.
+
+### Inspect hardware detection
+
+Continue from the offline installation's `partman` checkpoint. Keep
+the installer shell on tty2 open. The first continuation used the
+earlier reset build with the PC platform from 25ff96d. The rest used
+the 4,096-clock PC build (2ba57b6, Silicon 38fcd85).
+
+| Output | Input | Save plan |
+| --- | --- | --- |
+| modules | partman | `15000000000` |
+| tty1 | modules | `110000000,0:key:17:0:1,2000000:key:5:0:1,4000000:key:5:0:0,6000000:key:17:0:0` |
+| ethdetect | tty1 | `2000000000` |
+| network | ethdetect | `3500000000` |
+| niclog | network | `120000000,0:key:17:0:1,2000000:key:12:0:1,4000000:key:12:0:0,6000000:key:17:0:0` |
+| discover | niclog | `7000000000` |
+
+The installer retrieved the XFS kernel modules. The log console
+stopped at `Menu item 'ethdetect' selected` and tty1 was blank blue.
+Switch to tty2 and inspect the last processes with a compact plan.
+As before, keep shell captures private.
+
+```sh
+LIST=$("$KEYS" 160000000 600000 'clear; ps | tail -18' --compact --enter --delay=45000000) || exit 1
+PLAN="160000000,0:key:17:0:1,2000000:key:6:0:1,4000000:key:6:0:0,6000000:key:17:0:0,${LIST#*,}"
+```
+
+Use `$PLAN` for `discover` to `procs`, then `250000000` from `procs`
+to `processes`. At step 93,220,000,000 the console showed udpkg
+configuring ethdetect, hw-detect and a running `depmod -a`. The log
+alone could not distinguish module processing from a wait for input.
+PIIX DMA reported 33,706,278 bytes read, no writes and no errors.
+The blank sparse primary disk still matched `modules` byte for byte.

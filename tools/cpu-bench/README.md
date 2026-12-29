@@ -85,3 +85,32 @@ The full CPU trials ranged from 1.483 to 2.282 ms for QEMU and from
 369.834 to 564.793 ms for OsEmu. Memory ranged from 4.600 to 6.818 ms
 for QEMU and from 499.437 to 652.414 ms for OsEmu. These are tight
 unpaged loops. Measure long-mode execution and system boot separately.
+
+## Timing gates
+
+Use the same quiet host for both binaries. The optional `--compare` mode
+alternates a known-good OsEmu build and the candidate. Both receive the
+same serial dialog, ROM and step limit. The first timing columns are
+labelled `baseline` in this mode. The optional `--target` mode runs the
+normal QEMU TCG comparison and checks the longer-term performance goal.
+
+```sh
+ln -s /absolute/path/to/previous/osemu_reset build/cpu-bench/baseline
+timeout -k 3 180 build/cpu-bench/cpu_bench --compare >build/changes32.csv
+timeout -k 3 180 build/cpu-bench/cpu_bench --long --compare >build/changes64.csv
+timeout -k 3 180 build/cpu-bench/cpu_bench --long --target >build/target64.csv
+```
+
+Each gate compares the two median loop times independently for arithmetic
+and memory. Only trials 1–5 at 524,288 iterations count. An invalid guest
+verdict or command line exits 1. Exit 2 means the full suite ran but a
+timing check failed. A zero median fails either gate.
+
+* `--compare` flags a slowdown above 10% on either workload. This
+  tolerance is a screening threshold for noisy hosts. Repeat a failure
+  with competing builds stopped before attributing it to a change.
+* `--target` requires both medians to be at most twice QEMU's. Passing
+  these synthetic loops would still leave system workloads to measure.
+
+Omit both flags for measurement alone. In either mode the outer timeout
+is important because a hung guest may never send its serial marker.

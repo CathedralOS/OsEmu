@@ -512,6 +512,21 @@ was absent. Seed discovery succeeded. Installer acceptance is still
 unverified at this point. The PPM SHA-256 was
 `89a8d4abbd2f8a2f87e4c01e135ab849634c46323c2893d2b369d3912c67d50c`.
 
+Continue from `liveid` for 4,500,000,000 steps using the same command
+pattern with this plan. Restrict the output to the hostname because
+the configuration also contains the account's password hash.
+
+```sh
+PLAN=$(build/compact/key_plan 4500000000 400000 \
+  'sudo grep hostname /var/lib/cloud/instance/user-data.txt;cloud-init status;systemctl --failed --no-pager' \
+  --delay=5000000 --enter --compact)
+```
+
+At step 143,970,000,000 tty2 showed `hostname: orbit` and cloud-init
+reported `running`. The two failed units were polkit and udisks2.
+The disk still matched the original seed. The PPM SHA-256 was
+`a606bd4a2240906f840b38f5374be1ad30d704cdf435c684f496f70b2e25c4bf`.
+
 ### QEMU seed control
 
 On QEMU, use `sendkey ret` at the menu and `sendkey alt-f2` after

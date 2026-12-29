@@ -377,3 +377,21 @@ about missing uncompressed and contrib indices. The log showed
 retrieval of `apt-cdrom-setup`, `apt-mirror-setup`, `apt-setup-udeb`
 and `base-installer`. PIIX reported 0x376926 read bytes, no errors
 and no writes to the blank primary disk.
+
+Continue on tty4 with no new input. The `udeb` and `udeb2` checkpoints
+each advanced 10,000,000,000 steps, followed by 20,000,000,000 for
+`partman`. The names describe the packages shown in the log.
+
+| Output | Input | Save plan |
+| --- | --- | --- |
+| udeb | detect | `10000000000` |
+| udeb2 | udeb | `10000000000` |
+| partman | udeb2 | `20000000000` |
+
+At 65,080,000,000 cumulative steps anna had retrieved partitioning
+components including partman-auto, partman-base and partman-ext3.
+The last visible entry was retrieval of mtd-core-modules for kernel
+6.12.117. The restored PPM SHA-256 was
+`8e1b67ef3012d5d379b4c6e1ad12c6a4a1e9c84ee4a065a850101d9931126f8d`.
+PIIX DMA reported 13,035,814 bytes read, zero written and no errors.
+The installer had yet to write a partition table.

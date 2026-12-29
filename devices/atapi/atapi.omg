@@ -1,5 +1,6 @@
 // Synchronous secondary master. The task file owns no media bytes. A
 // read command must fit the borrowed image before the first DRQ phase.
+use {omega}/language/core/collections/slice.omg;
 use identify.omg;
 use mmc.omg;
 
@@ -517,4 +518,34 @@ public machine write<'disc>(
         }
     };
     handled
+}
+
+// Consecutive PIO data words wholly inside one disc response. Leave
+// the phase boundary, padding and any resulting IRQ to receive().
+public machine read_words<'disc>(
+    drive: @mutable Drive<'disc>,
+    ram: @mutable [u8],
+    dest: u64,
+    size: u64
+) -> bool8
+    reaches none
+{
+    let t: @mutable Controller = @mutable drive.controller;
+    let start: u64 = t.reply.start +% t.cursor;
+    let copied: bool8 = size > 0u64 && (size & 1u64) == 0u64 && size < t.remaining && t.phase == Phase::DataIn && t.reply.disc && (t.head & 16u8) == 0u8
+        && (t.control & 4u8) == 0u8 && !pending(@$t) && start >= t.reply.start && size <= t.reply.length -| t.cursor && |slice|::copy_bytes_range(
+        drive.media,
+        ram,
+        start,
+        dest,
+        size
+    );
+    match copied {
+        true -> {
+            t.cursor = t.cursor +% size;
+            t.remaining = t.remaining -% size;
+        },
+        false -> {}
+    };
+    copied
 }

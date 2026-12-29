@@ -770,3 +770,35 @@ machine sparse_primary_with_cd()
     check(d.handled && d.value == 0u32);
     check(get(@mutable ctl, 0x174u16) == 0x14u32 && get(@mutable ctl, 0x175u16) == 0xebu32);
 }
+
+machine read_multiple_optical_words()
+    satisfies IdeTests::run
+{
+    mutable absent: [u8; 1];
+    mutable image: [u8; 4096];
+    mutable ram: [u8; 16];
+    mutable saved: [u8; 176];
+    mutable fast: [u8; 176];
+    mutable slow: [u8; 176];
+    image[2048] = 0xabu8;
+    image[2055] = 0xcdu8;
+    mutable ctl: |ide|::Controller = |ide|::attach_cd(@mutable absent[0u64..0u64], @image[..]);
+    enable(@mutable ctl);
+    packet(@mutable ctl, 0x28u32, 0x100u32, 1u32);
+    _ = get(@mutable ctl, 0x177u16);
+    check(|optical|::save(@ctl, @mutable saved[..]));
+    check(!|ide|::read_words(@mutable ctl, 0x1f0u16, @mutable ram[..], 0u64, 8u64));
+    check(!|ide|::read_words(@mutable ctl, 0x170u16, @mutable ram[..], 0u64, 7u64));
+    check(!|ide|::read_words(@mutable ctl, 0x170u16, @mutable ram[..], 9u64, 8u64));
+    check(ram[0] == 0u8 && ram[9] == 0u8 && ctl.cd.controller.cursor == 0u64);
+    check(|ide|::read_words(@mutable ctl, 0x170u16, @mutable ram[..], 1u64, 8u64));
+    check(ram[0] == 0u8 && ram[1] == 0xabu8 && ram[8] == 0xcdu8 && ram[9] == 0u8);
+    check(|optical|::save(@ctl, @mutable fast[..]));
+    check(|optical|::restore(@mutable ctl, @saved[..]));
+    _ = |ide|::read(@mutable ctl, 0x170u16, 4u8);
+    _ = |ide|::read(@mutable ctl, 0x170u16, 4u8);
+    check(|optical|::save(@ctl, @mutable slow[..]) && |slice|::bytes_equal(@fast[..], @slow[..]));
+    mutable phase: [u8; 2040];
+    check(!|ide|::read_words(@mutable ctl, 0x170u16, @mutable phase[..], 0u64, 2040u64));
+    check(ctl.cd.controller.remaining == 2040u64 && !|ide|::cd_interrupt(@ctl));
+}

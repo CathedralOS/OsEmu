@@ -710,6 +710,42 @@ The second 1280 × 800 PPM, including its header, had SHA-256
 This checks the installed system through login. It does not exercise
 the full installation process on OsEmu.
 
+### Write a file and shut down the installed guest
+
+Starting from the same `osdisk50` pair, repeat the three input groups
+with a 15 billion step bound. Keep the same login delays. At 3.5
+billion steps send this shell line followed by Enter.
+
+```sh
+echo roundtrip-73192 > ~/proof;sync;cat ~/proof;systemctl poweroff
+```
+
+Pass the compact plan as `--frame="$plan"` with `--ram=3072 --load`,
+`--progress=10000000`, `--load-osad="$D/osdisk50.osad"` and
+`--disk-out="$D/powered.osad"`. Redirect the OSFC to stdin and
+capture stdout in a private PPM. The console reached the power-off
+target and displayed the shutdown message. OsEmu exited successfully
+on ACPI power-off after 778 progress samples. The retired count was
+`0xd341b2912`. PIIX DMA reported 214,094,848 bytes read, 63,721,472
+written and zero errors. The disk contained 33,911 sparse pages.
+
+| Output | SHA-256 |
+| --- | --- |
+| Final 1280 × 800 PPM | `4b9f10d99cba1303ada69713c990e477304a6eeb846469b240d831b485854d85` |
+| Powered-off OSAD | `04cb0f51084cfa7d6bdecc52c15c5bc23a74ae0a6fd677847178ed15e3a0c3dd` |
+
+Start a new PC with only the powered-off disk. Use the same firmware
+and empty variable store. Leave the ISO and installation seed detached.
+
+```sh
+"$RUN" --ram=3072 --piix-dma --progress=10000000 --save-at=50000000000 \
+  --sparse=16,6144 --save-osad="$D/roundtrip.osad" \
+  "$D/vars.fd" "$D/powered.osad" <"$DISPLAY_ROM" \
+  >"$D/roundtrip.osfc" 2>"$D/roundtrip.log"
+```
+
+Check the login prompt and read `~/proof` after boot to verify persistence.
+
 ## Measure descending byte transfers
 
 During this stock BIOS boot, samples after the Enter key clustered at

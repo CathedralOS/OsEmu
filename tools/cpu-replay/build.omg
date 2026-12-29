@@ -1,0 +1,29 @@
+use main.omg as app;
+use tests.omg as suite;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {omega}/build/dependency.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as fs;
+use {omega}/language/core/authority/process_authority.omg as proc;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {omega}/language/core/process/program_launch.omg as launch;
+
+machine build(
+    builder: @mutable BuildPlan
+) {
+    builder.product = BuildProduct::Application { name: "cpu_replay" };
+    let allowed: [BoundaryServiceReference; 9] = [
+        Build::service::<|proc|::StandardOutput>(builder),
+        Build::service::<|proc|::StandardError>(builder),
+        Build::service::<|exit|::ProcessExit>(builder),
+        Build::service::<|fs|::FilesystemContentRead>(builder),
+        Build::service::<|fs|::FilesystemContentWrite>(builder),
+        Build::service::<|fs|::FilesystemMetadataMutation>(builder),
+        Build::service::<|fs|::FilesystemNamespaceMutation>(builder),
+        Build::service::<|launch|::ProgramLaunch>(builder),
+        Build::service::<|vm|::OsPageMemory>(builder)
+    ];
+    _ = |dependency|::add(builder, |dependency|::from_source(Source::Bundled { name: "system" }), @allowed[..]);
+    _ = |dependency|::add(builder, |dependency|::from_source(Source::Path { location: "../../machines/cold_checkpoint" }));
+    _ = builder.tests.group::<|suite|::ReplayTests::run>();
+    Build::bind(builder, linux_x86_64::ProgramEntry, |app|::main);
+}

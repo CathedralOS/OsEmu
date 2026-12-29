@@ -1,0 +1,81 @@
+use {omega}/language/core/process/program_launch.omg as launch;
+use {system}/console_process/console_process.omg as cp;
+
+machine send(
+    pipe: @|cp|::PipeWriter,
+    bytes: @[u8]
+) -> bool8
+    blocks?
+    terminates by bytes.length
+    reaches none
+{
+    let result: |cp|::PipeTransferOutcome = blocks? |cp|::ConsoleProcessService::write_pipe(pipe, bytes);
+    transition {
+        result in |cp|::PipeTransferOutcome::Ok && result.count == bytes.length -> true,
+        result in |cp|::PipeTransferOutcome::Ok && result.count > 0u64 && result.count < bytes.length -> blocks? send(pipe, @bytes[result.count..bytes.length]),
+        _ -> false
+    }
+}
+
+// Leave one byte beyond the limit to distinguish a full capture and EOF
+// from truncation. Zero is reserved for an error or empty stream.
+machine receive(
+    pipe: @|cp|::PipeReader,
+    output: @mutable [u8],
+    pos: u64
+) -> u64
+    requires pos < output.length
+    blocks?
+    terminates by output.length - pos
+    reaches none
+{
+    let read: |cp|::PipeTransferOutcome = blocks? |cp|::ConsoleProcessService::read_pipe(pipe, @mutable output[pos..], output.length - pos);
+    transition {
+        !(read in |cp|::PipeTransferOutcome::Ok) -> 0u64,
+        read.count == 0u64 -> pos,
+        read.count < output.length - pos -> blocks? receive(pipe, output, pos + read.count),
+        _ -> 0u64
+    }
+}
+
+public machine run(
+    baseline: bool8,
+    input: @[u8],
+    args: @[@[u8]],
+    output: @mutable [u8]
+) -> u64
+    blocks?
+    terminates?
+    reaches |launch|::ProgramLaunch
+{
+    let path: @[u8] = match baseline {
+        true -> "build/cpu-replay/baseline",
+        false -> "build/cpu-replay/candidate"
+    };
+    let streams: |cp|::StdioConfig = |cp|::StdioConfig {
+        stdin: |cp|::StreamMode::Pipe,
+        stdout: |cp|::StreamMode::Pipe,
+        stderr: |cp|::StreamMode::Null
+    };
+    let env: [@[u8]; 0] = [];
+    let spawned: |cp|::SpawnOutcome = blocks? |cp|::ConsoleProcessService::spawn(path, args, "", @env[..], streams);
+    let size: u64 = match spawned {
+        |cp|::SpawnOutcome::Ok { child } -> {
+            _ = |cp|::ConsoleProcessService::close_reader(child.stderr);
+            let sent: bool8 = blocks? send(@child.stdin, input);
+            _ = |cp|::ConsoleProcessService::close_writer(child.stdin);
+            let count: u64 = match sent && output.length > 0u64 {
+                true -> blocks? receive(@child.stdout, output, 0u64),
+                false -> 0u64
+            };
+            _ = |cp|::ConsoleProcessService::close_reader(child.stdout);
+            let result: |cp|::WaitOutcome = blocks? |cp|::ConsoleProcessService::wait(child.process);
+            match result in |cp|::WaitOutcome::Ok && result.status in |cp|::ExitStatus::Exited && result.status.code == 0u32 {
+                true -> count,
+                false -> 0u64
+            }
+        },
+        _ -> 0u64
+    };
+    size
+}

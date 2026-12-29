@@ -246,3 +246,118 @@ Require status 1 with `budget exhausted`. The 640 × 480 frame shows
 HPET, PCI, ATA and PS/2 device initialization. QEMU selected 720 × 400
 text in this configuration. The 16-color probe compares identical
 modes independently of those firmware choices.
+
+## IDE resource diagnostic
+
+With OsEmu `e787f7b` and Silicon `a7b4e99`, resume the 1,110,000,000
+step checkpoint above for another 70,000,000 steps. The default PIO
+profile reaches a kernel page fault during CAM discovery. The console
+shows RIP `0xffffffff80543d50`, RAX zero, fault address `0x10` and
+thread `cam/scanner`. The later backtrace includes `ata_pcichannel_reset`
+and `ata_reinit`. A diagnostic build limiting the cached runner to one
+attempt at a time produced an identical checkpoint from 1,150,000,000
+to 1,180,000,000 steps.
+
+For a QEMU comparison, trace the same ISO with
+`-d in_asm,cpu -dfilter 0xffffffff80543c90..0xffffffff80543df0 -D "$D/cam.trace"`.
+At `ata_pci_dmareset+0x20`, the kernel reads the bus resource at
+`0x10(%rax)`. QEMU has a valid resource with I/O base `0xc000`.
+The default OsEmu PCI function has no BAR4. A checkpoint retains this
+choice, so enable [PIIX bus mastering](../devices/ide/#bus-master-ide)
+at cold reset.
+
+```sh
+"$RUN" --ram=1024 --piix-dma --progress=10000000 --save-at=1250000000 \
+  --map-iso "$ISO" <"$D/display.rom" >"$D/dma1250m.osfc" 2>"$D/dma1250m.log"
+```
+
+The DMA profile passed CAM discovery. At 1,250,000,000 steps the
+console identified `OSEMU ATAPI CD-ROM 1.0`, 269,310 sectors and the
+ISO root mount attempt. The controller reported `0x1529b8` bytes read
+and zero errors. Keep this checkpoint for testing the user transition.
+
+```sh
+"$RUN" --ram=1024 --load --progress=10000000 --save-at=400000000 \
+  --map-iso "$ISO" <"$D/dma1250m.osfc" >"$D/dma1650m.osfc" 2>"$D/dma1650m.log"
+```
+
+On the earlier `e787f7b` runner, continuing past this point produced
+an explicit bus fault at physical `0xfed000f0` after `0x605e1363`
+retired instructions. CS `0x43` and opcode `8b 91 f0 00 00 00` identify
+a user-mode 32-bit load of the HPET main counter. The PC now accepts
+mapped HPET data reads at either privilege level. Instruction fetches
+and user-mode writes remain rejected.
+
+The cold and resumed DMA boots on the old build stopped at the same
+RIP `0x1604378e0670` with the same retirement count. With the HPET
+change the console at two billion steps showed `intpm`, the SMBus
+driver and the userland library search path. The live CD also reported
+read-only filesystem errors when trying to write entropy files.
+
+```sh
+"$RUN" --ram=1024 --load --save-at=350000000 --map-iso "$ISO" \
+  <"$D/dma1650m.osfc" >"$D/hpet2b.osfc" 2>"$D/hpet2b.log"
+"$RUN" --ram=1024 --load --save-at=1000000000 --map-iso "$ISO" \
+  <"$D/hpet2b.osfc" >"$D/hpet3b.osfc" 2>"$D/hpet3b.log"
+"$RUN" --ram=1024 --piix-dma --save-at=3000000000 --map-iso "$ISO" \
+  <"$D/display.rom" >"$D/cold3b.osfc" 2>"$D/cold3b.log"
+cmp "$D/cold3b.osfc" "$D/hpet3b.osfc"
+```
+
+With OsEmu `3225082` and Silicon `a7b4e99`, both 104,813,728-byte
+checkpoints had SHA-256
+`06e3a108b6199ded9831d15a20735f3179b084cae6e0cddc7f18683ec6ef27fd`.
+The console showed loopback configuration and startup of devd.
+
+## Reach the installer and run a command
+
+Continue from the three-billion-step checkpoint. At 3,750,000,000
+steps the FreeBSD Installer welcome dialog offers Install, Shell and
+Live System. Press extended Right, then Enter to start the shell.
+Type `uname` and press Enter. Times are relative to each restored
+checkpoint and keys use decimal PS/2 set 2 scan codes.
+
+```sh
+"$RUN" --ram=1024 --load --save-at=750000000 --map-iso "$ISO" \
+  <"$D/hpet3b.osfc" >"$D/hpet3750m.osfc" 2>"$D/hpet3750m.log"
+"$RUN" --ram=1024 --load --save-at=90000000,0:key:116:1:1,4000000:key:116:1:0,8000000:key:90:0:1,12000000:key:90:0:0 \
+  --map-iso "$ISO" <"$D/hpet3750m.osfc" >"$D/shell.osfc" 2>"$D/shell.log"
+PLAN='80000000,0:key:60:0:1,4000000:key:60:0:0,8000000:key:49:0:1,12000000:key:49:0:0,16000000:key:28:0:1,20000000:key:28:0:0,24000000:key:58:0:1,28000000:key:58:0:0,32000000:key:36:0:1,36000000:key:36:0:0,40000000:key:90:0:1,44000000:key:90:0:0'
+"$RUN" --ram=1024 --load --save-at="$PLAN" --map-iso "$ISO" \
+  <"$D/shell.osfc" >"$D/uname.osfc" 2>"$D/uname.log"
+for N in hpet3750m shell uname; do
+  "$RUN" --ram=1024 --load --frame=1 --map-iso "$ISO" \
+    <"$D/$N.osfc" >"$D/$N.ppm" 2>"$D/$N-frame.log"
+  test "$?" = 1 && grep -q 'budget exhausted' "$D/$N-frame.log" || exit 1
+done
+```
+
+Check the three frames for the welcome dialog, a root prompt and
+the following transcript. For QEMU, let the loader autoboot, wait
+for the welcome dialog and issue `sendkey` for each of `right ret u n a m e ret`
+in the monitor. Wait for the shell prompt before the first letter.
+Both systems displayed the same command, response and new prompt.
+
+```text
+# uname
+FreeBSD
+#
+```
+
+Restoring the shell with Silicon `a7b4e99` and `3359b37` and replaying
+the command produced identical 134,838,592-byte checkpoints. The
+controller reported zero DMA errors. No writable disk or external
+network was needed for this test. Installation remains unverified.
+
+Check the exact OsEmu frame bytes independently of QEMU's different
+console geometry. From the repository root after the commands above,
+all three checks should pass.
+
+```sh
+(cd "$D" && sha256sum -c - <<'SUMS'
+fc047fbf1e29dc95d85a3063f18c0cce6b319a05ee469522ec06f00f212803dd  hpet3750m.ppm
+f15ef103e79e6f5b6a9b701bd61528dc082e0f139c29e2cb4094f888a924d434  shell.ppm
+156b5829d9ae14496d45d9f6c6ec30f1fa7263e64820f907daa995dfa35d45e8  uname.ppm
+SUMS
+)
+```

@@ -15,7 +15,7 @@ qualify a machine.
 | Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md) | Compare time to shell, a fixed command and a restored command. Verify persistent writes across a power cycle. |
 | Ubuntu | [Live media](ubuntu-iso.md) | Reproduce unattended installation on a disposable disk and reboot it. |
 | Debian | [Two installer menu frames](debian.md) matched QEMU after keyboard input | Reach Linux installer userspace, install to a disk and reboot. |
-| FreeBSD | [Loader and Escape replay](freebsd.md) | Kernel execution verified. Reach installer userspace and disk boot. |
+| FreeBSD | [Installer shell and replay](freebsd.md#reach-the-installer-and-run-a-command) | Install to a writable disk and verify persistence across cold boots. |
 | Windows | Track each boot stage separately | Use verified stock media. Compare first divergence at firmware, bootloader, kernel, installer, installed boot and desktop. |
 | Cathedral | [Kernel](cathedral.md), [desktop](bundle.md) | Exercise a current kernel, persistent workspace and user input after replay. Keep archived and current image results separate. |
 | PC devices | [Two CPUs](smp.md), [isolated networking](net.md) | Compare IRQ counts, DMA output, block throughput, input and frame traces with QEMU. Add audio and USB workloads. |
@@ -153,3 +153,55 @@ The [dynamic translation host](../tools/dynamic-block/) now generates,
 compiles and loads isolated register blocks. PC integration still needs
 a low-cost calling convention, replay-safe admission and a way to
 amortize compiler startup across many reused blocks.
+
+## Counted register loops
+
+The PC in OsEmu `3225082` with Silicon `a7b4e99` is the baseline.
+The candidate uses OsEmu `c910970` and Silicon `3359b37`. Only
+the separate translation tool changed in OsEmu. Silicon can reserve
+several trips of a counted loop when the counter is independent,
+no operation needs incoming carry and the last trip reconstructs
+the observable flags. Memory loops still check individual transfers.
+
+Using release Omega `67a11e155d7` and QEMU 10.0.13 TCG, pin the
+[CPU benchmark](../tools/cpu-bench/) to CPU 3 and run `--compare`
+and `--target` separately for each placement. Each time below is the
+median loop time in milliseconds across five trials after a warm-up.
+
+| 524,288 iterations | Before | After | Change | Target run | TCG | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Low arithmetic | 45.972 | 34.761 | −24.4% | 32.409 | 1.713 | 18.9× |
+| Low memory | 87.715 | 86.720 | −1.1% | 86.936 | 5.054 | 17.2× |
+| Extended arithmetic | 46.369 | 33.622 | −27.5% | 33.479 | 4.893 | 6.8× |
+| Extended memory | 87.890 | 86.727 | −1.3% | 88.790 | 5.708 | 15.6× |
+
+Both paired runs passed. Both target runs failed. TCG varied from
+0.875 to 5.602 ms on extended arithmetic. Use longer samples before
+drawing conclusions from that ratio. All 40 CPU replay comparisons
+passed. The [FreeBSD shell](freebsd.md#reach-the-installer-and-run-a-command)
+also produced byte-identical checkpoints across these builds.
+
+### Sustained timing
+
+With the same two executables and CPU affinity, use benchmark
+`562f818` and add `--steady`. Each memory pass now covers 64 MiB.
+The first set overlapped another guest and a media transfer. It
+showed a 25–29% arithmetic improvement, a 0.1% low-memory gain and
+a 2.1% extended-memory slowdown. To isolate contention, pause other
+guests and wait for downloads and builds to finish before repeating.
+The table shows the quiet repeat.
+
+| 8,388,608 iterations | Before | After | Change | Target run | TCG | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Low arithmetic | 794.992 | 565.088 | −28.9% | 550.235 | 17.534 | 31.4× |
+| Low memory | 1475.460 | 1462.406 | −0.9% | 1495.281 | 87.661 | 17.1× |
+| Extended arithmetic | 738.246 | 567.017 | −23.2% | 552.501 | 18.478 | 29.9× |
+| Extended memory | 1472.075 | 1426.783 | −3.1% | 1422.071 | 82.816 | 17.2× |
+
+Both comparisons passed, and both QEMU gates failed in each set.
+The arithmetic gain survived the longer workload. Treat the smaller
+memory changes as inconclusive. The [PC translation experiment](../tools/dynamic-block/)
+at `c910970` compiled hot spans from a running direct-entry PC and
+matched interpreter checkpoints. It was separate from these reset
+measurements. Next measure cost per native call and guest instructions
+per call before integrating it into reset.

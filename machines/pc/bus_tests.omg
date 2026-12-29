@@ -2791,3 +2791,31 @@ machine test_overlapping_vector_window()
     expect(|cold|::read(@mutable system, transaction(0x1016f8u64, |bus|::BusWidth::Doubleword64)).value == 0x1234u64);
     expect(|cold|::read(@mutable system, transaction(0x101700u64, |bus|::BusWidth::Doubleword64)).value == 0x5678u64);
 }
+
+machine test_bootstrap_page()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable low: LowPages = LowPages { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    system.memory.ram = |mem|::Ram { base: 0u64, data_bytes: @mutable low.ram[..] };
+    system.memory.mask_a20 = false;
+    expect(|cold|::bootstrap_page(@system, 0x101000u64));
+    expect(!|cold|::bootstrap_page(@system, 0x102000u64));
+    expect(!|cold|::bootstrap_page(@system, 0x100001u64));
+    expect(!|cold|::bootstrap_page(@system, 0xf0000u64));
+    system.cores.dual = true;
+    expect(!|cold|::bootstrap_page(@system, 0x100000u64));
+    system.cores.dual = false;
+    system.memory.mask_a20 = true;
+    expect(!|cold|::bootstrap_page(@system, 0x100000u64));
+    system.memory.mask_a20 = false;
+    system.video.command = 2u32;
+    system.video.mmio = 0x101000u64;
+    expect(|cold|::bootstrap_page(@system, 0x100000u64));
+    expect(!|cold|::bootstrap_page(@system, 0x101000u64));
+    system.video.framebuffer = 0x100000u64;
+    expect(!|cold|::bootstrap_page(@system, 0x100000u64));
+    system.video.command = 0u32;
+    expect(|cold|::bootstrap_page(@system, 0x100000u64));
+}

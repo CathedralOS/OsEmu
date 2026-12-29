@@ -166,8 +166,11 @@ machine unpaged<'m>(
     // REP or a pending port input spends a clock without retiring.
     // End the grant before any later instruction can observe that clock.
     let aligned: bool8 = !memory.cores.dual || state.cpu.retired -% before == run.steps;
+    // Yield at a repeated loop head so a quiet grant need not
+    // coincide with a multiple of the PIT period.
+    let loop_head: bool8 = run.steps > 1u64 && address >= |reset|::linear(@$state) && |reset|::loop_candidate(@$state);
     transition {
-        steps < limit && aligned && !state.pause_hint && run.reason in |cpu|::Exit::Budget && memory.deferred != 0u64 && !state.long_mode && !state.cpu.paged ->
+        steps < limit && aligned && !loop_head && !state.pause_hint && run.reason in |cpu|::Exit::Budget && memory.deferred != 0u64 && !state.long_mode && !state.cpu.paged ->
             unpaged(board, state, memory, limit, steps),
         _ -> |cpu|::Window { reason: run.reason, steps: steps }
     }
@@ -224,6 +227,48 @@ machine unpaged<'m>(
     }
 }
 
+// Only a validated register or indexed RAM loop can span multiple PIT ticks.
+// advance charged the first attempt. Settle exactly the rest.
+machine loop_interval<'m>(
+    state: @mutable |reset|::State,
+    board: @mutable |pc|::Pc,
+    memory: @mutable |cold|::System<'m>,
+    limit: u64
+) -> u64
+    ensures result <= limit
+    reaches none
+{
+    let address: u64 = |reset|::linear(@$state);
+    let cap: u64 = match limit > 4096u64 {
+        true -> 4096u64,
+        false -> limit
+    };
+    mutable first: u64 = 0u64;
+    mutable second: u64 = 0u64;
+    let valid: bool8 = cap >= 128u64 && !state.pause_hint && |reset|::loop_candidate(@$state) && (address & 4095u64) <= 4080u64 && !|ports|::interrupt(@board.devices)
+        && |cold|::quiet_clocks(@$board, @$memory, cap - 1u64) && |cold|::bootstrap_word(@$memory, address, @mutable first) && |cold|::bootstrap_word(
+        @$memory,
+        address +% 8u64,
+        @mutable second
+    );
+    let steps: u64 = match valid && cap <= limit {
+        true -> {
+            let frame: u64 = |reset|::loop_frame(@$state);
+            let end: u64 = frame +% 4096u64;
+            match frame < end && end <= memory.memory.ram.data_bytes.length && |cold|::bootstrap_page(@$memory, frame) {
+                true -> |reset|::try_indexed(state, first, second, cap, frame, @mutable memory.memory.ram.data_bytes[frame..end]),
+                false -> |reset|::try_loop(state, first, second, cap)
+            }
+        },
+        false -> 0u64
+    };
+    match steps > 0u64 {
+        true -> |cold|::settle_clocks(board, memory, steps - 1u64),
+        false -> {}
+    };
+    steps
+}
+
 machine bootstrap<'m>(
     state: @mutable |reset|::State,
     board: @mutable |pc|::Pc,
@@ -259,11 +304,17 @@ machine bootstrap<'m>(
             |cpu|::Window { reason: reason, steps: 1u64 }
         },
         _ -> {
-            let count: u64 = |cold|::bootstrap_budget(@$board, memory, limit);
-            let run: |cpu|::Window = unpaged(@$board, state, memory, count, 0u64);
-            memory.deferred = 0u64;
-            board.phase = board.phase +% ((run.steps -% 1u64) as u8);
-            run
+            let issued: u64 = loop_interval(state, board, memory, limit);
+            match issued > 0u64 {
+                true -> |cpu|::Window { reason: |cpu|::Exit::Budget, steps: issued },
+                false -> {
+                    let count: u64 = |cold|::bootstrap_budget(@$board, memory, limit);
+                    let run: |cpu|::Window = unpaged(@$board, state, memory, count, 0u64);
+                    memory.deferred = 0u64;
+                    board.phase = board.phase +% ((run.steps -% 1u64) as u8);
+                    run
+                }
+            }
         }
     };
     let issued: |cpu|::Exit = window.reason;

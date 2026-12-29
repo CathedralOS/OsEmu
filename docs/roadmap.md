@@ -1192,3 +1192,54 @@ copy medians changed by −3.0%, −3.2% and +5.2%. Two throttled periods
 were added across the suite. Replay passed five standard runs, one
 phase run and one update run against the scalar control, covering 60
 distinct pairs. Silicon `9277834` passed 395 x86 and 132 PC comparisons.
+
+### Unpaged 32-bit register and indexed loops
+
+Baseline OsEmu aa3cfae and Silicon 9277834. Use the default
+`cpu_bench --compare` three times followed by three `--target` runs
+and `cpu_replay`. Same Omega release, CPU 4 and TCG setup as above.
+Five measured trials follow one warmup at 524,288 iterations.
+The values below are medians in ms, in invocation order.
+
+| Workload | Previous | New paired | TCG | New against TCG |
+| --- | --- | --- | --- | --- |
+| Register | 39.08, 38.02, 36.87 | 1.56, 1.41, 1.62 | 1.21, 1.29, 1.32 | 1.38, 1.49, 1.46 |
+| Memory | 187.95, 194.08, 193.40 | 4.25, 4.12, 3.98 | 4.00, 4.38, 3.90 | 4.05, 4.08, 4.04 |
+
+All six timing gates and 40 checkpoint pairs passed. Six throttled
+periods were added. At the median of the three paired medians the
+speedups were 24.4× and 46.9×. These short protected-mode ROMs
+do not measure paged kernel code or complete guest boots.
+
+The first register-only prototype needed the board to return at the
+loop head instead of waiting for a PIT boundary. That made arithmetic
+competitive but increased memory time from 182 to 202 ms in one run.
+Silicon now also accepts one leading indexed dword access, bounded by
+an ordinary RAM page supplied by the board. Both current instruction
+words must match. The last register tail executes with live flags.
+Interrupts, debug state, paging, segmentation and short budgets can
+decline the longer grant. A refused memory block cannot run through
+the register-only path.
+
+Repeat the 100,000,003-step [Ubuntu boot loader](ubuntu-iso.md)
+interval. Both builds matched the earlier log, OSFC and OSAD byte for
+byte, including warmups. With redundant paired fetches the measured
+baseline took 16.427, 14.812 and 18.947 s versus 18.662, 15.630 and
+18.517 s. Keep decoded memory blocks out of the ordinary register
+pair probe. The separate grant still revalidates both words.
+
+| Order | Prior s | New s |
+| --- | ---: | ---: |
+| AB warmup | 27.865 | 15.680 |
+| BA | 17.872 | 17.309 |
+| AB | 18.122 | 18.393 |
+| BA | 16.077 | 17.692 |
+
+Five throttled periods were added in the repeat. The medians were
+17.872 and 17.692 s. Two of the three pairs slowed, so there is no
+clear boot-loader speedup.
+
+Silicon dbffe40 passed 96 reset comparisons. All 133 PC comparisons
+passed, including A20, SMP, RAM size and BAR checks for the page
+grant. The PC host and reset application built with zero registered
+comparisons. The ROM gates and Ubuntu replay above exercise the runner.

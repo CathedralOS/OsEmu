@@ -1,3 +1,4 @@
+use {silicon_x86_translate}/catalog.omg;
 use {system}/time/time_host.omg;
 use {system}/console/console.omg;
 use {silicon_execution}/source_writer.omg as writer;
@@ -57,17 +58,19 @@ public machine main()
                 false -> 1i32
             },
         true -> {
-            let r: |admit|::Report = |emit|::append(@mutable out, 0u64, @board.bytes[..length]);
+            let admitted: bool8 = enabled || |catalog|::insert(@mutable program.table, 0u64, 0u64, @board.bytes[..length]);
             match {
-                r.status != |admit|::Status::Ok || r.count == 0u64 || r.count > 16u64 || out.used == 0u64 || out.used >= 65536u64 -> 2i32,
-                !(blocks? |compile|::stage(@out.bytes[..out.used])) -> 3i32,
+                !admitted || !generate(@mutable out, @program.table, 0u64) -> 2i32,
+                !(blocks? stage(@out)) -> 3i32,
                 !(blocks? |compile|::build_image()) -> 4i32,
-                _ -> |imports|::verify(@mutable program, @mutable board, length, r.count)
+                _ -> |imports|::verify(@mutable program)
             }
         }
     };
     match enabled && status == 0i32 {
         true -> {
+            field("compiled blocks ", program.table.size);
+            field("distinct native blocks ", program.distinct);
             field("entry RIP ", program.entry);
             field("promotion step ", program.promoted);
             field("native blocks ", program.hits);
@@ -97,4 +100,42 @@ machine field(
     let count: u64 = |writer|::append_dec_u64(@mutable digits[..], 0u64, value);
     |console|::Console::write(name);
     |console|::Console::write_line(@digits[..count]);
+}
+
+machine generate(
+    out: @mutable |emit|::Module,
+    table: @|catalog|::Table,
+    slot: u64
+) -> bool8
+    requires slot <= |catalog|::CAPACITY
+    terminates by |catalog|::CAPACITY - slot
+    reaches none
+{
+    let ok: bool8 = match slot < table.size && slot < |catalog|::CAPACITY {
+        true -> {
+            let n: u64 = table.rows[slot].length;
+            n > 0u64 && n <= 64u64 && |emit|::append(out, slot, @table.rows[slot].bytes[..n]).status == |admit|::Status::Ok
+        },
+        false -> false
+    };
+    transition {
+        !ok -> false,
+        slot < |catalog|::CAPACITY && slot +% 1u64 < table.size -> generate(out, table, slot + 1u64),
+        _ -> |emit|::dispatch(out, table.size)
+    }
+}
+
+machine stage(
+    out: @|emit|::Module
+) -> bool8
+    blocks?
+    terminates?
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |access|::FilesystemMetadataQuery
+{
+    let length: u64 = out.used;
+    let ok: bool8 = match length > 0u64 && length < 65536u64 {
+        true -> blocks? |compile|::stage(@out.bytes[..length]),
+        false -> false
+    };
+    ok
 }

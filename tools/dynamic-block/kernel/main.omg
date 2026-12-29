@@ -4,8 +4,8 @@ use {silicon_x86}/cpu.omg;
 use {silicon_x86}/checkpoint.omg;
 
 // Fixed-size buffers keep the ABI independent of the compiler's Cpu layout.
-// The low byte of the request is the code length, the upper bits the budget.
-public machine translated_v1(
+// Bits 0..7 give length (or branch), 8..15 the budget and 16..63 the row.
+public machine translated_v2(
     request: u64,
     image: @mutable [u8; 2048],
     bytes: @[u8; 64]
@@ -17,7 +17,7 @@ public machine translated_v1(
     let valid: bool8 = |checkpoint|::restore(@mutable state, @image[..]) == |checkpoint|::Status::Ok;
     let status: u64 = match {
         !valid || length > 64u64 -> 2u64,
-        !|generated|::block_0(@mutable state, @bytes[..length], request >> 8u64) -> 1u64,
+        !|generated|::execute(request >> 16u64, @mutable state, @bytes[..length], (request >> 8u64) & 255u64) -> 1u64,
         |checkpoint|::save(@state, @mutable image[..]) == |checkpoint|::Status::Ok -> 0u64,
         _ -> 3u64
     };
@@ -26,18 +26,18 @@ public machine translated_v1(
 
 // The trusted host validates live bytes, RIP, CPU context and clocks.
 // The compiled body can only mutate GPRs and flags in this projection.
-public machine translated_run_v1(
+public machine translated_run_v2(
     request: u64,
     gpr: @mutable [u64; 16],
     flags: @mutable [u64; 1]
 ) -> u64
     reaches none
 {
-    let budget: u64 = request >> 8u64;
+    let budget: u64 = (request >> 8u64) & 255u64;
     let branch: u8 = (request & 255u64) as u8;
     mutable s: |hot|::Registers = |hot|::Registers { gpr: $gpr, rflags: flags[0] };
     let steps: u64 = match budget <= 63u64 {
-        true -> |generated|::run_0(@mutable s, branch, budget),
+        true -> |generated|::run(request >> 16u64, @mutable s, branch, budget),
         false -> 0u64
     };
     match steps != 0u64 {

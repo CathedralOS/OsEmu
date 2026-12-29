@@ -1,3 +1,4 @@
+use {silicon_x86_translate}/catalog.omg;
 use {silicon_x86_translate}/loop.omg as hot;
 // The direct-entry machine maps a single flat page. The corresponding
 // RAM profile is checkpointable without external assets or devices.
@@ -13,6 +14,9 @@ use {omega}/language/core/collections/slice.omg;
 public const LIMIT: u64 = 4096u64;
 
 public data Program {
+    table: |catalog|::Table;
+    executed: u64;
+    distinct: u64;
     page: [u8; 4096];
     enabled: bool8;
     promoted: u64;
@@ -131,28 +135,31 @@ public machine discover(
         reaches none
     {
         let ip: u64 = m.pc.processor.rip;
+        mutable bytes: [u8; 64];
         let length: u64 = match ip < 4096u64 && !m.pc.processor.paged && !m.pc.processor.compat32 {
             true -> {
                 let again: bool8 = seen[ip] != 0u8;
                 seen[ip] = 1u8;
-                match again {
-                    true -> prefix(@$m, remaining, out),
+                match again && !|catalog|::covered(@program.table, ip) {
+                    true -> prefix(@$m, remaining, @mutable bytes),
                     false -> 0u64
                 }
             },
             false -> 0u64
         };
-        match length > 0u64 {
+        let inserted: bool8 = length > 0u64 && length <= 64u64 && |catalog|::insert(@mutable program.table, ip, LIMIT - remaining, @bytes[..length]);
+        match inserted && program.table.size == 1u64 {
             true -> {
                 program.entry = ip;
                 program.promoted = LIMIT - remaining;
+                $out = bytes;
             },
             false -> {}
         };
-        let advance: bool8 = length == 0u64 && remaining > 1u64 && step(m) in |pc|::Event::Continue;
+        let advance: bool8 = program.table.size < |catalog|::CAPACITY && remaining > 1u64 && step(m) in |pc|::Event::Continue;
         transition {
-            length > 0u64 -> length,
             remaining > 1u64 && advance -> visit(program, m, seen, out, remaining - 1u64),
+            program.table.size > 0u64 -> program.table.rows[0].length,
             _ -> 0u64
         }
     }
@@ -226,4 +233,26 @@ public machine ordinary(
 {
     mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable m.page[..] };
     |pc|::active_slice(@mutable m.pc, @mutable ram, remaining)
+}
+
+// At a promotion boundary replace the accelerated board with a fresh
+// machine. Only canonical OSCP data may survive this boundary.
+public machine reload(
+    actual: @mutable Machine,
+    done: u64
+) -> bool8
+    reaches none
+{
+    mutable image: [u8; 8192];
+    let size: u64 = snapshot(actual, done, @mutable image);
+    let ok: bool8 = match size > 0u64 && size <= 8192u64 {
+        true -> {
+            $actual = Machine { pc: |pc|::start(0u64), .. };
+            mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable actual.page[..] };
+            let restored: |image|::Result = |image|::restore(@mutable actual.pc, @mutable ram, @image[..size]);
+            restored.status == |image|::Status::Ok && restored.step == done
+        },
+        false -> false
+    };
+    ok
 }

@@ -50,16 +50,16 @@ additional run needs a fresh private directory with the same layout.
 
 ## Checks
 
-The host looks up `translated_v1` through a typed call table while the
+The host looks up `translated_v2` through a typed call table while the
 image remains live. In order, the ABI parameters are a request word
-containing the code length and instruction budget, a mutable 2,048-byte
+containing the code length, instruction budget and row index, a mutable 2,048-byte
 CPU checkpoint and a 64-byte code buffer. Keep the scalar first. With
 Omega `67a11e155d7` a scalar declared after both borrows occupied a
 different register on export and import, which failed the refusal checks.
 The library restores the CPU, dispatches
 only if the live bytes and execution context still match and serializes
 the updated state. The verifier compares every checkpoint byte against a
-byte-fetching interpreter over 256 deterministic seeds. Checks include
+byte-fetching interpreter over 256 deterministic seeds per row. Checks include
 RFLAGS, upper register halves, RIP and wrapping retirement counters.
 
 | Exit | Meaning |
@@ -70,8 +70,8 @@ RFLAGS, upper register halves, RIP and wrapping retirement counters.
 | 3 | Staging failed, including a pre-existing job |
 | 4 | Compiler launch or compilation failed |
 | 5 | Library load failed |
-| 6 | Missing v1 or unexpected v0 symbol |
-| 7 | Invalid code, budget, length or checkpoint accepted, or unexpected state change |
+| 6 | Missing v2 or unexpected v1 symbol |
+| 7 | Invalid row, code, budget, length or checkpoint accepted, or unexpected state change |
 | 8 | Interpreter comparison failed |
 | 9 | Unload failed |
 | 10 | No eligible recurring PC block found |
@@ -117,8 +117,10 @@ Pass `--pc` before the hexadecimal program. The one-page RAM machine
 starts at RIP 0 in flat long mode. The first pass observes instruction
 boundaries via the PC interpreter. At a repeated RIP the profiler asks
 Silicon for a register-only prefix of two or more operations from the
-current RAM bytes. It chooses the first eligible prefix and compiles
-just that span. The caller never specifies an entry point to translate.
+current RAM bytes. It records up to eight eligible starting addresses in
+one Silicon catalog and compiles all of them together. A start inside an
+existing body stays interpreted. Each row becomes eligible only after
+its own promotion step. The caller never specifies an entry point.
 
 From a fresh build directory with the layout described above, run this
 instead of the standalone block example.
@@ -135,16 +137,18 @@ native execution and matching HLT exits.
 
 Replay starts two fresh direct-entry PCs. One always single-steps.
 The other first single-steps through discovery and invokes the loaded
-block on subsequent matching visits. It checks live code bytes, pending
+blocks on subsequent matching visits. It checks live code bytes, pending
 PIC requests, CPU mode and debug conditions before each call. A block
 must fit the remaining budget and stop before the next PIT phase wrap.
 Other steps use the ordinary PC machine, including timer arbitration,
 memory operations and unfused branches. Exact OSCP checkpoints of CPU, device
 state, PC clock phase and guest RAM must agree after every native
-interval and at HLT.
+interval and at HLT. After the first native call to each distinct row,
+the accelerated PC is cleared and restored solely from its OSCP. A
+second comparison checks that restore before execution continues.
 
 This validation mode accepts at most 64 initial bytes, executes at most
-4,096 steps and selects one block. It stops on unsupported events and
+4,096 steps and selects up to eight blocks. It stops on unsupported events and
 does not integrate native translation into the reset or desktop runner.
 The extra reference PC, compiler and checkpoint comparisons are part of
 the proof. Total runtime includes compilation and verification.
@@ -174,8 +178,11 @@ loop (`4801c848ffc9ebf8`) exited 13.
 
 ## Native loop dispatch
 
-The current PC path also resolves `translated_run_v1`. It passes a
-packed request and mutable arrays of 16 GPRs and one RFLAGS word. A
+The current PC path also resolves `translated_run_v2`. It passes a
+packed request and mutable arrays of 16 GPRs and one RFLAGS word.
+In both entries bits 16 and above select the catalog row and bits 8
+through 15 hold the instruction grant. The low byte holds the code
+length for checkpoint dispatch or branch opcode for loop dispatch. A
 scalar mutable borrow on Omega `67a11e155d7` crashed the live test
 because the export expected a descriptor. Keep both buffers as fixed
 arrays across this ABI. The PC keeps all other CPU and board
@@ -212,7 +219,7 @@ timers exclude discovery, compilation, loading, PC initialization and
 state comparisons. This measures a warmed register loop on a direct-entry
 PC. It does not estimate boot time, compilation break-even or QEMU parity.
 
-### Verified dispatch and timing results
+### Earlier single-block dispatch and timing results
 
 With Silicon `e73bca5` and Omega `67a11e155d7`, five host tests passed
 on Psi and native execution. The standalone chain, all three live cases
@@ -239,3 +246,27 @@ noise was substantial.
 | --- | --- | --- | --- | ---: |
 | 64-bit ADD, DEC, JNZ | 2,891 / 3,002 | 36.023, 34.511, 45.965 | 4.109, 2.486, 8.428 | 8.77× |
 | 32-bit ADD, XOR, DEC, JNZ | 3,748 / 4,002 | 39.916, 38.344, 51.380 | 5.137, 4.221, 7.712 | 7.77× |
+
+## Multi-block replay
+
+In a fresh private working directory prepared as above, run a program
+that includes a 32-bit ADD loop, an ADC loop and a 64-bit arithmetic
+chain. The first loop leaves carry set for the second loop.
+
+```sh
+./host/x86_dynamic --time b846ecffffb96400000001c8ffc975fab96400000011c3ffc975fab9640000004801c84831d848c1c0074801c348ffc975eef4
+```
+
+On Linux x86-64 with release Omega `67a11e155d7`, the host compiled
+three blocks in one library. All 768 seeded CPU comparisons passed.
+The replay used all three blocks and restored three OSCP images. It
+retired 1,128 of 1,205 instructions in 27 native calls covering 285
+body executions. One illustrative run on a shared machine pinned to
+CPU 0 measured 30.418 ms ordinary and 4.301 ms translated across 64
+warmed pairs. Total wall time including compilation and verification
+was 5.77 seconds. These timings cover this direct-entry workload only.
+
+The earlier self-modifying input still used just one native body
+before returning to the interpreter. It halted after 21 steps.
+Malformed hex, a memory operand, an immediate HLT, a single-pass
+program and a NOP loop all declined before staging.

@@ -112,11 +112,15 @@ public machine install(
     high: bool8,
     reject: bool8
 )
-    requires rom.length == 65536u64 && count > 0u32 && count <= 524288u32
+    requires rom.length == 65536u64 && count > 0u32 && count <= 8388608u32
     reaches none
 {
     |base|::prefix(rom, memory, count);
     paging(rom);
+    match memory && count > 524288u32 {
+        true -> extend_map(rom, 4u64),
+        false -> {}
+    };
     // Relocate the REP MOVSD destination and far jump together. Stay
     // within the first large page and below the data at 2 MiB.
     match high {
@@ -203,4 +207,21 @@ public machine install(
         },
         false -> {}
     };
+}
+
+// The last qword starts at 2 MiB + 8 * 8388608, the first byte
+// of page 33. Keep the original short and standard ROMs unchanged.
+public machine extend_map(
+    rom: @mutable [u8],
+    page: u64
+)
+    requires rom.length == 65536u64 && page >= 4u64 && page <= 33u64
+    terminates by 33u64 - page
+    reaches none
+{
+    |bytes|::store_u64_le(rom, 0x3000u64 + page * 8u64, page * 0x200000u64 + 0x83u64);
+    transition page < 33u64 {
+        true -> extend_map(rom, page + 1u64),
+        false -> {}
+    }
 }

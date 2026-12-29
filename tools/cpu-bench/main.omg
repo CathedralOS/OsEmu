@@ -63,8 +63,8 @@ machine sample(
     reaches |proc|::StandardOutput + |proc|::StandardError + |launch|::ProgramLaunch + |time_host|::TimeHost
 {
     let first: bool8 = trial % 2u64 == 0u64;
-    let a: |runner|::Sample = blocks? |runner|::run(first && gate.compare, first && !gate.compare, path, image, memory, reject);
-    let b: |runner|::Sample = blocks? |runner|::run(!first && gate.compare, !first && !gate.compare, path, image, memory, reject);
+    let a: |runner|::Sample = blocks? |runner|::run(first && gate.compare, first && !gate.compare, path, image, memory, reject, count > 524288u32);
+    let b: |runner|::Sample = blocks? |runner|::run(!first && gate.compare, !first && !gate.compare, path, image, memory, reject, count > 524288u32);
     let reference: |runner|::Sample = match first {
         true -> a,
         false -> b
@@ -86,7 +86,7 @@ machine sample(
             |stderr|::ErrorConsole::write_line(path);
         },
         !reject -> {
-            match count == 524288u32 {
+            match count == 524288u32 || count == 8388608u32 {
                 true -> |timing|::record(gate, memory, trial, reference.loop_ns, os.loop_ns),
                 false -> {}
             };
@@ -125,7 +125,7 @@ machine benchmark(
     count: u32,
     reject: bool8
 ) -> bool8
-    requires count > 0u32 && count <= 524288u32
+    requires count > 0u32 && count <= 8388608u32 && (wide || count <= 524288u32)
     blocks?
     terminates?
     reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |proc|::StandardOutput + |proc|::StandardError + |launch|::ProgramLaunch + |time_host|::TimeHost
@@ -170,21 +170,31 @@ machine suite(
                 true,
                 256u32,
                 true
-            )) && (blocks? benchmark(gate, "build/cpu-bench/cpu-short64.rom" as + |paths|::Path, false, true, 256u32, false)) && (blocks? benchmark(
-                gate,
-                "build/cpu-bench/cpu64.rom" as + |paths|::Path,
-                false,
-                true,
-                524288u32,
-                false
-            )) && (blocks? benchmark(gate, "build/cpu-bench/mem-short64.rom" as + |paths|::Path, true, true, 256u32, false)) && (blocks? benchmark(
-                gate,
-                "build/cpu-bench/mem64.rom" as + |paths|::Path,
-                true,
-                true,
-                524288u32,
-                false
-            )),
+            )) && (blocks? benchmark(gate, "build/cpu-bench/cpu-short64.rom" as + |paths|::Path, false, true, 256u32, false)) && (
+                blocks? benchmark(
+                    gate,
+                    "build/cpu-bench/cpu64.rom" as + |paths|::Path,
+                    false,
+                    true,
+                    match gate.sustained {
+                        true -> 8388608u32,
+                        false -> 524288u32
+                    },
+                    false
+                )
+            ) && (blocks? benchmark(gate, "build/cpu-bench/mem-short64.rom" as + |paths|::Path, true, true, 256u32, false)) && (
+                blocks? benchmark(
+                    gate,
+                    "build/cpu-bench/mem64.rom" as + |paths|::Path,
+                    true,
+                    true,
+                    match gate.sustained {
+                        true -> 8388608u32,
+                        false -> 524288u32
+                    },
+                    false
+                )
+            ),
         false ->
             (blocks? benchmark(gate, "build/cpu-bench/reject.rom" as + |paths|::Path, false, false, 256u32, true)) && (blocks? benchmark(
                 gate,
@@ -219,15 +229,21 @@ public machine main()
         true -> 2u64,
         false -> 1u64
     };
-    let mode: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(index, @mutable flag[..]);
+    let option: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(index, @mutable flag[..]);
+    let sustained: bool8 = wide && option in |args|::ArgumentRead::Ok && option.length == 8u64 && |slice|::bytes_equal(@flag[..8], "--steady");
+    let pos: u64 = match sustained {
+        true -> index +% 1u64,
+        false -> index
+    };
+    let mode: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(pos, @mutable flag[..]);
     let compare: bool8 = mode in |args|::ArgumentRead::Ok && mode.length == 9u64 && |slice|::bytes_equal(@flag[..], "--compare");
     let target: bool8 = mode in |args|::ArgumentRead::Ok && mode.length == 8u64 && |slice|::bytes_equal(@flag[..8], "--target");
-    let end: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(index +% 1u64, @mutable extra[..]);
+    let end: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(pos +% 1u64, @mutable extra[..]);
     let valid: bool8 = mode in |args|::ArgumentRead::End || ((compare || target) && end in |args|::ArgumentRead::End);
-    mutable gate: |timing|::Gate = |timing|::Gate { compare: compare, high: high, .. };
+    mutable gate: |timing|::Gate = |timing|::Gate { compare: compare, high: high, sustained: sustained, .. };
     let status: i32 = match {
         !valid -> {
-            |stderr|::ErrorConsole::write_line("usage: cpu_bench [--long|--high] [--compare|--target]");
+            |stderr|::ErrorConsole::write_line("usage: cpu_bench [--long|--high [--steady]] [--compare|--target]");
             1i32
         },
         !(blocks? suite(@mutable gate, wide)) -> 1i32,

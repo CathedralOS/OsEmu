@@ -44,8 +44,8 @@ keep separate CSV files. Record the executable and ROM digests with
   touches 2 MiB and executes eight loop instructions per index.
 * **CPU64 and memory64** perform the same operations using RAX, RBX and
   RCX, a 64-bit rotate and a REX.W-prefixed DEC. The memory
-  case uses `0x200000 + index * 8`, touching 4 MiB in the sustained run.
-  Both use four 2 MiB identity mappings covering the first 8 MiB. Page
+  case uses `0x200000 + index * 8`, touching 4 MiB by default.
+  By default both use four 2 MiB identity mappings covering the first 8 MiB. Page
   table setup is included in startup. The timed loop includes instruction
   fetch and data access under paging.
 * Each ROM compares both full accumulator registers with an independent
@@ -102,7 +102,7 @@ timeout -k 3 180 build/cpu-bench/cpu_bench --long --target >build/target64.csv
 ```
 
 Each gate compares the two median loop times independently for arithmetic
-and memory. Only trials 1–5 at 524,288 iterations count. An invalid guest
+and memory. Only trials 1–5 of the longer workload count. An invalid guest
 verdict or command line exits 1. Exit 2 means the full suite ran but a
 timing check failed. A zero median fails either gate.
 
@@ -125,3 +125,24 @@ the boot copy and the far jump differ. Compare the `cpu64-high` and
 conventional RAM acceleration from general CPU changes. Both modes
 rewrite the same 64-bit ROM filenames. Archive the digests before
 switching. Both timing gates work with either mapping.
+
+## Longer samples
+
+When a fast TCG loop takes only a millisecond, scheduling jitter can
+dominate the ratio. Place `--steady` immediately after `--long` or
+`--high` for 8,388,608 iterations instead of 524,288. The controls
+still use 256 iterations. Each long memory pass now accesses 64 MiB.
+The fixture extends the identity map through page 33 because the
+highest index starts at 66 MiB. The OsEmu budget grows to 80 million
+attempts for the larger runs. The serial protocol, digest checks,
+trial order, warm-up and pass thresholds are unchanged.
+
+```sh
+timeout -k 3 180 build/cpu-bench/cpu_bench --long --steady --compare >build/steady-ab.csv
+timeout -k 3 180 build/cpu-bench/cpu_bench --long --steady --target >build/steady-tcg.csv
+```
+
+These runs overwrite the corresponding 64-bit ROMs. Regenerate the
+standard images before comparing historical checkpoint hashes.
+Compare like sizes only. The larger footprint can change cache
+behavior independently of timing noise.

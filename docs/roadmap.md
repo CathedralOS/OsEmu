@@ -11,9 +11,9 @@ qualify a machine.
 | Workload | Evidence | Next gate |
 | --- | --- | --- |
 | Reset and ISOLINUX | [Cold boot benchmark](../tools/boot-bench/) | Reach 5× TCG, then 2×. Preserve serial, exceptions, interrupt timing and checkpoints. |
-| x86 execution | [32-bit and 64-bit loops](../tools/cpu-bench/), Silicon byte-fetch oracle and guarded short decode cache | Reuse hot blocks, validate full state at exits and measure compilation cost. The [typed native fixture](../tools/native-block/) checks register projection only. Silicon `70d326c` adds a separate native compiler proof with full CPU checkpoint comparisons. |
+| x86 execution | [32-bit and 64-bit loops](../tools/cpu-bench/), Silicon byte-fetch oracle and guarded short decode cache | Reuse hot blocks, validate full state at exits and measure compilation cost. [Runtime compilation](../tools/dynamic-block/) has replayed three translated blocks on a direct-entry PC. Compare against a cold firmware run. |
 | Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md) | Compare time to shell, a fixed command and a restored command. Verify persistent writes across a power cycle. |
-| Ubuntu | [Stock BIOS menu](ubuntu-iso.md#stock-bios-boot-with-a-nocloud-disk) matched TCG outside the countdown. Linux entered long mode. | Check cloud-init discovery, install on a disposable disk and reboot it. |
+| Ubuntu | [Stock BIOS menu](ubuntu-iso.md#stock-bios-boot-with-a-nocloud-disk) matched TCG outside the countdown. [OsEmu reached Casper and QEMU read both seed files](ubuntu-iso.md#casper-and-seed-discovery). | Check OsEmu cloud-init discovery, install on a disposable disk and reboot it. |
 | Debian | [BIOS menu and installer language screen](debian.md#reach-the-debian-installer) matched QEMU. The [offline installer](debian.md#configure-an-isolated-installation-from-the-shell) retrieved packages from CD. | Verify partitioning, installation and boot from disk. |
 | FreeBSD | [Installer shell and replay](freebsd.md#reach-the-installer-and-run-a-command), [offline UFS installation, cold boots on OsEmu and TCG, persistent file](freebsd-disk.md) | [Repeated from blank media on one revision](freebsd-disk.md#repeat-the-installation-without-recovery). [Two CPUs and isolated ICMP with replay](freebsd-disk.md#exercise-the-installed-system-with-two-cpus-and-ethernet). Verify a sustained transfer. |
 | Windows | Track each boot stage separately | Use verified stock media. Compare first divergence at firmware, bootloader, kernel, installer, installed boot and desktop. |
@@ -441,3 +441,33 @@ with an early deadline and a carry-consuming tail. All three paired
 timing gates and 90 checkpoint comparisons passed. All four TCG
 timing gates failed. Target the read pass first. Check longer grants
 against the exact PIT phase, clock deadline and first page boundary.
+
+### Indexed reads across PIT ticks
+
+Using the same five-trial procedure, host affinity, compiler, TCG
+and ROMs as above, compare the previous runner (Silicon `91cd291`)
+against Silicon `21b197c` and the PC quiet interval for indexed reads.
+These grants allow up to 128 reads from the same translated page.
+Silicon checks the current loop bytes, permission and mapping before
+entry. The PC excludes active DMA and pending interrupt sources and
+advances the PIT only for completed instructions. Other guests and
+builds ran on separate logical CPUs. Times are median milliseconds.
+
+| Workload | Before | After | Change | Target run | TCG | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stores | 398.633 | 399.884 | +0.3% | 382.904 | 70.065 | 5.5× |
+| Reads and arithmetic | 724.053 | 437.543 | −39.6% | 453.722 | 22.942 | 19.8× |
+| Low arithmetic | 285.010 | 300.801 | +5.5% | 193.648 | 14.204 | 13.6× |
+| Low full memory | 1182.553 | 746.856 | −36.8% | 732.895 | 89.692 | 8.2× |
+| Extended arithmetic | 236.779 | 191.700 | −19.0% | | | |
+| Extended full memory | 1082.854 | 815.512 | −24.7% | | | |
+
+The arithmetic controls moved in opposite directions. Treat them as
+noise until replicated. All three paired gates and 90 checkpoint
+comparisons passed. All four QEMU timing gates failed. The next
+measurement should isolate store grants and retain the independent
+read timings to catch interference.
+
+All 383 x86 and 126 PC comparisons passed on Psi and native. The PC
+test crosses eight PIT ticks and then three on the shortened last
+grant, stopping at 720 retired instructions with TSC 720.

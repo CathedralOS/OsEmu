@@ -1515,8 +1515,9 @@ public machine active_cached<'m>(
         false -> 1u64
     };
     let pic: bool8 = system.cores.active == 0u8 && |ports|::interrupt(@board.devices);
-    let clocks: u64 = match limit > window && extra.length != 0u64 && !pic && |cpu|::register_candidate(@board.processor) {
-        true -> register_slice(board, system, limit, ratio, phase),
+    let clocks: u64 = match limit >= 128u64 && limit > window && extra.length != 0u64 && !pic && (|cpu|::register_candidate(@board.processor)
+            || |cpu|::indexed_candidate(@board.processor, @extra[..])) {
+        true -> quiet_slice(board, system, limit, ratio, phase, @extra[..]),
         false -> 0u64
     };
     transition {
@@ -1526,15 +1527,16 @@ public machine active_cached<'m>(
     }
 }
 
-// A validated register loop cannot access devices or memory. Allow
-// multiple PIT clocks only before the first possible interrupt edge,
-// with DMA stopped. Refused loops must use the original short grant.
-machine register_slice<'m>(
+// Register loops and side-effect-free RAM reads may cross PIT ticks
+// before the first possible interrupt edge, with DMA stopped. A RAM
+// grant can end early at a page boundary or the loop's last trip.
+machine quiet_slice<'m>(
     board: @mutable |pc|::Pc,
     system: @mutable System<'m>,
     limit: u64,
     ratio: u64,
-    phase: u64
+    phase: u64,
+    extra: @[|code_cache|::Entry]
 ) -> u64
     reaches none
 {
@@ -1553,27 +1555,33 @@ machine register_slice<'m>(
         |pc|::sci_deadline(@$board),
         elapsed_pit
     );
-    let accepted: bool8 = match quiet {
+    let issued: u64 = match quiet {
         true -> {
             board.processor.cr8 = system.local.tpr >> 4u8;
             system.deferred = 1u64;
-            let success: bool8 = |cpu|::try_register_window::<System<'m>, BankedRam::<'m>, Clock::<'m>>(@mutable board.processor, system, clocks);
+            let success: u64 = match {
+                |cpu|::try_register_window::<System<'m>, BankedRam::<'m>, Clock::<'m>>(@mutable board.processor, system, clocks) -> clocks,
+                _ -> |cpu|::try_indexed_window::<System<'m>,
+                BankedRam::<'m>, Clock::<'m>>(@mutable board.processor, system, extra, clocks)
+            };
             system.deferred = 0u64;
             success
         },
-        false -> false
+        false -> 0u64
     };
-    match accepted {
+    match issued > 0u64 && ratio > 0u64 {
         true -> {
-            tick(board, system, elapsed_pit);
-            set_elapsed(board, system, (phase +% clocks -% 1u64) & (ratio -% 1u64));
+            let elapsed: u64 = phase +% issued -% 1u64;
+            let ticks: u64 = elapsed / ratio;
+            match ticks > 0u64 {
+                true -> tick(board, system, ticks),
+                false -> {}
+            };
+            set_elapsed(board, system, elapsed & (ratio -% 1u64));
         },
         false -> {}
     };
-    transition accepted {
-        true -> clocks,
-        false -> 0u64
-    }
+    issued
 
     machine later(
         deadline: u64,

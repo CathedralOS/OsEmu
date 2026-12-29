@@ -201,6 +201,54 @@ public machine install(
     verify(rom, end, reference(memory, count, Digest { .. }), memory, reject);
 }
 
+// Each iteration replaces the same RAM operand. The reference uses
+// the counter directly so a stale read changes the guest's verdict.
+public machine reload(
+    rom: @mutable [u8],
+    count: u32,
+    reject: bool8
+)
+    requires rom.length == 65536u64 && count > 0u32 && count <= 8388608u32
+    reaches none
+{
+    |base|::prefix(rom, false, count);
+    paging(rom);
+    let code: [u8; 28] = [
+        // MOV ESI,2 MiB / MOV [RSI+8],RCX / MOV RDI,[RSI+8]
+        0xbe,
+        0,
+        0,
+        0x20,
+        0,
+        0x48,
+        0x89,
+        0x4e,
+        8,
+        0x48,
+        0x8b,
+        0x7e,
+        8,
+        // ADD RAX,RDI / ROL RAX,7 / ADD RBX,RAX / DEC RCX / JNZ
+        0x48,
+        1,
+        0xf8,
+        0x48,
+        0xc1,
+        0xc0,
+        7,
+        0x48,
+        1,
+        0xc3,
+        0x48,
+        0xff,
+        0xc9,
+        0x75,
+        0xe9
+    ];
+    _ = |slice|::copy_bytes_range(@code[..], rom, 0u64, 27u64, code.length);
+    verify(rom, 55u64, reference(true, count, Digest { .. }), false, reject);
+}
+
 // Both destinations alias address inputs. The second calculation
 // consumes the first result before ROL changes it for the next trip.
 public machine addresses(

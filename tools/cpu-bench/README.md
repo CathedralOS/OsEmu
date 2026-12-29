@@ -274,6 +274,21 @@ Run `--lea --steady --target` for the reset runner. Use the paired
 instructions below with `--lea --steady --native` for dynamic compilation.
 Keep the startup columns since only the latter includes a fresh build.
 The CPU rows are labelled `lea64` and `native64-lea` respectively.
+
+### Read after write
+
+Run `--load` in place of `--long`. Each trip stores the descending
+counter at 2 MiB + 8 and reloads it with a base plus displacement MOV.
+The loaded value feeds ADD, ROL and a second ADD before DEC and JNZ.
+The reference computes both accumulators directly from the counter.
+This catches an omitted, truncated or cached read when it changes
+the final digest. The negative control flips bit 63 in the expected
+first accumulator. The separate streaming memory ROM is unchanged.
+
+Use `--load --steady --target` for the reset runner or
+`--load --steady --native` for the dynamic host. The corresponding
+CPU labels are `load64` and `native64-load`. This measures a dependency
+on one repeatedly overwritten location. It does not measure bandwidth.
 The suite rewrites the same ROM paths as `--long`.
 
 ### Paired translated arithmetic

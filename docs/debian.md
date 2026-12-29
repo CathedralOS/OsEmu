@@ -313,3 +313,67 @@ showed the devices below. The disk was still blank.
 | --- | ---: | ---: | ---: |
 | sda | 8 | 0 | 8,388,608 |
 | sr0 | 11 | 0 | 776,192 |
+
+## Configure an isolated installation from the shell
+
+Use only the disposable blank guest disk verified above. The following
+settings let the installer replace the partition table without further
+confirmation. Keep the NIC detached. The installer shell, checkpoint
+and host argument list can expose typed credentials. Replace both
+`TEMP-PASS` markers with the same throwaway test string. Never reuse
+a real password or expose the resulting system to a network.
+
+Start at `disks` and keep the same shell open across all saves. For
+each line below generate one compact plan with Enter, using the
+schedule below. Restore the preceding machine and disk pair as in
+the BusyBox example. Keep mapping the same ISO. The installer requires
+a filename argument to `debconf-set-selections` on this image.
+
+```sh
+echo 'd-i netcfg/get_hostname string orbit' >/tmp/p; debconf-set-selections /tmp/p; echo $?; debconf-get netcfg/get_hostname
+p(){ printf 'd-i %s\n' "$@" >>/tmp/p; }; p 'debian-installer/locale string en_US.UTF-8' 'keyboard-configuration/xkb-keymap select us' 'netcfg/enable boolean false' 'time/zone string Etc/UTC'
+p 'hw-detect/load_firmware boolean false' 'clock-setup/utc boolean true' 'clock-setup/ntp boolean false' 'passwd/root-login boolean false' 'passwd/user-fullname string Test' 'passwd/username string test'
+p 'passwd/user-password password TEMP-PASS' 'passwd/user-password-again password TEMP-PASS' 'partman-auto/disk string /dev/sda' 'partman-auto/method string regular' 'partman-auto/choose_recipe select atomic'
+p 'partman-partitioning/confirm_write_new_label boolean true' 'partman/choose_partition select finish' 'partman/confirm boolean true' 'partman/confirm_nooverwrite boolean true' 'apt-setup/use_mirror boolean false'
+p 'apt-setup/cdrom/set-first boolean false' 'apt-setup/services-select multiselect' 'pkgsel/upgrade select none' 'pkgsel/run_tasksel boolean false' 'grub-installer/only_debian boolean true'
+p 'grub-installer/bootdev string /dev/sda' 'finish-install/reboot_in_progress note' 'debian-installer/exit/poweroff boolean true'; cat /tmp/p
+debconf-set-selections /tmp/p; echo seed-$?; debconf-get partman-auto/disk
+```
+
+| Output | Line | Additional steps | Initial delay | Key edge gap |
+| --- | ---: | ---: | ---: | ---: |
+| seed0 | 1 | 320000000 | 0 | 300000 |
+| seed1 | 2 | 260000000 | 80000000 | 300000 |
+| seed2 through seed6 | 3 through 7 | 180000000 each | 0 | 300000 |
+| seeded | 8 | 2800000000 | 0 | 300000 |
+
+Check the last frame for `seed-0` and `/dev/sda`. The disk still
+had zero allocated pages. Switch back with Alt+F1 and accept English
+using the following plan. At the next save the location selector
+highlighted United States. Accept that default with the second plan.
+
+```sh
+ENGLISH='500000000,0:key:17:0:1,2000000:key:5:0:1,4000000:key:5:0:0,6000000:key:17:0:0,70000000:key:90:0:1,74000000:key:90:0:0'
+US='500000000,0:key:90:0:1,4000000:key:90:0:0'
+```
+
+Continue from the location selection (`us`) without input for
+2,000,000,000 steps. The `media` frame showed **Configure the
+keyboard** with American English highlighted. Accept the selection,
+then switch to the log console on tty4. These steps used OsEmu
+`25ff96d` and Silicon `1f8a000` starting with the restore of `media`.
+
+| Output | Input | Save plan |
+| --- | --- | --- |
+| keymap | media | `3500000000,0:key:90:0:1,4000000:key:90:0:0` |
+| install-log | keymap | `120000000,0:key:17:0:1,2000000:key:12:0:1,4000000:key:12:0:0,6000000:key:17:0:0` |
+| detect | install-log | `3500000000` |
+
+The log warned about missing gzip and keyboard cache paths during
+console setup. The installer continued. It mounted `/dev/sr0` as
+ISO 9660, identified the official Debian 13.8.0 amd64 netinst
+medium and selected `load-cdrom`. The package retriever warned
+about missing uncompressed and contrib indices. The log showed
+retrieval of `apt-cdrom-setup`, `apt-mirror-setup`, `apt-setup-udeb`
+and `base-installer`. PIIX reported 0x376926 read bytes, no errors
+and no writes to the blank primary disk.

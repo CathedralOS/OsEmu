@@ -11,7 +11,7 @@ qualify a machine.
 | Workload | Evidence | Next gate |
 | --- | --- | --- |
 | Reset and ISOLINUX | [Cold boot benchmark](../tools/boot-bench/) | Reach 5× TCG, then 2×. Preserve serial, exceptions, interrupt timing and checkpoints. |
-| x86 execution | [32-bit and 64-bit loops](../tools/cpu-bench/), Silicon byte-fetch oracle and guarded short decode cache | The [paired translations](#native-repeat-with-reduced-contention) beat TCG on one synthetic arithmetic loop. [Register and indexed reductions](#register-and-indexed-reductions) improved the default runner. Address unaligned vectors and cold startup next. |
+| x86 execution | [32-bit and 64-bit loops](../tools/cpu-bench/), Silicon byte-fetch oracle and guarded short decode cache | The [paired translations](#native-repeat-with-reduced-contention) beat TCG on one synthetic arithmetic loop. [Register and indexed reductions](#register-and-indexed-reductions) improved the default runner. [Ordered vector copies](#ordered-vector-copies) reached 1.20–1.28× TCG. Track control regressions and address cold startup next. |
 | Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md) | Compare time to shell, a fixed command and a restored command. Verify persistent writes across a power cycle. |
 | Ubuntu | [Stock BIOS menu](ubuntu-iso.md#stock-bios-boot-with-a-nocloud-disk) matched TCG outside the countdown. [OsEmu reached live systemd startup and QEMU read both seed files](ubuntu-iso.md#casper-and-seed-discovery). | Check OsEmu cloud-init discovery, install on a disposable disk and reboot it. |
 | Debian | [BIOS menu and installer language screen](debian.md#reach-the-debian-installer) matched QEMU. The [offline installer](debian.md#configure-an-isolated-installation-from-the-shell) retrieved packages from CD. | Verify partitioning, installation and boot from disk. |
@@ -921,3 +921,70 @@ loops. Neither cold firmware nor a full installation qualifies yet.
 All 388 Silicon x86 and 131 PC comparisons passed on Psi and native,
 including the three indexed PIT cases with conventional RAM and
 both directions in extended RAM.
+
+### Ordered vector copies
+
+Use the same Linux host, CPU, benchmark and compiler as for
+[register and indexed reductions](#register-and-indexed-reductions).
+The baseline is OsEmu b743a4e with Silicon ba7b51c. Run
+`--copy --steady --compare` once and `--copy --steady --target`
+three times. The cgroup added ten throttled periods. All four
+commands passed. Each number is the median of measured trials
+1–5 in milliseconds between serial markers.
+
+| 64 MiB unaligned copy | Reference | Candidate | Ratio | Arithmetic control, reference / candidate |
+| --- | ---: | ---: | ---: | ---: |
+| Previous build | 465.341 | 75.479 | 0.16× | 24.152 / 24.285 |
+| QEMU TCG 1 | 54.723 | 69.839 | 1.28× | 16.155 / 31.680 |
+| QEMU TCG 2 | 54.406 | 65.552 | 1.20× | 16.786 / 23.710 |
+| QEMU TCG 3 | 54.106 | 68.629 | 1.27× | 17.355 / 24.467 |
+
+An earlier build that stopped at every page boundary took 104.814 ms
+against 465.642 ms. The next build allows up to 256 ordered load
+and store pairs, including a split vector only when both translations
+are warm, physically contiguous and authorized for that access.
+Each vector loads both halves before writing either. A later vector
+can read data written by an earlier one. The core reconstructs the
+last XMM value, executes the last pointer and counter updates with
+live flags and charges the actual completed instructions.
+
+All 40 steady copy checkpoint pairs matched the single-step control.
+The standard phase, low and high replays added 90 matching pairs.
+Separate steady comparisons against the previous runner passed all
+three low-address runs, two high-address runs and none of the three
+phase runs. Load and mix exceeded the 10% regression gate in rounds
+1 and 2 (31.219 to 37.947 and 30.981 to 35.275 ms), high memory in
+round 1 (79.874 to 90.433 ms), and stores in round 3 (44.627 to
+54.584 ms). Separate TCG checks passed phases and low memory plus
+arithmetic. High memory took 76.486 ms against 75.120 ms, but high
+arithmetic missed at 29.459 ms against 13.886 ms.
+
+Repeat the [FreeBSD pre-write test](freebsd-disk.md) with each
+runner, using the same OSFC, OSAD, Disc 1 ISO and 500,000,000 steps.
+All 50 progress records, the entire log, the sparse disk and the
+machine checkpoint matched between b743a4e with ba7b51c and the
+vector build. Against the earlier PRD repair run the log and sparse
+disk matched but the machine image differed in both builds.
+
+Repeating the three controls with the competing guests on separate
+CPUs added 84 throttled periods and passed seven of nine regression
+checks. Low memory in round 2 rose from 91.369 to 226.238 ms and
+high arithmetic in round 3 rose from 25.112 to 28.389 ms. All three
+TCG checks passed. With the two other OsEmu guests paused the
+cgroup added no throttled periods. Eight of nine regression checks
+passed. High memory in round 2 rose from 73.155 to 81.195 ms. The
+regressions varied between repetitions. Keep tracking them.
+
+| Reduced contention | TCG | OsEmu | Ratio |
+| --- | ---: | ---: | ---: |
+| Arithmetic | 12.852 | 24.804 | 1.93× |
+| Memory | 68.515 | 78.487 | 1.15× |
+| Arithmetic high | 13.566 | 24.891 | 1.83× |
+| Memory high | 62.560 | 73.903 | 1.18× |
+| Store | 48.784 | 43.995 | 0.90× |
+| Load and mix | 23.008 | 34.542 | 1.50× |
+
+Silicon e2f8f8f passed 390 x86 comparisons. The 132 PC comparisons
+also passed. Tests cover incomplete spans, overlapping vectors,
+missing or noncontiguous write translations, board refusal and the
+final XMM and RAM contents after a page crossing.

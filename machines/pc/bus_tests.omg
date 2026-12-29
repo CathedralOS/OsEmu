@@ -2756,3 +2756,38 @@ machine test_flash_window_data_read()
     let vars: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 4u64);
     expect(vars.steps == 4u64 && board.processor.rip == 0xfffff000u64 && board.processor.gpr[0] == 0x81u64);
 }
+
+machine test_overlapping_vector_window()
+    satisfies BusTests::run
+{
+    mutable low: LowPages = LowPages { .. };
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    system.memory.ram = |mem|::Ram { base: 0u64, data_bytes: @mutable low.ram[..] };
+    mutable board: |pc|::Pc = |pc|::power_on();
+    mutable bank: [|code_cache|::Entry; 32];
+    // MOVUPS XMM1,[RDI] / MOVUPS [RDI+8],XMM1 / ADD RDI,16 / DEC RCX / JNZ.
+    write_mmio(@mutable system, 0u64, 0x1003u64);
+    write_mmio(@mutable system, 0x1000u64, 0x83u64);
+    write_mmio(@mutable system, 0x10000u64, 0x0f0f100fu64);
+    write_mmio(@mutable system, 0x10004u64, 0x48084f11u64);
+    write_mmio(@mutable system, 0x10008u64, 0x4810c783u64);
+    write_mmio(@mutable system, 0x1000cu64, 0xf075c9ffu64);
+    write_mmio(@mutable system, 0x1016e8u64, 0x1234u64);
+    write_mmio(@mutable system, 0x1016f8u64, 0x5678u64);
+    board.processor.rip = 0x10000u64;
+    board.processor.gpr[1] = 240u64;
+    board.processor.gpr[7] = 0x100800u64;
+    board.processor.paged = true;
+    board.processor.cr4 = board.processor.cr4 | 0x200u64;
+    board.processor.code_cache.enabled = true;
+    |cpu|::set_tlb(@mutable board.processor, true);
+    let warm: |pc|::Advance = |cold|::active_cached(@mutable board, @mutable system, 60u64, @mutable bank[..]);
+    expect(warm.steps == 60u64 && board.processor.gpr[1] == 228u64);
+    let rest: |pc|::Advance = |cold|::active_cached(@mutable board, @mutable system, 1200u64, @mutable bank[..]);
+    expect(rest.steps == 1140u64 && board.processor.rip == 0x10010u64 && board.processor.gpr[1] == 0u64);
+    expect(board.processor.gpr[7] == 0x101700u64 && board.processor.xmm_lo[1] == 0x1234u64 && board.processor.xmm_hi[1] == 0x5678u64);
+    expect(board.processor.retired == 1200u64 && |cpu|::timestamp(@board.processor) == 1200u64 && system.deferred == 0u64);
+    expect(|cold|::read(@mutable system, transaction(0x1016f8u64, |bus|::BusWidth::Doubleword64)).value == 0x1234u64);
+    expect(|cold|::read(@mutable system, transaction(0x101700u64, |bus|::BusWidth::Doubleword64)).value == 0x5678u64);
+}

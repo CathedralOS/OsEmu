@@ -598,6 +598,34 @@ machine clock_room<'m>(
 // A subclock decrements a timer at most once. Hand a possible expiry,
 // a queued vector or a priority change back to normal arbitration.
 Clock<'m> satisfies |cpu|::WindowClock<System<'m>> {
+    machine vector_run(
+        board: @mutable System<'m>,
+        priority: u8,
+        clocks: u64,
+        source: u64,
+        destination: u64,
+        count: u64
+    ) -> |cpu|::VectorResult
+        reaches none
+    {
+        let bytes: u64 = count *% 16u64;
+        let allowed: bool8 = count >= 2u64 && count <= 256u64 && clock_room(@$board, priority, clocks) && board.memory.ram.base == 0u64 && ordinary(
+            @$board,
+            source
+        ) && ordinary(@$board, destination) && ordinary(@$board, source +% bytes -% 8u64) && ordinary(@$board, destination +% bytes -% 8u64);
+        let result: |cpu|::VectorResult = match allowed {
+            true -> |cpu|::vector_transfer(board.memory.ram.data_bytes, source, destination, count),
+            false -> |cpu|::VectorResult { .. }
+        };
+        match result.issued {
+            true -> {
+                board.deferred = board.deferred +% clocks;
+            },
+            false -> {}
+        };
+        result
+    }
+
     // The first attempt is charged. Both complete spans must stay in
     // ordinary low RAM with no physical overlap or bus observers.
     machine repeat_copy(

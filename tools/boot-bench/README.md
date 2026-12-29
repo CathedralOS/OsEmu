@@ -63,7 +63,15 @@ Discard warm-up row 0. Take the median of rows 1–7 in each microsecond
 column. QEMU runs first. Baseline and candidate alternate order.
 The two difference columns give the first byte where the candidate
 differs from QEMU or baseline through the prompt, starting at 1.
-Zero means identical. Any baseline difference fails the run. Inspect
+A zero offset means identical bytes. Any baseline difference fails the run.
+
+The final `qemu_cursor_only` column is 1 only when removing complete
+cursor positions such as `ESC[04;40H` (two digits per coordinate,
+no spaces) from the QEMU capture yields the exact candidate bytes
+and at least one such sequence was removed. This is a diagnostic.
+It does not alter either raw offset or the verdict.
+
+Inspect
 QEMU differences separately because BIOS cursor positioning and serial
 interleaving can vary between launches. Keep measurements on an idle
 host and report the range alongside the median.
@@ -203,3 +211,18 @@ Use `boot_check --cold-tcg` on a separate QEMU serial capture for
 diagnostics and `boot_check --cold` on either OsEmu capture. The
 external timeout bounds stalled children. A failed run may leave a
 partial CSV, which must be discarded.
+
+### Distinguish cursor commands from reordered output
+
+On Linux x86-64 with Omega 67a11e155d7 the prompt, offset and
+cursor tests passed in Psi and native execution. In an Alpine run
+on CPU 4, five of seven measured QEMU captures matched through the
+prompt. The other two first differed at byte 155 and were not
+cursor-only differences. All seven baseline comparisons matched.
+
+In separate QEMU captures the first banner sometimes ended in
+`et a` with the final `l` and line ending delayed until after the
+second banner. This reproduced the first difference at byte 155.
+Other captures contained cursor positions within the banner. The
+CSV records the first raw difference even if later bytes realign.
+It does not certify identical serial behavior across emulators.

@@ -35,3 +35,53 @@ public machine difference(
         _ -> pos + 1u64
     }
 }
+
+// SeaBIOS can emit extra cursor positions during serial interleaving.
+// Only skip a complete ESC [ dd ; dd H in the reference. This diagnostic
+// never changes a raw difference or the baseline acceptance rule.
+public machine cursor_only(
+    reference: @[u8],
+    candidate: @[u8]
+) -> bool8
+    requires reference.length <= 4096u64 && candidate.length <= 4096u64
+    reaches none
+{
+    transition reference.length > candidate.length {
+        true -> compare(reference, candidate, 0u64, 0u64),
+        false -> false
+    }
+
+    machine compare(
+        a: @[u8],
+        b: @[u8],
+        i: u64,
+        j: u64
+    ) -> bool8
+        requires i <= a.length && j <= b.length && a.length <= 4096u64
+        terminates by a.length - i
+        reaches none
+    {
+        let cursor: bool8 = i + 8u64 <= a.length && position(@a[i..i + 8u64]);
+        transition {
+            cursor && a.length - i >= 8u64 -> compare(a, b, i + 8u64, j),
+            i < a.length && j < b.length && a[i] == b[j] -> compare(a, b, i + 1u64, j + 1u64),
+            _ -> i == a.length && j == b.length
+        }
+    }
+
+    machine position(
+        x: @[u8]
+    ) -> bool8
+        reaches none
+    {
+        x.length == 8u64 && x[0] == 27u8 && x[1] == 91u8 && digit(x[2]) && digit(x[3]) && x[4] == 59u8 && digit(x[5]) && digit(x[6]) && x[7] == 72u8
+    }
+
+    machine digit(
+        value: u8
+    ) -> bool8
+        reaches none
+    {
+        value >= 48u8 && value <= 57u8
+    }
+}

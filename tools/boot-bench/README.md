@@ -271,7 +271,11 @@ Report time to stage 2 separately from the command interval (stage 8
 minus stage 6). The latter includes serial input, process creation,
 the pipe, checksum and output. QEMU uses a host-driven serial pipe,
 while OsEmu uses its deterministic dialog and a 14-billion-step cap.
-The reader limits output to 256 KiB. Use an external timeout for a
+The serial matcher reads at most 256 KiB. At the ISOLINUX prompt,
+TCG input waits for each printable byte to echo before sending the
+next. This consumes at most 256 additional bytes before sending CR.
+A whole-line write previously lost the end of the selection on a
+cold boot. That trial was discarded. Use an external timeout for a
 silent guest. If the run stops after stage 0, inspect the TCG serial
 log for a lost boot selection. Discard incomplete runs.
 
@@ -299,3 +303,29 @@ their median. Each includes the shell loop, launching cksum, file reads,
 computation and serial output. Report boot time separately. The
 [checkpoint experiment](../../docs/seabios.md#replay-a-checksum-from-the-stock-live-shell)
 includes restore time and uses different timing boundaries.
+
+### Compare IDE transports on the live ISO
+
+Run `--shell-dma` or `--file-dma` to enable the optional
+[PIIX bus master](../../devices/ide/#bus-master-ide) in OsEmu. The
+historical `--shell` and `--file` modes keep the PIO controller.
+The DMA variants add only `--piix-dma` after the RAM option. They
+use the same media, BIOS, clock, guest commands, time limits, verdicts
+and CSV stages. QEMU modes continue to use the standard PC machine.
+
+For the repeated file test, use a single reset executable for both
+OsEmu invocations and pin all three processes to the same host CPU.
+Run each from the directory containing the links described above.
+
+```sh
+set -e
+for mode in file-tcg file-dma file; do
+    timeout -k 5 5400 build/boot-bench/boot_bench "--$mode" >"build/bench/$mode.csv"
+done
+```
+
+Each mode boots a new guest. Compare stage 2 separately from the five
+warm checksum intervals. The file lives in guest RAM by the time the
+checksums run. A difference in checksum time alone cannot establish
+a change in disk throughput. These modes test controller exposure and
+guest behavior. The guest driver decides when to use DMA.

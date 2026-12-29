@@ -2175,3 +2175,61 @@ host added 96 throttled periods across the run.
 Twelve of 24 medians beat TCG. Several suites reuse control loops.
 Treat these as regression checks. The [cold guest test](#profiled-cold-boot-and-live-checksums)
 still shows a much larger gap.
+
+### Sampling mixed code during Alpine startup
+
+Use the default 8cb6613 runner with Silicon 96d8c0f and release Omega
+67a11e155d7. From the [decompressor checkpoint](seabios.md#replay-kernel-decompression-from-the-live-iso)
+advance 500,000,007 steps with profiling and million-step progress.
+Restore and save after another 600, 400 and 550 million steps in
+sequence, keeping profiling enabled and using ten million steps
+between reports. Continue with the [progress timer](../tools/progress-time/)
+for the three intervals below. The timer sees each progress line
+through a pipe. Omit the first reading of each interval when taking
+differences because it includes loading the checkpoint.
+
+| Cumulative end step | Reports | Slowest 10M steps, s | Step at end of slowest sample | Long-mode samples | Busiest page and context, min–max |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 3,620,000,007 | 145 | 4.828 | 2,400,000,007 | 22,177 | 2,709–2,730 |
+| 5,070,000,007 | 145 | 6.589 | 4,760,000,007 | 22,177 | 3,777–3,797 |
+| 6,870,000,007 | 180 | 4.409 | 6,110,000,007 | 27,519 | 1,104–1,132 |
+
+These single measurements used CPU 0 under variable host load.
+Do not compare the absolute times with CPU 4 runs. The top page
+was in userspace for the first two intervals. In the last interval
+even the busiest kernel page accounted for only about 4% of samples.
+The slowest interval ended at user RIP `0x00007f55d84f462a`.
+Each RIP identifies one boundary in a long interval. Measuring
+the host execution paths shared across these pages should help
+separate dispatch costs from guest memory accesses.
+
+### Paired IDE boots and paced serial input
+
+Use the [transport comparison](../tools/boot-bench/#compare-ide-transports-on-the-live-iso)
+with the same executable and media as the [profiled cold boot](#profiled-cold-boot-and-live-checksums).
+The reset sources were 8cb6613 and Silicon 96d8c0f with both optional
+profiles, compiled by release Omega 67a11e155d7. Run sequentially
+on Linux x86-64 CPU 4 with guest and build work on other cores.
+An initial TCG attempt stopped after stage 0. ISOLINUX had received
+only `virt console=tty`. Discard it. With per-character echo pacing,
+three successive TCG boots passed every stage. The times below use
+microseconds from the CSV. Drop the first checksum from each boot.
+
+| Runner | Shell | Five warm intervals | Median | Final marker | Added throttled periods |
+| --- | ---: | --- | ---: | ---: | ---: |
+| TCG 10.0.13 | 30941711 | 127158, 100325, 107102, 111484, 91708 | 107102 | 31809022 | 314 |
+| TCG 10.0.13 | 29420164 | 111964, 99886, 106743, 105705, 101508 | 105705 | 30197849 | 303 |
+| TCG 10.0.13 | 27927078 | 84791, 82501, 79840, 83763, 78139 | 82501 | 28592701 | 191 |
+| PIIX DMA enabled | 419901330 | 2014037, 1939859, 2054324, 1982976, 1994685 | 1994685 | 438528765 | 3307 |
+| PIO | 467397125 | 2001071, 1863522, 1888119, 2007771, 1955247 | 1955247 | 484974207 | 4803 |
+
+All five runs passed 15 stages and returned `2739676990 6469696 /tmp/bench`
+six times. Relative to the median TCG shell time and the median of
+the three TCG checksum medians, the DMA run took 14.27× and 18.87×.
+The PIO run took 15.89× and 18.50×. Neither meets the 2× objective.
+
+The DMA run reached the shell 47.5 seconds earlier. Its full process
+used 394.7 seconds of user CPU versus 383.8 for PIO. Throttling was
+heavier during PIO, and the warmed file resides in guest RAM. Repeat
+under comparable load and measure device transfers separately before
+attributing any speedup to the controller.

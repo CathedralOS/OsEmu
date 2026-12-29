@@ -458,3 +458,30 @@ executes through its actual UART, instruction fetch guards and port
 executing native instructions. Other stops and budget exhaustion fail.
 Use the parent CSV for timing. The internal execution timer includes
 the second boot and waiting on stdin in this mode.
+
+### Register MOV and signed group 1 immediates
+
+With Silicon 949a4d0, OsEmu 3a16410 and Omega 67a11e155d7 all eight
+host and eleven translator comparisons passed. The generated verifier
+matched 1,024 single-body and 512 counted-loop cases plus restore.
+Use the fresh-directory procedure above for each of these arguments.
+
+```text
+4889ca4883c28089d348ffc9
+4883d0804183d97f89db
+4d8bd04983c2804589d6ffc9
+--pc b9640000004889ca4883c28089d348ffc975f2f4
+--pc b9640000004d8bd04983c2804589d6ffc975f2f4
+--time b9580200004889ca4883c28089d348ffc975f2f4
+--time b9580200004d8bd04983c2804589d6ffc975f2f4
+```
+
+The three standalone cases matched 768 interpreter checkpoints.
+They include ADD with −128, ADC, SBB and a self-copy that clears the
+high dword. Both PC checks promoted at RIP 5 on step 6 and executed
+464 of 502 steps in nine native calls. All intermediate checkpoints,
+including restore, matched. Each timing case covered 2,801 of 3,002
+steps in 56 native calls. On Linux x86-64 CPU 4, the 64 measured
+pairs summed to 26.547 / 2.643 ms and 25.045 / 2.599 ms respectively
+(ordinary direct-entry PC / translated). These exclude compilation
+and use the direct-entry PC interpreter as the control.

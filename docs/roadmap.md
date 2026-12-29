@@ -1243,3 +1243,19 @@ Silicon dbffe40 passed 96 reset comparisons. All 133 PC comparisons
 passed, including A20, SMP, RAM size and BAR checks for the page
 grant. The PC host and reset application built with zero registered
 comparisons. The ROM gates and Ubuntu replay above exercise the runner.
+
+### Debian instruction mix and native register coverage
+
+The [Debian sample](debian.md#long-mode-decode-availability) showed a
+matching secondary decode at 2,997 of 3,045 boundaries. Reordering the
+instruction fields to bring operands closer to the validation bytes
+did not help. Compare 3a16410 with that experiment on CPU 4, first AB
+for warmup, then BA, AB, BA. All eight profile logs, machine snapshots
+and sparse disks matched with zero added throttled periods. Baseline
+times including I/O were 10.886, 10.660 and 11.695 s. The experiment
+took 11.541, 11.594 and 11.477 s. Discarded.
+
+Silicon 949a4d0 adds register MOV and signed byte immediates to
+[dynamic translation](../tools/dynamic-block/#register-mov-and-signed-group-1-immediates).
+Two warmed 600-trip programs ran in about a tenth of their direct-entry
+interpreter time. This remains a separate host with runtime compilation.

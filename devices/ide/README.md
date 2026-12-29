@@ -84,8 +84,13 @@ The [engine](bus_master.omg) accepts either order of START and the
 ATA command. It processes READ DMA (C8h or C9h), WRITE DMA (CAh or CBh), READ DMA
 EXT (25h) and WRITE DMA EXT (35h). The [descriptor walk](prd.omg)
 checks the complete transfer before copying. Each descriptor holds a
-32-bit address, a 16-bit even byte count with zero meaning 64 KiB,
-and an end marker at bit 31 of the second dword. The table must fit
+32-bit address and a second dword with a byte count in bits 15:1
+and an end marker at bit 31. As in QEMU's
+[PIIX DMA walk](https://github.com/qemu/qemu/blob/v10.0.3/hw/ide/pci.c),
+mask the count with `0xfffe` before expanding zero to 64 KiB.
+This also accepts the full dword length `0x10000` written by
+[FreeBSD](https://github.com/freebsd/freebsd-src/blob/releng/15.2/sys/dev/ata/ata-dma.c).
+The table must fit
 within one 64 KiB window. Each data region must be word-aligned and
 fit in 32-bit low RAM. Direct entry also enforces a 64 KiB window
 per data region. The cold board's `fixed_ports` compatibility mode

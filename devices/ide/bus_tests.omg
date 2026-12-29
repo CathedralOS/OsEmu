@@ -382,8 +382,10 @@ machine physical_regions()
     |b|::store_u32_le(@mutable ram[..], 8u64, 65536u32);
     |b|::store_u32_le(@mutable ram[..], 12u64, 0x80000201u32);
     check(!|prd|::valid(@ram[..], 8u32, 513u64));
+    check(|prd|::valid(@ram[..], 8u32, 512u64));
     |b|::store_u32_le(@mutable ram[..], 12u64, 0x80010200u32);
-    check(!|prd|::valid(@ram[..], 8u32, 512u64));
+    check(|prd|::valid(@ram[..], 8u32, 512u64));
+    check(!|prd|::valid(@ram[..], 8u32, 66048u64));
     |b|::store_u32_le(@mutable ram[..], 12u64, 512u32);
     check(!|prd|::valid(@ram[..], 8u32, 512u64));
     // Reject physical overflow and PRD table rollover.
@@ -419,4 +421,30 @@ machine split_descriptor()
     ram[3069] = 0x22u8;
     check(|prd|::transfer(@mutable cursor, @mutable ram[..], @mutable bytes[..], false));
     check(cursor.at == 80u64 && cursor.offset == 0u64 && bytes[0] == 0x11u8 && bytes[511] == 0x22u8);
+}
+
+machine full_size_prd_write()
+    satisfies DmaTests::run
+{
+    // A 256-sector WRITE DMA uses count zero in the task file. Each
+    // 64 KiB bus segment can carry bit 16 in its descriptor dword.
+    mutable disk: [u8; 131072];
+    mutable ram: [u8; 196608];
+    mutable d: |ide|::Controller = |ide|::attach(@mutable disk[..]);
+    configure(@mutable d);
+    |b|::store_u32_le(@mutable ram[..], 0u64, 65536u32);
+    |b|::store_u32_le(@mutable ram[..], 4u64, 65536u32);
+    |b|::store_u32_le(@mutable ram[..], 8u64, 131072u32);
+    |b|::store_u32_le(@mutable ram[..], 12u64, 0x80010000u32);
+    ram[65536] = 5u8;
+    ram[131071] = 6u8;
+    ram[131072] = 7u8;
+    ram[196607] = 8u8;
+    put(@mutable d, @mutable ram[..], 0x1f6u16, 0xe0u32);
+    put(@mutable d, @mutable ram[..], 0x1f2u16, 0u32);
+    put(@mutable d, @mutable ram[..], 0x1f3u16, 0u32);
+    put(@mutable d, @mutable ram[..], 0x1f7u16, 0xcau32);
+    put(@mutable d, @mutable ram[..], 0xc080u16, 1u32);
+    check(d.master.first.writes == 131072u64 && d.master.first.errors == 0u64 && d.master.first.status == 4u8);
+    check(d.drive.media.length == 131072u64 && d.drive.media[0] == 5u8 && d.drive.media[65535] == 6u8 && d.drive.media[65536] == 7u8 && d.drive.media[131071] == 8u8);
 }

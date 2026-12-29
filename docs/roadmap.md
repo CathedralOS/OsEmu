@@ -1028,3 +1028,34 @@ Silicon 08700f9 passed 391 x86 and 132 PC comparisons. The new
 test changes an unsupported shift to a supported rotate while a
 retry hint is active. The engine eventually constructs the new
 plan and matches single-step flags, registers, RIP and retirement.
+
+### Memory arithmetic
+
+Use OsEmu 953432f with the [update workload](../tools/cpu-bench/#read-modify-write-throughput).
+Compare Silicon 08700f9 with direct memory-destination binary
+arithmetic on validated write translations. Like the interpreter,
+the direct path reads and writes through the same mapping. It
+excludes LOCK and commits flags only after a successful store.
+
+Run the standard workload once and replay it against the single-step
+runner. Then use `--update --steady` three times with `--compare`
+and three times with `--target`. Pin the benchmark to CPU 4 and
+other guests and the PC build to CPUs 0 and 1. The cgroup added
+three throttled periods. Each value is the median loop time in
+milliseconds for trials 1 through 5, excluding trial 0.
+
+| Pass | Previous | Direct | TCG | Direct against TCG |
+| --- | --- | --- | --- | --- |
+| update64 | 1637, 1670, 1619 | 604, 582, 580 | 30.20, 32.46, 29.77 | 603, 584, 563 |
+| subtract-mix64 | 55.37, 39.33, 38.61 | 37.67, 39.04, 37.44 | 18.63, 19.64, 19.70 | 34.33, 34.28, 33.92 |
+
+All three paired checks passed. Median update time fell 64.4%.
+The update pass still took 18.0–20.0× TCG and failed every target
+check. The consuming pass took 1.72–1.84×. Ten checkpoint pairs
+matched at and across the phase boundary. The benchmark and replay
+tools passed 14 and three comparisons respectively.
+
+Silicon 855a788 passed 392 x86 and 132 PC comparisons. The new
+checks cover distinct read and write translations, a high-byte
+source register, a refused direct store with a live carry and a
+read-only page fault with unchanged flags and memory.

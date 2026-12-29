@@ -1,0 +1,53 @@
+use rom.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+public trait BenchTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine test_oracle()
+    satisfies BenchTests::run
+{
+    let cpu: |rom|::Digest = |rom|::reference(false, 2u32, |rom|::Digest { .. });
+    let mem: |rom|::Digest = |rom|::reference(true, 2u32, |rom|::Digest { .. });
+    check(cpu.a == 128u32 && cpu.b == 384u32);
+    check(mem.a == 32896u32 && mem.b == 33152u32);
+}
+
+machine test_guest()
+    satisfies BenchTests::run
+{
+    mutable image: [u8; 65536];
+    |rom|::install(@mutable image[..], true, 2u32);
+    check(image[0xfff0] == 0xeau8 && image[6] == 77u8);
+    check(|bytes|::load_u32_le(@image[..], 19u64) == 2u32 && |bytes|::load_u32_le(@image[..], 38u64) == 2u32);
+    check(|bytes|::load_u32_le(@image[..], 58u64) == 32896u32 && |bytes|::load_u32_le(@image[..], 66u64) == 33152u32);
+}
+
+machine test_cpu_guest()
+    satisfies BenchTests::run
+{
+    mutable image: [u8; 65536];
+    |rom|::install(@mutable image[..], false, 2u32);
+    check(image[6] == 67u8 && |bytes|::load_u32_le(@image[..], 19u64) == 2u32);
+    // The rejection control flips the low bit at byte 40.
+    check(image[39] == 0x3du8 && |bytes|::load_u32_le(@image[..], 40u64) == 128u32);
+    check(|bytes|::load_u32_le(@image[..], 48u64) == 384u32);
+}

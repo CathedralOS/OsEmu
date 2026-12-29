@@ -562,3 +562,25 @@ the OSFC SHA-256 was
 `d9eb5360619554dafb83875d6a7c214863b40ecaf03bd0728e031a01b13f5399`
 and the OSAD SHA-256 was
 `1ddb5fdf624435777135bdaf033be4bb40b83ecf37ed2c62661c6f5281589025`.
+
+### Send a full UDP datagram
+
+With the same two-CPU installation, restore `echo-full` from the
+previous run. Exercise [UDP echo](net.md#check-udp-payload-delivery)
+with the guest's own netcat and POSIX checksum utilities.
+
+```sh
+PLAN=$("$KEYS" 340000000 500000 'head -c 1472 /dev/zero | nc -u -w 1 192.0.2.1 7 | cksum' --compact --enter) || exit 1
+"$RUN" --ram=1024 --load --progress=10000000 --save-at="$PLAN" \
+  --load-osad="$D/echo-full.osad" --save-osad="$D/udp.osad" \
+  <"$D/echo-full.osfc" >"$D/udp.osfc" 2>"$D/udp.log"
+"$RUN" --ram=1024 --load --frame=1 --load-osad="$D/udp.osad" \
+  <"$D/udp.osfc" >"$D/udp.ppm" 2>"$D/udp-frame.log" || test "$?" = 1
+```
+
+Before UDP echo, the command returned `4294967295 0` and the device
+reported 261 TX and 259 RX. With UDP echo it returned `737157184 1472`,
+matching `head -c 1472 /dev/zero | cksum` on the host. The device
+reported 261 TX, 260 RX and zero missed frames. Both runs reached
+6,660,000,000 steps with zero PIIX DMA errors. The only network
+endpoint was the in-memory peer. This test covers a single datagram.

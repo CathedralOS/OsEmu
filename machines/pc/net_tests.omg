@@ -447,3 +447,70 @@ machine arp_interrupt()
         p[41] = 1u8;
     }
 }
+
+machine udp_echo()
+    satisfies NetTests::run
+{
+    mutable p: [u8; 600];
+    question(@mutable p, 75u8);
+    p[37] = 7u8;
+    let data: [u8; 600] = p;
+    let udp: u16 = |peer|::udp_checksum(@p[14..34], @p[34..75]);
+    p[40] = (udp >> 8u16) as u8;
+    p[41] = (udp & 255u16) as u8;
+    p[74] = p[74] ^ 1u8;
+    check(|peer|::reply(@mutable p[..], 75u64) == 0u64);
+    p[74] = p[74] ^ 1u8;
+    check(|peer|::reply(@mutable p[..], 74u64) == 0u64);
+    check(|peer|::reply(@mutable p[..], 75u64) == 75u64);
+    check(p[34] == 0u8 && p[35] == 7u8 && p[36] == 249u8 && p[37] == 100u8);
+    check(p[29] == 1u8 && p[33] == 2u8 && p[5] == 1u8 && p[11] == 2u8);
+    check(|slice|::bytes_equal(@data[42..75], @p[42..75]));
+    check(|peer|::checksum(@p[14..34]) == 0u16 && |peer|::udp_checksum(@p[14..34], @p[34..75]) == 0u16);
+
+    question(@mutable p, 75u8);
+    p[37] = 7u8;
+    p[17] = 28u8;
+    p[39] = 8u8;
+    p[24] = 0u8;
+    p[25] = 0u8;
+    let ip: u16 = |peer|::checksum(@p[14..34]);
+    p[24] = (ip >> 8u16) as u8;
+    p[25] = (ip & 255u16) as u8;
+    p[34] = 0u8;
+    p[35] = 0u8;
+    check(|peer|::reply(@mutable p[..], 60u64) == 0u64);
+    p[35] = 1u8;
+    p[37] = 8u8;
+    check(|peer|::reply(@mutable p[..], 60u64) == 0u64);
+    p[37] = 7u8;
+    |slice|::fill_bytes(@mutable p[..6], 255u8);
+    check(|peer|::reply(@mutable p[..], 60u64) == 0u64);
+    _ = |slice|::copy_bytes_range(@data[..6], @mutable p[..], 0u64, 0u64, 6u64);
+    check(|peer|::reply(@mutable p[..], 60u64) == 60u64);
+    check(p[17] == 28u8 && p[39] == 8u8 && p[42] == 0u8 && p[59] == 0u8);
+    check(|peer|::udp_checksum(@p[14..34], @p[34..42]) == 0u16);
+}
+
+machine udp_echo_mtu()
+    satisfies NetTests::run
+{
+    mutable request: [u8; 600];
+    question(@mutable request, 75u8);
+    mutable p: [u8; 1514];
+    _ = |slice|::copy_bytes_range(@request[..], @mutable p[..], 0u64, 0u64, 42u64);
+    p[16] = 5u8;
+    p[17] = 220u8;
+    p[24] = 0u8;
+    p[25] = 0u8;
+    let ip: u16 = |peer|::checksum(@p[14..34]);
+    p[24] = (ip >> 8u16) as u8;
+    p[25] = (ip & 255u16) as u8;
+    p[37] = 7u8;
+    p[38] = 5u8;
+    p[39] = 200u8;
+    |slice|::fill_bytes(@mutable p[42..], 90u8);
+    check(|peer|::reply(@mutable p[..], 1514u64) == 1514u64);
+    check(p[42] == 90u8 && p[1513] == 90u8 && p[35] == 7u8);
+    check(|peer|::udp_checksum(@p[14..34], @p[34..1514]) == 0u16);
+}

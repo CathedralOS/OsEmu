@@ -18,9 +18,21 @@ external packet path.
 The peer responds to Ethernet ARP requests and unicast IPv4 ICMP
 echo requests from the guest for those addresses. It checks the
 IPv4 and ICMP checksums, rejects fragments and IP options, and
-returns the identifier, sequence and payload. It also handles DHCPv4
-and [local DNS](#resolve-the-two-endpoints) for this single interface.
+returns the identifier, sequence and payload. It also handles DHCPv4,
+[local DNS](#resolve-the-two-endpoints) and UDP echo for this single interface.
 Other traffic, including IPv6, is ignored. There is no default route.
+
+## Check UDP payload delivery
+
+The isolated peer implements the UDP part of RFC 862 on port 7.
+Send a datagram from a nonzero source port on 192.0.2.2 to
+192.0.2.1 using the peer's unicast Ethernet address. A single
+datagram can contain 0 through 1,472 payload bytes. The reply swaps
+the ports and returns exactly those bytes, excluding Ethernet padding.
+The peer validates lengths and the IPv4 header checksum, verifies
+nonzero UDP checksums and calculates a new checksum for every reply.
+Broadcast requests, fragments and invalid checksums receive no reply.
+No host socket is opened.
 
 ## Configure the guest automatically
 

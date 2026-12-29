@@ -1,3 +1,5 @@
+use live.omg;
+use {osemu_pc}/pc.omg;
 use oracle.omg;
 use {silicon_x86}/checkpoint.omg as save;
 use {silicon_x86}/cpu.omg;
@@ -141,6 +143,7 @@ machine rejects(
 }
 
 machine compare(
+    program: @mutable |live|::Program,
     handle: u64,
     board: @mutable |oracle|::Board,
     length: u64,
@@ -157,12 +160,14 @@ machine compare(
         missing.target != (0 as address) || entry.target == (0 as address) -> 6i32,
         !rejects(@entry, @board.bytes, length, count) -> 7i32,
         !exercise(@entry, board, length, count, 255u64) -> 8i32,
+        program.enabled -> replay(@entry, program, @board.bytes[..length], count),
         _ -> 0i32
     };
     status
 }
 
 public machine verify(
+    program: @mutable |live|::Program,
     board: @mutable |oracle|::Board,
     length: u64,
     count: u64
@@ -174,7 +179,7 @@ public machine verify(
     let handle: u64 = Loader::load(@path[0], 2i32);
     let status: i32 = match handle != 0u64 {
         true -> {
-            let comparison: i32 = compare(handle, board, length, count);
+            let comparison: i32 = compare(program, handle, board, length, count);
             let code: i32 = Loader::unload(handle);
             match code == 0 {
                 true -> comparison,
@@ -184,4 +189,118 @@ public machine verify(
         false -> 5i32
     };
     status
+}
+
+// The native CPU retires a bounded, register-only interval. No guest
+// time elapses during compilation or serialization. One timestamp tick
+// per retirement leaves tsc_offset unchanged in this direct profile.
+machine native_step(
+    entry: @Symbol in Entry::Loaded,
+    actual: @mutable |live|::Machine,
+    code: @[u8],
+    count: u64
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    mutable bytes: [u8; 64];
+    mutable frame: [u8; 2048];
+    let ip: u64 = actual.pc.processor.rip;
+    let valid: bool8 = code.length <= 64u64 && |slice|::copy_bytes_range(@actual.page[..], @mutable bytes[..], ip, 0u64, code.length) && |save|::save(
+        @actual.pc.processor,
+        @mutable frame[..]
+    ) == |save|::Status::Ok;
+    let call: u64 = (count <<% 8u64) | code.length;
+    let ok: bool8 = valid && Kernel::invoke (call, @mutable frame, @bytes, entry) == 0u64 && |save|::restore(@mutable actual.pc.processor, @frame[..]) == |save|::Status::Ok;
+    match ok && count <= 16u64 {
+        true -> {
+            actual.pc.phase = actual.pc.phase +% (count as u8);
+        },
+        false -> {}
+    };
+    ok
+}
+
+machine reference(
+    expected: @mutable |live|::Machine,
+    remaining: u64
+) -> bool8
+    terminates by remaining
+    reaches none
+{
+    let ok: bool8 = remaining == 0u64 || |live|::step(expected) in |pc|::Event::Continue;
+    transition {
+        remaining == 0u64 -> true,
+        ok -> reference(expected, remaining - 1u64),
+        _ -> false
+    }
+}
+
+machine replay(
+    entry: @Symbol in Entry::Loaded,
+    program: @mutable |live|::Program,
+    code: @[u8],
+    count: u64
+) -> i32
+    requires count > 0u64 && count <= 16u64
+    reaches |unsafe|::ForeignCodeExecution
+{
+    mutable actual: |live|::Machine = |live|::start(@$program);
+    mutable expected: |live|::Machine = |live|::start(@$program);
+    dispatch(entry, program, code, count, @mutable actual, @mutable expected, 0u64)
+
+    machine dispatch(
+        entry: @Symbol in Entry::Loaded,
+        program: @mutable |live|::Program,
+        code: @[u8],
+        count: u64,
+        actual: @mutable |live|::Machine,
+        expected: @mutable |live|::Machine,
+        done: u64
+    ) -> i32
+        requires done < |live|::LIMIT && count > 0u64 && count <= 16u64
+        terminates by |live|::LIMIT - done
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        let chosen: bool8 = done >= program.promoted && actual.pc.processor.rip == program.entry && count <= |live|::LIMIT - done && |live|::quiet(
+            @$actual,
+            code,
+            count,
+            |live|::LIMIT - done
+        );
+        let next: u64 = match chosen {
+            true -> done +% count,
+            false -> done + 1u64
+        };
+        let status: i32 = match chosen {
+            true -> {
+                match native_step(entry, actual, code, count) && reference(expected, count) && |live|::same(actual, expected, next) {
+                    true -> 0i32,
+                    false -> 11i32
+                }
+            },
+            false -> {
+                let a: |pc|::Event = |live|::step(actual);
+                let b: |pc|::Event = |live|::step(expected);
+                match {
+                    a in |pc|::Event::Continue && b in |pc|::Event::Continue -> 0i32,
+                    a in |pc|::Event::Stop && a.reason in |cpu|::Exit::Halted && b in |pc|::Event::Stop && b.reason in |cpu|::Exit::Halted && program.hits > 0u64 && |live|::same(actual, expected, next) ->
+                        -1i32,
+                    _ -> 12i32
+                }
+            }
+        };
+        program.steps = next;
+        match chosen && status == 0i32 {
+            true -> {
+                program.hits = program.hits +% 1u64;
+            },
+            false -> {}
+        };
+        transition {
+            status == -1i32 -> 0i32,
+            status != 0i32 -> status,
+            next > done && next < |live|::LIMIT -> dispatch(entry, program, code, count, actual, expected, next),
+            _ -> 13i32
+        }
+    }
 }

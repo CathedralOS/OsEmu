@@ -1,6 +1,7 @@
 # Runtime x86-64 translation and dispatch
 
-This Linux x86-64 experiment takes one register block as a hex string.
+This Linux x86-64 experiment accepts one register block or a short
+direct-entry PC program as a hex string.
 It uses Silicon's x86 translator to produce typed Omega source, launches
 the Omega compiler, loads the resulting shared library into the same
 process and compares its results with the Silicon interpreter. The
@@ -20,7 +21,7 @@ Only the guest instruction bytes vary. The compiler path, arguments,
 template names, output paths, library path and symbol names are fixed.
 Silicon admits up to 16 complete flat long-mode register operations
 and emits source from fixed templates and decimal integer literals.
-Unsupported operations fail before staging. The host creates a new
+In the default mode unsupported operations fail before staging. The host creates a new
 `job` directory and declines to reuse one, including after a failed
 build. A compiler failure prevents loading.
 
@@ -73,8 +74,12 @@ RFLAGS, upper register halves, RIP and wrapping retirement counters.
 | 7 | Invalid code, budget, length or checkpoint accepted, or unexpected state change |
 | 8 | Interpreter comparison failed |
 | 9 | Unload failed |
+| 10 | No eligible recurring PC block found |
+| 11 | Native dispatch, reference execution or state comparison failed |
+| 12 | Unexpected PC exit, missing native execution or mismatched final state |
+| 13 | PC execution budget exhausted |
 
-This proof excludes paging, memory operations, interrupts and PC board
+Default block mode excludes paging, memory operations, interrupts and PC board
 integration. Serialization on every call deliberately exercises the
 checkpoint boundary. It is unsuitable for measuring steady-state
 emulator performance.
@@ -104,3 +109,64 @@ cp -R host kernel "$E/"
 cd "$E"
 rc=0; ./host/x86_dynamic 4801c8 || rc=$?; test "$rc" = 4
 ```
+
+## Live block selection on a direct-entry PC
+
+Pass `--pc` before the hexadecimal program. The one-page RAM machine
+starts at RIP 0 in flat long mode. The first pass observes instruction
+boundaries via the PC interpreter. At a repeated RIP the profiler asks
+Silicon for a register-only prefix of two or more operations from the
+current RAM bytes. It chooses the first eligible prefix and compiles
+just that span. The caller never specifies an entry point to translate.
+
+From a fresh build directory with the layout described above, run this
+instead of the standalone block example.
+
+```sh
+timeout -k 5 300 ./host/x86_dynamic --pc b9640000004801c848ffc975f8f4
+```
+
+The program sets ECX to 100, adds RCX into RAX, decrements RCX,
+branches back until zero and halts. The initializer, branch and HLT
+remain interpreted. Inspect the reported entry RIP, promotion step,
+number of native calls and total step count. A passing run requires
+native execution and matching HLT exits.
+
+Replay starts two fresh direct-entry PCs. One always single-steps.
+The other first single-steps through discovery and invokes the loaded
+block on subsequent matching visits. It checks live code bytes, pending
+PIC requests, CPU mode and debug conditions before each call. A block
+must fit the remaining budget and stop before the next PIT phase wrap.
+Other steps use the ordinary PC machine, including timer arbitration,
+memory operations and branches. Exact OSCP checkpoints of CPU, device
+state, PC clock phase and guest RAM must agree after every native
+interval and at HLT.
+
+This validation mode accepts at most 64 initial bytes, executes at most
+4,096 steps and selects one block. It stops on unsupported events and
+does not integrate native translation into the reset or desktop runner.
+The extra reference PC, compiler and checkpoint comparisons are part of
+the proof. Do not use this tool for emulator throughput measurements.
+
+### Live verification results
+
+Omega `67a11e155d7` and Silicon `a7b4e99` passed four host tests in Psi
+and native execution. The standalone chain example also passed after the
+addition of PC mode. The following PC inputs passed full checkpoint
+comparisons in independent working directories. Each selected RIP 5.
+
+| Guest hex | Promotion step | Native calls | Total steps |
+| --- | ---: | ---: | ---: |
+| `b9640000004801c848ffc975f8f4` | 4 | 97 | 302 |
+| `b90f00000001c831c3ffc975f8f4` | 5 | 14 | 62 |
+| `b9030000004801c848ffc983f9017507c605efffffff3185c975eaf4` | 7 | 1 | 21 |
+
+The first loop spans several timer boundaries. The second uses 32-bit
+arithmetic. The third overwrites the ADD opcode in RAM with XOR before
+the last iteration. That iteration falls back to the interpreter.
+
+The following controls also ran. Immediate halt (`f4`), a single pass
+(`4801c848ffc9f4`) and an unsupported NOP loop (`90ebfd`) exited 10
+before compiling. A loop ending with UD2
+(`b9030000004801c848ffc975f80f0b`) exited 12. An unbounded register
+loop (`4801c848ffc9ebf8`) exited 13.

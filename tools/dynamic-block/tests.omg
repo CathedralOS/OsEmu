@@ -1,3 +1,5 @@
+use live.omg;
+use {omega}/language/core/collections/slice.omg;
 use hex.omg;
 public trait BlockTests {
     machine run()
@@ -36,4 +38,45 @@ machine parse_invalid()
     check(!|hex|::parse("0", @mutable code, 0u64));
     check(!|hex|::parse("0x", @mutable code, 0u64));
     check(!|hex|::parse("../file", @mutable code, 0u64));
+}
+
+// MOV ECX,100 / ADD RAX,RCX / DEC RCX / JNZ -8 / HLT.
+machine hot_block()
+    satisfies BlockTests::run
+{
+    mutable p: |live|::Program = |live|::Program { enabled: true, .. };
+    let loop: [u8; 14] = [
+        0xb9, 100, 0, 0, 0, 0x48, 1, 0xc8, 0x48, 0xff, 0xc9, 0x75, 0xf8, 0xf4
+    ];
+    _ = |slice|::copy_bytes_range(@loop [..], @mutable p.page[..], 0u64, 0u64, 14u64);
+    mutable code: [u8; 64];
+    let size: u64 = |live|::discover(@mutable p, @mutable code);
+    check(size == 6u64 && p.promoted == 4u64 && p.entry == 5u64);
+    check(|slice|::bytes_equal(@code[..6], @loop [5..11]));
+    mutable m: |live|::Machine = |live|::start(@p);
+    m.pc.processor.rip = 5u64;
+    check(|live|::quiet(@m, @code[..6], 2u64, 2u64));
+    check(!|live|::quiet(@m, @code[..6], 2u64, 1u64));
+    m.pc.phase = 62u8;
+    check(!|live|::quiet(@m, @code[..6], 2u64, 2u64));
+    m.pc.phase = 0u8;
+    m.page[6] = 0x31u8;
+    check(!|live|::quiet(@m, @code[..6], 2u64, 2u64));
+}
+
+machine no_promotion()
+    satisfies BlockTests::run
+{
+    mutable p: |live|::Program = |live|::Program { enabled: true, .. };
+    p.page[0] = 0xf4u8;
+    mutable code: [u8; 64];
+    check(|live|::discover(@mutable p, @mutable code) == 0u64);
+    mutable m: |live|::Machine = |live|::start(@p);
+    mutable n: |live|::Machine = |live|::start(@p);
+    check(|live|::same(@mutable m, @mutable n, 0u64));
+    n.pc.phase = 1u8;
+    check(!|live|::same(@mutable m, @mutable n, 0u64));
+    n.pc.phase = 0u8;
+    n.page[4095] = 42u8;
+    check(!|live|::same(@mutable m, @mutable n, 0u64));
 }

@@ -11,6 +11,8 @@ use {silicon_x86_translate}/admit.omg;
 use {silicon_x86_translate}/loop.omg as hot;
 use {silicon_x86}/decode.omg;
 use {silicon_x86}/tlb.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {osemu_pc}/physical.omg;
 use live.omg;
 
 public machine grant<'m>(
@@ -48,13 +50,23 @@ public machine fetch<'m>(
     reaches none
 {
     let address: u64 = |guard|::executable(@board.processor);
-    let end: u64 = (address | 4095u64) +% 1u64;
-    let size: u64 = system.memory.ram.data_bytes.length;
-    let high: u64 = |cold|::ram_window(@system.video, size);
-    transition address < end && end <= size && end <= high && (end <= 0xa0000u64 || address >= 0x100000u64) {
+    let safe: bool8 = plain(system, address);
+    transition safe {
         true -> address,
         false -> |tlb|::MISS
     }
+}
+
+machine plain<'m>(
+    system: @|cold|::System<'m>,
+    address: u64
+) -> bool8
+    reaches none
+{
+    let end: u64 = (address | 4095u64) +% 1u64;
+    let size: u64 = system.memory.ram.data_bytes.length;
+    let high: u64 = |cold|::ram_window(@system.video, size);
+    address < end && end <= size && end <= high && end <= |physical|::LOW_END && (end <= 0xa0000u64 || address >= 0x100000u64)
 }
 
 public machine promote<'m>(
@@ -76,9 +88,14 @@ public machine promote<'m>(
     mutable ops: [|decode|::Instruction; 16];
     let accepted: bool8 = match budget >= 2u64 && address < end && end <= system.memory.ram.data_bytes.length {
         true -> {
-            let scan: |admit|::Report = |admit|::scan(@system.memory.ram.data_bytes[address..end], @mutable ops);
-            let size: u64 = scan.offset;
             let bytes: @[u8] = @system.memory.ram.data_bytes[address..end];
+            let registers: |admit|::Report = |admit|::scan(bytes, @mutable ops);
+            let memory: bool8 = registers.count == 0u64;
+            let scan: |admit|::Report = match memory {
+                true -> |admit|::scan_load(bytes, @mutable ops),
+                false -> registers
+            };
+            let size: u64 = scan.offset;
             scan.count >= 2u64 && size > 0u64 && size <= bytes.length && |guard|::mapped(
                 @board.processor,
                 address,
@@ -86,7 +103,19 @@ public machine promote<'m>(
                 @bytes[..size],
                 budget,
                 scan.count
-            ) && |catalog|::insert(@mutable program.table, board.processor.rip, program.steps, @bytes[..size])
+            ) && match memory {
+                true -> {
+                    // A failed data guard must not consume the only
+                    // compilation slot during firmware discovery.
+                    mutable candidate: |catalog|::Table = |catalog|::Table { .. };
+                    let ready: bool8 = |catalog|::insert_load(@mutable candidate, board.processor.rip, program.steps, @bytes[..size]) && plain(
+                        system,
+                        |guard|::load(@board.processor, @candidate.rows[0], @bytes[..size], budget)
+                    );
+                    ready && |catalog|::insert_load(@mutable program.table, board.processor.rip, program.steps, @bytes[..size])
+                },
+                false -> |catalog|::insert(@mutable program.table, board.processor.rip, program.steps, @bytes[..size])
+            }
         },
         false -> false
     };
@@ -96,6 +125,34 @@ public machine promote<'m>(
 public data Ticket {
     budget: u64;
     branch: u8;
+    loaded: u64;
+}
+
+// The positive data translation authorizes only this read. Do not
+// retain the value across calls or give the library a pointer to RAM.
+machine operand<'m>(
+    board: @|pc|::Pc,
+    system: @|cold|::System<'m>,
+    row: @|catalog|::Block,
+    code: @[u8],
+    budget: u64
+) -> Ticket
+    reaches none
+{
+    let p: u64 = |guard|::load(@board.processor, row, code, budget);
+    let safe: bool8 = plain(system, p);
+    let ram: @[u8] = @system.memory.ram.data_bytes[..];
+    let result: Ticket = match {
+        !safe -> Ticket { .. },
+        row.load_width == 4u8 && p < ram.length && ram.length - p >= 4u64 -> Ticket {
+                budget: row.count,
+                loaded: |bytes|::load_u32_le(ram, p) as u64,
+                ..
+            },
+        row.load_width == 8u8 && p < ram.length && ram.length - p >= 8u64 -> Ticket { budget: row.count, loaded: |bytes|::load_u64_le(ram, p), .. },
+        _ -> Ticket { .. }
+    };
+    result
 }
 
 public machine authorize<'m>(
@@ -111,13 +168,14 @@ public machine authorize<'m>(
     let end: u64 = address +% row.length;
     let good: bool8 = board.processor.rip == row.ip && row.count >= 2u64 && row.length <= 64u64 && address < end && end <= system.memory.ram.data_bytes.length
         && |guard|::mapped(@board.processor, address, @system.memory.ram.data_bytes[address..end], @row.bytes[..row.length], budget, row.count);
-    let branch: u8 = match good && budget > row.count && row.length +% 2u64 <= 4096u64 - (address & 4095u64) && end < system.memory.ram.data_bytes.length
+    let branch: u8 = match good && row.load_width == 0u8 && budget > row.count && row.length +% 2u64 <= 4096u64 - (address & 4095u64) && end < system.memory.ram.data_bytes.length
             && end + 1u64 < system.memory.ram.data_bytes.length {
         true -> |hot|::edge(row.length, system.memory.ram.data_bytes[end], system.memory.ram.data_bytes[end + 1u64]),
         false -> 0u8
     };
-    transition good {
-        true -> Ticket { budget: budget, branch: branch },
-        false -> Ticket { .. }
+    transition {
+        !good -> Ticket { .. },
+        row.load_width == 0u8 -> Ticket { budget: budget, branch: branch, .. },
+        _ -> operand(board, system, row, @system.memory.ram.data_bytes[address..end], budget)
     }
 }

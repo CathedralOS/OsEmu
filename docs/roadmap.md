@@ -11,7 +11,7 @@ qualify a machine.
 | Workload | Evidence | Next gate |
 | --- | --- | --- |
 | Reset and ISOLINUX | [Cold boot benchmark](../tools/boot-bench/) | [Descending fills](#descending-byte-fills-in-cold-firmware) improved time to the prompt. Reach 5× TCG, then 2×. Preserve serial, exceptions, interrupt timing and checkpoints. |
-| x86 execution | [32-bit and 64-bit loops](../tools/cpu-bench/), Silicon byte-fetch oracle and guarded short decode cache | The [paired translations](#native-repeat-with-reduced-contention) beat TCG on one synthetic arithmetic loop. [Register and indexed reductions](#register-and-indexed-reductions) improved the default runner. [Ordered vector copies](#ordered-vector-copies) reached 1.20–1.28× TCG. [Batched qword updates and Linux guest RAM](#batched-qword-updates-and-linux-guest-ram) passed the six steady suites. [Protected-mode reductions](#unpaged-32-bit-register-and-indexed-loops) passed the short ROM gates. [Scaled address calculations](#reusing-decoded-address-arithmetic) passed in the default runner. [Native MOVZX](../tools/dynamic-block/#low-byte-extraction-from-alpine) passed direct-entry checks. Add validated memory operands. |
+| x86 execution | [32-bit and 64-bit loops](../tools/cpu-bench/), Silicon byte-fetch oracle and guarded short decode cache | The [paired translations](#native-repeat-with-reduced-contention) beat TCG on one synthetic arithmetic loop. [Register and indexed reductions](#register-and-indexed-reductions) improved the default runner. [Ordered vector copies](#ordered-vector-copies) reached 1.20–1.28× TCG. [Batched qword updates and Linux guest RAM](#batched-qword-updates-and-linux-guest-ram) passed the six steady suites. [Protected-mode reductions](#unpaged-32-bit-register-and-indexed-loops) passed the short ROM gates. [Scaled address calculations](#reusing-decoded-address-arithmetic) passed in the default runner. [Native MOVZX](../tools/dynamic-block/#low-byte-extraction-from-alpine) passed direct-entry checks. [Guarded native loads](../tools/dynamic-block/#guarded-loads-from-paged-ram) passed replay. [Store forwarding](#forwarding-stores-to-loads) closed the gap for one loop. Reduce native returns to the PC. |
 | Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md) | [Guarded read loops](#guarded-read-only-loops-in-alpine) took 26.40× TCG on live file checksums. Profile data access and verify persistent writes across a power cycle. |
 | Ubuntu | [Stock BIOS menu](ubuntu-iso.md#stock-bios-boot-with-a-nocloud-disk) matched TCG outside the countdown. [OsEmu read the seed instance ID and hostname](ubuntu-iso.md#casper-and-seed-discovery). [Login, kernel and root mount matched TCG](ubuntu-iso.md#verify-the-installed-ubuntu-account) on a TCG-installed disk. | Complete installation entirely on OsEmu and verify persistence across a fresh cold boot. |
 | Debian | [BIOS menu and installer language screen](debian.md#reach-the-debian-installer) matched QEMU. The [offline installer](debian.md#configure-an-isolated-installation-from-the-shell) retrieved packages from CD and [replayed partition writes](debian.md#first-writes-and-replay). Base installation reached 6%. | Finish installation and verify boot from disk. |
@@ -1601,3 +1601,65 @@ The candidate still took 15.94× TCG to reach the prompt and 26.40×
 for the live pass. Next measure the cost of memory reads and per-op
 dispatch on this workload. The synthetic ratios alone cannot qualify
 the system for the 2× target.
+
+### Forwarding stores to loads
+
+The [read-after-write ROM](../tools/cpu-bench/#read-after-write)
+overwrites one qword on every trip. The stored counter is loaded into
+a different register before the accumulator updates. With
+`--load --steady`, the CPU ROM SHA-256 was
+`d652a48ef2e60208a296db2a24dbed23d40660422ba7adccabdbdf41c7ba80c8`.
+
+On CPU 4, the 7e12dc4 reset runner took 1,234.460 ms against 24.955 ms
+for TCG 10.0.13. [Native translation](../tools/dynamic-block/#guarded-loads-from-paged-ram)
+with Silicon 9611554 took 5,884.707 ms against 42.416 ms for TCG.
+Both passed the guest checks and missed the timing target. A single
+guarded load per native call leaves the store and branch outside
+the translated block.
+
+Silicon e7a7033 handles an invariant RAM address in the default
+runner. The CPU validates both read and write translations, the
+code page and the counter. Only a PC clock grant excluding observers
+permits the final store to stand for all the earlier writes. A changed
+base, alias with the instruction page or missed translation sends
+execution back to regular dispatch. All 402 x86 comparisons passed.
+
+Build both reset runners with the same PC from OsEmu f2328b0 and
+Omega 67a11e155d7. Configure `baseline` with Silicon 9611554 and
+`osemu` with e7a7033. Alternate `--load --steady --target` against
+TCG with `--load --steady --compare` against the baseline. Each cell
+is the median time in ms for trials 1–5 at 8,388,608 iterations.
+The host added 331 throttled periods over the six invocations.
+
+| Round | TCG | Candidate vs TCG | Ratio | Previous | Candidate vs previous | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 33.062 | 50.652 | 1.53× | 1240.735 | 27.987 | 44.3× |
+| 2 | 27.704 | 27.929 | 1.01× | 1291.078 | 45.499 | 28.4× |
+| 3 | 23.536 | 26.148 | 1.11× | 1175.823 | 27.657 | 42.5× |
+
+All three TCG target runs passed both workloads. The independent
+streaming memory control in the second comparison took 82.105 ms
+against 68.408 ms, failing the 10% regression gate. Its other two
+ratios were 1.02× and 0.93×.
+
+For a lower-contention repeat, pin both concurrent guest installers to
+CPU 0 and the benchmark to CPU 4. Repeat the comparison three times,
+then the TCG target once each for load, long, high, lea, phases, copy,
+movs and update. The host added one throttled period. All gates passed.
+The memory control took 1.04×, 1.01× and 1.01× the baseline time.
+The read-after-write loop sped up 38.7×, 34.3× and 34.6×. Against TCG
+it took 26.541 ms versus 21.660 ms (1.23×). These figures apply only
+to the synthetic loop.
+
+With the current [replay tool](../tools/cpu-replay/) and the
+single-step reference, all four ROMs passed, including the steady
+load and streaming memory images. An older replay executable refused
+the streaming memory restore. Independent captures of its 2.7 MiB
+checkpoint and 5.2 MiB resumed image matched byte for byte. Rebuilding
+the tool with the current 8 MiB capacity resolved the failure.
+
+A separate experiment kept one translated page per load within a
+guarded read-only loop. The Alpine file profile, cut and serial output
+matched e7a7033. With the same file marker and alternating AB and BA
+order, five pairs after warmup took median 2.864 s before and 2.872 s
+after. Four pairs got slower. The experiment was discarded.

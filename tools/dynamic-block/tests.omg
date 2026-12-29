@@ -197,6 +197,65 @@ machine firmware_clocks()
     check(|paged|::authorize(@b, @s, @p.table.rows[0], 64u64).budget == 0u64);
 }
 
+machine firmware_load()
+    satisfies BlockTests::run
+{
+    mutable ram: [u8; 16384];
+    mutable rom: [u8; 4096];
+    mutable vars: [u8; 4096];
+    mutable video: [u8; 262144];
+    mutable media: [u8; 1];
+    mutable second: [u8; 1];
+    // MOV RAX,[RSI-8] / DEC ECX / JNZ -8. A load never fuses the jump.
+    let code: [u8; 8] = [0x48, 0x8b, 0x46, 0xf8, 0xff, 0xc9, 0x75, 0xf8];
+    _ = |slice|::copy_bytes_range(@code[..], @mutable ram[..], 0u64, 8192u64, 8u64);
+    ram[4097] = 42u8;
+    ram[4104] = 128u8;
+    mutable s: |cold|::System = |assembly|::bind(
+        |assembly|::Profile { .. },
+        @rom[..],
+        @mutable vars[..],
+        @mutable ram[..],
+        @mutable video[..],
+        @mutable media[..0],
+        "",
+        @mutable second[..0]
+    );
+    mutable b: |pc|::Pc = |pc|::power_on_with_ram(64u64);
+    b.processor.rip = 0x100000u64;
+    b.processor.paged = true;
+    b.processor.cr3 = 0x1000u64;
+    b.processor.cr4 = 32u64;
+    b.processor.gpr[6] = 0x8009u64;
+    |cpu|::set_tlb(@mutable b.processor, true);
+    let fetch: |tlb|::Key = |tlb|::key(b.processor.rip, true, false, false, true, true);
+    let data: |tlb|::Key = |tlb|::key(0x8001u64, false, false, false, true, true);
+    |tlb|::insert(@mutable b.processor.cache, b.processor.cr3, fetch, 8192u64);
+    |cold|::synchronize(@b, @mutable s);
+    mutable p: |live|::Program = |live|::Program { .. };
+    check(!|paged|::promote(@b, @s, @mutable p, 64u64) && p.table.size == 0u64);
+    |tlb|::insert(@mutable b.processor.cache, b.processor.cr3, data, 4096u64);
+    check(|paged|::promote(@b, @s, @mutable p, 64u64));
+    let first: |paged|::Ticket = |paged|::authorize(@b, @s, @p.table.rows[0], 64u64);
+    check(first.budget == 2u64 && first.branch == 0u8 && first.loaded == 0x800000000000002au64);
+    check(|paged|::authorize(@b, @s, @p.table.rows[0], 1u64).budget == 0u64);
+    match s.memory.ram.data_bytes.length > 4097u64 {
+        true -> {
+            s.memory.ram.data_bytes[4097] = 7u8;
+        },
+        false -> check(false)
+    };
+    check(|paged|::authorize(@b, @s, @p.table.rows[0], 64u64).loaded == 0x8000000000000007u64);
+    b.processor.gpr[6] = 0x9001u64;
+    check(|paged|::authorize(@b, @s, @p.table.rows[0], 64u64).budget == 0u64);
+    b.processor.gpr[6] = 0x8009u64;
+    |tlb|::insert(@mutable b.processor.cache, b.processor.cr3, data, 0xa0000u64);
+    check(|paged|::authorize(@b, @s, @p.table.rows[0], 64u64).budget == 0u64);
+    |tlb|::flush(@mutable b.processor.cache);
+    |tlb|::insert(@mutable b.processor.cache, b.processor.cr3, fetch, 8192u64);
+    check(|paged|::authorize(@b, @s, @p.table.rows[0], 64u64).budget == 0u64);
+}
+
 machine port_verdict()
     satisfies BlockTests::run
 {

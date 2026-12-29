@@ -20,8 +20,10 @@ The working directory is part of the trust boundary.
 
 Only the guest instruction bytes vary. The compiler path, arguments,
 template names, output paths, library path and symbol names are fixed.
-Silicon admits up to 16 complete long-mode register operations per block
+Silicon admits up to 16 complete long-mode operations per block
 and emits source from fixed templates and decimal integer literals.
+Firmware mode can start a block with one guarded MOV from RAM.
+All other operands in the block must be registers or immediates.
 In the default mode unsupported operations fail before staging. The host
 creates a new `job` directory and declines to reuse one, including after a failed
 build. A compiler failure prevents loading.
@@ -181,8 +183,9 @@ loop (`4801c848ffc9ebf8`) exited 13.
 
 ## Native loop dispatch
 
-The current PC path also resolves `translated_run_v3`. It passes a
-packed request and mutable arrays of 16 GPRs and one RFLAGS word.
+The current PC path also resolves `translated_run_v4`. It passes a
+packed request, 16 GPRs and a two-word array containing RFLAGS and
+the current RAM operand (zero for a register block).
 For loop dispatch, bits 24 and above select the catalog row, bits
 8 through 23 hold the instruction grant and the low byte holds the
 branch opcode. Checkpoint dispatch retains its v2 layout with the row
@@ -363,6 +366,49 @@ cmp "$D/replayed.osfc" "$D/direct.osfc"
 "$RUN" --ram=64 --load --steps=52000000 <"$D/replayed.osfc" >"$D/verdict"
 test "$(cat "$D/verdict")" = +
 ```
+
+### Guarded loads from paged RAM
+
+During firmware discovery a repeated RIP may begin with MOV r32 or
+r64 from a base register plus displacement followed by at least one
+register operation. A missing data translation leaves the slot free
+for later discovery. On each call the PC checks the executable page,
+live code, clock grant and data translation. Both mappings must point
+to ordinary RAM outside the ISA aperture and below active video BARs.
+The CPU declines split-page and noncanonical operands. The interpreter
+handles misses and faults, including page-table side effects.
+
+The projected entry receives a freshly read value. It cannot access
+guest RAM through the ABI. These blocks issue once, without branch
+fusion. Stores and following branches use the regular PC. The v2
+checkpoint entry refuses memory rows because it has no RAM input.
+Before dispatch the host compares 256 seeded projected results with
+the interpreter. Its test bus allows exactly one read of the expected
+width at linear 4096 and refuses writes. The base register is prepared
+so the instruction's displacement resolves to that address.
+
+To exercise this path use the same recipe above with
+[`cpu_bench --load`](../cpu-bench/#read-after-write) in place of
+`--long`. The ROM should promote its load at RIP 0x6024. Each store
+changes the operand, so the guest's final digest depends on reloading it.
+
+With Silicon 9611554, release Omega 67a11e155d7 and the 524,288-trip
+ROM, discovery stopped at step 5,017 and RIP 0x6024. Through step
+1,000,003 the host made 142,139 calls for 710,695 native instructions.
+The ordinary runner's OSFC matched with SHA-256
+`f335080303b11055b141585140ea78c843f53d70af1027e716979d5aa0e05bc1`.
+Restore and uninterrupted execution to 3,000,006 both produced
+`cfd2f45a30e73635bce1470b825edf2d185e915a4fcf59bd73a6f58874ae0d37`.
+The subsequent serial verdict was `+`.
+
+On the same host, `--load --steady --native` passed the positive
+and negative guest controls and failed the performance gate. Across
+trials 1–5 with 8,388,608 trips, median loop times were 42.416 ms
+for TCG 10.0.13 and 5,884.707 ms for the native host. These exclude
+startup and compilation. Native dispatch still returns to the PC for
+the store and branch on every iteration. See the [reset runner
+comparison](../../docs/roadmap.md#forwarding-stores-to-loads) for a
+faster implementation of this workload.
 
 ### Initial firmware verification with the v2 loop ABI
 

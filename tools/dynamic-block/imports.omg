@@ -85,7 +85,7 @@ boundary trait Kernel: |abi|::Calling<X64Calling> {
     machine run(
         request: u64,
         gpr: @mutable [u64; 16],
-        flags: @mutable [u64; 1],
+        flags: @mutable [u64; 2],
         table: @Symbol in Entry::Loaded
     ) -> u64
         reaches |unsafe|::ForeignCodeExecution;
@@ -167,11 +167,11 @@ public machine compare(
     let missing: Symbol in Entry::Loaded = Loader::lookup(handle, @stale[0]);
     let name: [u8; 14] = "translated_v2\0";
     let entry: Symbol in Entry::Loaded = Loader::lookup(handle, @name[0]);
-    let run_name: [u8; 18] = "translated_run_v3\0";
+    let run_name: [u8; 18] = "translated_run_v4\0";
     let fast: Symbol in Entry::Loaded = Loader::lookup(handle, @run_name[0]);
     let status: i32 = match {
         missing.target != (0 as address) || entry.target == (0 as address) || fast.target == (0 as address) -> 6i32,
-        _ -> verify_rows(@entry, @program.table, 0u64)
+        _ -> verify_rows(@entry, @fast, @program.table, 0u64)
     };
     let result: i32 = match {
         status != 0i32 -> status,
@@ -309,14 +309,16 @@ public machine native_step(
     length: u64,
     count: u64,
     branch: u8,
-    grant: u64
+    grant: u64,
+    loaded: u64
 ) -> u64
     reaches |unsafe|::ForeignCodeExecution
 {
     let width: u64 = |hot|::cost(count, branch);
     let request: u64 = (slot <<% 24u64) | (grant <<% 8u64) | (branch as u64);
-    mutable flags: [u64; 1];
+    mutable flags: [u64; 2];
     flags[0] = board.processor.rflags;
+    flags[1] = loaded;
     mutable gpr: [u64; 16] = board.processor.gpr;
     let steps: u64 = Kernel::run(request, @mutable gpr, @mutable flags, entry);
     let ok: bool8 = steps > 0u64 && steps <= grant && steps <= 16384u64 && width > 0u64 && steps % width == 0u64;
@@ -360,7 +362,7 @@ machine attempt(
             };
             match chosen {
                 true -> {
-                    let used: u64 = native_step(entry, @mutable actual.pc, slot, n, count, branch, grant);
+                    let used: u64 = native_step(entry, @mutable actual.pc, slot, n, count, branch, grant, 0u64);
                     match used > 0u64 && used <= 63u64 {
                         true -> {
                             actual.pc.phase = actual.pc.phase +% (used as u8);
@@ -455,8 +457,49 @@ machine measure(
     }
 }
 
+// The checkpoint-only entry has no RAM input. Exercise the same
+// projection as firmware and compare the full resulting CPU image.
+machine exercise_load(
+    fast: @Symbol in Entry::Loaded,
+    slot: u64,
+    row: @|catalog|::Block,
+    board: @mutable |oracle|::Board,
+    remaining: u64
+) -> bool8
+    terminates by remaining
+    reaches |unsafe|::ForeignCodeExecution
+{
+    mutable expected: |cpu|::Cpu = |cpu|::create(0u64);
+    let seed: u64 = remaining *% 0x9E3779B97F4A7C15u64;
+    |oracle|::seed(@mutable expected, 0u64, seed);
+    expected.rflags = 2u64 | (seed & 0x10ed5u64);
+    expected.retired = 0xffffffffffffffffu64 -% remaining;
+    expected.gpr[(row.load_base & 15u8) as u64] = 4096u64 -% row.load_offset;
+    board.width = row.load_width;
+    board.value = match row.load_width == 4u8 {
+        true -> seed & 0xffffffffu64,
+        false -> seed
+    };
+    mutable pc: |pc|::Pc = |pc|::power_on_with_ram(64u64);
+    pc.processor = expected;
+    let count: u64 = row.count;
+    let used: u64 = native_step(fast, @mutable pc, slot, row.length, count, 0u8, count, board.value);
+    mutable actual: [u8; 2048];
+    mutable reference: [u8; 2048];
+    let ok: bool8 = count > 0u64 && used == count && |oracle|::interpret(@mutable expected, board, count, row.length) && board.width == 0u8 && |save|::save(
+        @expected,
+        @mutable reference[..]
+    ) == |save|::Status::Ok && |save|::save(@pc.processor, @mutable actual[..]) == |save|::Status::Ok && |slice|::bytes_equal(@reference[..], @actual[..]);
+    transition {
+        !ok -> false,
+        remaining == 0u64 -> true,
+        _ -> exercise_load(fast, slot, row, board, remaining - 1u64)
+    }
+}
+
 machine verify_rows(
     entry: @Symbol in Entry::Loaded,
+    fast: @Symbol in Entry::Loaded,
     table: @|catalog|::Table,
     slot: u64
 ) -> i32
@@ -468,10 +511,15 @@ machine verify_rows(
         true -> {
             let n: u64 = table.rows[slot].length;
             let count: u64 = table.rows[slot].count;
-            mutable board: |oracle|::Board = |oracle|::Board { bytes: table.rows[slot].bytes };
+            mutable board: |oracle|::Board = |oracle|::Board { bytes: table.rows[slot].bytes, .. };
             match {
                 n == 0u64 || n > 64u64 || count == 0u64 || count > 16u64 -> 7i32,
                 !rejects(entry, slot, @board.bytes, n, count) -> 7i32,
+                table.rows[slot].load_width != 0u8 ->
+                    match exercise_load(fast, slot, @table.rows[slot], @mutable board, 255u64) {
+                        true -> 0i32,
+                        false -> 8i32
+                    },
                 !exercise(entry, slot, @mutable board, n, count, 255u64) -> 8i32,
                 _ -> 0i32
             }
@@ -480,7 +528,7 @@ machine verify_rows(
     };
     transition {
         status != 0i32 -> status,
-        slot < |catalog|::CAPACITY && slot +% 1u64 < table.size -> verify_rows(entry, table, slot + 1u64),
+        slot < |catalog|::CAPACITY && slot +% 1u64 < table.size -> verify_rows(entry, fast, table, slot + 1u64),
         _ -> 0i32
     }
 }

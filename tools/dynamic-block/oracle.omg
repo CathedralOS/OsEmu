@@ -2,9 +2,11 @@ use {silicon_core}/bus.omg;
 use {silicon_core}/fault.omg;
 use {silicon_x86}/cpu.omg;
 
-// A fault-only data bus makes accidental memory accesses observable.
+// The optional operand permits exactly one read at the seeded address.
 public data Board {
     bytes: [u8; 64];
+    width: u8;
+    value: u64;
 }
 Fetch satisfies |bus|::HardwareBus64<Board> {
     machine read64(
@@ -14,7 +16,16 @@ Fetch satisfies |bus|::HardwareBus64<Board> {
         reaches none
     {
         let p: u64 = access.address;
+        let operand: bool8 = access.kind == |bus|::BusAccessKind::DataRead && p == 4096u64 && ((board.width == 4u8 && access.width == |bus|::BusWidth::Word32)
+            || (board.width == 8u8 && access.width == |bus|::BusWidth::Doubleword64));
+        match operand {
+            true -> {
+                board.width = 0u8;
+            },
+            false -> {}
+        };
         transition {
+            operand -> |bus|::ok_read64(board.value, 0u32),
             access.kind != |bus|::BusAccessKind::InstructionFetch -> |bus|::fault_read64(|fault|::HardwareFaultKind::UnmappedRead, 0u64, 0u32),
             p < 64u64 && access.width == |bus|::BusWidth::Byte8 -> |bus|::ok_read64(board.bytes[p] as u64, 0u32),
             _ -> |bus|::fault_read64(|fault|::HardwareFaultKind::UnmappedInstructionFetch, 0u64, 0u32)

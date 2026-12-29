@@ -49,6 +49,9 @@ These hexadecimal totals count successful calls and guest steps
 inside them, including the first instruction. They are independent
 of the sample interval and reset on restore.
 
+See [progress-time](../../tools/progress-time/) to measure wall time
+between reset reports from a separate process.
+
 These are snapshots before the next instruction. A match does not
 guarantee that the processor will use the entry. Interrupts, TLB
 checks or device mappings may still change the execution path. Cache

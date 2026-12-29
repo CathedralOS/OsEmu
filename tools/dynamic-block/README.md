@@ -251,6 +251,42 @@ noise was substantial.
 | 64-bit ADD, DEC, JNZ | 2,891 / 3,002 | 36.023, 34.511, 45.965 | 4.109, 2.486, 8.428 | 8.77× |
 | 32-bit ADD, XOR, DEC, JNZ | 3,748 / 4,002 | 39.916, 38.344, 51.380 | 5.137, 4.221, 7.712 | 7.77× |
 
+### Address arithmetic sampled in Debian
+
+With Silicon 87024d0, Omega 67a11e155d7 and the OsEmu 36593e4
+host, all eight host comparisons passed. Use a fresh directory per
+command as above. The first input is MOV, SHL and LEA from the
+[Debian partitioner profile](../../docs/debian.md#starting-the-partitioner).
+The other two put that sequence inside a synthetic loop which adds
+R14 to RAX, decrements RCX and branches back on JNZ.
+
+```sh
+./host/x86_dynamic 4c89ea48c1e2044c8db40a00300000
+./host/x86_dynamic --pc b9640000004c89ea48c1e2044c8db40a003000004c01f048ffc975e9f4
+./host/x86_dynamic --time b9800200004c89ea48c1e2044c8db40a003000004c01f048ffc975e9f4
+```
+
+The standalone module matched 256 interpreter checkpoints. Inputs
+`488d0500000000` (RIP-relative), `8dc0` (register ModRM) and
+`4c8db40a003000` (truncated) exited 2. Reusing the job exited 3.
+The 100-trip PC promoted RIP 5 at step 7. Ten native calls retired
+540 of 602 steps and passed the intermediate, restore and HLT checks.
+
+Run the 640-trip timed case three times on CPU 0. Each guest retired
+3,474 of 3,842 steps in 60 native calls. The 64 measured pairs per
+invocation yielded the following totals. Other guests shared the
+host quota, with 105 additional throttled periods.
+
+| Run | Ordinary ms | Translated ms | Whole invocation s |
+| --- | ---: | ---: | ---: |
+| 1 | 184.468 | 27.691 | 9.123 |
+| 2 | 195.927 | 40.543 | 9.606 |
+| 3 | 199.253 | 39.740 | 9.136 |
+
+The median paired speedup was 5.01× after compilation. Whole
+invocations include compilation, loading, verification and both
+execution modes. The reset runner does not use this loader.
+
 ## Multi-block replay
 
 In a fresh private working directory prepared as above, run a program

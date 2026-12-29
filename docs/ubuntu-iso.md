@@ -430,6 +430,14 @@ Subiquity services subsequently appeared active in `snap services`.
 The shell checks alone establish neither installer acceptance nor
 seed discovery in OsEmu.
 
+On the same no-NIC QEMU run, Subiquity reached the language screen
+with a warning that cloud-init had timed out after ten minutes. On
+tty2, `cloud-init status` later returned `done`. Only casper-md5check
+and fwupd-refresh were listed by `systemctl list-jobs`. The installer
+had no /autoinstall.yaml. Record seed discovery, cloud-init completion
+and installer acceptance separately when comparing OsEmu with TCG.
+The warning alone does not identify which stage caused the delay.
+
 ## Measure descending byte transfers
 
 During this stock BIOS boot, samples after the Enter key clustered at

@@ -75,10 +75,16 @@ machine bootstrap_slice<'m>(
     reaches |process|::StandardError
 {
     |cold|::advance(board, memory);
-    let event: |pc|::Event = bootstrap(state, board, memory);
-    let steps: u64 = done + 1u64;
+    let result: |pc|::Advance = bootstrap(state, board, memory, limit - done);
+    let event: |pc|::Event = result.event;
+    let steps: u64 = done +% result.steps;
     transition {
-        event in |pc|::Event::Continue && !state.long_mode && !memory.cores.dual && steps < limit -> bootstrap_slice(state, board, memory, limit, steps),
+        result.steps == 0u64 || result.steps > limit - done -> |pc|::Advance {
+                event: |pc|::Event::Stop { reason: |cpu|::Exit::Budget },
+                steps: done
+            },
+        event in |pc|::Event::Continue && !state.long_mode && !memory.cores.dual && steps > done && steps < limit ->
+            bootstrap_slice(state, board, memory, limit, steps),
         _ -> |pc|::Advance { event: event, steps: steps }
     }
 }
@@ -112,11 +118,82 @@ public machine restart<'m>(
     ok
 }
 
+// Only Silicon decides which instructions can share the fetched bytes.
+// A mapping change or a device access that revokes the interval must
+// return to the board before another word is fetched.
+machine unpaged<'m>(
+    state: @mutable |reset|::State,
+    memory: @mutable |cold|::System<'m>,
+    limit: u64,
+    done: u64
+) -> |cpu|::Window
+    requires done < limit
+    ensures result.steps > 0u64 && result.steps <= limit
+    terminates by limit - done
+    reaches none
+{
+    mutable word: u64 = 0u64;
+    mutable second: u64 = 0u64;
+    let address: u64 = |reset|::linear(@$state);
+    let available: bool8 = |cold|::bootstrap_word(@$memory, address, @mutable word);
+    let budget: u64 = limit - done;
+    let pair: bool8 = available && budget >= 2u64 && (address & 4095u64) <= 4080u64 && |reset|::wants_pair(state, word, budget) && |cold|::bootstrap_word(
+        @$memory,
+        address +% 8u64,
+        @mutable second
+    );
+    let run: |cpu|::Window = fetch(state, memory, word, second, available, pair, budget);
+    let steps: u64 = done + run.steps;
+    transition {
+        steps < limit && run.reason in |cpu|::Exit::Budget && memory.deferred != 0u64 && !state.long_mode && !state.cpu.paged ->
+            unpaged(state, memory, limit, steps),
+        _ -> |cpu|::Window { reason: run.reason, steps: steps }
+    }
+
+    machine fetch(
+        state: @mutable |reset|::State,
+        memory: @mutable |cold|::System<'m>,
+        word: u64,
+        second: u64,
+        available: bool8,
+        pair: bool8,
+        budget: u64
+    ) -> |cpu|::Window
+        requires budget > 0u64
+        ensures result.steps > 0u64 && result.steps <= budget
+        reaches none
+    {
+        transition pair {
+            true -> |reset|::prefetched_pair::<|cold|::System<'m>,
+            |cold|::SystemBus::<'m>>(state, memory, word, second, budget), false -> single(state, memory, word, available)
+        }
+    }
+
+    machine single(
+        state: @mutable |reset|::State,
+        memory: @mutable |cold|::System<'m>,
+        word: u64,
+        available: bool8
+    ) -> |cpu|::Window
+        ensures result.steps == 1u64
+        reaches none
+    {
+        let reason: |cpu|::Exit = match available {
+            true -> |reset|::prefetched::<|cold|::System<'m>,
+            |cold|::SystemBus::<'m>>(state, memory, word), false -> |reset|::run::<|cold|::System<'m>,
+            |cold|::SystemBus::<'m>>(state, memory, 1u64)
+        };
+        |cpu|::Window { reason: reason, steps: 1u64 }
+    }
+}
+
 machine bootstrap<'m>(
     state: @mutable |reset|::State,
     board: @mutable |pc|::Pc,
-    memory: @mutable |cold|::System<'m>
-) -> |pc|::Event
+    memory: @mutable |cold|::System<'m>,
+    limit: u64
+) -> |pc|::Advance
+    requires limit > 0u64
     reaches |process|::StandardError
 {
     let legacy: bool8 = (state.efer & 0x400u64) == 0u64;
@@ -125,8 +202,7 @@ machine bootstrap<'m>(
     let ready: bool8 = legacy && |cpu|::interrupt_ready(@state.cpu);
     let local: bool8 = ready && |lapic|::pending(@memory.local);
     let pic: bool8 = ready && memory.cores.active == 0u8 && |ports|::interrupt(@board.devices);
-    mutable word: u64 = 0u64;
-    let issued: |cpu|::Exit = match {
+    let window: |cpu|::Window = match {
         nmi || local || pic -> {
             let vector: u8 = match {
                 nmi -> {
@@ -138,14 +214,22 @@ machine bootstrap<'m>(
                 _ -> |ports|::acknowledge(@mutable board.devices)
             };
             let ip: u64 = state.cpu.rip;
-            |reset|::interrupt::<|cold|::System<'m>, |cold|::SystemBus::<'m>>(state, memory, vector, 2u8, ip, false)
+            let reason: |cpu|::Exit = |reset|::interrupt::<|cold|::System<'m>, |cold|::SystemBus::<'m>>(state, memory, vector, 2u8, ip, false);
+            |cpu|::Window { reason: reason, steps: 1u64 }
         },
-        state.cpu.paged -> |reset|::paged_step::<|cold|::System<'m>,
-        |cold|::SystemBus::<'m>, |cold|::Code::<'m>>(state, memory), |cold|::bootstrap_word(@$memory, |reset|::linear(@$state), @mutable word) ->
-            |reset|::prefetched::<|cold|::System<'m>,
-        |cold|::SystemBus::<'m>>(state, memory, word), _ -> |reset|::run::<|cold|::System<'m>,
-        |cold|::SystemBus::<'m>>(state, memory, 1u64)
+        state.cpu.paged -> {
+            let reason: |cpu|::Exit = |reset|::paged_step::<|cold|::System<'m>, |cold|::SystemBus::<'m>, |cold|::Code::<'m>>(state, memory);
+            |cpu|::Window { reason: reason, steps: 1u64 }
+        },
+        _ -> {
+            let count: u64 = |cold|::bootstrap_budget(@$board, memory, limit);
+            let run: |cpu|::Window = unpaged(state, memory, count, 0u64);
+            memory.deferred = 0u64;
+            board.phase = board.phase +% ((run.steps -% 1u64) as u8);
+            run
+        }
     };
+    let issued: |cpu|::Exit = window.reason;
     // A fault saves the unretired instruction's IP. Report any failure
     // during delivery to the runner rather than recursively re-entering.
     let reason: |cpu|::Exit = match legacy && !nmi && !local && !pic && (issued in |cpu|::Exit::PageFault || issued in |cpu|::Exit::GeneralProtection
@@ -196,7 +280,7 @@ machine bootstrap<'m>(
             outcome
         }
     };
-    event
+    |pc|::Advance { event: event, steps: window.steps }
 }
 
 // Physical RAM and firmware only. Never dispatch a read to MMIO or

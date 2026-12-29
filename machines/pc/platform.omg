@@ -119,6 +119,18 @@ machine ordinary<'m>(
         || ((system.video.framebuffer == 0u64 || end <= system.video.framebuffer) && (system.video.mmio == 0u64 || end <= system.video.mmio)))
 }
 
+// Conventional RAM below the ISA aperture cannot overlap flash, the
+// A20 discontinuity or PCI devices other than the movable VGA BARs.
+// Reserve a full word so even a partial overlap takes the bus path.
+machine conventional<'m>(
+    system: @System<'m>,
+    address: u64
+) -> bool8
+    reaches none
+{
+    address <= 0xA0000u64 - 8u64 && system.memory.ram.base == 0u64 && !|vga|::claims(@system.video, address, 8u8)
+}
+
 // Read the current bytes on every hit, including after PAM or VGA changes.
 // Unshadowed ISA and VARS still require the normal bus decoder.
 public machine bootstrap_word<'m>(
@@ -128,7 +140,7 @@ public machine bootstrap_word<'m>(
 ) -> bool8
     reaches none
 {
-    let low: bool8 = (address <= 0xA0000u64 - 8u64 || |physical|::shadow_word(@system.memory, address)) && !|vga|::claims(@system.video, address, 8u8);
+    let low: bool8 = conventional(system, address) || (|physical|::shadow_word(@system.memory, address) && !|vga|::claims(@system.video, address, 8u8));
     let safe: bool8 = system.memory.ram.base == 0u64 && (low || ordinary(system, address));
     let offset: u64 = address -% (TOP -% system.memory.rom.code.length);
     let flash_code: bool8 = address >= TOP - |flash|::MAX_SIZE && address < TOP && address >= code_base(system);
@@ -308,7 +320,7 @@ public machine read<'m>(
     let size: u8 = width_bytes(access.width);
     let address: u64 = access.address;
     let result: |bus|::BusReadResult64 = match {
-        ordinary(system, address) -> |mem|::read(@system.memory.ram, access),
+        ordinary(system, address) || conventional(system, address) -> |mem|::read(@system.memory.ram, access),
         high(system, address) -> |mem|::read(@system.memory.ram, high_access(access)),
         address >= TOP - |flash|::MAX_SIZE && address < TOP && address >= code_base(system) -> |flash|::read(@system.memory.rom, access),
         tpm_probe(access, size) -> {
@@ -415,7 +427,7 @@ public machine write<'m>(
     let size: u8 = width_bytes(access.width);
     let address: u64 = access.address;
     let result: |bus|::BusWriteResult = match {
-        ordinary(system, address) -> |mem|::write(@mutable system.memory.ram, access, value),
+        ordinary(system, address) || conventional(system, address) -> |mem|::write(@mutable system.memory.ram, access, value),
         high(system, address) -> |mem|::write(@mutable system.memory.ram, high_access(access), value),
         touches(|ioapic|::BASE, address, size) -> {
             settle(system);
@@ -617,8 +629,8 @@ Clock<'m> satisfies |cpu|::WindowClock<System<'m>> {
 }
 
 // The range can include both banks only when no enabled VGA aperture
-// intersects low RAM. Reject the entire PCI hole here, even if a TLB
-// entry translates to a page inside the enclosing window. advance()
+// intersects low RAM. Reject the ISA aperture and PCI hole here, even if
+// a TLB entry translates inside the enclosing window. advance()
 // disables this range for masked A20 and nonzero RAM bases. PCI and
 // A20 writes end the active slice before another transfer can occur.
 BankedRam<'m> satisfies |cpu|::CodeMemory<System<'m>> {
@@ -630,7 +642,8 @@ BankedRam<'m> satisfies |cpu|::CodeMemory<System<'m>> {
         reaches none
     {
         transition {
-            address <= |physical|::LOW_END - 8u64 -> |pc|::fetch_word(@board.memory.ram.data_bytes[..], address, value),
+            address <= 0xA0000u64 - 8u64 || (address >= 0x100000u64 && address <= |physical|::LOW_END - 8u64) ->
+                |pc|::fetch_word(@board.memory.ram.data_bytes[..], address, value),
             address >= TOP -> |pc|::fetch_word(@board.memory.ram.data_bytes[..], address -% (TOP - |physical|::LOW_END), value),
             _ -> false
         }
@@ -645,7 +658,8 @@ BankedRam<'m> satisfies |cpu|::CodeMemory<System<'m>> {
         reaches none
     {
         transition {
-            address <= |physical|::LOW_END - 8u64 -> |pc|::store_word(board.memory.ram.data_bytes, address, width, value),
+            address <= 0xA0000u64 - 8u64 || (address >= 0x100000u64 && address <= |physical|::LOW_END - 8u64) ->
+                |pc|::store_word(board.memory.ram.data_bytes, address, width, value),
             address >= TOP -> |pc|::store_word(board.memory.ram.data_bytes, address -% (TOP - |physical|::LOW_END), width, value),
             _ -> false
         }
@@ -715,7 +729,8 @@ public Code<'m> satisfies |cpu|::CodeMemory<System<'m>> {
         let ram: u64 = address -% board.memory.ram.base;
         let offset: u64 = address -% (TOP -% board.memory.rom.code.length);
         let result: bool8 = match {
-            ordinary(board, address) && address >= board.memory.ram.base -> |pc|::fetch_word(@board.memory.ram.data_bytes[..], ram, value),
+            (ordinary(board, address) && address >= board.memory.ram.base) || conventional(board, address) ->
+                |pc|::fetch_word(@board.memory.ram.data_bytes[..], ram, value),
             high(board, address) -> |pc|::fetch_word(@board.memory.ram.data_bytes[..], address -% (TOP - |physical|::LOW_END), value),
             address >= TOP - |flash|::MAX_SIZE && address < TOP && address >= code_base(board) -> |pc|::fetch_word(board.memory.rom.code, offset, value),
             _ -> false
@@ -1199,7 +1214,7 @@ public machine advance<'m>(
             board.processor.code_cache.ram_end = TOP;
         },
         false -> {
-            board.processor.code_cache.ram_start = 0x100000u64;
+            board.processor.code_cache.ram_start = 0u64;
             board.processor.code_cache.ram_end = match system.memory.ram.base == 0u64 && !system.memory.mask_a20 {
                 true -> ram_window(@system.video, system.memory.ram.data_bytes.length),
                 false -> 0u64
@@ -1399,6 +1414,35 @@ public machine active_cached<'m>(
     }
 }
 
+// Called after advance and synchronize, before a single CPU executes
+// unpaged code. No PIC request may be pending, even if IF is clear
+// (a guest STI could expose it). Stop before the low phase wraps.
+// The timers are stopped, so deferred stays at one until MMIO cancels
+// the window via settle. Each port exit returns to normal dispatch.
+public machine bootstrap_budget<'m>(
+    board: @|pc|::Pc,
+    system: @mutable System<'m>,
+    limit: u64
+) -> u64
+    requires limit > 0u64
+    ensures result > 0u64 && result <= limit && result <= 64u64
+    reaches none
+{
+    let quiet: bool8 = limit > 1u64 && !system.cores.dual && board.phase < 63u8 && !system.timer.enabled && system.local.current == 0u32 && !system.local.nmi_pending
+        && system.local.requested == 0u8 && system.io.ready == 0u32 && !|ports|::interrupt(@board.devices);
+    let room: u64 = 64u64 -% (board.phase as u64);
+    system.deferred = match quiet {
+        true -> 1u64,
+        false -> 0u64
+    };
+    transition {
+        !quiet -> 1u64,
+        room > 0u64 && room <= 64u64 && room < limit -> room,
+        limit <= 64u64 -> limit,
+        _ -> 1u64
+    }
+}
+
 // Both CPUs are idle. Stop at either local timer, an HPET edge, a PIT
 // boundary or an external event. The scheduler owns both TSCs and the
 // inactive LAPIC, as for a normal instruction slice.
@@ -1498,7 +1542,7 @@ machine issue<'m>(
             |cpu|::Window { reason: exit, steps: 1u64 }
         },
         // Only the RAM window shares a code/data view.
-        board.processor.code_cache.ram_start == 0x100000u64 -> |cpu|::run_clocked_cached::<System<'m>,
+        board.processor.code_cache.ram_start == 0u64 -> |cpu|::run_clocked_cached::<System<'m>,
         SystemBus::<'m>, BankedRam::<'m>, Clock::<'m>>(@mutable board.processor, system, budget - done, true, extra), _ -> |cpu|::run_clocked_split::<System<'m>,
         SystemBus::<'m>, HighCode::<'m>, FlashData::<'m>, Clock::<'m>>(@mutable board.processor, system, budget - done, extra)
     };

@@ -297,8 +297,15 @@ machine test_bootstrap_word_routing()
     system.video.mmio = 4096u64;
     expect(!|cold|::bootstrap_word(@system, 4095u64, @mutable word));
     expect(|cold|::bootstrap_word(@system, 4088u64, @mutable word));
+    let cross: |bus|::BusAccess64 = transaction(4095u64, |bus|::BusWidth::Halfword16);
+    expect(|cold|::write(@mutable system, cross, 0xABCDu64).fault_kind != |fault|::HardwareFaultKind::None);
     system.video.command = 0u32;
     expect(|cold|::bootstrap_word(@system, 4095u64, @mutable word));
+    expect(word == 0x90FAu64);
+    system.memory.mask_a20 = true;
+    expect(|cold|::write(@mutable system, cross, 0xABCDu64).fault_kind == |fault|::HardwareFaultKind::None);
+    expect(|cold|::read(@mutable system, cross).value == 0xABCDu64);
+    expect(|cold|::bootstrap_word(@system, 4095u64, @mutable word) && word == 0xABCDu64);
     system.memory.ram.base = 0x1000u64;
     expect(!|cold|::bootstrap_word(@system, 4095u64, @mutable word));
 }
@@ -399,6 +406,39 @@ machine test_cold_atomic_pair_routing()
         board.processor.gpr[7] = address;
         |cpu|::run::<|cold|::System<'m>, |cold|::SystemBus::<'m>>(@mutable board.processor, system, 1u64)
     }
+}
+
+machine test_clocked_conventional_ram()
+    satisfies BusTests::run
+{
+    mutable low: LowPages = LowPages { .. };
+    mutable storage: ColdStorage = ColdStorage { .. };
+    storage.rom[4080] = 0xEAu8;
+    mutable system: |cold|::System = fixture(@mutable storage);
+    system.memory.ram = |mem|::Ram { base: 0u64, data_bytes: @mutable low.ram[..] };
+    mutable board: |pc|::Pc = |pc|::power_on();
+    // Identity-mapped MOV rax,[rsi] / JMP back, both pages below 640 KiB.
+    write_mmio(@mutable system, 0u64, 0x1003u64);
+    write_mmio(@mutable system, 0x1000u64, 0x83u64);
+    write_mmio(@mutable system, 0x6000u64, 0xEB068B48u64);
+    write_mmio(@mutable system, 0x6004u64, 0xFBu64);
+    write_mmio(@mutable system, 0x7000u64, 0xABCDu64);
+    board.processor.rip = 0x6000u64;
+    board.processor.gpr[6] = 0x7000u64;
+    board.processor.paged = true;
+    board.processor.code_cache.enabled = true;
+    |cpu|::set_tlb(@mutable board.processor, true);
+    let warm: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 8u64);
+    expect(warm.steps == 8u64 && board.processor.gpr[0] == 0xABCDu64 && board.processor.code_cache.ram_start == 0u64);
+    // The ISA alias still reads flash, including on a warm data TLB hit.
+    board.processor.gpr[6] = 0xFFFF0u64;
+    let rom: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 4u64);
+    expect(rom.steps == 4u64 && board.processor.gpr[0] == 0xEAu64);
+    system.video.command = 2u32;
+    system.video.mmio = 0x6000u64;
+    let hidden: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 2u64);
+    expect(hidden.steps == 1u64 && hidden.event in |pc|::Event::Stop && hidden.event.reason in |cpu|::Exit::BusFault);
+    expect(board.processor.rip == 0x6000u64 && board.processor.retired == 12u64);
 }
 
 machine test_low_window_bar_remap()
@@ -1621,6 +1661,40 @@ machine write_mmio<'m>(
 {
     let result: |bus|::BusWriteResult = |cold|::write(system, transaction(address, |bus|::BusWidth::Word32), value);
     expect(result.fault_kind == |fault|::HardwareFaultKind::None);
+}
+
+machine test_bootstrap_clock_boundaries()
+    satisfies BusTests::run
+{
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    mutable board: |pc|::Pc = |pc|::power_on();
+    expect(|cold|::bootstrap_budget(@board, @mutable system, 7u64) == 7u64);
+    expect(system.deferred == 1u64);
+    // Even a masked timer write ends the window before another attempt.
+    write_mmio(@mutable system, 0xfee00380u64, 128u64);
+    expect(system.deferred == 0u64 && system.local.current == 128u32);
+    expect(|cold|::bootstrap_budget(@board, @mutable system, 64u64) == 1u64);
+    system.local.current = 0u32;
+    board.phase = 61u8;
+    expect(|cold|::bootstrap_budget(@board, @mutable system, 64u64) == 3u64);
+    board.phase = 63u8;
+    expect(|cold|::bootstrap_budget(@board, @mutable system, 64u64) == 1u64);
+    board.phase = 0u8;
+    system.cores.dual = true;
+    expect(|cold|::bootstrap_budget(@board, @mutable system, 64u64) == 1u64);
+    system.cores.dual = false;
+    system.local.nmi_pending = true;
+    expect(|cold|::bootstrap_budget(@board, @mutable system, 64u64) == 1u64);
+    system.local.nmi_pending = false;
+    board.devices.pic.primary.mask = 0u8;
+    _ = |pic|::set_irq(@mutable board.devices.pic, 1u8, true);
+    expect(|cold|::bootstrap_budget(@board, @mutable system, 64u64) == 1u64);
+    board.devices.pic.primary.mask = 0xffu8;
+    expect(|cold|::bootstrap_budget(@board, @mutable system, 100u64) == 64u64);
+    write_mmio(@mutable system, 0xfed00010u64, 1u64);
+    expect(system.deferred == 0u64 && system.timer.enabled);
+    expect(|cold|::bootstrap_budget(@board, @mutable system, 64u64) == 1u64);
 }
 
 machine scaled_pit_and_wake()

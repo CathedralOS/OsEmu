@@ -66,7 +66,7 @@ an in-memory DHCPv4, DNS, ARP and ICMP peer. Cold PCs can use VirtIO
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `e8a6093` or newer for the processors and checkpoints.
+directories. Use Silicon `24eafe3` or newer for the processors and checkpoints.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```
@@ -198,6 +198,9 @@ bootstrap. The headless command starts at the kernel's first IRETQ.
 The reset runner executes the entire ROM, including that bootstrap.
 The [boot benchmark](tools/boot-bench/) checks three reset ROMs against
 QEMU TCG and times two OsEmu builds through the first ISOLINUX prompt.
+The [CPU benchmark](tools/cpu-bench/) measures sustained arithmetic and
+RAM access in protected and long mode. See the [roadmap](docs/roadmap.md)
+for results, guest coverage and the next compatibility checks.
 
 The PC integration suite also runs a guest that remaps the PICs, programs
 the PIT with Cathedral's divisor, halts, and services eight interrupts.

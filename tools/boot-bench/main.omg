@@ -1,4 +1,7 @@
 use prompt.omg;
+use {osemu_boot_markers}/markers.omg;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
 use {system}/arguments/arguments.omg as args;
 use {omega}/language/core/authority/filesystem_authority.omg as access;
 use {omega}/language/core/authority/process_authority.omg as proc;
@@ -19,13 +22,15 @@ data Sample {
     micros: u64;
 }
 
-// Empty expected output selects the timed ISOLINUX prompt. The short
+// Cathedral checks the entire cold transcript. Otherwise an empty
+// expectation selects the timed ISOLINUX prompt and the short
 // ROMs instead require exact serial output through EOF and a debug exit.
 machine measure(
     exe: @[u8],
     argv: @[@[u8]],
     bios: @[u8],
     expected: @[u8],
+    cathedral: bool8,
     sample: @mutable Sample
 ) -> bool8
     blocks?
@@ -38,6 +43,7 @@ machine measure(
         stdout: |cp|::StreamMode::Pipe,
         stderr: |cp|::StreamMode::Null
     };
+    let prompt_mode: bool8 = !cathedral && expected.length == 0u64;
     let start: |time|::Instant = |time|::instant_now();
     let spawned: |cp|::SpawnOutcome = blocks? |cp|::ConsoleProcessService::spawn(exe, argv, "", @env[..], streams);
     let ok: bool8 = match spawned {
@@ -46,7 +52,7 @@ machine measure(
             let sent: bool8 = blocks? send(@child.stdin, bios);
             _ = |cp|::ConsoleProcessService::close_writer(child.stdin);
             let length: u64 = match sent {
-                true -> blocks? collect(@child.stdout, sample, 0u64, expected.length == 0u64),
+                true -> blocks? collect(@child.stdout, sample, 0u64, prompt_mode),
                 false -> 0u64
             };
             let duration: |time|::Duration = |time|::elapsed_since(start);
@@ -58,15 +64,15 @@ machine measure(
                 true -> 33u32,
                 false -> 0u32
             };
-            let success: bool8 = match (reference && expected.length == 0u64) || length == 0u64 {
+            let success: bool8 = match (reference && prompt_mode) || length == 0u64 {
                 true -> {
                     _ = blocks? |cp|::ConsoleProcessService::terminate(child.process);
                     length > 0u64
                 },
                 false -> {
                     let result: |cp|::WaitOutcome = blocks? |cp|::ConsoleProcessService::wait(child.process);
-                    result in |cp|::WaitOutcome::Ok && result.status in |cp|::ExitStatus::Exited && result.status.code == code && (expected.length == 0u64
-                        || (length <= 4096u64 && |slice|::bytes_equal(@sample.serial[..length], expected)))
+                    result in |cp|::WaitOutcome::Ok && result.status in |cp|::ExitStatus::Exited && result.status.code == code && length <= 4096u64
+                        && verified(@sample.serial[..length], expected, cathedral, reference)
                 }
             };
             success
@@ -110,13 +116,15 @@ machine check_rom(
     ];
     let args: [@[u8]; 1] = ["--steps=20000"];
     mutable sample: Sample = Sample { .. };
-    read in |fs|::IoResult::Ok && read.count == 65536u64 && (blocks? measure("build/bench/qemu", @qemu[..], "", expected, @mutable sample)) && (blocks? measure(
-        "build/bench/baseline",
+    read in |fs|::IoResult::Ok && read.count == 65536u64 && (blocks? measure("build/bench/qemu", @qemu[..], "", expected, false, @mutable sample))
+        && (blocks? measure("build/bench/baseline", @args[..], @rom[..65536u64], expected, false, @mutable sample)) && (blocks? measure(
+        "build/bench/candidate",
         @args[..],
         @rom[..65536u64],
         expected,
+        false,
         @mutable sample
-    )) && (blocks? measure("build/bench/candidate", @args[..], @rom[..65536u64], expected, @mutable sample))
+    ))
 }
 
 machine number(
@@ -204,8 +212,8 @@ machine benchmark(
         single[4]
     ];
     transition dual {
-        true -> blocks? trials(bios, @qargs[..], @pair[..], 0u64),
-        false -> blocks? trials(bios, @qargs[..20], @single[..], 0u64)
+        true -> blocks? trials(bios, @qargs[..], @pair[..], false, 0u64),
+        false -> blocks? trials(bios, @qargs[..20], @single[..], false, 0u64)
     }
 }
 
@@ -213,6 +221,7 @@ machine trials(
     bios: @[u8],
     reference_args: @[@[u8]],
     args: @[@[u8]],
+    cathedral: bool8,
     index: u64
 ) -> bool8
     requires index <= 7u64
@@ -223,22 +232,24 @@ machine trials(
     mutable qemu: Sample = Sample { .. };
     mutable baseline: Sample = Sample { .. };
     mutable candidate: Sample = Sample { .. };
-    let reference: bool8 = blocks? measure("build/bench/qemu", reference_args, "", "", @mutable qemu);
+    let reference: bool8 = blocks? measure("build/bench/qemu", reference_args, "", "", cathedral, @mutable qemu);
     let passed: bool8 = match index % 2u64 == 0u64 {
         true ->
-            reference && (blocks? measure("build/bench/baseline", args, bios, "", @mutable baseline)) && (blocks? measure(
+            reference && (blocks? measure("build/bench/baseline", args, bios, "", cathedral, @mutable baseline)) && (blocks? measure(
                 "build/bench/candidate",
                 args,
                 bios,
                 "",
+                cathedral,
                 @mutable candidate
             )),
         false ->
-            reference && (blocks? measure("build/bench/candidate", args, bios, "", @mutable candidate)) && (blocks? measure(
+            reference && (blocks? measure("build/bench/candidate", args, bios, "", cathedral, @mutable candidate)) && (blocks? measure(
                 "build/bench/baseline",
                 args,
                 bios,
                 "",
+                cathedral,
                 @mutable baseline
             ))
     };
@@ -257,32 +268,103 @@ machine trials(
     |console|::Console::write_line("");
     transition {
         !passed || changed != 0u64 -> false,
-        index < 7u64 -> blocks? trials(bios, reference_args, args, index + 1u64),
+        index < 7u64 && (!cathedral || index < 3u64) -> blocks? trials(bios, reference_args, args, cathedral, index + 1u64),
         _ -> true
     }
+}
+
+machine verified(
+    serial: @[u8],
+    expected: @[u8],
+    cathedral: bool8,
+    reference: bool8
+) -> bool8
+    reaches none
+{
+    let profile: |markers|::Profile = match reference {
+        true -> |markers|::Profile::ColdTcg,
+        false -> |markers|::Profile::Cold
+    };
+    let result: bool8 = match {
+        cathedral -> |markers|::verify(profile, serial).status == |markers|::Status::Passed,
+        _ -> expected.length == 0u64 || |slice|::bytes_equal(serial, expected)
+    };
+    result
+}
+
+machine kernel(
+) -> bool8
+    blocks?
+    terminates?
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |proc|::StandardOutput + |proc|::StandardError + |launch|::ProgramLaunch + |time_host|::TimeHost + |vm|::OsPageMemory
+{
+    let qemu: [@[u8]; 25] = [
+        "-machine",
+        "pc,accel=tcg,smm=off",
+        "-cpu",
+        "Haswell",
+        "-m",
+        "256",
+        "-nic",
+        "none",
+        "-vga",
+        "std",
+        "-display",
+        "none",
+        "-serial",
+        "stdio",
+        "-monitor",
+        "none",
+        "-no-reboot",
+        "-device",
+        "isa-debug-exit,iobase=0xf4,iosize=4",
+        "-drive",
+        "if=pflash,format=raw,readonly=on,file=build/bench/code.fd",
+        "-drive",
+        "if=pflash,format=raw,snapshot=on,file=build/bench/vars.fd",
+        "-drive",
+        "file=build/bench/kernel.raw,if=ide,index=0,format=raw,snapshot=on"
+    ];
+    let emulator: [@[u8]; 4] = [
+        "--ram=256",
+        "--steps=3000000000",
+        "build/bench/vars.fd",
+        "build/bench/kernel.raw"
+    ];
+    let ok: bool8 = match |pages|::allocate_bytes(3653633u64) {
+        |pages|::ZeroedAllocation::<u8>::Failed -> failure("firmware allocation failed"),
+        |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
+            mutable buf: |pages|::PageBuffer<u8> = move storage;
+            let code: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buf);
+            let read: |fs|::IoResult = blocks? |fs|::Filesystem::read_all("build/bench/code.fd" as + |paths|::Path, code, 3653633u64);
+            let passed: bool8 = match read in |fs|::IoResult::Ok && read.count == 3653632u64 && code.length >= 3653632u64 {
+                true ->
+                    (blocks? trials(@code[..3653632u64], @qemu[..], @emulator[..], true, 0u64)) || failure("Cathedral boot failed. Check the disk, OVMF pair, serial markers and debug exits"),
+                false -> failure("Expected 3653632 bytes in build/bench/code.fd")
+            };
+            |pages|::release_plain::<u8>(move buf);
+            passed
+        }
+    };
+    ok
 }
 
 public machine main()
     blocks?
     terminates?
-    reaches |proc|::ProcessArguments + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |proc|::StandardOutput + |proc|::StandardError + |launch|::ProgramLaunch + |time_host|::TimeHost + |exit|::ProcessExit
+    reaches |proc|::ProcessArguments + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |proc|::StandardOutput + |proc|::StandardError + |launch|::ProgramLaunch + |time_host|::TimeHost + |vm|::OsPageMemory + |exit|::ProcessExit
 {
-    mutable flag: [u8; 7];
+    mutable flag: [u8; 11];
     mutable extra: [u8; 1];
     let kind: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable flag[..]);
-    let dual: bool8 = kind in |args|::ArgumentRead::Ok && kind.length == 7u64 && |slice|::bytes_equal(@flag[..], "--smp=2");
+    let dual: bool8 = kind in |args|::ArgumentRead::Ok && kind.length == 7u64 && |slice|::bytes_equal(@flag[..7], "--smp=2");
+    let cathedral: bool8 = kind in |args|::ArgumentRead::Ok && kind.length == 11u64 && |slice|::bytes_equal(@flag[..], "--cathedral");
     let end: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2u64, @mutable extra[..]);
-    mutable bios: [u8; 262145];
-    let read: |fs|::IoResult = blocks? |fs|::Filesystem::read_all("build/bench/bios.bin" as + |paths|::Path, @mutable bios[..], 262145u64);
     |console|::Console::write_line("trial,qemu_us,baseline_us,candidate_us,qemu_diff_byte,baseline_diff_byte");
     let ok: bool8 = match {
-        !(kind in |args|::ArgumentRead::End || (dual && end in |args|::ArgumentRead::End)) -> failure("usage: boot_bench [--smp=2]"),
-        !(read in |fs|::IoResult::Ok && read.count == 262144u64) -> failure("Expected a 256 KiB build/bench/bios.bin"),
-        !(blocks? check_rom("build/smoke.rom" as + |paths|::Path, "SP")) -> failure("Ring 3 ROM failed"),
-        !(blocks? check_rom("build/paging32.rom" as + |paths|::Path, "P4")) -> failure("Paging ROM failed"),
-        !(blocks? check_rom("build/timer32.rom" as + |paths|::Path, "T3")) -> failure("APIC timer ROM failed"),
-        !(blocks? benchmark(@bios[..262144u64], dual)) -> failure("Check runners, ISO, boot prompt and OsEmu serial equality"),
-        _ -> true
+        cathedral && end in |args|::ArgumentRead::End -> blocks? kernel(),
+        !(kind in |args|::ArgumentRead::End || (dual && end in |args|::ArgumentRead::End)) -> failure("usage: boot_bench [--smp=2 | --cathedral]"),
+        _ -> blocks? alpine(dual)
     };
     |exit|::ProcessExit::exit_process(
         match ok {
@@ -290,6 +372,26 @@ public machine main()
             false -> 1i32
         }
     );
+}
+
+machine alpine(
+    dual: bool8
+) -> bool8
+    blocks?
+    terminates?
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |proc|::StandardOutput + |proc|::StandardError + |launch|::ProgramLaunch + |time_host|::TimeHost
+{
+    mutable bios: [u8; 262145];
+    let read: |fs|::IoResult = blocks? |fs|::Filesystem::read_all("build/bench/bios.bin" as + |paths|::Path, @mutable bios[..], 262145u64);
+    let passed: bool8 = match {
+        !(read in |fs|::IoResult::Ok && read.count == 262144u64) -> failure("Expected a 256 KiB build/bench/bios.bin"),
+        !(blocks? check_rom("build/smoke.rom" as + |paths|::Path, "SP")) -> failure("Ring 3 ROM failed"),
+        !(blocks? check_rom("build/paging32.rom" as + |paths|::Path, "P4")) -> failure("Paging ROM failed"),
+        !(blocks? check_rom("build/timer32.rom" as + |paths|::Path, "T3")) -> failure("APIC timer ROM failed"),
+        !(blocks? benchmark(@bios[..262144u64], dual)) -> failure("Check runners, ISO, boot prompt and OsEmu serial equality"),
+        _ -> true
+    };
+    passed
 }
 
 machine failure(

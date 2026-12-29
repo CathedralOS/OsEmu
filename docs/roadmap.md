@@ -801,3 +801,24 @@ throttled periods. Raising the ordinary ceiling to 16,384 clocks with
 zero additional throttled periods. All three suites passed their 90
 replay comparisons. Retain the simpler 4,096-clock path and per-word
 RAM validation.
+
+### Cathedral cold boot regression check
+
+The [automated cold run](../tools/boot-bench/#cathedral-cold-boot)
+compares OsEmu 2ba57b6 and 5fa57ff with Silicon 38fcd85 and QEMU
+10.0.13 on CPU 4. Use the [archived smoke kernel](cathedral.md#linux-x86-64-kernel-replay-and-cold-timing).
+The interval includes startup, firmware and the guest through COM1 EOF.
+Times in seconds exclude trial 0 in each run.
+
+| Run | TCG | Before | High CODE reads | Median vs TCG |
+| --- | --- | --- | --- | ---: |
+| 1 | 3.620, 3.923, 3.830 | 28.099, 29.527, 28.082 | 30.844, 27.891, 29.950 | 7.82× |
+| 2 | 3.529, 3.873, 4.036 | 27.379, 28.974, 28.592 | 26.784, 30.690, 28.479 | 7.35× |
+
+All 24 processes including warmups passed. The OsEmu captures were
+byte-identical within every pair. TCG first differed at byte 119 in
+the disk name. The second run restricted the guest build and other
+emulators to CPUs 0 and 1. The cgroup still added 45 throttled periods,
+up from 20. Median changes of +6.6% and −0.4% leave the full-boot
+effect unresolved despite the earlier [firmware interval](cathedral.md#firmware-profile)
+improvement. Preserve both checks when changing the execution path.

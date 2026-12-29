@@ -169,3 +169,37 @@ A fixed-work check with `--ram=128 --smp=2 --progress=1000000
 serial and diagnostic files for both runners. Both returned 1 at the
 budget with RIP `0x10686c`, AP1 steps 673. A dual save at ten million
 steps returned 2 because both CPUs had yet to enter long mode.
+
+## Cathedral cold boot
+
+Use the [Linux kernel replay](../../docs/cathedral.md#linux-x86-64-kernel-replay-and-cold-timing)
+to stage a GPT disk with the smoke kernel. Keep the two reset runner
+links and QEMU link from the first section. This mode uses 256 MiB,
+one CPU, a PIIX disk and a 4 MiB OVMF pair. It does not need the
+Alpine ISO, SeaBIOS or synthetic ROMs.
+
+```sh
+ln -s "$(realpath "$CODE")" build/bench/code.fd
+ln -s "$(realpath "$VARS")" build/bench/vars.fd
+ln -s "$(realpath "$D/kernel.raw")" build/bench/kernel.raw
+sha256sum build/bench/{code.fd,vars.fd,kernel.raw,baseline,candidate}
+omega build --compare-tests --build-dir build/boot-bench tools/boot-bench/build.omg
+timeout -k 10 660 build/boot-bench/boot_bench --cathedral >build/bench/cathedral.csv
+```
+
+Require exit 0 and four rows after the header. Discard warmup row 0
+and compare medians of rows 1–3. Each trial starts three processes
+in the same order as the Alpine benchmark. Time runs from process
+creation through serial EOF. The OsEmu firmware read into the parent
+buffer occurs before timing. Sending CODE down the pipe is timed.
+QEMU opens CODE read-only and uses throwaway overlays for VARS and
+the GPT disk. Both OsEmu runners load fresh copies each time.
+
+Every process must return its debug-exit status and pass the shared
+boot checker, including both OVMF handoff lines and all 27 kernel
+markers. The two OsEmu transcripts must also match byte for byte.
+The first QEMU difference is expected in the firmware disk model.
+Use `boot_check --cold-tcg` on a separate QEMU serial capture for
+diagnostics and `boot_check --cold` on either OsEmu capture. The
+external timeout bounds stalled children. A failed run may leave a
+partial CSV, which must be discarded.

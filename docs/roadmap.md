@@ -12,7 +12,7 @@ qualify a machine.
 | --- | --- | --- |
 | Reset and ISOLINUX | [Cold boot benchmark](../tools/boot-bench/) | [Descending fills](#descending-byte-fills-in-cold-firmware) improved time to the prompt. Reach 5× TCG, then 2×. Preserve serial, exceptions, interrupt timing and checkpoints. |
 | x86 execution | [32-bit and 64-bit loops](../tools/cpu-bench/), Silicon byte-fetch oracle and guarded short decode cache | The [paired translations](#native-repeat-with-reduced-contention) beat TCG on one synthetic arithmetic loop. [Register and indexed reductions](#register-and-indexed-reductions) improved the default runner. [Ordered vector copies](#ordered-vector-copies) reached 1.20–1.28× TCG. [Batched qword updates and Linux guest RAM](#batched-qword-updates-and-linux-guest-ram) passed the six steady suites. [Protected-mode reductions](#unpaged-32-bit-register-and-indexed-loops) passed the short ROM gates. [Scaled address calculations](#reusing-decoded-address-arithmetic) passed in the default runner. [Native MOVZX](../tools/dynamic-block/#low-byte-extraction-from-alpine) passed direct-entry checks. [Guarded native loads](../tools/dynamic-block/#guarded-loads-from-paged-ram) passed replay. [Store forwarding](#forwarding-stores-to-loads) closed the gap for one loop. Reduce native returns to the PC. |
-| Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md) | [Guarded read loops](#guarded-read-only-loops-in-alpine) took 26.40× TCG on live file checksums. Profile data access and verify persistent writes across a power cycle. |
+| Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md) | [Read loops across timer intervals](#resuming-read-loops-between-timer-deadlines) took 31.96× TCG on live file checksums. Profile data access and verify persistent writes across a power cycle. |
 | Ubuntu | [Stock BIOS menu](ubuntu-iso.md#stock-bios-boot-with-a-nocloud-disk) matched TCG outside the countdown. [OsEmu read the seed instance ID and hostname](ubuntu-iso.md#casper-and-seed-discovery). [Login, kernel and root mount matched TCG](ubuntu-iso.md#verify-the-installed-ubuntu-account) on a TCG-installed disk. | Complete installation entirely on OsEmu and verify persistence across a fresh cold boot. |
 | Debian | [BIOS menu and installer language screen](debian.md#reach-the-debian-installer) matched QEMU. The [offline installer](debian.md#configure-an-isolated-installation-from-the-shell) retrieved packages from CD and [replayed partition writes](debian.md#first-writes-and-replay). Base installation reached 48%. | Finish installation and verify boot from disk. |
 | FreeBSD | [Installer shell and replay](freebsd.md#reach-the-installer-and-run-a-command), [offline UFS installation, cold boots on OsEmu and TCG, persistent file](freebsd-disk.md) | [Repeated from blank media on one revision](freebsd-disk.md#repeat-the-installation-without-recovery). [Two CPUs and isolated ICMP with replay](freebsd-disk.md#exercise-the-installed-system-with-two-cpus-and-ethernet). [Replayed 256 full MTU echoes](freebsd-disk.md#replay-full-mtu-traffic). [UDP echo](freebsd-disk.md#send-a-full-udp-datagram) matched the host checksum. [Numbered UDP stream](freebsd-disk.md#replay-a-sequence-through-udp-echo) matched across a CPU revision and restore. Check queue saturation next. |
@@ -1726,3 +1726,19 @@ Each run missed one timing gate. Three further rounds of update, copy
 and long added three throttled periods and passed all nine gates.
 The repeated copy arithmetic control took 1.30–1.78× and subtract-mix
 took 1.51–1.62×. Keep the two misses in view for regression testing.
+
+The [live file test](../tools/boot-bench/#repeated-file-checksum)
+from reset on the same core reached all 15 stages on both runners.
+Use stages 9 through 13 minus the preceding stage, excluding the
+warmup, for the live pass median. All times below are seconds.
+
+| Runner | Shell prompt | Live pass | Final marker | Added throttled periods |
+| --- | ---: | ---: | ---: | ---: |
+| QEMU TCG 10.0.13 | 23.686 | 0.075988 | 24.377 | 152 |
+| a436bfa and dd8ce9b | 437.588 | 2.428200 | 457.768 | 3840 |
+
+This is 18.47× to the shell and 31.96× per live pass. The live
+pass changed by less than 1% from the earlier 2.442621 s result.
+The restored speedup has yet to produce a clear gain in a cold run.
+The background builds and guests throttled the two runners unequally.
+Repeat both in isolation before drawing conclusions about boot time.

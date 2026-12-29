@@ -644,6 +644,28 @@ Clock<'m> satisfies |cpu|::WindowClock<System<'m>> {
         allowed
     }
 
+    // A run is contiguous within one page. Keep it below the first
+    // enabled BAR in the identity bank. Both endpoints must be safe.
+    machine store_run(
+        board: @mutable System<'m>,
+        priority: u8,
+        clocks: u64,
+        run: |cpu|::StoreRun
+    ) -> bool8
+        reaches none
+    {
+        let last: u64 = run.address +% (run.count -% 1u64) *% (run.width as u64);
+        let stored: bool8 = clock_room(@$board, priority, clocks) && board.memory.ram.base == 0u64 && ordinary(@$board, run.address) && ordinary(@$board, last)
+            && |cpu|::write_run(board.memory.ram.data_bytes, run);
+        match stored {
+            true -> {
+                board.deferred = board.deferred +% clocks;
+            },
+            false -> {}
+        };
+        stored
+    }
+
     // Silicon checked the writable translation and excluded the physical
     // code page. Only admit the identity bank so no alias can invalidate
     // the running block. A refused store must consume no time or bytes.

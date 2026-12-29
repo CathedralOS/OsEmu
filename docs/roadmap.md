@@ -237,3 +237,42 @@ after a warm-up. Median times in milliseconds were
 The candidate passed the 10% regression ceiling but did not improve
 either memory median. Removed the extra dispatch logic. Keep the
 load followed by ADD versus ADC differential for future work.
+
+### Page-local store runs
+
+Compared OsEmu `13df339` and Silicon `e73bca5` with a build from
+the same sources plus the indexed store changes. The guest can store
+a fixed value or the index itself. Silicon bounds the run to one
+writable page and the remaining counter and instruction budget.
+The PC must also grant the entire interval before the next event.
+On refusal, only the existing single-iteration path can do a write.
+The read and arithmetic phases still use the previous loop machinery.
+
+Use release Omega `67a11e155d7`, QEMU 10.0.13 TCG, CPU 3 and the
+[steady workload](../tools/cpu-bench/) with 8,388,608 iterations.
+The first contended low-placement run failed the arithmetic gate.
+Pause the competing guests and compilers for the paired comparisons
+and the separate TCG runs below. Each entry is the median loop time
+in milliseconds over trials 1–5 after a warm-up.
+
+| Workload | Before | After | Change | Target run | TCG | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Low arithmetic | 779.627 | 750.292 | −3.8% | 719.218 | 24.298 | 29.6× |
+| Low memory | 1952.374 | 1583.504 | −18.9% | 1629.107 | 111.418 | 14.6× |
+| Extended arithmetic | 754.700 | 725.177 | −3.9% | 737.352 | 27.620 | 26.7× |
+| Extended memory | 2003.573 | 1597.263 | −20.3% | 1656.272 | 111.901 | 14.8× |
+
+Both quiet comparisons passed. Every measured memory trial improved.
+The arithmetic ranges overlap, so the small differences there are
+inconclusive. Both TCG gates failed. All 40 CPU replay checkpoint
+comparisons passed with the default-size images. Measure the read
+phase separately before extending this approach to loads.
+
+Silicon `2b40d42` passed 377 x86 comparison tests. The opt-in PC
+passed 123. Repeating the [FreeBSD DMA replay](freebsd-disk.md#diagnose-a-failed-128-kib-dma-write)
+from `pre-write` for 500 million steps with the new runner and
+`--profile` produced identical progress records, OSFC and OSAD to
+the unprofiled `13df339` run. The sampler assigned 3,830–3,831
+of 7,628 samples to page `0x8291f7000` with CR3 `0x3bd8000`.
+The busiest individual PC accounted for at most 40 samples. Evaluate
+decode reuse across the page before specializing any one loop.

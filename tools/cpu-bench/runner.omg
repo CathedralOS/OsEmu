@@ -59,7 +59,9 @@ public machine run(
     memory: bool8,
     phases: bool8,
     reject: bool8,
-    sustained: bool8
+    sustained: bool8,
+    translated: bool8,
+    trial: u64
 ) -> Sample
     blocks?
     terminates?
@@ -112,20 +114,31 @@ public machine run(
         true -> "build/cpu-bench/baseline",
         false -> "build/cpu-bench/osemu"
     };
-    let spawned: |cp|::SpawnOutcome = match qemu {
-        true -> blocks? |cp|::ConsoleProcessService::spawn("build/cpu-bench/qemu", @qargs[..], "", @env[..], streams),
-        false -> blocks? |cp|::ConsoleProcessService::spawn(binary, @args[..], "", @env[..], streams)
+    // Every compilation owns a separate, pre-provisioned private directory.
+    let native_args: [@[u8]; 1] = ["--paired"];
+    mutable folder: [u8; 6] = "trial0";
+    folder[5] = match {
+        reject -> 114u8,
+        trial <= 5u64 && sustained -> 65u8 + (trial as u8),
+        trial <= 5u64 -> 48u8 + (trial as u8),
+        _ -> 120u8
+    };
+    let spawned: |cp|::SpawnOutcome = match {
+        translated && !qemu -> blocks? |cp|::ConsoleProcessService::spawn("./x86_dynamic", @native_args[..], @folder[..], @env[..], streams),
+        qemu -> blocks? |cp|::ConsoleProcessService::spawn("build/cpu-bench/qemu", @qargs[..], "", @env[..], streams),
+        _ -> blocks? |cp|::ConsoleProcessService::spawn(binary, @args[..], "", @env[..], streams)
     };
     let outcome: Sample = match spawned {
         |cp|::SpawnOutcome::Ok { child } -> {
             _ = |cp|::ConsoleProcessService::close_reader(child.stderr);
             mutable first: u32 = 257u32;
             mutable marker: |time|::Instant = |time|::instant_now();
-            let started: bool8 = match qemu {
+            let framed: bool8 = qemu || !translated || (blocks? send(@child.stdin, image));
+            let started: bool8 = match qemu || translated {
                 true -> {
                     first = blocks? read_byte(@child.stdout);
                     marker = |time|::instant_now();
-                    let ok: bool8 = first < 256u32 && (blocks? send(@child.stdin, "G"));
+                    let ok: bool8 = framed && first < 256u32 && (blocks? send(@child.stdin, "G"));
                     _ = |cp|::ConsoleProcessService::close_writer(child.stdin);
                     ok
                 },
@@ -152,8 +165,8 @@ public machine run(
             _ = |cp|::ConsoleProcessService::close_reader(child.stdout);
             let result: |cp|::WaitOutcome = blocks? |cp|::ConsoleProcessService::wait(child.process);
             let exit_code: u32 = match {
-                qemu && reject -> 35u32,
-                qemu -> 33u32,
+                (qemu || translated) && reject -> 35u32,
+                qemu || translated -> 33u32,
                 reject -> 1u32,
                 _ -> 0u32
             };

@@ -553,3 +553,34 @@ from 20,730 to 976. The 50-million-step snapshots matched on both
 mappings. Compilation still costs seconds. Measure the complete serial
 interval against TCG with fresh machine state and report startup separately
 before drawing conclusions from the 30–47 ms post-promotion medians.
+
+### Paired serial timing after scalar native lowering
+
+With [cpu-bench --native](../tools/cpu-bench/#paired-translated-arithmetic),
+Silicon b7f4195, Omega 67a11e155d7 and QEMU 10.0.13 TCG, all three
+placements of one arithmetic ROM met the 2× loop target. CPU 4 was
+shared with host scheduling while other cores ran guests and builds.
+Each row reports medians after discarding the warm-up, in milliseconds.
+
+| Placement | TCG startup | OsEmu startup | TCG loop | OsEmu loop | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Low | 49.950 | 2397.813 | 15.761 | 22.560 | 1.43× |
+| Extended | 41.701 | 2095.591 | 13.491 | 22.078 | 1.64× |
+| Alias | 57.508 | 2213.269 | 16.925 | 21.085 | 1.25× |
+
+Trial order for the full loop, TCG / OsEmu milliseconds
+
+| Placement | 1 | 2 | 3 | 4 | 5 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Low | 15.761 / 138.024 | 14.053 / 18.839 | 13.980 / 19.402 | 16.771 / 22.560 | 41.838 / 33.699 |
+| Extended | 36.337 / 18.817 | 13.491 / 21.074 | 17.006 / 32.104 | 12.965 / 22.078 | 13.037 / 34.060 |
+| Alias | 16.925 / 41.580 | 17.635 / 19.170 | 13.518 / 21.085 | 17.518 / 20.179 | 13.935 / 41.549 |
+
+Each 8,388,608-trip loop includes all iterations from the serial
+start signal. The additional profiling boot and fresh compilation
+dominate startup. Large outliers remain. Separate 64 MiB runs with
+`--reset --save-at=50336664,5000:serial:71` matched ordinary reset
+snapshots on all three ROMs with 49,345 native calls per run. These
+results exclude memory operations, cold compile latency from loop
+time and OS workloads. Next reduce native exits when device deadlines
+allow, then measure memory translation separately.

@@ -441,3 +441,18 @@ On shared CPU 4, all 12 runs including warm-ups took 49,345 native
 calls for 50,331,642 instructions and matched the full ordinary
 snapshot (OsEmu f9b5ed9 / Silicon 73b61a0). Wall time includes
 compilation. Compare only like timing intervals with the same RAM size.
+
+### Paired mode
+
+The [cpu-bench harness](../cpu-bench/#paired-translated-arithmetic)
+drives `--paired` with a 65,536-byte ROM followed by one reply byte.
+This opt-in experiment performs two independent 128 MiB boots. It
+discovers a candidate using G at step 5,000 during the first boot.
+The only retained guest information is the catalog identifying the
+generated code. The second boot starts at reset, forwards COM1 to
+stdout and waits for input on first transmit. The measured machine
+executes through its actual UART, instruction fetch guards and port
+0xf4 exit. It returns 33 for byte 16 and 35 for byte 17 only after
+executing native instructions. Other stops and budget exhaustion fail.
+Use the parent CSV for timing. The internal execution timer includes
+the second boot and waiting on stdin in this mode.

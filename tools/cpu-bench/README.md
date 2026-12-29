@@ -228,3 +228,48 @@ medians. Both miss the 2x gate.
 | --- | ---: | ---: | ---: |
 | cpu64-alias | 233.380 | 14.708 | 15.87 |
 | memory64-alias | 661.335 | 114.329 | 5.78 |
+
+### Paired translated arithmetic
+
+`--long --steady --native` measures the [dynamic host](../dynamic-block/)
+against TCG. Substitute `--high` or `--alias` for the other code
+placements. This mode covers arithmetic only. Follow the host's trust
+requirements and use a fresh private directory per suite. Keep the
+directory depth shown so the compiler can find Silicon.
+
+```sh
+set -eu
+umask 077
+omega build --compare-tests --build-dir build/pair-host tools/dynamic-block/build.omg
+omega build --compare-tests --build-dir build/pair-tool tools/cpu-bench/build.omg
+root="$PWD"
+D=$(mktemp -d "$root/.pair.XXXXXX")
+mkdir -p "$D/build/cpu-bench"
+ln -s "$(command -v qemu-system-x86_64)" "$D/build/cpu-bench/qemu"
+for t in r 0 1 2 3 4 5 A B C D E F; do
+    f="$D/trial$t"
+    mkdir "$f"
+    ln -s "$(command -v omega)" "$f/omega"
+    ln -s "$root/build/pair-host/x86_dynamic" "$f/x86_dynamic"
+    cp -R tools/dynamic-block/kernel "$f/"
+done
+cd "$D"
+timeout -k 5 600 "$root/build/pair-tool/cpu_bench" --long --steady --native >pairs.csv
+```
+
+Each child receives the same 64 KiB ROM as TCG. OsEmu discovers a
+recurring block during a profiling boot with one scheduled input,
+compiles it, discards guest state and starts a second 128 MiB machine.
+The host checks the generated module against the interpreter before
+that boot. Startup includes both boots through the second machine's
+first serial byte, compilation, loading and checks. Both timed intervals
+begin on receipt of C and include sending G, all loop iterations,
+the guest's result checks and receipt of the verdict. Both require
+EOF and matching debug exit (33 or 35). The host also requires native
+execution. No previously generated library is reused.
+
+Trial r must reject a corrupt result. Trials 0–5 run the short control
+and A–F the full loop. Expect 12 data rows. Discard trial zero in
+each group. Exit 2 reports a full-loop median above twice TCG's, exit
+1 an invalid run. Review startup separately before drawing conclusions
+about short or cold workloads.

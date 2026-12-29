@@ -63,7 +63,18 @@ machine sample(
     reaches |proc|::StandardOutput + |proc|::StandardError + |launch|::ProgramLaunch + |time_host|::TimeHost
 {
     let first: bool8 = trial % 2u64 == 0u64;
-    let a: |runner|::Sample = blocks? |runner|::run(first && gate.compare, first && !gate.compare, path, image, memory, gate.phases, reject, count > 524288u32);
+    let a: |runner|::Sample = blocks? |runner|::run(
+        first && gate.compare,
+        first && !gate.compare,
+        path,
+        image,
+        memory,
+        gate.phases,
+        reject,
+        count > 524288u32,
+        gate.translated,
+        trial
+    );
     let b: |runner|::Sample = blocks? |runner|::run(
         !first && gate.compare,
         !first && !gate.compare,
@@ -72,7 +83,9 @@ machine sample(
         memory,
         gate.phases,
         reject,
-        count > 524288u32
+        count > 524288u32,
+        gate.translated,
+        trial
     );
     let reference: |runner|::Sample = match first {
         true -> a,
@@ -104,6 +117,9 @@ machine sample(
                 match {
                     gate.phases -> "load-mix64",
                     gate.copy && memory -> "copy64",
+                    gate.translated && gate.alias_code -> "native64-alias",
+                    gate.translated && gate.high -> "native64-high",
+                    gate.translated -> "native64",
                     gate.alias_code && memory -> "memory64-alias",
                     gate.alias_code -> "cpu64-alias",
                     gate.high && memory -> "memory64-high",
@@ -178,6 +194,15 @@ machine suite(
         }
     );
     let ok: bool8 = match {
+        gate.translated ->
+            (blocks? benchmark(gate, "build/cpu-bench/reject64.rom" as + |paths|::Path, false, true, 256u32, true)) && (blocks? benchmark(
+                gate,
+                "build/cpu-bench/cpu-short64.rom" as + |paths|::Path,
+                false,
+                true,
+                256u32,
+                false
+            )) && (blocks? benchmark(gate, "build/cpu-bench/cpu64.rom" as + |paths|::Path, false, true, 8388608u32, false)),
         gate.phases ->
             (blocks? benchmark(gate, "build/cpu-bench/phases-reject64.rom" as + |paths|::Path, true, true, 256u32, true)) && (blocks? benchmark(
                 gate,
@@ -273,10 +298,15 @@ public machine main()
     };
     let mode: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(pos, @mutable flag[..]);
     let compare: bool8 = mode in |args|::ArgumentRead::Ok && mode.length == 9u64 && |slice|::bytes_equal(@flag[..], "--compare");
+    let translated: bool8 = sustained && !phases && !copy && mode in |args|::ArgumentRead::Ok && mode.length == 8u64 && |slice|::bytes_equal(
+        @flag[..8],
+        "--native"
+    );
     let target: bool8 = mode in |args|::ArgumentRead::Ok && mode.length == 8u64 && |slice|::bytes_equal(@flag[..8], "--target");
     let end: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(pos +% 1u64, @mutable extra[..]);
-    let valid: bool8 = mode in |args|::ArgumentRead::End || ((compare || target) && end in |args|::ArgumentRead::End);
+    let valid: bool8 = mode in |args|::ArgumentRead::End || ((compare || target || translated) && end in |args|::ArgumentRead::End);
     mutable gate: |timing|::Gate = |timing|::Gate {
+        translated: translated,
         compare: compare,
         high: high,
         alias_code: alias_code,
@@ -287,11 +317,11 @@ public machine main()
     };
     let status: i32 = match {
         !valid -> {
-            |stderr|::ErrorConsole::write_line("usage: cpu_bench [--long|--high|--alias|--copy|--phases [--steady]] [--compare|--target]");
+            |stderr|::ErrorConsole::write_line("usage: cpu_bench [--long|--high|--alias|--copy|--phases [--steady]] [--compare|--target] or cpu_bench --long|--high|--alias --steady --native");
             1i32
         },
         !(blocks? suite(@mutable gate, wide)) -> 1i32,
-        (compare || target) && (!gate.cpu_ok || !gate.memory_ok) -> {
+        (compare || target || translated) && (!gate.cpu_ok || !translated && !gate.memory_ok) -> {
             match !gate.cpu_ok {
                 true ->
                     |stderr|::ErrorConsole::write_line(
@@ -302,7 +332,7 @@ public machine main()
                     ),
                 false -> {}
             };
-            match !gate.memory_ok {
+            match !translated && !gate.memory_ok {
                 true ->
                     |stderr|::ErrorConsole::write_line(
                         match phases {

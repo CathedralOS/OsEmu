@@ -27,13 +27,13 @@ machine check(
 machine pci_header()
     satisfies VirtioNetTests::run
 {
-    mutable d: |net|::Device = |net|::attach();
-    check(|net|::config_read(@d, 0u8, 4u8) == 0x1000_1AF4u32);
-    check(!|net|::claims(@d, |net|::BASE, 4u8));
+    mutable dev: |net|::Device = |net|::attach();
+    check(|net|::config_read(@dev, 0u8, 4u8) == 0x1000_1AF4u32);
+    check(!|net|::claims(@dev, |net|::BASE, 4u8));
 }
 
 machine put(
-    d: @mutable |net|::Device,
+    dev: @mutable |net|::Device,
     ram: @mutable [u8],
     offset: u16,
     width: u8,
@@ -41,41 +41,41 @@ machine put(
 )
     crashes? Trap
 {
-    check(|net|::write(d, ram, |net|::BASE +% offset, width, value));
+    check(|net|::write(dev, ram, |net|::BASE +% offset, width, value));
 }
 
 machine get(
-    d: @mutable |net|::Device,
+    dev: @mutable |net|::Device,
     offset: u16,
     width: u8
 ) -> u32
     crashes? Trap
 {
-    let r: |net|::Read = |net|::read(d, |net|::BASE +% offset, width);
+    let r: |net|::Read = |net|::read(dev, |net|::BASE +% offset, width);
     check(r.handled);
     r.value
 }
 
 machine setup(
-    d: @mutable |net|::Device,
+    dev: @mutable |net|::Device,
     ram: @mutable [u8]
 )
     crashes? Trap
 {
-    check(|net|::config_write(d, 4u8, 2u8, 5u32));
-    put(d, ram, 18u16, 1u8, 0u32);
-    put(d, ram, 18u16, 1u8, 1u32);
-    put(d, ram, 18u16, 1u8, 3u32);
-    check(get(d, 0u16, 4u8) == 0x10020u32);
-    put(d, ram, 4u16, 4u8, 0xFFFF_FFFFu32);
-    check(get(d, 4u16, 4u8) == 0x10020u32);
-    put(d, ram, 14u16, 2u8, 0u32);
-    check(get(d, 12u16, 2u8) == 128u32);
-    put(d, ram, 8u16, 4u8, 1u32);
-    put(d, ram, 14u16, 2u8, 1u32);
-    check(get(d, 12u16, 2u8) == 128u32);
-    put(d, ram, 8u16, 4u8, 3u32);
-    put(d, ram, 18u16, 1u8, 7u32);
+    check(|net|::config_write(dev, 4u8, 2u8, 5u32));
+    put(dev, ram, 18u16, 1u8, 0u32);
+    put(dev, ram, 18u16, 1u8, 1u32);
+    put(dev, ram, 18u16, 1u8, 3u32);
+    check(get(dev, 0u16, 4u8) == 0x10020u32);
+    put(dev, ram, 4u16, 4u8, 0xFFFF_FFFFu32);
+    check(get(dev, 4u16, 4u8) == 0x10020u32);
+    put(dev, ram, 14u16, 2u8, 0u32);
+    check(get(dev, 12u16, 2u8) == 128u32);
+    put(dev, ram, 8u16, 4u8, 1u32);
+    put(dev, ram, 14u16, 2u8, 1u32);
+    check(get(dev, 12u16, 2u8) == 128u32);
+    put(dev, ram, 8u16, 4u8, 3u32);
+    put(dev, ram, 18u16, 1u8, 7u32);
 }
 
 machine descriptor(
@@ -96,42 +96,42 @@ machine descriptor(
 machine pci_and_link()
     satisfies VirtioNetTests::run
 {
-    mutable d: |net|::Device = |net|::attach();
+    mutable dev: |net|::Device = |net|::attach();
     mutable ram: [u8; 32768];
-    check(|net|::config_read(@d, 8u8, 4u8) == 0x02000000u32);
-    check(|net|::config_read(@d, 44u8, 4u8) == 0x00011af4u32);
-    check(|net|::config_read(@d, 60u8, 2u8) == 0x10au32);
-    check(!|net|::config_write(@mutable d, 5u8, 2u8, 1u32));
-    check(|net|::config_write(@mutable d, 16u8, 4u8, 0xFFFF_FFFFu32));
-    check(|net|::config_read(@d, 16u8, 4u8) == 0xFFFF_FFE1u32);
-    check(|net|::config_write(@mutable d, 16u8, 4u8, |net|::BASE as u32));
-    setup(@mutable d, @mutable ram[..]);
-    check(!|net|::claims(@d, 0xc060u16, 1u8));
-    check(!|net|::claims(@d, 0xc041u16, 2u8));
-    check(get(@mutable d, 20u16, 4u8) == 2u32 && get(@mutable d, 24u16, 2u8) == 0x100u32);
-    check(get(@mutable d, 26u16, 2u8) == 1u32);
-    put(@mutable d, @mutable ram[..], 14u16, 2u8, 2u32);
-    check(get(@mutable d, 12u16, 2u8) == 0u32 && get(@mutable d, 8u16, 4u8) == 0u32);
-    |net|::set_link(@mutable d, false);
-    check(get(@mutable d, 26u16, 2u8) == 0u32 && |net|::interrupt(@d));
-    check(|net|::config_read(@d, 6u8, 2u8) == 8u32);
-    check(|net|::config_write(@mutable d, 5u8, 1u8, 4u32));
-    check(!|net|::interrupt(@d));
-    check(|net|::config_write(@mutable d, 5u8, 1u8, 0u32));
-    check(|net|::interrupt(@d) && get(@mutable d, 19u16, 1u8) == 2u32);
-    check(!|net|::interrupt(@d));
-    put(@mutable d, @mutable ram[..], 18u16, 1u8, 0u32);
-    check(get(@mutable d, 26u16, 2u8) == 0u32 && get(@mutable d, 8u16, 4u8) == 0u32);
-    check(get(@mutable d, 18u16, 1u8) == 0u32 && get(@mutable d, 4u16, 4u8) == 0u32);
+    check(|net|::config_read(@dev, 8u8, 4u8) == 0x02000000u32);
+    check(|net|::config_read(@dev, 44u8, 4u8) == 0x00011af4u32);
+    check(|net|::config_read(@dev, 60u8, 2u8) == 0x10au32);
+    check(!|net|::config_write(@mutable dev, 5u8, 2u8, 1u32));
+    check(|net|::config_write(@mutable dev, 16u8, 4u8, 0xFFFF_FFFFu32));
+    check(|net|::config_read(@dev, 16u8, 4u8) == 0xFFFF_FFE1u32);
+    check(|net|::config_write(@mutable dev, 16u8, 4u8, |net|::BASE as u32));
+    setup(@mutable dev, @mutable ram[..]);
+    check(!|net|::claims(@dev, 0xc060u16, 1u8));
+    check(!|net|::claims(@dev, 0xc041u16, 2u8));
+    check(get(@mutable dev, 20u16, 4u8) == 2u32 && get(@mutable dev, 24u16, 2u8) == 0x100u32);
+    check(get(@mutable dev, 26u16, 2u8) == 1u32);
+    put(@mutable dev, @mutable ram[..], 14u16, 2u8, 2u32);
+    check(get(@mutable dev, 12u16, 2u8) == 0u32 && get(@mutable dev, 8u16, 4u8) == 0u32);
+    |net|::set_link(@mutable dev, false);
+    check(get(@mutable dev, 26u16, 2u8) == 0u32 && |net|::interrupt(@dev));
+    check(|net|::config_read(@dev, 6u8, 2u8) == 8u32);
+    check(|net|::config_write(@mutable dev, 5u8, 1u8, 4u32));
+    check(!|net|::interrupt(@dev));
+    check(|net|::config_write(@mutable dev, 5u8, 1u8, 0u32));
+    check(|net|::interrupt(@dev) && get(@mutable dev, 19u16, 1u8) == 2u32);
+    check(!|net|::interrupt(@dev));
+    put(@mutable dev, @mutable ram[..], 18u16, 1u8, 0u32);
+    check(get(@mutable dev, 26u16, 2u8) == 0u32 && get(@mutable dev, 8u16, 4u8) == 0u32);
+    check(get(@mutable dev, 18u16, 1u8) == 0u32 && get(@mutable dev, 4u16, 4u8) == 0u32);
 }
 
 machine packet_roundtrip()
     satisfies VirtioNetTests::run
 {
-    mutable d: |net|::Device = |net|::attach();
+    mutable dev: |net|::Device = |net|::attach();
     mutable ram: [u8; 32768];
     mutable out: [u8; 60];
-    setup(@mutable d, @mutable ram[..]);
+    setup(@mutable dev, @mutable ram[..]);
     // TX header and Ethernet payload in separate guest-owned segments.
     descriptor(@mutable ram[..], 0x3000u64, 0x5000u64, 10u32, 0x10001u32);
     descriptor(@mutable ram[..], 0x3010u64, 0x5100u64, 60u32, 0u32);
@@ -143,19 +143,19 @@ machine packet_roundtrip()
     ram[0x510D] = 0xb5u8;
     ram[0x513B] = 0xabu8;
     ram[0x3802] = 1u8;
-    put(@mutable d, @mutable ram[..], 16u16, 2u8, 0u32);
-    check(!|net|::interrupt(@d));
-    put(@mutable d, @mutable ram[..], 16u16, 2u8, 1u32);
-    check(|net|::interrupt(@d) && ram[0x4002] == 1u8 && ram[0x4008] == 0u8);
+    put(@mutable dev, @mutable ram[..], 16u16, 2u8, 0u32);
+    check(!|net|::interrupt(@dev));
+    put(@mutable dev, @mutable ram[..], 16u16, 2u8, 1u32);
+    check(|net|::interrupt(@dev) && ram[0x4002] == 1u8 && ram[0x4008] == 0u8);
     ram[0x5105] = 255u8;
-    let small: |queues|::Result = |net|::drain(@mutable d, @mutable ram[..], @mutable out[0..59]);
+    let small: |queues|::Result = |net|::drain(@mutable dev, @mutable ram[..], @mutable out[0..59]);
     check(small in |queues|::Result::TooSmall && small.needed == 60u64);
-    let packet: |queues|::Result = |net|::drain(@mutable d, @mutable ram[..], @mutable out[..]);
+    let packet: |queues|::Result = |net|::drain(@mutable dev, @mutable ram[..], @mutable out[..]);
     check(packet in |queues|::Result::Packet && packet.length == 60u64);
     check(out[5] == 1u8 && out[12] == 0x88u8 && out[59] == 0xabu8);
-    check(|net|::drain(@mutable d, @mutable ram[..], @mutable out[..]) in |queues|::Result::Empty);
-    check(get(@mutable d, 19u16, 1u8) == 1u32);
-    check(|net|::inject(@mutable d, @mutable ram[..], @out[..]) in |queues|::Delivery::NoBuffer);
+    check(|net|::drain(@mutable dev, @mutable ram[..], @mutable out[..]) in |queues|::Result::Empty);
+    check(get(@mutable dev, 19u16, 1u8) == 1u32);
+    check(|net|::inject(@mutable dev, @mutable ram[..], @out[..]) in |queues|::Delivery::NoBuffer);
     // RX scatter to non-contiguous memory, with a sentinel after the last byte.
     descriptor(@mutable ram[..], 0x1020u64, 0x6000u64, 16u32, 0x30003u32);
     descriptor(@mutable ram[..], 0x1030u64, 0x6200u64, 1536u32, 2u32);
@@ -163,109 +163,109 @@ machine packet_roundtrip()
     ram[0x1804] = 2u8;
     ram[0x6000] = 0xabu8;
     ram[0x6236] = 0xbbu8;
-    check(|net|::inject(@mutable d, @mutable ram[..], @out[..]) in |queues|::Delivery::Delivered);
+    check(|net|::inject(@mutable dev, @mutable ram[..], @out[..]) in |queues|::Delivery::Delivered);
     check(ram[0x6000] == 0u8 && ram[0x600A] == 2u8 && ram[0x600F] == 1u8);
     check(ram[0x6200] == 2u8 && ram[0x6206] == 0x88u8 && ram[0x6235] == 0xabu8 && ram[0x6236] == 0xbbu8);
     check(ram[0x2002] == 1u8 && ram[0x2004] == 2u8 && ram[0x2008] == 70u8);
-    check(get(@mutable d, 19u16, 1u8) == 1u32 && !|net|::interrupt(@d));
+    check(get(@mutable dev, 19u16, 1u8) == 1u32 && !|net|::interrupt(@dev));
 }
 
 machine bank_gap()
     satisfies VirtioNetTests::run
 {
-    mutable d: |net|::Device = |net|::attach();
+    mutable dev: |net|::Device = |net|::attach();
     mutable ram: [u8; 32768];
     mutable out: [u8; 60];
-    d.pair.banks.low_end = 0x5000u64;
-    d.pair.banks.high = 0x100000000u64;
-    setup(@mutable d, @mutable ram[..]);
+    dev.pair.banks.low_end = 0x5000u64;
+    dev.pair.banks.high = 0x100000000u64;
+    setup(@mutable dev, @mutable ram[..]);
     // RX queue above the PCI hole at packed offset 0x5000.
-    put(@mutable d, @mutable ram[..], 14u16, 2u8, 0u32);
-    put(@mutable d, @mutable ram[..], 8u16, 4u8, 0x100000u32);
-    check(!d.pair.broken && d.pair.banks.high == 0x100000000u64);
+    put(@mutable dev, @mutable ram[..], 14u16, 2u8, 0u32);
+    put(@mutable dev, @mutable ram[..], 8u16, 4u8, 0x100000u32);
+    check(!dev.pair.broken && dev.pair.banks.high == 0x100000000u64);
     descriptor(@mutable ram[..], 0x3000u64, 0x100002000u64, 70u32, 0u32);
     ram[0x700A] = 0x42u8;
     ram[0x3802] = 1u8;
-    put(@mutable d, @mutable ram[..], 16u16, 2u8, 1u32);
-    check(|net|::drain(@mutable d, @mutable ram[..], @mutable out[..]) in |queues|::Result::Packet && out[0] == 0x42u8);
+    put(@mutable dev, @mutable ram[..], 16u16, 2u8, 1u32);
+    check(|net|::drain(@mutable dev, @mutable ram[..], @mutable out[..]) in |queues|::Result::Packet && out[0] == 0x42u8);
     |b|::store_u64_le(@mutable ram[..], 0x5000u64, 0x100u64);
     |b|::store_u32_le(@mutable ram[..], 0x5008u64, 70u32);
     |b|::store_u32_le(@mutable ram[..], 0x500cu64, 2u32);
     ram[0x5802] = 1u8;
-    check(|net|::inject(@mutable d, @mutable ram[..], @out[..]) in |queues|::Delivery::Delivered);
+    check(|net|::inject(@mutable dev, @mutable ram[..], @out[..]) in |queues|::Delivery::Delivered);
     check(ram[0x10a] == 0x42u8 && ram[0x6002] == 1u8);
     |b|::store_u64_le(@mutable ram[..], 0x5000u64, 0x4fffu64);
     ram[0x5802] = 2u8;
     ram[0x4fff] = 0xaau8;
-    check(|net|::inject(@mutable d, @mutable ram[..], @out[..]) in |queues|::Delivery::Broken && ram[0x4fff] == 0xaau8 && ram[0x6002] == 1u8);
-    setup(@mutable d, @mutable ram[..]);
-    put(@mutable d, @mutable ram[..], 8u16, 4u8, 4u32);
-    check(d.pair.broken);
+    check(|net|::inject(@mutable dev, @mutable ram[..], @out[..]) in |queues|::Delivery::Broken && ram[0x4fff] == 0xaau8 && ram[0x6002] == 1u8);
+    setup(@mutable dev, @mutable ram[..]);
+    put(@mutable dev, @mutable ram[..], 8u16, 4u8, 4u32);
+    check(dev.pair.broken);
 }
 
 machine malformed_receive()
     satisfies VirtioNetTests::run
 {
-    mutable d: |net|::Device = |net|::attach();
+    mutable dev: |net|::Device = |net|::attach();
     mutable ram: [u8; 32768];
     mutable input: [u8; 60];
-    setup(@mutable d, @mutable ram[..]);
+    setup(@mutable dev, @mutable ram[..]);
     descriptor(@mutable ram[..], 0x1000u64, 0x6000u64, 16u32, 0x10003u32);
     descriptor(@mutable ram[..], 0x1010u64, 0x7FF0u64, 100u32, 2u32);
     ram[0x1802] = 1u8;
     ram[0x6000] = 0xCCu8;
-    check(|net|::inject(@mutable d, @mutable ram[..], @input[..]) in |queues|::Delivery::Broken);
+    check(|net|::inject(@mutable dev, @mutable ram[..], @input[..]) in |queues|::Delivery::Broken);
     check(ram[0x6000] == 0xCCu8 && ram[0x2002] == 0u8);
-    check(get(@mutable d, 18u16, 1u8) == 0x47u32 && get(@mutable d, 19u16, 1u8) == 2u32);
+    check(get(@mutable dev, 18u16, 1u8) == 0x47u32 && get(@mutable dev, 19u16, 1u8) == 2u32);
     // Recovery requires status zero, even if the guest fixes the descriptor.
     descriptor(@mutable ram[..], 0x1010u64, 0x6200u64, 100u32, 2u32);
-    put(@mutable d, @mutable ram[..], 18u16, 1u8, 7u32);
-    check(|net|::inject(@mutable d, @mutable ram[..], @input[..]) in |queues|::Delivery::Broken);
-    setup(@mutable d, @mutable ram[..]);
+    put(@mutable dev, @mutable ram[..], 18u16, 1u8, 7u32);
+    check(|net|::inject(@mutable dev, @mutable ram[..], @input[..]) in |queues|::Delivery::Broken);
+    setup(@mutable dev, @mutable ram[..]);
     // RX writes must not alias the other queue, prior scatter entries, or headings.
     descriptor(@mutable ram[..], 0x1010u64, 0x3000u64, 100u32, 2u32);
-    check(|net|::inject(@mutable d, @mutable ram[..], @input[..]) in |queues|::Delivery::Broken);
-    setup(@mutable d, @mutable ram[..]);
+    check(|net|::inject(@mutable dev, @mutable ram[..], @input[..]) in |queues|::Delivery::Broken);
+    setup(@mutable dev, @mutable ram[..]);
     descriptor(@mutable ram[..], 0x1010u64, 0x600Fu64, 100u32, 2u32);
-    check(|net|::inject(@mutable d, @mutable ram[..], @input[..]) in |queues|::Delivery::Broken);
-    setup(@mutable d, @mutable ram[..]);
+    check(|net|::inject(@mutable dev, @mutable ram[..], @input[..]) in |queues|::Delivery::Broken);
+    setup(@mutable dev, @mutable ram[..]);
     descriptor(@mutable ram[..], 0x1010u64, 0x6200u64, 53u32, 2u32);
-    check(|net|::inject(@mutable d, @mutable ram[..], @input[..]) in |queues|::Delivery::Broken);
-    setup(@mutable d, @mutable ram[..]);
+    check(|net|::inject(@mutable dev, @mutable ram[..], @input[..]) in |queues|::Delivery::Broken);
+    setup(@mutable dev, @mutable ram[..]);
     descriptor(@mutable ram[..], 0x1010u64, 0x6200u64, 54u32, 0u32);
-    check(|net|::inject(@mutable d, @mutable ram[..], @input[..]) in |queues|::Delivery::Broken);
+    check(|net|::inject(@mutable dev, @mutable ram[..], @input[..]) in |queues|::Delivery::Broken);
     check(ram[0x6000] == 0xCCu8 && ram[0x2002] == 0u8);
 }
 
 machine malformed_transmit()
     satisfies VirtioNetTests::run
 {
-    mutable d: |net|::Device = |net|::attach();
+    mutable dev: |net|::Device = |net|::attach();
     mutable ram: [u8; 32768];
     ram[0x3802] = 1u8;
-    tx_failure(@mutable d, @mutable ram[..], 0x6000u64, 70u32, 1u32);
-    tx_failure(@mutable d, @mutable ram[..], 0x6000u64, 70u32, 2u32);
-    tx_failure(@mutable d, @mutable ram[..], 0x6000u64, 70u32, 4u32);
-    tx_failure(@mutable d, @mutable ram[..], 0x6000u64, 23u32, 0u32);
-    tx_failure(@mutable d, @mutable ram[..], 0x6000u64, 1529u32, 0u32);
-    tx_failure(@mutable d, @mutable ram[..], 0x2000u64, 70u32, 0u32);
-    tx_failure(@mutable d, @mutable ram[..], 0x3800u64, 70u32, 0u32);
-    tx_failure(@mutable d, @mutable ram[..], 0xFFFF_FFFF_FFFF_FFF0u64, 70u32, 0u32);
+    tx_failure(@mutable dev, @mutable ram[..], 0x6000u64, 70u32, 1u32);
+    tx_failure(@mutable dev, @mutable ram[..], 0x6000u64, 70u32, 2u32);
+    tx_failure(@mutable dev, @mutable ram[..], 0x6000u64, 70u32, 4u32);
+    tx_failure(@mutable dev, @mutable ram[..], 0x6000u64, 23u32, 0u32);
+    tx_failure(@mutable dev, @mutable ram[..], 0x6000u64, 1529u32, 0u32);
+    tx_failure(@mutable dev, @mutable ram[..], 0x2000u64, 70u32, 0u32);
+    tx_failure(@mutable dev, @mutable ram[..], 0x3800u64, 70u32, 0u32);
+    tx_failure(@mutable dev, @mutable ram[..], 0xFFFF_FFFF_FFFF_FFF0u64, 70u32, 0u32);
     // No offload or segmentation negotiation.
     ram[0x6000] = 1u8;
-    tx_failure(@mutable d, @mutable ram[..], 0x6000u64, 70u32, 0u32);
+    tx_failure(@mutable dev, @mutable ram[..], 0x6000u64, 70u32, 0u32);
     ram[0x6000] = 0u8;
     ram[0x6001] = 1u8;
-    tx_failure(@mutable d, @mutable ram[..], 0x6000u64, 70u32, 0u32);
+    tx_failure(@mutable dev, @mutable ram[..], 0x6000u64, 70u32, 0u32);
     ram[0x6001] = 0u8;
     ram[0x3802] = 129u8;
-    tx_failure(@mutable d, @mutable ram[..], 0x6000u64, 70u32, 0u32);
+    tx_failure(@mutable dev, @mutable ram[..], 0x6000u64, 70u32, 0u32);
     ram[0x3802] = 1u8;
     ram[0x3804] = 128u8;
-    tx_failure(@mutable d, @mutable ram[..], 0x6000u64, 70u32, 0u32);
+    tx_failure(@mutable dev, @mutable ram[..], 0x6000u64, 70u32, 0u32);
 
     machine tx_failure(
-        d: @mutable |net|::Device,
+        dev: @mutable |net|::Device,
         ram: @mutable [u8],
         at: u64,
         length: u32,
@@ -274,71 +274,71 @@ machine malformed_transmit()
         requires ram.length == 32768u64
         crashes? Trap
     {
-        setup(d, ram);
+        setup(dev, ram);
         descriptor(ram, 0x3000u64, at, length, flags);
-        put(d, ram, 16u16, 2u8, 1u32);
-        check(d.pair.broken && d.pair.count == 0u64 && ram[0x4002] == 0u8);
-        check(get(d, 19u16, 1u8) == 2u32);
+        put(dev, ram, 16u16, 2u8, 1u32);
+        check(dev.pair.broken && dev.pair.count == 0u64 && ram[0x4002] == 0u8);
+        check(get(dev, 19u16, 1u8) == 2u32);
     }
 }
 
 machine dma_and_interrupt_gates()
     satisfies VirtioNetTests::run
 {
-    mutable d: |net|::Device = |net|::attach();
+    mutable dev: |net|::Device = |net|::attach();
     mutable ram: [u8; 32768];
     mutable input: [u8; 1519];
-    setup(@mutable d, @mutable ram[..]);
-    put(@mutable d, @mutable ram[..], 8u16, 4u8, 2u32);
-    check(d.pair.broken);
-    setup(@mutable d, @mutable ram[..]);
-    put(@mutable d, @mutable ram[..], 8u16, 4u8, 7u32);
-    check(d.pair.broken);
-    setup(@mutable d, @mutable ram[..]);
+    setup(@mutable dev, @mutable ram[..]);
+    put(@mutable dev, @mutable ram[..], 8u16, 4u8, 2u32);
+    check(dev.pair.broken);
+    setup(@mutable dev, @mutable ram[..]);
+    put(@mutable dev, @mutable ram[..], 8u16, 4u8, 7u32);
+    check(dev.pair.broken);
+    setup(@mutable dev, @mutable ram[..]);
     descriptor(@mutable ram[..], 0x1000u64, 0x6000u64, 1528u32, 2u32);
     ram[0x1800] = 1u8;
     ram[0x1802] = 1u8;
-    check(|net|::config_write(@mutable d, 4u8, 2u8, 1u32));
-    check(|net|::inject(@mutable d, @mutable ram[..], @input[0..1518]) in |queues|::Delivery::Disabled);
-    check(|net|::config_write(@mutable d, 4u8, 2u8, 5u32));
-    check(|net|::inject(@mutable d, @mutable ram[..], @input[..]) in |queues|::Delivery::InvalidFrame);
-    check(|net|::inject(@mutable d, @mutable ram[..], @input[0..13]) in |queues|::Delivery::InvalidFrame);
-    |net|::set_link(@mutable d, false);
-    check(|net|::inject(@mutable d, @mutable ram[..], @input[0..1518]) in |queues|::Delivery::Disabled);
-    |net|::set_link(@mutable d, true);
-    check(get(@mutable d, 19u16, 1u8) == 2u32 && ram[0x2002] == 0u8);
-    check(|net|::inject(@mutable d, @mutable ram[..], @input[0..1518]) in |queues|::Delivery::Delivered);
-    check(!|net|::interrupt(@d) && ram[0x2002] == 1u8 && |b|::load_u32_le(@ram[..], 0x2008u64) == 1528u32);
+    check(|net|::config_write(@mutable dev, 4u8, 2u8, 1u32));
+    check(|net|::inject(@mutable dev, @mutable ram[..], @input[0..1518]) in |queues|::Delivery::Disabled);
+    check(|net|::config_write(@mutable dev, 4u8, 2u8, 5u32));
+    check(|net|::inject(@mutable dev, @mutable ram[..], @input[..]) in |queues|::Delivery::InvalidFrame);
+    check(|net|::inject(@mutable dev, @mutable ram[..], @input[0..13]) in |queues|::Delivery::InvalidFrame);
+    |net|::set_link(@mutable dev, false);
+    check(|net|::inject(@mutable dev, @mutable ram[..], @input[0..1518]) in |queues|::Delivery::Disabled);
+    |net|::set_link(@mutable dev, true);
+    check(get(@mutable dev, 19u16, 1u8) == 2u32 && ram[0x2002] == 0u8);
+    check(|net|::inject(@mutable dev, @mutable ram[..], @input[0..1518]) in |queues|::Delivery::Delivered);
+    check(!|net|::interrupt(@dev) && ram[0x2002] == 1u8 && |b|::load_u32_le(@ram[..], 0x2008u64) == 1528u32);
     // Check DMA against the current RAM span again on each operation.
-    check(|net|::inject(@mutable d, @mutable ram[0..4096], @input[0..60]) in |queues|::Delivery::Broken);
+    check(|net|::inject(@mutable dev, @mutable ram[0..4096], @input[0..60]) in |queues|::Delivery::Broken);
 }
 
 machine fifo_and_wrap()
     satisfies VirtioNetTests::run
 {
-    mutable d: |net|::Device = |net|::attach();
+    mutable dev: |net|::Device = |net|::attach();
     mutable ram: [u8; 32768];
     mutable out: [u8; 60];
-    setup(@mutable d, @mutable ram[..]);
+    setup(@mutable dev, @mutable ram[..]);
     prepare(@mutable ram[..], 9u64);
     ram[0x3802] = 9u8;
-    put(@mutable d, @mutable ram[..], 16u16, 2u8, 1u32);
-    check(d.pair.count == 8u64 && d.pair.pending && ram[0x4002] == 8u8);
-    check(get(@mutable d, 19u16, 1u8) == 1u32);
-    check(|net|::drain(@mutable d, @mutable ram[..], @mutable out[..]) in |queues|::Result::Packet && out[0] == 0u8);
-    check(d.pair.count == 8u64 && !d.pair.pending && ram[0x4002] == 9u8 && |net|::interrupt(@d));
-    verify(@mutable d, @mutable ram[..], 8u64);
-    check(d.pair.count == 0u64);
-    d.pair.tx.seq = 65535u16;
+    put(@mutable dev, @mutable ram[..], 16u16, 2u8, 1u32);
+    check(dev.pair.count == 8u64 && dev.pair.pending && ram[0x4002] == 8u8);
+    check(get(@mutable dev, 19u16, 1u8) == 1u32);
+    check(|net|::drain(@mutable dev, @mutable ram[..], @mutable out[..]) in |queues|::Result::Packet && out[0] == 0u8);
+    check(dev.pair.count == 8u64 && !dev.pair.pending && ram[0x4002] == 9u8 && |net|::interrupt(@dev));
+    verify(@mutable dev, @mutable ram[..], 8u64);
+    check(dev.pair.count == 0u64);
+    dev.pair.tx.seq = 65535u16;
     ram[0x3800] = 1u8;
     ram[0x3802] = 0u8;
     ram[0x3902] = 4u8;
     ram[0x4002] = 0xFFu8;
     ram[0x4003] = 0xFFu8;
-    check(get(@mutable d, 19u16, 1u8) == 1u32);
-    put(@mutable d, @mutable ram[..], 16u16, 2u8, 1u32);
-    check(!|net|::interrupt(@d) && ram[0x4002] == 0u8 && ram[0x4003] == 0u8 && ram[0x43FC] == 4u8);
-    check(|net|::drain(@mutable d, @mutable ram[..], @mutable out[..]) in |queues|::Result::Packet && out[0] == 4u8);
+    check(get(@mutable dev, 19u16, 1u8) == 1u32);
+    put(@mutable dev, @mutable ram[..], 16u16, 2u8, 1u32);
+    check(!|net|::interrupt(@dev) && ram[0x4002] == 0u8 && ram[0x4003] == 0u8 && ram[0x43FC] == 4u8);
+    check(|net|::drain(@mutable dev, @mutable ram[..], @mutable out[..]) in |queues|::Result::Packet && out[0] == 4u8);
 
     machine prepare(
         ram: @mutable [u8],
@@ -360,7 +360,7 @@ machine fifo_and_wrap()
     }
 
     machine verify(
-        d: @mutable |net|::Device,
+        dev: @mutable |net|::Device,
         ram: @mutable [u8],
         left: u64
     )
@@ -369,9 +369,9 @@ machine fifo_and_wrap()
         crashes? Trap
     {
         mutable out: [u8; 60];
-        check(|net|::drain(d, ram, @mutable out[..]) in |queues|::Result::Packet && out[0] == (9u64 - left) as u8);
+        check(|net|::drain(dev, ram, @mutable out[..]) in |queues|::Result::Packet && out[0] == (9u64 - left) as u8);
         transition left > 1u64 {
-            true -> verify(d, ram, left - 1u64),
+            true -> verify(dev, ram, left - 1u64),
             false -> {}
         }
     }
@@ -380,35 +380,35 @@ machine fifo_and_wrap()
 machine transmit_gates_and_reset()
     satisfies VirtioNetTests::run
 {
-    mutable d: |net|::Device = |net|::attach();
+    mutable dev: |net|::Device = |net|::attach();
     mutable ram: [u8; 32768];
     mutable out: [u8; 60];
-    setup(@mutable d, @mutable ram[..]);
+    setup(@mutable dev, @mutable ram[..]);
     descriptor(@mutable ram[..], 0x3000u64, 0x5000u64, 70u32, 0u32);
     ram[0x3802] = 1u8;
-    check(|net|::config_write(@mutable d, 4u8, 2u8, 1u32));
-    put(@mutable d, @mutable ram[..], 16u16, 2u8, 1u32);
-    check(d.pair.count == 0u64 && ram[0x4002] == 0u8);
-    check(|net|::config_write(@mutable d, 4u8, 2u8, 5u32));
+    check(|net|::config_write(@mutable dev, 4u8, 2u8, 1u32));
+    put(@mutable dev, @mutable ram[..], 16u16, 2u8, 1u32);
+    check(dev.pair.count == 0u64 && ram[0x4002] == 0u8);
+    check(|net|::config_write(@mutable dev, 4u8, 2u8, 5u32));
     // Reinitialize the device without link notifications.
-    put(@mutable d, @mutable ram[..], 18u16, 1u8, 0u32);
-    put(@mutable d, @mutable ram[..], 18u16, 1u8, 3u32);
-    put(@mutable d, @mutable ram[..], 4u16, 4u8, 32u32);
-    put(@mutable d, @mutable ram[..], 14u16, 2u8, 1u32);
-    put(@mutable d, @mutable ram[..], 8u16, 4u8, 3u32);
-    put(@mutable d, @mutable ram[..], 16u16, 2u8, 1u32);
-    check(d.pair.count == 0u64 && ram[0x4002] == 0u8);
-    put(@mutable d, @mutable ram[..], 18u16, 1u8, 7u32);
-    |net|::set_link(@mutable d, false);
-    check(!|net|::interrupt(@d));
-    put(@mutable d, @mutable ram[..], 16u16, 2u8, 1u32);
-    check(d.pair.count == 0u64 && ram[0x4002] == 1u8 && get(@mutable d, 19u16, 1u8) == 1u32);
-    |net|::set_link(@mutable d, true);
+    put(@mutable dev, @mutable ram[..], 18u16, 1u8, 0u32);
+    put(@mutable dev, @mutable ram[..], 18u16, 1u8, 3u32);
+    put(@mutable dev, @mutable ram[..], 4u16, 4u8, 32u32);
+    put(@mutable dev, @mutable ram[..], 14u16, 2u8, 1u32);
+    put(@mutable dev, @mutable ram[..], 8u16, 4u8, 3u32);
+    put(@mutable dev, @mutable ram[..], 16u16, 2u8, 1u32);
+    check(dev.pair.count == 0u64 && ram[0x4002] == 0u8);
+    put(@mutable dev, @mutable ram[..], 18u16, 1u8, 7u32);
+    |net|::set_link(@mutable dev, false);
+    check(!|net|::interrupt(@dev));
+    put(@mutable dev, @mutable ram[..], 16u16, 2u8, 1u32);
+    check(dev.pair.count == 0u64 && ram[0x4002] == 1u8 && get(@mutable dev, 19u16, 1u8) == 1u32);
+    |net|::set_link(@mutable dev, true);
     ram[0x3802] = 2u8;
-    put(@mutable d, @mutable ram[..], 16u16, 2u8, 1u32);
-    check(d.pair.count == 1u64 && ram[0x4002] == 2u8);
-    put(@mutable d, @mutable ram[..], 18u16, 1u8, 0u32);
-    check(!|net|::interrupt(@d) && |net|::drain(@mutable d, @mutable ram[..], @mutable out[..]) in |queues|::Result::Empty);
+    put(@mutable dev, @mutable ram[..], 16u16, 2u8, 1u32);
+    check(dev.pair.count == 1u64 && ram[0x4002] == 2u8);
+    put(@mutable dev, @mutable ram[..], 18u16, 1u8, 0u32);
+    check(!|net|::interrupt(@dev) && |net|::drain(@mutable dev, @mutable ram[..], @mutable out[..]) in |queues|::Result::Empty);
 }
 
 machine duplicate_available()
@@ -416,12 +416,12 @@ machine duplicate_available()
 {
     // Both available entries name the same descriptor. Preserve the first
     // completion, but never transmit the second copy.
-    mutable d: |net|::Device = |net|::attach();
+    mutable dev: |net|::Device = |net|::attach();
     mutable ram: [u8; 32768];
-    setup(@mutable d, @mutable ram[..]);
+    setup(@mutable dev, @mutable ram[..]);
     descriptor(@mutable ram[..], 0x3000u64, 0x5000u64, 70u32, 0u32);
     ram[0x3802] = 2u8;
-    put(@mutable d, @mutable ram[..], 16u16, 2u8, 1u32);
-    check(d.pair.count == 1u64 && ram[0x4002] == 1u8 && d.pair.broken);
-    check(get(@mutable d, 19u16, 1u8) == 3u32 && !|net|::interrupt(@d));
+    put(@mutable dev, @mutable ram[..], 16u16, 2u8, 1u32);
+    check(dev.pair.count == 1u64 && ram[0x4002] == 1u8 && dev.pair.broken);
+    check(get(@mutable dev, 19u16, 1u8) == 3u32 && !|net|::interrupt(@dev));
 }

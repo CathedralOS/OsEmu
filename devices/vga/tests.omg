@@ -52,117 +52,117 @@ data Fixture {
 }
 
 machine attach(
-    f: @mutable Fixture
+    fixture: @mutable Fixture
 )
     crashes? Trap
 {
-    f.ctl = |vga|::reset(0x40000u64);
-    expect(|vga|::config_write(@mutable f.ctl, 16u8, 4u8, 0xE003FFFFu32));
-    expect(|vga|::config_write(@mutable f.ctl, 24u8, 4u8, 0xF0000FFFu32));
-    expect(|vga|::config_write(@mutable f.ctl, 4u8, 2u8, 3u32));
+    fixture.ctl = |vga|::reset(0x40000u64);
+    expect(|vga|::config_write(@mutable fixture.ctl, 16u8, 4u8, 0xE003FFFFu32));
+    expect(|vga|::config_write(@mutable fixture.ctl, 24u8, 4u8, 0xF0000FFFu32));
+    expect(|vga|::config_write(@mutable fixture.ctl, 4u8, 2u8, 3u32));
 }
 
 machine out(
-    f: @mutable Fixture,
+    fixture: @mutable Fixture,
     port: u16,
     width: u8,
     value: u32
 )
     crashes? Trap
 {
-    expect(|vga|::write(@mutable f.ctl, @mutable f.memory[..], port, width, value));
+    expect(|vga|::write(@mutable fixture.ctl, @mutable fixture.memory[..], port, width, value));
 }
 
 machine input(
-    f: @mutable Fixture,
+    fixture: @mutable Fixture,
     port: u16,
     width: u8
 ) -> u32
     crashes? Trap
 {
-    let value: |vga|::Read = |vga|::read(@mutable f.ctl, port, width);
+    let value: |vga|::Read = |vga|::read(@mutable fixture.ctl, port, width);
     expect(value.handled);
     value.value
 }
 
 machine store(
-    f: @mutable Fixture,
+    fixture: @mutable Fixture,
     address: u64,
     width: u8,
     value: u64
 )
     crashes? Trap
 {
-    expect(|vga|::claims(@f.ctl, address, width));
-    expect(|vga|::memory_write(@mutable f.ctl, @mutable f.memory[..], address, width, value));
+    expect(|vga|::claims(@fixture.ctl, address, width));
+    expect(|vga|::memory_write(@mutable fixture.ctl, @mutable fixture.memory[..], address, width, value));
 }
 
 machine load(
-    f: @mutable Fixture,
+    fixture: @mutable Fixture,
     address: u64,
     width: u8
 ) -> u64
     crashes? Trap
 {
-    let result: |vga|::MemoryRead = |vga|::memory_read(@mutable f.ctl, @f.memory[..], address, width);
+    let result: |vga|::MemoryRead = |vga|::memory_read(@mutable fixture.ctl, @fixture.memory[..], address, width);
     expect(result.handled);
     result.value
 }
 
 machine dispi(
-    f: @mutable Fixture,
+    fixture: @mutable Fixture,
     index: u32,
     value: u32
 )
     crashes? Trap
 {
-    out(f, 0x1CEu16, 2u8, index);
-    out(f, 0x1CFu16, 2u8, value);
+    out(fixture, 0x1CEu16, 2u8, index);
+    out(fixture, 0x1CFu16, 2u8, value);
 }
 
 machine test_checkpoint_in_progress()
     satisfies VgaTests::run
 {
-    mutable f: Fixture = Fixture { .. };
-    attach(@mutable f);
-    dispi(@mutable f, 1u32, 320u32);
-    dispi(@mutable f, 2u32, 200u32);
-    dispi(@mutable f, 3u32, 32u32);
-    dispi(@mutable f, 4u32, 0xE1u32);
-    f.memory[1] = 83u8;
-    f.ctl.legacy.latch = 0x44332211u32;
-    |vga|::tick_pit(@mutable f.ctl, 999u64);
-    out(@mutable f, 0x3C0u16, 1u8, 35u32);
-    out(@mutable f, 0x3C8u16, 1u8, 255u32);
-    out(@mutable f, 0x3C9u16, 1u8, 205u32);
+    mutable fixture: Fixture = Fixture { .. };
+    attach(@mutable fixture);
+    dispi(@mutable fixture, 1u32, 320u32);
+    dispi(@mutable fixture, 2u32, 200u32);
+    dispi(@mutable fixture, 3u32, 32u32);
+    dispi(@mutable fixture, 4u32, 0xE1u32);
+    fixture.memory[1] = 83u8;
+    fixture.ctl.legacy.latch = 0x44332211u32;
+    |vga|::tick_pit(@mutable fixture.ctl, 999u64);
+    out(@mutable fixture, 0x3C0u16, 1u8, 35u32);
+    out(@mutable fixture, 0x3C8u16, 1u8, 255u32);
+    out(@mutable fixture, 0x3C9u16, 1u8, 205u32);
     mutable image: [u8; 1144];
-    expect(|checkpoint|::save(@f.ctl, @mutable image[..]));
-    f.ctl = |vga|::reset(0x40000u64);
-    expect(|checkpoint|::restore(@mutable f.ctl, @image[..]));
-    expect(f.ctl.framebuffer == FB && f.ctl.mmio == MMIO && f.memory[1] == 83u8);
-    expect(f.ctl.legacy.latch == 0x44332211u32 && f.ctl.legacy.phase == 59940u64);
-    expect(input(@mutable f, 0x1CFu16, 2u8) == 0xE1u32 && |vga|::mode(@f.ctl).enabled);
-    out(@mutable f, 0x3C0u16, 1u8, 46u32);
-    expect(input(@mutable f, 0x3C1u16, 1u8) == 46u32);
-    out(@mutable f, 0x3C9u16, 1u8, 137u32);
-    out(@mutable f, 0x3C9u16, 1u8, 222u32);
-    expect(f.ctl.legacy.write_index == 0u8);
-    out(@mutable f, 0x3C7u16, 1u8, 255u32);
-    expect(input(@mutable f, 0x3C9u16, 1u8) == 205u32);
-    expect(|checkpoint|::save(@f.ctl, @mutable image[..]));
-    f.ctl = |vga|::reset(0x40000u64);
-    expect(|checkpoint|::restore(@mutable f.ctl, @image[..]));
-    expect(input(@mutable f, 0x3C9u16, 1u8) == 137u32);
-    expect(input(@mutable f, 0x3C9u16, 1u8) == 222u32);
+    expect(|checkpoint|::save(@fixture.ctl, @mutable image[..]));
+    fixture.ctl = |vga|::reset(0x40000u64);
+    expect(|checkpoint|::restore(@mutable fixture.ctl, @image[..]));
+    expect(fixture.ctl.framebuffer == FB && fixture.ctl.mmio == MMIO && fixture.memory[1] == 83u8);
+    expect(fixture.ctl.legacy.latch == 0x44332211u32 && fixture.ctl.legacy.phase == 59940u64);
+    expect(input(@mutable fixture, 0x1CFu16, 2u8) == 0xE1u32 && |vga|::mode(@fixture.ctl).enabled);
+    out(@mutable fixture, 0x3C0u16, 1u8, 46u32);
+    expect(input(@mutable fixture, 0x3C1u16, 1u8) == 46u32);
+    out(@mutable fixture, 0x3C9u16, 1u8, 137u32);
+    out(@mutable fixture, 0x3C9u16, 1u8, 222u32);
+    expect(fixture.ctl.legacy.write_index == 0u8);
+    out(@mutable fixture, 0x3C7u16, 1u8, 255u32);
+    expect(input(@mutable fixture, 0x3C9u16, 1u8) == 205u32);
+    expect(|checkpoint|::save(@fixture.ctl, @mutable image[..]));
+    fixture.ctl = |vga|::reset(0x40000u64);
+    expect(|checkpoint|::restore(@mutable fixture.ctl, @image[..]));
+    expect(input(@mutable fixture, 0x3C9u16, 1u8) == 137u32);
+    expect(input(@mutable fixture, 0x3C9u16, 1u8) == 222u32);
 }
 
 machine test_checkpoint_wrong_geometry()
     satisfies VgaTests::run
 {
-    mutable f: Fixture = Fixture { .. };
-    attach(@mutable f);
+    mutable fixture: Fixture = Fixture { .. };
+    attach(@mutable fixture);
     mutable image: [u8; 1144];
-    expect(|checkpoint|::save(@f.ctl, @mutable image[..]));
+    expect(|checkpoint|::save(@fixture.ctl, @mutable image[..]));
     mutable target: |vga|::Controller = |vga|::reset(|vga|::DEFAULT_BYTES);
     expect(!|checkpoint|::restore(@mutable target, @image[..]));
     target = |vga|::reset(0x40000u64);
@@ -184,274 +184,274 @@ machine test_checkpoint_wrong_geometry()
 machine test_ovmf_mmio_sequence_and_port_aliases()
     satisfies VgaTests::run
 {
-    mutable f: Fixture = Fixture { .. };
-    attach(@mutable f);
-    expect(load(@mutable f, MMIO + 0x500u64, 2u8) == 0xB0C5u64);
-    expect(load(@mutable f, MMIO + 0x514u64, 2u8) == 4u64);
-    store(@mutable f, MMIO + 0x402u64, 1u8, 1u64);
-    _ = load(@mutable f, MMIO + 0x41Au64, 1u8);
-    store(@mutable f, MMIO + 0x400u64, 1u8, 32u64);
-    store(@mutable f, MMIO + 0x508u64, 2u8, 0u64);
-    store(@mutable f, MMIO + 0x50Au64, 2u8, 0u64);
-    store(@mutable f, MMIO + 0x510u64, 2u8, 0u64);
-    store(@mutable f, MMIO + 0x512u64, 2u8, 0u64);
-    store(@mutable f, MMIO + 0x506u64, 2u8, 32u64);
-    store(@mutable f, MMIO + 0x502u64, 2u8, 320u64);
-    store(@mutable f, MMIO + 0x50Cu64, 2u8, 320u64);
-    store(@mutable f, MMIO + 0x504u64, 2u8, 200u64);
-    store(@mutable f, MMIO + 0x50Eu64, 2u8, 200u64);
-    f.memory[0] = 0xAAu8;
-    store(@mutable f, MMIO + 0x508u64, 2u8, 0x41u64);
-    expect(f.memory[0] == 0u8 && |vga|::mode(@f.ctl).enabled);
-    expect(|vga|::mode(@f.ctl).stride == 1280u64 && |vga|::mode(@f.ctl).height == 200u64);
-    out(@mutable f, 0x1CEu16, 2u8, 7u32);
-    expect(input(@mutable f, 0x1D0u16, 2u8) == 204u32);
-    out(@mutable f, 0x1CEu16, 2u8, 4u32);
-    expect(input(@mutable f, 0x1CFu16, 2u8) == 0x41u32);
-    store(@mutable f, FB + 255996u64, 4u8, 0x11223344u64);
-    expect(f.memory[255996] == 0x44u8 && f.memory[255999] == 0x11u8);
-    expect(|vga|::pixel(@f.ctl, @f.memory[..], 319u64, 199u64).value == 0x223344u32);
-    expect(!|vga|::pixel(@f.ctl, @f.memory[..], 320u64, 199u64).handled);
-    dispi(@mutable f, 5u32, 3u32);
-    expect(load(@mutable f, 0xA0000u64 + 59388u64, 4u8) == 0x11223344u64);
-    store(@mutable f, 0xA0000u64, 2u8, 0xBEEFu64);
-    expect(load(@mutable f, FB + 196608u64, 2u8) == 0xBEEFu64);
+    mutable fixture: Fixture = Fixture { .. };
+    attach(@mutable fixture);
+    expect(load(@mutable fixture, MMIO + 0x500u64, 2u8) == 0xB0C5u64);
+    expect(load(@mutable fixture, MMIO + 0x514u64, 2u8) == 4u64);
+    store(@mutable fixture, MMIO + 0x402u64, 1u8, 1u64);
+    _ = load(@mutable fixture, MMIO + 0x41Au64, 1u8);
+    store(@mutable fixture, MMIO + 0x400u64, 1u8, 32u64);
+    store(@mutable fixture, MMIO + 0x508u64, 2u8, 0u64);
+    store(@mutable fixture, MMIO + 0x50Au64, 2u8, 0u64);
+    store(@mutable fixture, MMIO + 0x510u64, 2u8, 0u64);
+    store(@mutable fixture, MMIO + 0x512u64, 2u8, 0u64);
+    store(@mutable fixture, MMIO + 0x506u64, 2u8, 32u64);
+    store(@mutable fixture, MMIO + 0x502u64, 2u8, 320u64);
+    store(@mutable fixture, MMIO + 0x50Cu64, 2u8, 320u64);
+    store(@mutable fixture, MMIO + 0x504u64, 2u8, 200u64);
+    store(@mutable fixture, MMIO + 0x50Eu64, 2u8, 200u64);
+    fixture.memory[0] = 0xAAu8;
+    store(@mutable fixture, MMIO + 0x508u64, 2u8, 0x41u64);
+    expect(fixture.memory[0] == 0u8 && |vga|::mode(@fixture.ctl).enabled);
+    expect(|vga|::mode(@fixture.ctl).stride == 1280u64 && |vga|::mode(@fixture.ctl).height == 200u64);
+    out(@mutable fixture, 0x1CEu16, 2u8, 7u32);
+    expect(input(@mutable fixture, 0x1D0u16, 2u8) == 204u32);
+    out(@mutable fixture, 0x1CEu16, 2u8, 4u32);
+    expect(input(@mutable fixture, 0x1CFu16, 2u8) == 0x41u32);
+    store(@mutable fixture, FB + 255996u64, 4u8, 0x11223344u64);
+    expect(fixture.memory[255996] == 0x44u8 && fixture.memory[255999] == 0x11u8);
+    expect(|vga|::pixel(@fixture.ctl, @fixture.memory[..], 319u64, 199u64).value == 0x223344u32);
+    expect(!|vga|::pixel(@fixture.ctl, @fixture.memory[..], 320u64, 199u64).handled);
+    dispi(@mutable fixture, 5u32, 3u32);
+    expect(load(@mutable fixture, 0xA0000u64 + 59388u64, 4u8) == 0x11223344u64);
+    store(@mutable fixture, 0xA0000u64, 2u8, 0xBEEFu64);
+    expect(load(@mutable fixture, FB + 196608u64, 2u8) == 0xBEEFu64);
 }
 
 machine test_dispi_viewport_rejection_and_keep_memory()
     satisfies VgaTests::run
 {
-    mutable f: Fixture = Fixture { .. };
-    attach(@mutable f);
-    dispi(@mutable f, 4u32, 2u32);
-    out(@mutable f, 0x1CEu16, 2u8, 3u32);
-    expect(input(@mutable f, 0x1CFu16, 2u8) == 32u32);
-    dispi(@mutable f, 4u32, 0u32);
-    f.memory[0] = 0xA5u8;
-    out(@mutable f, 0x1CEu16, 2u8, 4u32);
-    expect(!|vga|::write(@mutable f.ctl, @mutable f.memory[..], 0x1CFu16, 2u8, 0x41u32));
-    expect(f.memory[0] == 0xA5u8 && !|vga|::mode(@f.ctl).enabled);
-    dispi(@mutable f, 1u32, 256u32);
-    dispi(@mutable f, 2u32, 100u32);
-    dispi(@mutable f, 3u32, 16u32);
-    dispi(@mutable f, 6u32, 512u32);
-    dispi(@mutable f, 4u32, 0xC1u32);
-    expect(f.memory[0] == 0xA5u8);
-    dispi(@mutable f, 8u32, 256u32);
-    dispi(@mutable f, 9u32, 156u32);
-    expect(|vga|::mode(@f.ctl).start == 160256u64);
-    store(@mutable f, FB + 160256u64, 2u8, 0x07E0u64);
-    expect(|vga|::pixel(@f.ctl, @f.memory[..], 0u64, 0u64).value == 0x00FF00u32);
-    expect(!|vga|::write(@mutable f.ctl, @mutable f.memory[..], 0x1CFu16, 2u8, 157u32));
-    expect(input(@mutable f, 0x1CFu16, 2u8) == 156u32);
-    expect(!|vga|::memory_write(@mutable f.ctl, @mutable f.memory[..], MMIO + 0x510u64, 2u8, 257u64));
-    expect(|vga|::mode(@f.ctl).start == 160256u64);
+    mutable fixture: Fixture = Fixture { .. };
+    attach(@mutable fixture);
+    dispi(@mutable fixture, 4u32, 2u32);
+    out(@mutable fixture, 0x1CEu16, 2u8, 3u32);
+    expect(input(@mutable fixture, 0x1CFu16, 2u8) == 32u32);
+    dispi(@mutable fixture, 4u32, 0u32);
+    fixture.memory[0] = 0xA5u8;
+    out(@mutable fixture, 0x1CEu16, 2u8, 4u32);
+    expect(!|vga|::write(@mutable fixture.ctl, @mutable fixture.memory[..], 0x1CFu16, 2u8, 0x41u32));
+    expect(fixture.memory[0] == 0xA5u8 && !|vga|::mode(@fixture.ctl).enabled);
+    dispi(@mutable fixture, 1u32, 256u32);
+    dispi(@mutable fixture, 2u32, 100u32);
+    dispi(@mutable fixture, 3u32, 16u32);
+    dispi(@mutable fixture, 6u32, 512u32);
+    dispi(@mutable fixture, 4u32, 0xC1u32);
+    expect(fixture.memory[0] == 0xA5u8);
+    dispi(@mutable fixture, 8u32, 256u32);
+    dispi(@mutable fixture, 9u32, 156u32);
+    expect(|vga|::mode(@fixture.ctl).start == 160256u64);
+    store(@mutable fixture, FB + 160256u64, 2u8, 0x07E0u64);
+    expect(|vga|::pixel(@fixture.ctl, @fixture.memory[..], 0u64, 0u64).value == 0x00FF00u32);
+    expect(!|vga|::write(@mutable fixture.ctl, @mutable fixture.memory[..], 0x1CFu16, 2u8, 157u32));
+    expect(input(@mutable fixture, 0x1CFu16, 2u8) == 156u32);
+    expect(!|vga|::memory_write(@mutable fixture.ctl, @mutable fixture.memory[..], MMIO + 0x510u64, 2u8, 257u64));
+    expect(|vga|::mode(@fixture.ctl).start == 160256u64);
 }
 
 machine test_aperture_crossings_and_short_backing()
     satisfies VgaTests::run
 {
-    mutable f: Fixture = Fixture { .. };
-    attach(@mutable f);
-    store(@mutable f, FB + 1u64, 8u8, 0x0102030405060708u64);
-    expect(load(@mutable f, FB + 1u64, 8u8) == 0x0102030405060708u64);
-    f.memory[262143] = 0x5Au8;
-    expect(|vga|::claims(@f.ctl, FB - 1u64, 2u8));
-    expect(!|vga|::memory_write(@mutable f.ctl, @mutable f.memory[..], FB - 1u64, 2u8, 0xFFFFFFFFu64));
-    expect(!|vga|::memory_write(@mutable f.ctl, @mutable f.memory[..], FB + 262143u64, 2u8, 0xFFFFFFFFu64));
-    expect(f.memory[0] == 0u8 && f.memory[262143] == 0x5Au8);
-    expect(!|vga|::memory_write(@mutable f.ctl, @mutable f.memory[..128u64], FB, 1u8, 9u64));
-    expect(!|vga|::memory_read(@mutable f.ctl, @f.memory[..], MMIO + 0x501u64, 2u8).handled);
-    expect(!|vga|::claims(@f.ctl, FB + 262144u64, 4u8));
-    expect(|vga|::config_write(@mutable f.ctl, 4u8, 1u8, 0u32));
-    expect(!|vga|::claims(@f.ctl, FB, 4u8));
-    expect(!|vga|::read(@mutable f.ctl, 0x3CCu16, 1u8).handled);
+    mutable fixture: Fixture = Fixture { .. };
+    attach(@mutable fixture);
+    store(@mutable fixture, FB + 1u64, 8u8, 0x0102030405060708u64);
+    expect(load(@mutable fixture, FB + 1u64, 8u8) == 0x0102030405060708u64);
+    fixture.memory[262143] = 0x5Au8;
+    expect(|vga|::claims(@fixture.ctl, FB - 1u64, 2u8));
+    expect(!|vga|::memory_write(@mutable fixture.ctl, @mutable fixture.memory[..], FB - 1u64, 2u8, 0xFFFFFFFFu64));
+    expect(!|vga|::memory_write(@mutable fixture.ctl, @mutable fixture.memory[..], FB + 262143u64, 2u8, 0xFFFFFFFFu64));
+    expect(fixture.memory[0] == 0u8 && fixture.memory[262143] == 0x5Au8);
+    expect(!|vga|::memory_write(@mutable fixture.ctl, @mutable fixture.memory[..128u64], FB, 1u8, 9u64));
+    expect(!|vga|::memory_read(@mutable fixture.ctl, @fixture.memory[..], MMIO + 0x501u64, 2u8).handled);
+    expect(!|vga|::claims(@fixture.ctl, FB + 262144u64, 4u8));
+    expect(|vga|::config_write(@mutable fixture.ctl, 4u8, 1u8, 0u32));
+    expect(!|vga|::claims(@fixture.ctl, FB, 4u8));
+    expect(!|vga|::read(@mutable fixture.ctl, 0x3CCu16, 1u8).handled);
 }
 
 machine test_attribute_flip_flop_crtc_protection_and_retrace()
     satisfies VgaTests::run
 {
-    mutable f: Fixture = Fixture { .. };
-    attach(@mutable f);
-    out(@mutable f, 0x3C0u16, 1u8, 3u32);
-    out(@mutable f, 0x3C0u16, 1u8, 0xEEu32);
-    out(@mutable f, 0x3C0u16, 1u8, 2u32);
-    expect(input(@mutable f, 0x3DAu16, 1u8) == 0u32);
-    out(@mutable f, 0x3C0u16, 1u8, 35u32);
-    expect(input(@mutable f, 0x3C1u16, 1u8) == 0x2Eu32);
-    expect(input(@mutable f, 0x3C0u16, 1u8) == 35u32);
-    |vga|::tick_pit(@mutable f.ctl, 19000u64);
-    expect(input(@mutable f, 0x3DAu16, 1u8) == 9u32);
-    |vga|::tick_pit(@mutable f.ctl, 1000u64);
-    expect(input(@mutable f, 0x3DAu16, 1u8) == 0u32);
-    out(@mutable f, 0x3D4u16, 2u8, 0x5F00u32);
-    out(@mutable f, 0x3D4u16, 2u8, 0x8011u32);
-    out(@mutable f, 0x3D4u16, 2u8, 0x3300u32);
-    expect(input(@mutable f, 0x3D5u16, 1u8) == 0x5Fu32);
-    out(@mutable f, 0x3D4u16, 2u8, 0xFF07u32);
-    expect(input(@mutable f, 0x3D5u16, 1u8) == 16u32);
-    out(@mutable f, 0x3C2u16, 1u8, 2u32);
-    expect(input(@mutable f, 0x3D5u16, 1u8) == 255u32);
-    expect(input(@mutable f, 0x3B5u16, 1u8) == 16u32);
+    mutable fixture: Fixture = Fixture { .. };
+    attach(@mutable fixture);
+    out(@mutable fixture, 0x3C0u16, 1u8, 3u32);
+    out(@mutable fixture, 0x3C0u16, 1u8, 0xEEu32);
+    out(@mutable fixture, 0x3C0u16, 1u8, 2u32);
+    expect(input(@mutable fixture, 0x3DAu16, 1u8) == 0u32);
+    out(@mutable fixture, 0x3C0u16, 1u8, 35u32);
+    expect(input(@mutable fixture, 0x3C1u16, 1u8) == 0x2Eu32);
+    expect(input(@mutable fixture, 0x3C0u16, 1u8) == 35u32);
+    |vga|::tick_pit(@mutable fixture.ctl, 19000u64);
+    expect(input(@mutable fixture, 0x3DAu16, 1u8) == 9u32);
+    |vga|::tick_pit(@mutable fixture.ctl, 1000u64);
+    expect(input(@mutable fixture, 0x3DAu16, 1u8) == 0u32);
+    out(@mutable fixture, 0x3D4u16, 2u8, 0x5F00u32);
+    out(@mutable fixture, 0x3D4u16, 2u8, 0x8011u32);
+    out(@mutable fixture, 0x3D4u16, 2u8, 0x3300u32);
+    expect(input(@mutable fixture, 0x3D5u16, 1u8) == 0x5Fu32);
+    out(@mutable fixture, 0x3D4u16, 2u8, 0xFF07u32);
+    expect(input(@mutable fixture, 0x3D5u16, 1u8) == 16u32);
+    out(@mutable fixture, 0x3C2u16, 1u8, 2u32);
+    expect(input(@mutable fixture, 0x3D5u16, 1u8) == 255u32);
+    expect(input(@mutable fixture, 0x3B5u16, 1u8) == 16u32);
 }
 
 machine test_dac_rgb_component_wrap_and_precision()
     satisfies VgaTests::run
 {
-    mutable f: Fixture = Fixture { .. };
-    attach(@mutable f);
-    out(@mutable f, 0x3C8u16, 1u8, 255u32);
-    out(@mutable f, 0x3C9u16, 1u8, 0xFFu32);
-    out(@mutable f, 0x3C9u16, 1u8, 15u32);
-    out(@mutable f, 0x3C9u16, 1u8, 17u32);
-    expect(input(@mutable f, 0x3C8u16, 1u8) == 0u32);
-    out(@mutable f, 0x3C7u16, 1u8, 255u32);
-    expect(input(@mutable f, 0x3C7u16, 1u8) == 3u32);
-    expect(input(@mutable f, 0x3C9u16, 1u8) == 63u32);
-    expect(input(@mutable f, 0x3C9u16, 1u8) == 15u32);
-    expect(input(@mutable f, 0x3C9u16, 1u8) == 17u32);
-    dispi(@mutable f, 4u32, 0x20u32);
-    out(@mutable f, 0x3C8u16, 1u8, 0u32);
-    out(@mutable f, 0x3C9u16, 1u8, 200u32);
-    out(@mutable f, 0x3C7u16, 1u8, 0u32);
-    expect(input(@mutable f, 0x3C9u16, 1u8) == 200u32);
+    mutable fixture: Fixture = Fixture { .. };
+    attach(@mutable fixture);
+    out(@mutable fixture, 0x3C8u16, 1u8, 255u32);
+    out(@mutable fixture, 0x3C9u16, 1u8, 0xFFu32);
+    out(@mutable fixture, 0x3C9u16, 1u8, 15u32);
+    out(@mutable fixture, 0x3C9u16, 1u8, 17u32);
+    expect(input(@mutable fixture, 0x3C8u16, 1u8) == 0u32);
+    out(@mutable fixture, 0x3C7u16, 1u8, 255u32);
+    expect(input(@mutable fixture, 0x3C7u16, 1u8) == 3u32);
+    expect(input(@mutable fixture, 0x3C9u16, 1u8) == 63u32);
+    expect(input(@mutable fixture, 0x3C9u16, 1u8) == 15u32);
+    expect(input(@mutable fixture, 0x3C9u16, 1u8) == 17u32);
+    dispi(@mutable fixture, 4u32, 0x20u32);
+    out(@mutable fixture, 0x3C8u16, 1u8, 0u32);
+    out(@mutable fixture, 0x3C9u16, 1u8, 200u32);
+    out(@mutable fixture, 0x3C7u16, 1u8, 0u32);
+    expect(input(@mutable fixture, 0x3C9u16, 1u8) == 200u32);
 }
 
 machine test_color_text_scanout()
     satisfies VgaTests::run
 {
-    mutable f: Fixture = Fixture { .. };
-    attach(@mutable f);
-    expect(!|vga|::mode(@f.ctl).enabled);
-    f.ctl.legacy.crtc[1] = 79u8;
-    f.ctl.legacy.crtc[7] = 2u8;
-    f.ctl.legacy.crtc[9] = 15u8;
-    f.ctl.legacy.crtc[10] = 32u8;
-    f.ctl.legacy.crtc[13] = 1u8;
-    f.ctl.legacy.crtc[18] = 143u8;
-    f.ctl.legacy.crtc[19] = 40u8;
-    f.ctl.legacy.attribute[7] = 7u8;
-    f.ctl.legacy.attribute[16] = 12u8;
-    f.ctl.legacy.palette[21] = 42u8;
+    mutable fixture: Fixture = Fixture { .. };
+    attach(@mutable fixture);
+    expect(!|vga|::mode(@fixture.ctl).enabled);
+    fixture.ctl.legacy.crtc[1] = 79u8;
+    fixture.ctl.legacy.crtc[7] = 2u8;
+    fixture.ctl.legacy.crtc[9] = 15u8;
+    fixture.ctl.legacy.crtc[10] = 32u8;
+    fixture.ctl.legacy.crtc[13] = 1u8;
+    fixture.ctl.legacy.crtc[18] = 143u8;
+    fixture.ctl.legacy.crtc[19] = 40u8;
+    fixture.ctl.legacy.attribute[7] = 7u8;
+    fixture.ctl.legacy.attribute[16] = 12u8;
+    fixture.ctl.legacy.palette[21] = 42u8;
     // Second row, first character after display start. Two edge dots
     // in the plane-2 bitmap of a line-drawing character.
-    f.memory[324] = 0xC4u8;
-    f.memory[325] = 7u8;
-    f.memory[0x6202] = 0x81u8;
-    let mode: |dispi|::Mode = |vga|::mode(@f.ctl);
+    fixture.memory[324] = 0xC4u8;
+    fixture.memory[325] = 7u8;
+    fixture.memory[0x6202] = 0x81u8;
+    let mode: |dispi|::Mode = |vga|::mode(@fixture.ctl);
     expect(mode.enabled && mode.width == 720u64 && mode.height == 400u64 && mode.stride == 320u64 && mode.start == 4u64);
-    expect(|vga|::pixel(@f.ctl, @f.memory[..], 0u64, 16u64).value == 0xA80000u32);
-    expect(|vga|::pixel(@f.ctl, @f.memory[..], 1u64, 16u64).value == 0u32);
-    expect(|vga|::pixel(@f.ctl, @f.memory[..], 8u64, 16u64).value == 0xA80000u32);
-    f.ctl.legacy.attribute[16] = 8u8;
-    expect(|vga|::pixel(@f.ctl, @f.memory[..], 8u64, 16u64).value == 0u32);
-    f.ctl.legacy.crtc[15] = 81u8;
-    f.ctl.legacy.crtc[10] = 14u8;
-    f.ctl.legacy.crtc[11] = 15u8;
-    expect(|vga|::pixel(@f.ctl, @f.memory[..], 4u64, 30u64).value == 0xA80000u32);
-    expect(!|vga|::pixel(@f.ctl, @f.memory[..], 720u64, 16u64).handled);
-    f.ctl.legacy.seq[1] = 1u8;
-    expect(|vga|::mode(@f.ctl).width == 640u64);
-    f.ctl.legacy.graphics[6] = 1u8;
-    expect(!|vga|::mode(@f.ctl).enabled);
+    expect(|vga|::pixel(@fixture.ctl, @fixture.memory[..], 0u64, 16u64).value == 0xA80000u32);
+    expect(|vga|::pixel(@fixture.ctl, @fixture.memory[..], 1u64, 16u64).value == 0u32);
+    expect(|vga|::pixel(@fixture.ctl, @fixture.memory[..], 8u64, 16u64).value == 0xA80000u32);
+    fixture.ctl.legacy.attribute[16] = 8u8;
+    expect(|vga|::pixel(@fixture.ctl, @fixture.memory[..], 8u64, 16u64).value == 0u32);
+    fixture.ctl.legacy.crtc[15] = 81u8;
+    fixture.ctl.legacy.crtc[10] = 14u8;
+    fixture.ctl.legacy.crtc[11] = 15u8;
+    expect(|vga|::pixel(@fixture.ctl, @fixture.memory[..], 4u64, 30u64).value == 0xA80000u32);
+    expect(!|vga|::pixel(@fixture.ctl, @fixture.memory[..], 720u64, 16u64).handled);
+    fixture.ctl.legacy.seq[1] = 1u8;
+    expect(|vga|::mode(@fixture.ctl).width == 640u64);
+    fixture.ctl.legacy.graphics[6] = 1u8;
+    expect(!|vga|::mode(@fixture.ctl).enabled);
 }
 
 machine test_pixel_index_mask_and_packed_formats()
     satisfies VgaTests::run
 {
-    mutable f: Fixture = Fixture { .. };
-    attach(@mutable f);
-    out(@mutable f, 0x3C6u16, 1u8, 15u32);
-    out(@mutable f, 0x3C8u16, 1u8, 3u32);
-    out(@mutable f, 0x3C9u16, 1u8, 63u32);
-    out(@mutable f, 0x3C9u16, 1u8, 32u32);
-    out(@mutable f, 0x3C9u16, 1u8, 1u32);
-    dispi(@mutable f, 1u32, 320u32);
-    dispi(@mutable f, 2u32, 200u32);
-    dispi(@mutable f, 4u32, 0xC1u32);
-    store(@mutable f, FB + 1u64, 1u8, 0xF3u64);
-    expect(|vga|::pixel(@f.ctl, @f.memory[..], 1u64, 0u64).value == 0xFF8007u32);
-    dispi(@mutable f, 3u32, 15u32);
-    store(@mutable f, FB + 2u64, 2u8, 0x7C1Fu64);
-    expect(|vga|::pixel(@f.ctl, @f.memory[..], 1u64, 0u64).value == 0xFF00FFu32);
-    dispi(@mutable f, 3u32, 24u32);
-    store(@mutable f, FB + 3u64, 4u8, 0xAA112233u64);
-    expect(|vga|::pixel(@f.ctl, @f.memory[..], 1u64, 0u64).value == 0x112233u32);
-    expect(!|vga|::pixel(@f.ctl, @f.memory[..], 0xFFFFFFFFFFFFFFFFu64, 0u64).handled);
+    mutable fixture: Fixture = Fixture { .. };
+    attach(@mutable fixture);
+    out(@mutable fixture, 0x3C6u16, 1u8, 15u32);
+    out(@mutable fixture, 0x3C8u16, 1u8, 3u32);
+    out(@mutable fixture, 0x3C9u16, 1u8, 63u32);
+    out(@mutable fixture, 0x3C9u16, 1u8, 32u32);
+    out(@mutable fixture, 0x3C9u16, 1u8, 1u32);
+    dispi(@mutable fixture, 1u32, 320u32);
+    dispi(@mutable fixture, 2u32, 200u32);
+    dispi(@mutable fixture, 4u32, 0xC1u32);
+    store(@mutable fixture, FB + 1u64, 1u8, 0xF3u64);
+    expect(|vga|::pixel(@fixture.ctl, @fixture.memory[..], 1u64, 0u64).value == 0xFF8007u32);
+    dispi(@mutable fixture, 3u32, 15u32);
+    store(@mutable fixture, FB + 2u64, 2u8, 0x7C1Fu64);
+    expect(|vga|::pixel(@fixture.ctl, @fixture.memory[..], 1u64, 0u64).value == 0xFF00FFu32);
+    dispi(@mutable fixture, 3u32, 24u32);
+    store(@mutable fixture, FB + 3u64, 4u8, 0xAA112233u64);
+    expect(|vga|::pixel(@fixture.ctl, @fixture.memory[..], 1u64, 0u64).value == 0x112233u32);
+    expect(!|vga|::pixel(@fixture.ctl, @fixture.memory[..], 0xFFFFFFFFFFFFFFFFu64, 0u64).handled);
 }
 
 machine test_text_planes_and_chain_four()
     satisfies VgaTests::run
 {
-    mutable f: Fixture = Fixture { .. };
-    attach(@mutable f);
-    store(@mutable f, 0xB8000u64, 4u8, 0x07421F41u64);
-    expect(load(@mutable f, 0xB8000u64, 4u8) == 0x07421F41u64);
-    expect(f.memory[0] == 65u8 && f.memory[1] == 31u8 && f.memory[4] == 66u8 && f.memory[5] == 7u8);
-    expect(!|vga|::memory_write(@mutable f.ctl, @mutable f.memory[..], 0xBFFFFu64, 2u8, 42u64));
-    store(@mutable f, MMIO + 0x404u64, 2u8, 0x0F02u64);
-    out(@mutable f, 0x3C4u16, 2u8, 0x0E04u32);
-    out(@mutable f, 0x3CEu16, 2u8, 0x0506u32);
-    out(@mutable f, 0x3CEu16, 2u8, 5u32);
-    expect(input(@mutable f, 0x3C5u16, 1u8) == 14u32);
-    store(@mutable f, 0xA0000u64, 4u8, 0x44332211u64);
-    expect(load(@mutable f, 0xA0000u64, 4u8) == 0x44332211u64);
-    out(@mutable f, 0x3C4u16, 2u8, 0x0502u32);
-    store(@mutable f, 0xA0000u64, 4u8, 0xDDCCBBAAu64);
-    expect(load(@mutable f, 0xA0000u64, 4u8) == 0x44CC22AAu64);
+    mutable fixture: Fixture = Fixture { .. };
+    attach(@mutable fixture);
+    store(@mutable fixture, 0xB8000u64, 4u8, 0x07421F41u64);
+    expect(load(@mutable fixture, 0xB8000u64, 4u8) == 0x07421F41u64);
+    expect(fixture.memory[0] == 65u8 && fixture.memory[1] == 31u8 && fixture.memory[4] == 66u8 && fixture.memory[5] == 7u8);
+    expect(!|vga|::memory_write(@mutable fixture.ctl, @mutable fixture.memory[..], 0xBFFFFu64, 2u8, 42u64));
+    store(@mutable fixture, MMIO + 0x404u64, 2u8, 0x0F02u64);
+    out(@mutable fixture, 0x3C4u16, 2u8, 0x0E04u32);
+    out(@mutable fixture, 0x3CEu16, 2u8, 0x0506u32);
+    out(@mutable fixture, 0x3CEu16, 2u8, 5u32);
+    expect(input(@mutable fixture, 0x3C5u16, 1u8) == 14u32);
+    store(@mutable fixture, 0xA0000u64, 4u8, 0x44332211u64);
+    expect(load(@mutable fixture, 0xA0000u64, 4u8) == 0x44332211u64);
+    out(@mutable fixture, 0x3C4u16, 2u8, 0x0502u32);
+    store(@mutable fixture, 0xA0000u64, 4u8, 0xDDCCBBAAu64);
+    expect(load(@mutable fixture, 0xA0000u64, 4u8) == 0x44CC22AAu64);
 }
 
 machine test_planar_latches_all_write_modes_and_compare()
     satisfies VgaTests::run
 {
-    mutable f: Fixture = Fixture { .. };
-    attach(@mutable f);
-    out(@mutable f, 0x3C4u16, 2u8, 0x0F02u32);
-    out(@mutable f, 0x3C4u16, 2u8, 0x0604u32);
-    out(@mutable f, 0x3CEu16, 2u8, 0x0506u32);
-    out(@mutable f, 0x3CEu16, 2u8, 0x0205u32);
-    store(@mutable f, 0xA0000u64, 1u8, 5u64);
-    expect(load(@mutable f, FB, 4u8) == 0x00FF00FFu64);
-    out(@mutable f, 0x3CEu16, 2u8, 0x0805u32);
-    out(@mutable f, 0x3CEu16, 2u8, 0x0502u32);
-    expect(load(@mutable f, 0xA0000u64, 1u8) == 255u64);
-    out(@mutable f, 0x3CEu16, 2u8, 0x0402u32);
-    expect(load(@mutable f, 0xA0000u64, 1u8) == 0u64);
-    out(@mutable f, 0x3CEu16, 2u8, 0x0105u32);
-    store(@mutable f, 0xA0001u64, 1u8, 0u64);
-    expect(load(@mutable f, FB + 4u64, 4u8) == 0x00FF00FFu64);
-    out(@mutable f, 0x3CEu16, 2u8, 0x0305u32);
-    out(@mutable f, 0x3CEu16, 2u8, 0x0A00u32);
-    store(@mutable f, 0xA0002u64, 1u8, 15u64);
-    expect(load(@mutable f, FB + 8u64, 4u8) == 0x0FF00FF0u64);
-    out(@mutable f, 0x3CEu16, 2u8, 0x0005u32);
-    out(@mutable f, 0x3CEu16, 2u8, 0x1903u32);
-    store(@mutable f, 0xA0003u64, 1u8, 3u64);
-    expect(load(@mutable f, FB + 12u64, 4u8) == 0x817E817Eu64);
+    mutable fixture: Fixture = Fixture { .. };
+    attach(@mutable fixture);
+    out(@mutable fixture, 0x3C4u16, 2u8, 0x0F02u32);
+    out(@mutable fixture, 0x3C4u16, 2u8, 0x0604u32);
+    out(@mutable fixture, 0x3CEu16, 2u8, 0x0506u32);
+    out(@mutable fixture, 0x3CEu16, 2u8, 0x0205u32);
+    store(@mutable fixture, 0xA0000u64, 1u8, 5u64);
+    expect(load(@mutable fixture, FB, 4u8) == 0x00FF00FFu64);
+    out(@mutable fixture, 0x3CEu16, 2u8, 0x0805u32);
+    out(@mutable fixture, 0x3CEu16, 2u8, 0x0502u32);
+    expect(load(@mutable fixture, 0xA0000u64, 1u8) == 255u64);
+    out(@mutable fixture, 0x3CEu16, 2u8, 0x0402u32);
+    expect(load(@mutable fixture, 0xA0000u64, 1u8) == 0u64);
+    out(@mutable fixture, 0x3CEu16, 2u8, 0x0105u32);
+    store(@mutable fixture, 0xA0001u64, 1u8, 0u64);
+    expect(load(@mutable fixture, FB + 4u64, 4u8) == 0x00FF00FFu64);
+    out(@mutable fixture, 0x3CEu16, 2u8, 0x0305u32);
+    out(@mutable fixture, 0x3CEu16, 2u8, 0x0A00u32);
+    store(@mutable fixture, 0xA0002u64, 1u8, 15u64);
+    expect(load(@mutable fixture, FB + 8u64, 4u8) == 0x0FF00FF0u64);
+    out(@mutable fixture, 0x3CEu16, 2u8, 0x0005u32);
+    out(@mutable fixture, 0x3CEu16, 2u8, 0x1903u32);
+    store(@mutable fixture, 0xA0003u64, 1u8, 3u64);
+    expect(load(@mutable fixture, FB + 12u64, 4u8) == 0x817E817Eu64);
 }
 
 machine test_monitor_identification()
     satisfies VgaTests::run
 {
-    mutable f: Fixture = Fixture { .. };
-    attach(@mutable f);
-    expect(load(@mutable f, MMIO, 8u8) == 0x00ffffffffffff00u64);
-    expect(load(@mutable f, MMIO + 8u64, 4u8) == 0x0001653eu64);
-    expect(load(@mutable f, MMIO + 18u64, 2u8) == 0x0401u64);
-    expect(load(@mutable f, MMIO + 54u64, 2u8) == 8350u64);
-    expect(load(@mutable f, MMIO + 56u64, 1u8) == 0u64 && (load(@mutable f, MMIO + 58u64, 1u8) >> 4u64) == 5u64);
-    expect(load(@mutable f, MMIO + 59u64, 1u8) == 32u64 && (load(@mutable f, MMIO + 61u64, 1u8) >> 4u64) == 3u64);
-    expect(load(@mutable f, MMIO + 126u64, 1u8) == 0u64);
-    expect(sum(@mutable f, 0u64, 0u64) == 0u64);
-    let check: u64 = load(@mutable f, MMIO + 127u64, 1u8);
-    expect(load(@mutable f, MMIO + 126u64, 8u8) == check <<% 8u64);
-    expect(load(@mutable f, MMIO + 1020u64, 4u8) == 0u64);
-    expect(!|vga|::memory_read(@mutable f.ctl, @f.memory[..], MMIO + 1023u64, 2u8).handled);
-    expect(!|vga|::memory_write(@mutable f.ctl, @mutable f.memory[..], MMIO + 8u64, 1u8, 99u64));
-    expect(load(@mutable f, MMIO + 8u64, 1u8) == 0x3eu64);
+    mutable fixture: Fixture = Fixture { .. };
+    attach(@mutable fixture);
+    expect(load(@mutable fixture, MMIO, 8u8) == 0x00ffffffffffff00u64);
+    expect(load(@mutable fixture, MMIO + 8u64, 4u8) == 0x0001653eu64);
+    expect(load(@mutable fixture, MMIO + 18u64, 2u8) == 0x0401u64);
+    expect(load(@mutable fixture, MMIO + 54u64, 2u8) == 8350u64);
+    expect(load(@mutable fixture, MMIO + 56u64, 1u8) == 0u64 && (load(@mutable fixture, MMIO + 58u64, 1u8) >> 4u64) == 5u64);
+    expect(load(@mutable fixture, MMIO + 59u64, 1u8) == 32u64 && (load(@mutable fixture, MMIO + 61u64, 1u8) >> 4u64) == 3u64);
+    expect(load(@mutable fixture, MMIO + 126u64, 1u8) == 0u64);
+    expect(sum(@mutable fixture, 0u64, 0u64) == 0u64);
+    let check: u64 = load(@mutable fixture, MMIO + 127u64, 1u8);
+    expect(load(@mutable fixture, MMIO + 126u64, 8u8) == check <<% 8u64);
+    expect(load(@mutable fixture, MMIO + 1020u64, 4u8) == 0u64);
+    expect(!|vga|::memory_read(@mutable fixture.ctl, @fixture.memory[..], MMIO + 1023u64, 2u8).handled);
+    expect(!|vga|::memory_write(@mutable fixture.ctl, @mutable fixture.memory[..], MMIO + 8u64, 1u8, 99u64));
+    expect(load(@mutable fixture, MMIO + 8u64, 1u8) == 0x3eu64);
 
     machine sum(
-        f: @mutable Fixture,
+        fixture: @mutable Fixture,
         i: u64,
         total: u64
     ) -> u64
@@ -460,11 +460,11 @@ machine test_monitor_identification()
         crashes? Trap
     {
         let value: u64 = match i < 128u64 {
-            true -> load(f, MMIO +% i, 1u8),
+            true -> load(fixture, MMIO +% i, 1u8),
             false -> 0u64
         };
         transition i < 128u64 {
-            true -> sum(f, i + 1u64, total +% value),
+            true -> sum(fixture, i + 1u64, total +% value),
             false -> total & 255u64
         }
     }

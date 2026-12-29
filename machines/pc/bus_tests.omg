@@ -2585,7 +2585,7 @@ machine test_store_pit_grant()
     board.processor.rip = 0x10000u64;
     board.processor.gpr[0] = 0x11223344u64;
     board.processor.gpr[1] = 380u64;
-    board.processor.gpr[7] = 0x101000u64;
+    board.processor.gpr[7] = 0x100000u64;
     board.processor.paged = true;
     board.processor.code_cache.enabled = true;
     |cpu|::set_tlb(@mutable board.processor, true);
@@ -2595,12 +2595,18 @@ machine test_store_pit_grant()
     board.devices.pit.system.reload = 64u64;
     board.devices.pit.system.mode = 2u8;
     board.devices.pit.system.null_count = false;
+    // Switch to an uncached data page. Four clocks remain before PIT
+    // wrap, so issue one normal three-instruction trip to refill.
+    board.processor.gpr[7] = 0x101000u64;
+    let refill: |pc|::Advance = |cold|::active_cached(@mutable board, @mutable system, 1024u64, @mutable bank[..]);
+    expect(refill.steps == 3u64 && board.phase == 63u8 && board.processor.rip == 0x10000u64);
+    expect(board.processor.gpr[1] == 359u64 && system.memory.ram.data_bytes[0x1015a0] == 0x44u8);
     let first: |pc|::Advance = |cold|::active_cached(@mutable board, @mutable system, 1024u64, @mutable bank[..]);
-    expect(first.steps == 1023u64 && board.phase == 59u8 && board.devices.pit.system.phase == 16u64);
-    expect(board.processor.gpr[1] == 19u64 && board.processor.rip == 0x10000u64);
-    expect(system.memory.ram.data_bytes[0x101050] == 0x44u8 && system.memory.ram.data_bytes[0x10104c] == 0u8);
+    expect(first.steps == 1023u64 && board.phase == 62u8 && board.devices.pit.system.phase == 16u64);
+    expect(board.processor.gpr[1] == 18u64 && board.processor.rip == 0x10000u64);
+    expect(system.memory.ram.data_bytes[0x10104c] == 0x44u8 && system.memory.ram.data_bytes[0x101048] == 0u8);
     let rest: |pc|::Advance = |cold|::active_cached(@mutable board, @mutable system, 1024u64, @mutable bank[..]);
-    expect(rest.steps == 57u64 && board.phase == 52u8 && board.devices.pit.system.phase == 17u64);
+    expect(rest.steps == 54u64 && board.phase == 52u8 && board.devices.pit.system.phase == 17u64);
     expect(board.processor.gpr[1] == 0u64 && board.processor.rip == 0x10007u64);
     expect(system.memory.ram.data_bytes[0x101004] == 0x44u8 && system.memory.ram.data_bytes[0x101000] == 0u8);
     expect(board.processor.retired == 1140u64 && |cpu|::timestamp(@board.processor) == 1140u64 && system.deferred == 0u64);

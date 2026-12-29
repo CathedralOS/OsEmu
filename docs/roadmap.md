@@ -17,7 +17,7 @@ qualify a machine.
 | Debian | [BIOS menu and installer language screen](debian.md#reach-the-debian-installer) matched QEMU. The [offline installer](debian.md#configure-an-isolated-installation-from-the-shell) retrieved packages from CD. | Verify partitioning, installation and boot from disk. |
 | FreeBSD | [Installer shell and replay](freebsd.md#reach-the-installer-and-run-a-command), [offline UFS installation, cold boots on OsEmu and TCG, persistent file](freebsd-disk.md) | [Repeated from blank media on one revision](freebsd-disk.md#repeat-the-installation-without-recovery). [Two CPUs and isolated ICMP with replay](freebsd-disk.md#exercise-the-installed-system-with-two-cpus-and-ethernet). Verify a sustained transfer. |
 | Windows | Track each boot stage separately | Use verified stock media. Compare first divergence at firmware, bootloader, kernel, installer, installed boot and desktop. |
-| Cathedral | [Kernel](cathedral.md), [desktop](bundle.md) | Exercise a current kernel, persistent workspace and user input after replay. Keep archived and current image results separate. |
+| Cathedral | [Current firmware return from GPT](cathedral.md#cold-firmware-return-from-gpt), [archived kernel](cathedral.md), [desktop](bundle.md) | Exercise a current kernel, persistent workspace and user input after replay. Keep archived and current image results separate. |
 | PC devices | [Two CPUs](smp.md), [isolated networking](net.md) | Compare IRQ counts, DMA output, block throughput, input and frame traces with QEMU. Add audio and USB workloads. |
 
 ## Execution tiers
@@ -507,3 +507,39 @@ All 127 PC tests passed. The store test stopped at 1,023 clocks of
 a 1,024-clock grant and then used 57 clocks to exit the loop. The
 destination bytes, PIT phase, TSC and retirement count matched the
 expected boundaries.
+
+### Resume at the loop head after a short grant
+
+Compare OsEmu `0361c2c` and Silicon `99679b3` with the trip-length
+hint. When a validated indexed loop cannot run a long grant, for
+example because the next page needs translation, the PC rounds the
+ordinary window down to a whole number of trips when possible. Every
+instruction still runs through the normal checks. The hint alone
+cannot authorize a read, write or time advance.
+
+Use the same compiler, host, CPU 4, TCG and five-trial procedure
+as above, with other guests and builds running on the host. After
+the separate target comparisons, repeat the three paired timing
+commands twice. Values are median milliseconds for baseline and
+candidate, with 8,388,608 iterations in each trial.
+
+| Workload | Pair 1 | Pair 2 | Pair 3 | Target run | TCG | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stores | 199.084 / 210.244 | 221.341 / 206.136 | 264.700 / 247.329 | 203.389 | 72.103 | 2.8× |
+| Reads and arithmetic | 448.799 / 388.210 | 461.128 / 382.881 | 503.131 / 404.355 | 374.819 | 23.797 | 15.8× |
+| Low arithmetic | 208.671 / 212.013 | 208.718 / 210.449 | 222.869 / 207.769 | 207.599 | 19.037 | 10.9× |
+| Low full memory | 605.488 / 617.298 | 635.222 / 618.533 | 613.546 / 618.105 | 645.490 | 106.730 | 6.0× |
+| Extended arithmetic | 234.053 / 232.588 | 231.821 / 200.538 | 211.264 / 206.379 | | | |
+| Extended full memory | 639.437 / 548.774 | 642.673 / 607.556 | 646.159 / 593.655 | | | |
+
+Read time fell 13.5%, 17.0% and 19.6%. Full memory time improved
+consistently only in extended RAM. The changes in low RAM ranged
+from a 2.6% reduction to a 2.0% increase. All nine paired commands
+and the 90 initial replay comparisons passed. All four TCG timing
+gates failed.
+
+Silicon `73b61a0` passed all 384 x86 comparisons. All 127 PC tests
+passed. With four clocks before PIT wrap, the PC test refills a
+cold data translation with a three-instruction trip. The next
+1,023-clock grant and final 54 clocks preserve the exact destination
+range, PIT phase, TSC and instruction count.

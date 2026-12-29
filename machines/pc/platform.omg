@@ -1515,14 +1515,21 @@ public machine active_cached<'m>(
         false -> 1u64
     };
     let pic: bool8 = system.cores.active == 0u8 && |ports|::interrupt(@board.devices);
-    let clocks: u64 = match limit >= 128u64 && limit > window && extra.length != 0u64 && !pic && (|cpu|::register_candidate(@board.processor)
+    let grant: |cpu|::IndexedWindow = match limit >= 128u64 && limit > window && extra.length != 0u64 && !pic && (|cpu|::register_candidate(@board.processor)
             || |cpu|::indexed_candidate(@board.processor, @extra[..])) {
         true -> quiet_slice(board, system, limit, ratio, phase, @extra[..]),
-        false -> 0u64
+        false -> |cpu|::IndexedWindow { .. }
+    };
+    // A normal short window fills the TLB on the new page. Try to
+    // leave RIP at the loop head for the next grant. The hint can
+    // only shorten this window and never skips normal dispatch.
+    let aligned: u64 = match grant.trip > 0u64 && grant.trip <= window {
+        true -> window -% (window % grant.trip),
+        false -> window
     };
     transition {
-        clocks != 0u64 -> |pc|::Advance { event: |pc|::Event::Continue, steps: clocks },
-        window < limit -> issue(board, system, pic, window, 0u64, extra),
+        grant.steps != 0u64 -> |pc|::Advance { event: |pc|::Event::Continue, steps: grant.steps },
+        aligned > 0u64 && aligned < limit -> issue(board, system, pic, aligned, 0u64, extra),
         _ -> issue(board, system, pic, limit, 0u64, extra)
     }
 }
@@ -1537,7 +1544,7 @@ machine quiet_slice<'m>(
     ratio: u64,
     phase: u64,
     extra: @[|code_cache|::Entry]
-) -> u64
+) -> |cpu|::IndexedWindow
     reaches none
 {
     let clocks: u64 = match limit > 1024u64 {
@@ -1555,20 +1562,22 @@ machine quiet_slice<'m>(
         |pc|::sci_deadline(@$board),
         elapsed_pit
     );
-    let issued: u64 = match quiet {
+    let grant: |cpu|::IndexedWindow = match quiet {
         true -> {
             board.processor.cr8 = system.local.tpr >> 4u8;
             system.deferred = 1u64;
-            let success: u64 = match {
-                |cpu|::try_register_window::<System<'m>, BankedRam::<'m>, Clock::<'m>>(@mutable board.processor, system, clocks) -> clocks,
+            let success: |cpu|::IndexedWindow = match {
+                |cpu|::try_register_window::<System<'m>, BankedRam::<'m>, Clock::<'m>>(@mutable board.processor, system, clocks) ->
+                    |cpu|::IndexedWindow { steps: clocks, .. },
                 _ -> |cpu|::try_indexed_window::<System<'m>,
                 BankedRam::<'m>, Clock::<'m>>(@mutable board.processor, system, extra, clocks)
             };
             system.deferred = 0u64;
             success
         },
-        false -> 0u64
+        false -> |cpu|::IndexedWindow { .. }
     };
+    let issued: u64 = grant.steps;
     match issued > 0u64 && ratio > 0u64 {
         true -> {
             let elapsed: u64 = phase +% issued -% 1u64;
@@ -1581,7 +1590,7 @@ machine quiet_slice<'m>(
         },
         false -> {}
     };
-    issued
+    grant
 
     machine later(
         deadline: u64,

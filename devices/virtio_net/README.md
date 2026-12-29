@@ -117,3 +117,15 @@ errors and eight IRQ10 interrupts. No packets left the emulator.
 The [cold PC test](../../docs/net.md#cold-boot-with-a-disk-and-network)
 drives the network and disk over separate high-memory queues,
 restores live network state twice and checks the final disk bytes.
+
+## Receive credit and wraparound
+
+Run `omega build --compare-tests devices/virtio_net/build.omg`.
+The `receive_exhaustion` test publishes 128 distinct RX buffers at
+sequence 65408. It checks each payload, used ID and length through
+the 16-bit wrap, with interrupts suppressed. A subsequent packet
+must return `NoBuffer` without advancing the ring or breaking it.
+Reposting only descriptor 7 with interrupts enabled permits exactly
+one delivery, writes used slot zero and raises an interrupt that the
+guest can acknowledge. Compare the [two-CPU FreeBSD burst](../../docs/freebsd-disk.md#burst-traffic-and-guest-delivery)
+for a guest workload where the device never ran out of credit.

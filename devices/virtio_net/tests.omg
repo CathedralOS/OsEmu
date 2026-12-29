@@ -425,3 +425,70 @@ machine duplicate_available()
     check(d.pair.count == 1u64 && ram[0x4002] == 1u8 && d.pair.broken);
     check(get(@mutable d, 19u16, 1u8) == 3u32 && !|net|::interrupt(@d));
 }
+
+// Publish the entire RX ring at once, ending exactly at the u16 wrap.
+// No descriptor may be reused until the guest posts new credit.
+machine receive_exhaustion()
+    satisfies VirtioNetTests::run
+{
+    mutable d: |net|::Device = |net|::attach();
+    mutable ram: [u8; 32768];
+    mutable packet: [u8; 60];
+    setup(@mutable d, @mutable ram[..]);
+    d.pair.rx.seq = 65408u16;
+    ram[0x2002] = 0x80u8;
+    ram[0x2003] = 0xffu8;
+    ram[0x1800] = 1u8;
+    prepare(@mutable ram[..], 128u64);
+    deliver(@mutable d, @mutable ram[..], 128u64);
+    check(d.pair.rx.seq == 0u16 && ram[0x2002] == 0u8 && ram[0x2003] == 0u8 && !|net|::interrupt(@d));
+    packet[0] = 0xfeu8;
+    check(|net|::inject(@mutable d, @mutable ram[..], @packet[..]) in |queues|::Delivery::NoBuffer);
+    check(ram[0x500a] == 0u8 && d.pair.rx.seq == 0u16 && !d.pair.broken && !|net|::interrupt(@d));
+    // Repost only descriptor 7. The next used entry must be slot zero.
+    ram[0x1800] = 0u8;
+    ram[0x1804] = 7u8;
+    ram[0x1802] = 1u8;
+    check(|net|::inject(@mutable d, @mutable ram[..], @packet[..]) in |queues|::Delivery::Delivered);
+    check(ram[0x500a] == 0u8 && ram[0x523a] == 0xfeu8 && ram[0x2004] == 7u8 && ram[0x2002] == 1u8);
+    check(d.pair.rx.seq == 1u16 && |net|::interrupt(@d) && get(@mutable d, 19u16, 1u8) == 1u32);
+    check(!|net|::interrupt(@d) && |net|::inject(@mutable d, @mutable ram[..], @packet[..]) in |queues|::Delivery::NoBuffer);
+
+    machine prepare(
+        ram: @mutable [u8],
+        left: u64
+    )
+        requires ram.length == 32768u64 && left > 0u64 && left <= 128u64
+        terminates by left
+        reaches none
+    {
+        let i: u64 = left - 1u64;
+        descriptor(ram, 0x1000u64 + i * 16u64, 0x5000u64 + i * 80u64, 70u32, 2u32);
+        ram[0x1804u64 + i * 2u64] = i as u8;
+        transition left > 1u64 {
+            true -> prepare(ram, left - 1u64),
+            false -> {}
+        }
+    }
+
+    machine deliver(
+        d: @mutable |net|::Device,
+        ram: @mutable [u8],
+        left: u64
+    )
+        requires ram.length == 32768u64 && left > 0u64 && left <= 128u64
+        terminates by left
+        crashes? Trap
+    {
+        let i: u64 = 128u64 - left;
+        mutable frame: [u8; 60];
+        frame[0] = i as u8;
+        check(|net|::inject(d, ram, @frame[..]) in |queues|::Delivery::Delivered);
+        check(ram[0x500au64 + i * 80u64] == i as u8);
+        check(|b|::load_u32_le(@ram[..], 0x2004u64 + i * 8u64) == i as u32 && |b|::load_u32_le(@ram[..], 0x2008u64 + i * 8u64) == 70u32);
+        transition left > 1u64 {
+            true -> deliver(d, ram, left - 1u64),
+            false -> {}
+        }
+    }
+}

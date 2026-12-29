@@ -4,6 +4,7 @@ use {osemu_flash}/flash.omg;
 use {silicon_core}/bus.omg;
 use {silicon_core}/fault.omg;
 use {silicon_x86}/cpu.omg;
+use {silicon_x86}/code_cache.omg;
 use physical.omg;
 use platform.omg as cold;
 use net.omg;
@@ -406,6 +407,38 @@ machine test_cold_atomic_pair_routing()
         board.processor.gpr[7] = address;
         |cpu|::run::<|cold|::System<'m>, |cold|::SystemBus::<'m>>(@mutable board.processor, system, 1u64)
     }
+}
+
+machine test_register_loop_before_pit_edge()
+    satisfies BusTests::run
+{
+    mutable low: LowPages = LowPages { .. };
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    system.memory.ram = |mem|::Ram { base: 0u64, data_bytes: @mutable low.ram[..] };
+    mutable board: |pc|::Pc = |pc|::power_on();
+    mutable bank: [|code_cache|::Entry; 32];
+    // ADD eax,edx / DEC ecx / JNZ back. Stop inside an iteration,
+    // then finish it exactly one clock before the next PIT edge.
+    write_mmio(@mutable system, 0u64, 0x1003u64);
+    write_mmio(@mutable system, 0x1000u64, 0x83u64);
+    write_mmio(@mutable system, 0x10000u64, 0xC9FFD001u64);
+    write_mmio(@mutable system, 0x10004u64, 0xFA75u64);
+    board.processor.rip = 0x10000u64;
+    board.processor.gpr[0] = 0u64;
+    board.processor.gpr[1] = 100u64;
+    board.processor.gpr[2] = 3u64;
+    board.processor.paged = true;
+    board.processor.code_cache.enabled = true;
+    |cpu|::set_tlb(@mutable board.processor, true);
+    write_mmio(@mutable system, 0xfee003e0u64, 11u64);
+    write_mmio(@mutable system, 0xfee00380u64, 128u64);
+    let run: |pc|::Advance = |cold|::active_cached(@mutable board, @mutable system, 61u64, @mutable bank[..]);
+    expect(run.steps == 61u64 && board.phase == 61u8 && system.local.current == 67u32);
+    expect(board.processor.rip == 0x10002u64 && board.processor.gpr[0] == 63u64 && board.processor.gpr[1] == 80u64);
+    let end: |pc|::Advance = |cold|::active_cached(@mutable board, @mutable system, 8u64, @mutable bank[..]);
+    expect(end.steps == 2u64 && board.phase == 63u8 && system.local.current == 65u32);
+    expect(board.processor.rip == 0x10000u64 && board.processor.gpr[1] == 79u64 && board.processor.retired == 63u64);
 }
 
 machine test_clocked_conventional_ram()

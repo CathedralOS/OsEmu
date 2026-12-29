@@ -14,7 +14,7 @@ qualify a machine.
 | x86 execution | [32-bit and 64-bit loops](../tools/cpu-bench/), Silicon byte-fetch oracle and guarded short decode cache | Reuse hot blocks, validate full state at exits and measure compilation cost. The [typed native fixture](../tools/native-block/) checks register projection only. Silicon `70d326c` adds a separate native compiler proof with full CPU checkpoint comparisons. |
 | Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md) | Compare time to shell, a fixed command and a restored command. Verify persistent writes across a power cycle. |
 | Ubuntu | [Live media](ubuntu-iso.md) | Reproduce unattended installation on a disposable disk and reboot it. |
-| Debian | [Two installer menu frames](debian.md) matched QEMU after keyboard input | Reach Linux installer userspace, install to a disk and reboot. |
+| Debian | [Two menu frames](debian.md) matched QEMU, [kernel entered long mode with IDE attached](debian.md#start-the-text-installer-with-an-ide-disk) | Reach Linux installer userspace, install to a disk and reboot. |
 | FreeBSD | [Installer shell and replay](freebsd.md#reach-the-installer-and-run-a-command), [offline UFS installation, cold boots on OsEmu and TCG, persistent file](freebsd-disk.md) | Repeat from blank media on a single revision without recovery. Exercise the installed network and a second core. |
 | Windows | Track each boot stage separately | Use verified stock media. Compare first divergence at firmware, bootloader, kernel, installer, installed boot and desktop. |
 | Cathedral | [Kernel](cathedral.md), [desktop](bundle.md) | Exercise a current kernel, persistent workspace and user input after replay. Keep archived and current image results separate. |

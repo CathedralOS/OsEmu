@@ -147,3 +147,48 @@ checkpoints at step 245,000,000. Their SHA-256 was
 As a negative control, passing the Alpine virt 3.22.2 x86-64 ISO instead
 of the Debian ISO to the Tab frame command returned 2 with
 `OSFC needs the original optical image` and produced zero image bytes.
+
+## Start the text installer with an IDE disk
+
+Use a fresh directory for the generated media. This experiment uses
+1 GiB of RAM, a blank sparse 8 GiB primary disk with a 4 GiB write
+budget, and PIIX DMA. The initial run used the PC and x86 changes in
+OsEmu `fad3ac0` and Silicon `5b6bb27` with the bootstrap processor
+from `5eb665f`. Keep each OSFC and OSAD pair together.
+
+```sh
+dd if=/dev/zero of="$D/ide-vars.fd" bs=65536 count=1 conv=excl
+"$RUN" --ram=1024 --piix-dma --boot=cd --progress=10000000 \
+  '--save-at=230000000,155000000:key:114:1:1,159000000:key:114:1:0' \
+  --sparse=8,4096 --save-osad="$D/ide.osad" --map-iso "$ISO" "$D/ide-vars.fd" \
+  <"$D/display.rom" >"$D/ide.osfc" 2>"$D/ide.log"
+"$RUN" --ram=1024 --load --frame=1 --load-osad="$D/ide.osad" \
+  --map-iso "$ISO" <"$D/ide.osfc" >"$D/ide.ppm" 2>"$D/ide-frame.log"
+"$RUN" --ram=1024 --load --progress=10000000 \
+  '--save-at=1000000000,0:key:90:0:1,4000000:key:90:0:0' \
+  --load-osad="$D/ide.osad" --save-osad="$D/kernel.osad" --map-iso "$ISO" \
+  <"$D/ide.osfc" >"$D/kernel.osfc" 2>"$D/kernel.log"
+```
+
+For the QEMU reference create a disposable raw disk and use an overlay.
+
+```sh
+(set -C; : >"$D/new.raw") && truncate -s 8G "$D/new.raw" || exit 1
+qemu-system-x86_64 -machine pc,accel=tcg,smm=off -m 1024 -nic none \
+  -vga std -serial file:"$D/qide.serial" -display none -boot order=d \
+  -bios "$ROM" -cdrom "$ISO" \
+  -drive file="$D/new.raw",format=raw,if=ide,index=0,snapshot=on \
+  -no-reboot -monitor stdio
+```
+
+Send `sendkey down 50` at the BIOS menu, wait for the redraw, then
+`screendump build/debian/qide2.ppm`. This matched `ide.ppm` byte
+for byte with SHA-256
+`70d4bcc6205b8d14c1ff9c9ef34da4123fc9b1452939f5caddf71d5335c938ce`.
+Send `sendkey ret 50` and wait for **Select a language**. The QEMU
+reference reached the 1280 × 800 screen with English highlighted.
+
+On OsEmu the Enter schedule loaded the kernel and initramfs via
+SeaBIOS, switched to VGA mode 114 and entered long mode at
+`0x100200`. The checkpoint at 1,230,000,000 steps had RIP
+`0xffffffff98e8eb04` and no allocated hard disk pages.

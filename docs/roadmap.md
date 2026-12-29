@@ -1944,3 +1944,17 @@ Repeat load and long three times in alternation without replay, adding
 Long ratios were 1.777×, 1.849× and 1.872×. All six streaming controls
 were within 0.933–0.998×. Both initial misses remain relevant to the
 stability of the timing gate.
+
+### Gate startup plus execution on module reuse
+
+Re-run the [trusted jobs](#trusted-module-reuse) with the independent
+2× limit on each of the loop and trial total medians. All 19 benchmark
+tests agreed in Psi and native execution. All three suites passed on
+CPU 4 with nine throttled periods. Times in milliseconds include
+startup, rediscovery and verification.
+
+| Suite | TCG total | OsEmu total | Ratio |
+| --- | ---: | ---: | ---: |
+| load | 57.274 | 40.305 | 0.704× |
+| timers | 47.707 | 34.657 | 0.726× |
+| invariant | 53.103 | 39.805 | 0.750× |

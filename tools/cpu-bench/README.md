@@ -407,3 +407,10 @@ The `prebuilt64` rows include both boots, source and library checks,
 and interpreter validation in startup. Each trial starts a new process.
 Report fresh and reused totals separately. Follow the
 [trust and invalidation requirements](../dynamic-block/#reusing-a-trusted-firmware-module).
+
+For `--prebuilt`, exit 2 also covers the startup plus loop median
+exceeding twice TCG. The tool sums both intervals for each trial
+before taking the median, omitting warm-ups and transport controls.
+The loop and total must both pass. The fresh `--native` timing
+gate remains loop-only so cold compilation cost stays visible in
+the CSV without changing the existing gate.

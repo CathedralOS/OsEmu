@@ -361,3 +361,19 @@ f15ef103e79e6f5b6a9b701bd61528dc082e0f139c29e2cb4094f888a924d434  shell.ppm
 SUMS
 )
 ```
+
+For an uninterrupted control with Silicon `3359b37`, replay the
+keypresses at their absolute step indices on a cold boot.
+
+```sh
+PLAN='3920000000,3750000000:key:116:1:1,3754000000:key:116:1:0,3758000000:key:90:0:1,3762000000:key:90:0:0,3840000000:key:60:0:1,3844000000:key:60:0:0,3848000000:key:49:0:1,3852000000:key:49:0:0,3856000000:key:28:0:1,3860000000:key:28:0:0,3864000000:key:58:0:1,3868000000:key:58:0:0,3872000000:key:36:0:1,3876000000:key:36:0:0,3880000000:key:90:0:1,3884000000:key:90:0:0'
+"$RUN" --ram=1024 --piix-dma --progress=10000000 --save-at="$PLAN" \
+  --map-iso "$ISO" <"$D/display.rom" >"$D/cold-uname.osfc" 2>"$D/cold-uname.log"
+cmp "$D/cold-uname.osfc" "$D/uname.osfc"
+```
+
+The uninterrupted and restored states at 3,920,000,000 steps had
+SHA-256 `670aa8fe629d75e82d1676bc8afe0980d36d4ca8fe29ff290dbca11b4fe30a74`.
+The [key schedule generator](../tools/key-plan/) also reproduced this
+state from the shell. See the [offline disk test](freebsd-disk.md)
+for the separate Disc 1 experiment.

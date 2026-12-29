@@ -205,3 +205,14 @@ at `c910970` compiled hot spans from a running direct-entry PC and
 matched interpreter checkpoints. It was separate from these reset
 measurements. Next measure cost per native call and guest instructions
 per call before integrating it into reset.
+
+### Native dispatch on the direct-entry PC
+
+OsEmu `417ebac` and Silicon `e73bca5` extended the
+[translation host](../tools/dynamic-block/#verified-dispatch-and-timing-results)
+to run several trips through a short conditional back edge within the
+PC event budget. Median paired speedups were 8.77× for a 64-bit loop
+and 7.77× for a different 32-bit loop against ordinary direct-entry
+execution. Each measurement covered 64 fresh PC pairs with a warm
+translation, excluding compilation, discovery and loading. This host
+checks OSCP checkpoints on replay. The reset runner remains separate.

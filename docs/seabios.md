@@ -105,6 +105,39 @@ also reached `localhost login:` on ttyS0 with that kernel and Alpine
 release. The serial streams matched through byte 245. QEMU switched
 to the kernel console partway through the last ISOLINUX status line.
 
+## Replay a checksum from the stock live shell
+
+Use Bash and the [stock boot benchmark](../tools/boot-bench/#boot-the-stock-alpine-iso-to-a-shell)
+media links. This run enters the serial console options at the boot
+prompt on the original ISO. Capture the initial state once and use it
+for every runner. Keep these files private as they contain guest RAM.
+
+```bash
+set -e
+umask 077
+D=build/alpine-stock
+mkdir -p "$D"
+R=build/reset/osemu_reset
+"$R" --ram=512 --rtc=2026-12-28 --progress=100000000 --steps=14000000000 \
+  $'--save-dialog=boot:\nvirt console=ttyS0,115200 nokaslr\nlocalhost login:\nroot\n# \nuname -m; cat /etc/alpine-release; echo BIOS-$((6*7))\nBIOS-42' \
+  --map-iso build/bench/alpine.iso <build/bench/bios.bin >"$D/login.osfc" 2>"$D/login.log"
+for run in baseline candidate; do
+  build/bench/"$run" --ram=512 --load --profile --progress=1000000 --steps=300000000 \
+    $'--save-dialog=:~# \ndd if=/dev/zero bs=4096 count=256 2>/dev/null | cksum; echo RUN-$((9*8))\nRUN-72' \
+    --map-iso build/bench/alpine.iso <"$D/login.osfc" >"$D/$run.osfc" 2>"$D/$run.log"
+  grep -F '3018728591 1048576' "$D/$run.log"
+done
+cmp "$D"/{baseline,candidate}.log
+cmp "$D"/{baseline,candidate}.osfc
+```
+
+For timings omit `--profile --progress=1000000` and replace
+`--save-dialog` with `--dialog`. Redirect stdout to a serial log
+instead of an OSFC file. Check the checksum there. For 8 MiB use
+`bs=65536 count=128`, raise the step limit to 800000000 and expect
+`2532515601 8388608`. Include restore time in both measurements.
+Use the cold benchmark for the separate live command interval.
+
 ## Bus-master IDE
 
 For SeaBIOS with a disk or optical drive, use [`--piix-dma`](../devices/ide/#bus-master-ide)

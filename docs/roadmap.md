@@ -1362,3 +1362,72 @@ the preceding section matched. On the short 128 MiB boot benchmark
 the median rose from 2.265 to 2.371 seconds over seven pairs with
 242 additional throttled periods. Only two pairs improved. The
 prototype was discarded.
+
+### Multiple loads in a short x86 loop
+
+[Restore the Alpine shell](seabios.md#replay-a-checksum-from-the-stock-live-shell)
+from step `0x1b6a3be21`. With Silicon 24deb1d, 172 of 669 samples
+during the 1 MiB command landed on one page in userspace. The loop
+has a conditional exit, a byte load and an indexed table load. It
+finishes with an exchange and a direct jump. Neither a fixed trip
+count nor a single memory stream describes it.
+
+The candidate validates up to 16 instructions against current code
+bytes after a backward jump. It can reuse those decodes until a
+branch leaves the sequence, a data translation misses or the grant
+runs out. Only register operations and pure reads qualify. If the
+first trip fails or the board declines the elapsed clocks, restore
+the registers, flags, instruction pointer and retirement count.
+The regular runner handles the next instruction.
+
+The 1 MiB profile, serial output and machine image matched at step
+`0x1b93a6c8c`. The OSFC SHA-256 was
+`fd74d5ed656d45a2d6275f4972b86628d1209766a93aad0d3d02d92ac02bbe3b`.
+Standard CPU and memory ROM replay passed against single stepping.
+
+One CPU 4 run of each steady target suite passed against TCG 10.0.13.
+The table shows candidate / TCG loop time using the medians of trials
+1–5. The host added 58 throttled periods across the six invocations.
+These synthetic ratios do not predict the live shell result.
+
+| Suite | First pass | Second pass |
+| --- | --- | --- |
+| long | CPU 1.78× | memory 1.07× |
+| high | CPU 1.75× | memory 0.89× |
+| phases | store 0.52× | load-mix 1.48× |
+| copy | CPU 0.98× | copy 0.78× |
+| movs | CPU 1.67× | MOVS 0.38× |
+| update | update 0.77× | subtract-mix 1.41× |
+
+The reset executables used the d4662b5 PC with Omega 67a11e155d7,
+comparing Silicon 24deb1d and 4dfced1. The machines had no NIC.
+Pin to CPU 4. Alternate AB, BA, AB, BA, with one additional AB, BA
+for 1 MiB. Exclude the first pair in each round. Times are medians
+in seconds including OSFC restore. Both serial and diagnostic streams
+matched in every pair. Other guests and builds shared the host quota.
+
+| Input | Previous | Candidate | Added throttled periods |
+| --- | ---: | ---: | ---: |
+| 1 MiB pipe | 3.501 | 3.585 | 218 |
+| 1 MiB pipe repeat | 4.270 | 4.197 | 62 |
+| 8 MiB pipe | 12.837 | 12.265 | 451 |
+| 8 MiB pipe repeat | 13.193 | 12.091 | 538 |
+| 6,469,696 byte file | 4.569 | 3.814 | 183 |
+
+The 1 MiB result was inconclusive. Both larger pipe runs improved
+(4.5% and 8.4%). The file took 16.5% less time. Prepare it by
+concatenating eight copies of `/bin/busybox` into `/tmp/bench` at the
+same restored prompt. In the same shell line follow the redirection
+with `&& echo FILE-$((9*8)) && cksum /tmp/bench; echo RUN-$((9*8))`.
+Save at `FILE-72`, then time restores with `--steps=500000000`
+and `--dialog=RUN-72`. Expect `2739676990 6469696 /tmp/bench`.
+
+From that file marker, both builds also matched with `--profile`,
+`--progress=1000000` and `--save-at=50000007`. The checksum page
+accounted for 591 of 769 samples. Restore that checkpoint for
+1,000,003 more steps with the same progress spacing and no profile.
+At the millionth step RIP was inside the loop at `0x561c0831d0a0`.
+The final OSFC matched the one-instruction PC runner byte for byte
+(`00ca04cfc12ac3b026599fc120cf69c5015809557a3ec4fd6b8ad79f41385e28`).
+All 397 x86 comparisons passed, including a rejected clock grant
+and a load replaced by a store after warming the cache.

@@ -1,0 +1,221 @@
+// Static Linux x86-64 Omega executable with main at text offset zero.
+use {omega}/language/core/collections/slice.omg;
+const BASE: u64 = 0x401000u64;
+const MAX: u64 = 0xffffffffffffffffu64;
+public data Row {
+    start: u64;
+    end: u64;
+    self_ir: u64;
+    first: u64;
+    last: u64;
+}
+public data Table {
+    rows: [Row; 4096];
+    names: [u8; 1048576];
+    used: u64;
+    count: u64;
+    last: u64;
+    total: u64;
+    unknown: u64;
+    summary: u64;
+    stage: u8;
+    inclusive: bool8;
+}
+
+data Token [copy] {
+    value: u64;
+    next: u64;
+    ok: bool8;
+}
+
+// An expected delimiter of zero requires a number through end of line.
+machine number(
+    line: @[u8],
+    start: u64,
+    radix: u64,
+    delimiter: u8
+) -> Token
+    reaches none
+{
+    transition start < line.length {
+        true -> parse(line, start, radix, delimiter, 0u64, false),
+        false -> Token { .. }
+    }
+
+    machine parse(
+        line: @[u8],
+        pos: u64,
+        radix: u64,
+        delimiter: u8,
+        value: u64,
+        seen: bool8
+    ) -> Token
+        requires pos < line.length
+        terminates by line.length - pos
+        reaches none
+    {
+        let c: u8 = line[pos];
+        let lower: u8 = c | 32u8;
+        let digit: u64 = match {
+            c >= 48u8 && c <= 57u8 -> (c - 48u8) as u64,
+            lower >= 97u8 && lower <= 102u8 -> (lower - 87u8) as u64,
+            _ -> 255u64
+        };
+        let next: u64 = pos + 1u64;
+        let n: u64 = value *% radix +% digit;
+        transition {
+            delimiter != 0u8 && c == delimiter -> Token { ok: seen, value: value, next: next },
+            radix == 0u64 || digit >= radix || value >(MAX - digit) / radix -> Token { .. },
+            next == line.length -> Token { ok: delimiter == 0u8, value: n, next: next },
+            _ -> parse(line, next, radix, delimiter, n, true)
+        }
+    }
+}
+
+machine symbol(
+    table: @mutable Table,
+    line: @[u8]
+) -> bool8
+    reaches none
+{
+    let tab: u64 = |slice|::find_byte(line, 9u8, 0u64);
+    let first: u64 = tab +% 1u64;
+    let id: Token = number(line, first, 10u64, 9u8);
+    let offset: Token = number(line, id.next, 10u64, 9u8);
+    let size: Token = number(line, offset.next, 10u64, 9u8);
+    let label: u64 = match size.next < line.length {
+        true -> |slice|::find_byte(line, 9u8, size.next),
+        false -> line.length
+    };
+    let start: u64 = BASE +% offset.value;
+    let slot: u64 = table.count;
+    let valid: bool8 = tab > 0u64 && tab < line.length && first < line.length && id.ok && offset.ok && size.ok && size.next < label && label +% 1u64 < line.length
+        && start >= BASE && start >= table.last && size.value > 0u64 && size.value <= MAX - start;
+    let copied: bool8 = match valid && first < line.length && slot < 4096u64 {
+        true -> |slice|::copy_bytes_range(line, @mutable table.names[..], first, table.used, line.length - first),
+        false -> false
+    };
+    match copied && slot < 4096u64 {
+        true -> {
+            let last: u64 = table.used +% line.length -% first;
+            table.rows[slot] = Row {
+                start: start,
+                end: start +% size.value,
+                first: table.used,
+                last: last,
+                ..
+            };
+            table.used = last;
+            table.count = slot + 1u64;
+            table.last = start +% size.value;
+        },
+        false -> {}
+    };
+    copied
+}
+
+// A half-open binary search of at most 4096 ranges takes at most 13 probes.
+machine lookup(
+    table: @Table,
+    ip: u64,
+    lo: u64,
+    hi: u64,
+    remaining: u64
+) -> u64
+    terminates by remaining
+    reaches none
+{
+    let mid: u64 = (lo +% hi) >> 1u64;
+    transition {
+        remaining == 0u64 || mid >= hi || mid < lo || mid >= 4096u64 -> 4096u64,
+        ip < table.rows[mid].start -> lookup(table, ip, lo, mid, remaining - 1u64),
+        ip >= table.rows[mid].end -> lookup(table, ip, mid +% 1u64, hi, remaining - 1u64),
+        _ -> mid
+    }
+}
+
+machine cost(
+    table: @mutable Table,
+    line: @[u8]
+) -> bool8
+    reaches none
+{
+    let ip: Token = number(line, 2u64, 16u64, 32u8);
+    let source: Token = number(line, ip.next, 10u64, 32u8);
+    let ir: Token = number(line, source.next, 10u64, 0u8);
+    let ok: bool8 = ip.ok && source.ok && ir.ok && table.count <= 4096u64 && (table.inclusive || ir.value <= MAX - table.total);
+    match ok && !table.inclusive && table.count <= 4096u64 {
+        true -> {
+            let slot: u64 = lookup(@$table, ip.value, 0u64, table.count, 13u64);
+            table.total = table.total +% ir.value;
+            match slot < 4096u64 {
+                true -> {
+                    table.rows[slot].self_ir = table.rows[slot].self_ir +% ir.value;
+                },
+                false -> {
+                    table.unknown = table.unknown +% ir.value;
+                }
+            };
+        },
+        false -> {}
+    };
+    table.inclusive = false;
+    ok
+}
+
+public machine line(
+    table: @mutable Table,
+    text: @[u8]
+) -> bool8
+    reaches none
+{
+    let stage: u8 = table.stage;
+    let address: bool8 = |slice|::bytes_starts_with(text, "0x");
+    let ok: bool8 = match {
+        stage == 0u8 -> |slice|::bytes_equal(text, "omega-symbols-v1"),
+        stage == 1u8 -> |slice|::bytes_equal(text, "symbol\tmachine_id\ttext_offset\tbyte_count\tlabel\tdeclaration"),
+        stage == 2u8 && |slice|::bytes_equal(text, "# callgrind format") -> table.count > 0u64,
+        stage == 2u8 -> symbol(table, text),
+        table.inclusive && !address -> false,
+        stage == 3u8 && |slice|::bytes_starts_with(text, "positions:") -> |slice|::bytes_equal(text, "positions: instr line"),
+        stage == 4u8 -> |slice|::bytes_equal(text, "events: Ir"),
+        stage == 5u8 && |slice|::bytes_starts_with(text, "summary: ") -> {
+            let n: Token = number(text, 9u64, 10u64, 0u8);
+            table.summary = n.value;
+            n.ok
+        },
+        stage == 6u8 && address -> cost(table, text),
+        stage == 6u8 && |slice|::bytes_starts_with(text, "calls=") -> {
+            table.inclusive = true;
+            number(text, 6u64, 10u64, 32u8).ok
+        },
+        stage == 6u8 && |slice|::bytes_starts_with(text, "totals: ") -> {
+            let n: Token = number(text, 8u64, 10u64, 0u8);
+            n.ok && n.value == table.total && n.value == table.summary
+        },
+        stage == 3u8 -> !address,
+        stage == 6u8 ->
+            text.length == 0u64 || |slice|::bytes_starts_with(text, "fn=") || |slice|::bytes_starts_with(text, "fl=") || |slice|::bytes_starts_with(text, "ob=")
+                || |slice|::bytes_starts_with(text, "cfn=") || |slice|::bytes_starts_with(text, "cfl=") || |slice|::bytes_starts_with(text, "cob="),
+        _ -> false
+    };
+    let advance: bool8 = stage < 2u8 || (stage == 2u8 && |slice|::bytes_equal(text, "# callgrind format")) || (stage == 3u8 && |slice|::bytes_starts_with(
+        text,
+        "positions:"
+    )) || stage == 4u8 || stage == 5u8 || (stage == 6u8 && |slice|::bytes_starts_with(text, "totals: "));
+    match ok && advance {
+        true -> {
+            table.stage = stage +% 1u8;
+        },
+        false -> {}
+    };
+    ok
+}
+
+public machine complete(
+    table: @Table
+) -> bool8
+    reaches none
+{
+    table.stage == 7u8 && !table.inclusive && table.total == table.summary
+}

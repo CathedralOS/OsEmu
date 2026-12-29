@@ -1,0 +1,151 @@
+use cost.omg;
+use {omega}/language/core/authority/process_authority.omg as proc;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg;
+use {system}/filesystem/filesystem.omg as fs;
+
+machine write(
+    bytes: @[u8]
+) -> bool8
+    reaches |proc|::StandardOutput
+{
+    let result: |fs|::IoResult = |console|::Console::write_stdout_bytes(bytes);
+    result in |fs|::IoResult::Ok && result.count == bytes.length
+}
+
+machine number(
+    value: u64
+) -> bool8
+    reaches |proc|::StandardOutput
+{
+    mutable out: [u8; 20];
+    digits(@mutable out, value, 19u64)
+
+    machine digits(
+        out: @mutable [u8; 20],
+        value: u64,
+        pos: u64
+    ) -> bool8
+        requires pos < 20u64
+        terminates by pos
+        reaches |proc|::StandardOutput
+    {
+        out[pos] = 48u8 + ((value % 10u64) as u8);
+        transition value >= 10u64 && pos > 0u64 {
+            true -> digits(out, value / 10u64, pos - 1u64),
+            false -> write(@out[pos..20u64])
+        }
+    }
+}
+
+machine report(
+    table: @|cost|::Table,
+    pos: u64
+) -> bool8
+    requires pos <= 4096u64
+    terminates by 4096u64 - pos
+    reaches |proc|::StandardOutput
+{
+    let ok: bool8 = match pos < table.count && pos < 4096u64 {
+        true -> {
+            let row: @|cost|::Row = @table.rows[pos];
+            let first: u64 = row.first;
+            let last: u64 = row.last;
+            match first < last && last <= table.names.length {
+                true -> number(row.self_ir) && write("\t") && write(@table.names[first..last]) && write("\n"),
+                false -> false
+            }
+        },
+        false -> false
+    };
+    transition {
+        pos == table.count -> unknown(table.unknown),
+        ok && pos < 4096u64 -> report(table, pos + 1u64),
+        _ -> false
+    }
+
+    machine unknown(
+        n: u64
+    ) -> bool8
+        reaches |proc|::StandardOutput
+    {
+        number(n) && write("\t-\t-\t-\tunknown\t-\n")
+    }
+}
+
+machine collect(
+    table: @mutable |cost|::Table,
+    buf: @mutable [u8],
+    line: @mutable [u8],
+    used: u64
+) -> bool8
+    blocks?
+    terminates?
+    reaches |proc|::StandardInput
+{
+    let read: |fs|::IoResult = blocks? |console|::Console::read_stdin_bytes(buf);
+    let complete: bool8 = used == 0u64 && |cost|::complete(@$table);
+    transition {
+        read in |fs|::IoResult::Ok && read.count == 0u64 -> complete,
+        read in |fs|::IoResult::Ok && read.count <= buf.length -> blocks? consume(table, buf, line, used, read.count, 0u64),
+        _ -> false
+    }
+
+    machine consume(
+        table: @mutable |cost|::Table,
+        buf: @mutable [u8],
+        line: @mutable [u8],
+        used: u64,
+        length: u64,
+        i: u64
+    ) -> bool8
+        requires length <= buf.length
+        blocks?
+        terminates?
+        reaches |proc|::StandardInput
+    {
+        let end: bool8 = i < length && i < buf.length && buf[i] == 10u8;
+        let ok: bool8 = match {
+            i >= length -> true,
+            end && used <= line.length -> |cost|::line(table, @line[..used]),
+            used < line.length && i < buf.length -> {
+                line[used] = buf[i];
+                true
+            },
+            _ -> false
+        };
+        let next: u64 = match end {
+            true -> 0u64,
+            false -> used +% 1u64
+        };
+        transition {
+            !ok -> false,
+            i >= length -> blocks? collect(table, buf, line, used),
+            _ -> blocks? consume(table, buf, line, next, length, i + 1u64)
+        }
+    }
+}
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |proc|::StandardInput + |proc|::StandardOutput + |proc|::StandardError + |exit|::ProcessExit
+{
+    mutable buf: [u8; 16384];
+    mutable line: [u8; 4096];
+    mutable table: |cost|::Table;
+    let ready: bool8 = blocks? collect(@mutable table, @mutable buf[..], @mutable line[..], 0u64);
+    let ok: bool8 = ready && write("self_ir\tmachine_id\ttext_offset\tbyte_count\tlabel\tdeclaration\n") && report(@table, 0u64);
+    match !ok {
+        true ->
+            |stderr|::ErrorConsole::write_line("Expected sorted Omega symbols and one uncompressed Callgrind Ir dump with matching totals, within host_cost limits, and writable stdout"),
+        false -> {}
+    };
+    |exit|::ProcessExit::exit_process(
+        match ok {
+            true -> 0i32,
+            false -> 1i32
+        }
+    );
+}

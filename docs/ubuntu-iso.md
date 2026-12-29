@@ -284,3 +284,96 @@ The builds differed in optical command handling. Restoring the first
 build's intermediate image on the second build still reached the shell,
 but took 40,320 additional attempts. These sizes and counts describe
 the tested revisions. Device changes can affect later builds.
+
+## Stock BIOS boot with a NoCloud disk
+
+This run keeps the ISO and GRUB configuration unchanged. Use the
+[Debian firmware preparation](debian.md#inputs) to set `ROM`, pack
+`display.rom` and build `RUN`. Set `DISPLAY_ROM` to the packed file.
+Use a **new disposable directory**. The installer is configured to
+repartition its only disk, including the seed partition. Keep the
+password, disk images and checkpoints private.
+
+```sh
+set -e
+umask 077
+D=$(mktemp -d build/ubuntu.XXXXXX)
+ISO=build/ubuntu/ubuntu-24.04.4-live-server-amd64.iso
+omega build --compare-tests --build-dir build/seed tools/seed-disk/build.omg
+omega build --build-dir build/osad tools/osad-raw/build.omg
+printf 'instance-id: iid-osemu-disposable\n' >"$D/meta-data"
+openssl rand -hex 10 >"$D/lab-password"
+HASH=$(openssl passwd -6 -stdin <"$D/lab-password")
+cat >"$D/user-data" <<EOF
+#cloud-config
+autoinstall:
+  version: 1
+  locale: en_US.UTF-8
+  keyboard:
+    layout: us
+  refresh-installer:
+    update: false
+  source:
+    id: ubuntu-server-minimal
+    search_drivers: false
+  identity:
+    hostname: orbit
+    username: test
+    password: "$HASH"
+  network:
+    version: 2
+    ethernets: {}
+  apt:
+    geoip: false
+    fallback: offline-install
+  storage:
+    layout:
+      name: direct
+      match:
+        path: /dev/sda
+  ssh:
+    install-server: false
+  shutdown: poweroff
+EOF
+unset HASH
+build/seed/seed_disk "$D/meta-data" <"$D/user-data" >"$D/seed.raw"
+test "$(stat -c%s "$D/seed.raw")" = 9437184
+truncate -s 16G "$D/seed.raw"
+build/osad/osad_raw --from-raw=6144 "$D/seed.raw" "$D/seed.osad"
+dd if=/dev/zero of="$D/vars.fd" bs=65536 count=1 conv=excl
+"$RUN" --ram=3072 --piix-dma --boot=cd --progress=10000000 \
+  --save-at=120000000 --sparse=16,6144 --save-osad="$D/menu.osad" \
+  --map-iso "$ISO" "$D/vars.fd" "$D/seed.osad" <"$DISPLAY_ROM" >"$D/menu.osfc"
+"$RUN" --ram=3072 --load --frame=1 --load-osad="$D/menu.osad" \
+  --map-iso "$ISO" <"$D/menu.osfc" >"$D/menu.ppm" || test "$?" = 1
+```
+
+Use a separate copy for QEMU. Capture the menu with
+`screendump build/ubuntu/uq4.ppm` in the monitor and send `sendkey ret`.
+With the stock command line, expect a confirmation before installation.
+
+```sh
+cp --sparse=always "$D/seed.raw" "$D/qtest.raw"
+qemu-system-x86_64 -machine pc,accel=tcg,smm=off -cpu Haswell -m 3072 \
+  -nic none -vga std -serial file:"$D/qtest.serial" -display none \
+  -boot order=d -bios "$ROM" -cdrom "$ISO" \
+  -drive file="$D/qtest.raw",format=raw,if=ide,index=0 -no-reboot -monitor stdio
+```
+
+On Linux x86-64, Omega `67a11e155d7`, Silicon `80d23c5` and OsEmu
+`2ba18ba` with the longer register grants reached **Try or Install
+Ubuntu Server**. The 720 × 400 PPM had SHA-256
+`e364d271d612b7fb1dca092717f6e0f1098504edd6d50a1383345bc5f059c8c0`.
+QEMU TCG 10.0.13 showed the same menu. All 59 differing pixels fell
+within the countdown digits at (531,354), 17 × 10 pixels. OsEmu showed
+30 seconds and QEMU showed 27. This comparison covers firmware and
+GRUB. It does not establish installer or cloud-init success.
+
+Resume the OsEmu checkpoint and press Enter with PS/2 scancode 90.
+
+```sh
+"$RUN" --ram=3072 --load --progress=10000000 \
+  '--save-at=4500000000,0:key:90:0:1,4000000:key:90:0:0' \
+  --load-osad="$D/menu.osad" --save-osad="$D/linux.osad" \
+  --map-iso "$ISO" <"$D/menu.osfc" >"$D/linux.osfc"
+```

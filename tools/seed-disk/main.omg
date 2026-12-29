@@ -1,0 +1,65 @@
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/authority/filesystem_authority.omg as access;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {osemu_images}/input.omg;
+use disk.omg;
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |exit|::ProcessExit
+{
+    let code: i32 = blocks? |input|::run::<Seed>();
+    |exit|::ProcessExit::exit_process(code);
+}
+
+Seed satisfies |input|::Guest {
+    machine ram_size(
+        options: @[u8]
+    ) -> u64
+        reaches none
+    {
+        |disk|::DISK_BYTES
+    }
+
+    machine start(
+        primary: @[u8],
+        secondary: @mutable [u8],
+        ram: @mutable [u8],
+        media: @mutable [u8],
+        options: @[u8]
+    ) -> i32
+        reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
+    {
+        let formatted: bool8 = |disk|::format(primary, @$secondary, ram);
+        transition formatted {
+            true -> emit(@$ram),
+            false -> fail("user-data and meta-data exceed the FAT16 capacity")
+        }
+    }
+}
+
+machine fail(
+    message: @[u8]
+) -> i32
+    reaches |process|::StandardError
+{
+    |stderr|::ErrorConsole::write_line(message);
+    2i32
+}
+
+machine emit(
+    disk: @[u8]
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError
+{
+    let written: |fs|::IoResult = |console|::Console::write_stdout_bytes(disk);
+    transition written in |fs|::IoResult::Ok && written.count == disk.length {
+        true -> 0i32,
+        false -> fail("failed to write complete disk to stdout")
+    }
+}

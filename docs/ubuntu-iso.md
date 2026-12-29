@@ -497,6 +497,16 @@ point the QEMU monitor's `info blockstats` reported 5,569,024 bytes
 read and zero written on ide0-hd0. Service activation alone is
 insufficient evidence that the installer is accepting requests.
 
+Later the same QEMU boot reached Subiquity's autoinstall data
+handlers on tty1. The timezone handler failed when
+`timedatectl list-timezones` exited 1. Subiquity wrote an error
+report and offered a shell. On tty2 a later
+`timedatectl list-timezones | head` printed ten zones, starting
+with Africa/Abidjan. Running `sudo snap restart subiquity` reported
+`Restarted.` This separates the observed installer failure from
+an OsEmu-only problem. It does not establish the cause or a
+successful installation.
+
 ## Measure descending byte transfers
 
 During this stock BIOS boot, samples after the Enter key clustered at

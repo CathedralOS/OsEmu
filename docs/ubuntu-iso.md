@@ -461,6 +461,14 @@ and systemd-update-done starting. The PPM SHA-256 was
 PIIX DMA reported 85,515,166 bytes read, zero writes and zero
 errors. The three allocated pages still matched the seed.
 
+Resume `services` for another 20,000,000,000 steps as `next`.
+At 86,120,000,000 steps cloud-init had finished its local stage,
+systemd-networkd was running and cloud-init had started its network
+stage. Rendering with OsEmu d4662b5 and Silicon 24deb1d gave PPM SHA-256
+`4902cedf1f82de46d272a1f9034d98aecc3cbcf4fda92f3a329ee324bd214d2c`.
+PIIX DMA reported 100,123,646 bytes read, zero writes and zero
+errors. The disk still matched `services` byte for byte.
+
 ### QEMU seed control
 
 On QEMU, use `sendkey ret` at the menu and `sendkey alt-f2` after
@@ -529,6 +537,17 @@ On tty2 a subsequent `sudo netplan apply` returned zero. A second
 server debug log showed `Call failed: Connection timed out` on
 netplan stderr about 68 guest seconds after the command started.
 QEMU reported 9,959,936 bytes read and zero written on ide0-hd0.
+
+Repeat on another fresh seed copy with QEMU TCG 10.0.13 and
+`-icount shift=0,sleep=off -rtc clock=vm` (1 ns per instruction
+outside idle periods). In this run cloud-init reported `done` on
+tty2. Return with `sendkey alt-f1`. Answer `yes` at the autoinstall
+prompt only on the disposable disk. Curtin completed partitioning,
+mounting and extraction, then started installing grub-pc. At that
+point `info blockstats` showed 54,112,768 bytes read and 919,003,136
+bytes written on ide0-hd0. This checks that the offline seed can
+drive installation under TCG. A boot from the resulting disk is
+still needed.
 
 ## Measure descending byte transfers
 

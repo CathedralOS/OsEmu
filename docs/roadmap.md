@@ -471,3 +471,39 @@ read timings to catch interference.
 All 383 x86 and 126 PC comparisons passed on Psi and native. The PC
 test crosses eight PIT ticks and then three on the shortened last
 grant, stopping at 720 retired instructions with TSC 720.
+
+### Contiguous indexed stores across PIT ticks
+
+Compare the preceding runner (OsEmu `b1ad038`, Silicon `21b197c`)
+against the same PC implementation with Silicon `99679b3`.
+Use the same compiler, binaries for benchmark and replay, TCG version,
+CPU affinity and five-trial procedure. A store run needs a writable
+cached translation, a disjoint executable page and one ordinary RAM
+span. Both ends must pass the board's aperture checks. The grant
+accounts for all complete trips before committing any bytes.
+The table reports median milliseconds.
+
+| Workload | Before | After | Change | Target run | TCG | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stores | 382.730 | 208.137 | −45.6% | 196.162 | 52.631 | 3.7× |
+| Reads and arithmetic | 444.112 | 416.478 | −6.2% | 401.543 | 24.813 | 16.2× |
+| Low arithmetic | 383.864 | 434.927 | +13.3% | 206.377 | 15.332 | 13.5× |
+| Low full memory | 1514.895 | 1174.635 | −22.5% | 669.734 | 97.034 | 6.9× |
+| Extended arithmetic | 205.965 | 206.894 | +0.5% | | | |
+| Extended full memory | 844.249 | 633.004 | −25.0% | | | |
+
+The first low arithmetic run failed the 10% regression gate. The
+other paired gates passed. The low memory baseline ranged from 766
+to 2706 ms in that run. Two consecutive repeats of
+`--long --steady --compare` passed on CPU 4, still with other builds
+and guests on the host. Arithmetic took 203.000 vs 206.423 ms and
+194.060 vs 204.810 ms. Memory took 995.114 vs 711.262 ms and
+798.176 vs 666.100 ms. Watch the arithmetic cost in subsequent runs.
+All 90 checkpoint comparisons and 384 x86 tests passed. The four
+TCG timing gates still failed. Focus on the cost of executing each
+register operation inside a grant, including the read pass.
+
+All 127 PC tests passed. The store test stopped at 1,023 clocks of
+a 1,024-clock grant and then used 57 clocks to exit the loop. The
+destination bytes, PIT phase, TSC and retirement count matched the
+expected boundaries.

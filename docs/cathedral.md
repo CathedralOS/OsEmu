@@ -69,3 +69,73 @@ to port 0xF4. OsEmu returned 0. The guest reported 223 MiB owned under
 OsEmu and 167 MiB under QEMU. All other guest lines matched byte for byte.
 This exercises the kernel's internal smoke workload. A desktop session
 requires a boot bundle and separate validation.
+
+## Current firmware entry check
+
+Cathedral `fcfec051` provides a separate
+[firmware entry fixture](https://github.com/CathedralOS/Cathedral/blob/fcfec05182eb4f98b3d646d950f62b2b2030bed8/wiki/tools/hosted/boot.md#firmware-physical-entry).
+Build its `arrival` case with the matching compiler and library
+`f4935e5f837` using the commands in that guide. The QEMU harness uses
+OVMF. An intentional return to firmware before ExitBootServices
+distinguishes two outcomes. A valid system table, header CRC, boot
+services and console output produce EFI_NOT_READY. A failed check
+produces EFI_INVALID_PARAMETER.
+
+On Linux x86-64 the resulting 2,560-byte BOOTX64.EFI had SHA-256
+`8e5e2987ba2841c49e44c7c8cd207df4015d49ab6accb08b671a317715b81e01`.
+QEMU TCG 10.0.13 reported `Not Ready` for the hard disk boot entry.
+Use the same file with the direct EFI loader built using Omega
+`67a11e155d7` and Silicon `99679b3`.
+
+```sh
+EFI="$CATHEDRAL/build/boot-harness/arrival/esp/EFI/BOOT/BOOTX64.EFI"
+omega build --compare-tests --build-dir build/efi apps/efi/build.omg
+build/efi/osemu_efi <"$EFI" 2>build/arrival.log || test "$?" = 1
+grep '^EFI returned 0x8000000000000006 retired=' build/arrival.log
+```
+
+OsEmu returned the expected nonzero EFI status after 11,477 retired
+instructions. The loader maps nonzero guest status to host exit 1.
+Only the exact status line establishes this result.
+
+The full kernel at the same Cathedral revision still requests
+`allocation_bump`. Omega `f4935e5f837` supplies `allocation`. Changing
+the dependency name in a disposable tree exposed the retired
+`core/memory/extent.omg` import in `source/kernel/boot/uefi/main.omg`.
+The unmodified current kernel did not reach EFI generation.
+
+### Cold firmware return from GPT
+
+Use the same EFI application and a matched OVMF CODE and VARS pair.
+The Linux x86-64 run used the 4 MiB pair with SHA-256 digests
+`624e06de18b4fa535e90db7160d00d3d07d206422b89999bf1e27d920264e4e0`
+and `5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e`
+respectively. Use a fresh output directory. QEMU continues to the
+firmware shell, so stop it after the status line.
+
+```sh
+omega build --compare-tests --build-dir build/esp tools/esp/build.omg
+omega build --compare-tests --build-dir build/reset apps/reset/build.omg
+D=$(mktemp -d build/arrival.XXXXXX)
+build/esp/osemu_esp <"$EFI" >"$D/arrival.raw"
+build/reset/osemu_reset --ram=256 --progress=10000000 --steps=3000000000 \
+  '--dialog=Not Ready' "$VARS" "$D/arrival.raw" <"$CODE" \
+  >"$D/cold.serial" 2>"$D/cold.log"
+cp "$VARS" "$D/vars.fd"
+timeout -k 5 180 "$QEMU" -machine pc,accel=tcg,smm=off -cpu Haswell \
+  -m 256 -nic none -vga std -display none -serial file:"$D/qcold.serial" \
+  -monitor none -no-reboot -drive if=pflash,format=raw,readonly=on,file="$CODE" \
+  -drive if=pflash,format=raw,file="$D/vars.fd" \
+  -drive file="$D/arrival.raw",if=ide,index=0,format=raw,snapshot=on || test "$?" = 124
+sed 's/OsEmu PIO Disk CATHEDRAL-LAB-DATA /QEMU HARDDISK QM00001 /g' \
+  "$D/cold.serial" >"$D/normalized"
+test "$(stat -c%s "$D/normalized")" = 438
+cmp -n 438 "$D/normalized" "$D/qcold.serial"
+```
+
+All seven ESP tests passed. The disk SHA-256 was
+`83dffcbf94392b5f48453124dfe36dc1c23fd38323dd7eab27620fbc8ee71b7f`.
+With OsEmu `b1ad038` and Silicon `99679b3`, the last progress sample
+before the stop was at 650 million steps. OsEmu exited 0. The entire
+438-byte normalized prefix through the expected disk entry status
+matched TCG, including the firmware screen control sequences.

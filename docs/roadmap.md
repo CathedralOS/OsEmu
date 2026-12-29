@@ -12,7 +12,7 @@ qualify a machine.
 | --- | --- | --- |
 | Reset and ISOLINUX | [Cold boot benchmark](../tools/boot-bench/) | [Descending fills](#descending-byte-fills-in-cold-firmware) improved time to the prompt. Reach 5× TCG, then 2×. Preserve serial, exceptions, interrupt timing and checkpoints. |
 | x86 execution | [32-bit and 64-bit loops](../tools/cpu-bench/), Silicon byte-fetch oracle and guarded short decode cache | The [paired translations](#native-repeat-with-reduced-contention) beat TCG on one synthetic arithmetic loop. [Register and indexed reductions](#register-and-indexed-reductions) improved the default runner. [Ordered vector copies](#ordered-vector-copies) reached 1.20–1.28× TCG. [Batched qword updates and Linux guest RAM](#batched-qword-updates-and-linux-guest-ram) passed the six steady suites. [Protected-mode reductions](#unpaged-32-bit-register-and-indexed-loops) passed the short ROM gates. [Scaled address calculations](#reusing-decoded-address-arithmetic) passed in the default runner. [Native MOVZX](../tools/dynamic-block/#low-byte-extraction-from-alpine) passed direct-entry checks. [Guarded native loads](../tools/dynamic-block/#guarded-loads-from-paged-ram) passed replay. [Store forwarding](#forwarding-stores-to-loads) closed the gap for one loop. [Native back edges](#native-back-edges-with-timers-and-ram) beat TCG on two loop intervals. [Native store forwarding](#native-store-and-reload-loops) closed another loop gap. Reduce compilation cost. |
-| Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md) | [Read loops across timer intervals](#resuming-read-loops-between-timer-deadlines) took 31.96× TCG on live file checksums. Profile data access and verify persistent writes across a power cycle. |
+| Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md) | [Live checksums](#resuming-read-loops-between-timer-deadlines) took 31.96× TCG. [Offline read profiles](#profile-guided-read-loops-in-the-regular-pc) reduced restored time 3.7%. Measure kernel decompression and persistent writes across a power cycle. |
 | Ubuntu | [Stock BIOS menu](ubuntu-iso.md#stock-bios-boot-with-a-nocloud-disk) matched TCG outside the countdown. [OsEmu read the seed instance ID and hostname](ubuntu-iso.md#casper-and-seed-discovery). [Login, kernel and root mount matched TCG](ubuntu-iso.md#verify-the-installed-ubuntu-account) on a TCG-installed disk. | Complete installation entirely on OsEmu and verify persistence across a fresh cold boot. |
 | Debian | [BIOS menu and installer language screen](debian.md#reach-the-debian-installer) matched QEMU. The [offline installer](debian.md#configure-an-isolated-installation-from-the-shell) retrieved packages from CD and [replayed partition writes](debian.md#first-writes-and-replay). Base installation reached 48%. | Finish installation and verify boot from disk. |
 | FreeBSD | [Installer shell and replay](freebsd.md#reach-the-installer-and-run-a-command), [offline UFS installation, cold boots on OsEmu and TCG, persistent file](freebsd-disk.md) | [Repeated from blank media on one revision](freebsd-disk.md#repeat-the-installation-without-recovery). [Two CPUs and isolated ICMP with replay](freebsd-disk.md#exercise-the-installed-system-with-two-cpus-and-ethernet). [Replayed 256 full MTU echoes](freebsd-disk.md#replay-full-mtu-traffic). [UDP echo](freebsd-disk.md#send-a-full-udp-datagram) matched the host checksum. [Numbered UDP stream](freebsd-disk.md#replay-a-sequence-through-udp-echo) matched across a CPU revision and restore. Check queue saturation next. |
@@ -1958,3 +1958,43 @@ startup, rediscovery and verification.
 | load | 57.274 | 40.305 | 0.704× |
 | timers | 47.707 | 34.657 | 0.726× |
 | invariant | 53.103 | 39.805 | 0.750× |
+
+### Profile-guided read loops in the regular PC
+
+Use [read-profile](../tools/read-profile/) with Silicon 41f8df5 and
+release Omega 67a11e155d7 on Linux x86-64. The 27-byte loop in the
+Alpine checksum lowers to five operations. The generated scalar code
+runs in the regular scheduler, including two dependent RAM reads on
+each trip. It requires an offline build. The default runner has no
+guest profile. The profiled reset build took 95.975 seconds on CPU 4.
+
+The CLI's three tests and all 23 translator tests passed in Psi and
+native mode. Run all 407 x86 tests twice, once with the default profile
+and once with generated code. Both passed. Additional generated probes
+covered a fault after successful reads, changing the plan, a short
+grant and a 13-operation register body. The CLI refused missing, odd,
+malformed, oversized and extra arguments and changed back edges with
+empty stdout.
+
+Repeat the [restored Alpine file test](#multiple-loads-in-a-short-x86-loop).
+After 50,000,007 steps and after restoring for another 1,000,003, both
+full checkpoints and logs matched the earlier interpreter comparisons.
+The cut SHA-256 remained
+`00ca04cfc12ac3b026599fc120cf69c5015809557a3ec4fd6b8ad79f41385e28`.
+The final serial stream included `2739676990 6469696 /tmp/bench`.
+
+Each row gives five measured pairs after one warm-up. Alternate the
+order on CPU 4. Start with the baseline in the first round and the
+candidate in the second. Timings include checkpoint restore.
+
+| Baseline | Median s | Profile median s | Wins | Added throttled periods |
+| --- | ---: | ---: | ---: | ---: |
+| Before the profile interface | 2.346 | 2.179 | 5/5 | 140 |
+| Same revision, default profile | 1.953 | 1.880 | 5/5 | 1 |
+
+The same-revision improvement was 3.7%. A separate prototype granted
+read-only page views to the generated loop. Its checkpoints matched
+but it won only three of five pairs (2.537 to 2.394 seconds, 298
+throttled periods). Keep the per-access checks until the page approach
+demonstrates consistent gains. The build cost exceeds the benefit for
+a single checksum. Measure cold kernel and userspace paths separately.

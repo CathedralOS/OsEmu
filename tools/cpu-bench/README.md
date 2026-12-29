@@ -291,6 +291,24 @@ CPU labels are `load64` and `native64-load`. This measures a dependency
 on one repeatedly overwritten location. It does not measure bandwidth.
 The suite rewrites the same ROM paths as `--long`.
 
+### Running timers
+
+Use `--timers --steady --target` to run the long-mode arithmetic and
+memory workloads with a running HPET counter and a masked LAPIC
+countdown. The ROM maps both controllers through two extra 2 MiB
+pages, starts them before the COM1 handshake and jumps to the same
+code at 0x6000. The counter values do not enter the digest. The two
+rows are `cpu64-timers` and `memory64-timers`. The ROM paths are shared
+with `--long`.
+
+For the arithmetic loop use `--timers --steady --native` in the paired
+procedure below. The row is `native64-timers`. Verify elapsed device
+time separately by repeating the [paged firmware checkpoint
+comparison](../dynamic-block/#paged-firmware-mode) with this CPU ROM.
+The OSFC must include the 64-byte HPET record and a nonzero LAPIC
+current count below its initial count of 0x10000000. Compare the
+entire record against single stepping at the same attempt.
+
 ### Paired translated arithmetic
 
 `--long --steady --native` measures the [dynamic host](../dynamic-block/)

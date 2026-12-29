@@ -133,6 +133,9 @@ machine sample(
                     gate.phases -> "load-mix64",
                     gate.movs && memory -> "movs64",
                     gate.copy && memory -> "copy64",
+                    gate.translated && gate.timers -> "native64-timers",
+                    gate.timers && memory -> "memory64-timers",
+                    gate.timers -> "cpu64-timers",
                     gate.translated && gate.load -> "native64-load",
                     gate.load && !memory -> "load64",
                     gate.translated && gate.lea -> "native64-lea",
@@ -186,6 +189,7 @@ machine benchmark(
         gate.copy && memory && count >= 2u32 && count % 2u32 == 0u32 -> |long_mode|::copy_chain(@mutable image[..], count, reject),
         gate.load && !memory -> |long_mode|::reload(@mutable image[..], count, reject),
         gate.lea && !memory -> |long_mode|::addresses(@mutable image[..], count, reject),
+        gate.timers -> |long_mode|::timers(@mutable image[..], memory, count, reject),
         gate.alias_code -> |long_mode|::alias_code(@mutable image[..], memory, count, reject),
         gate.update -> |long_mode|::update_chain(@mutable image[..], count, reject),
         wide -> |long_mode|::install(@mutable image[..], memory, count, gate.high, gate.phases, reject),
@@ -349,10 +353,9 @@ public machine main()
     let copy: bool8 = kind in |args|::ArgumentRead::Ok && kind.length == 6u64 && |slice|::bytes_equal(@flag[..6], "--copy");
     let update: bool8 = kind in |args|::ArgumentRead::Ok && kind.length == 8u64 && |slice|::bytes_equal(@flag[..8], "--update");
     let phases: bool8 = update || kind in |args|::ArgumentRead::Ok && kind.length == 8u64 && |slice|::bytes_equal(@flag[..8], "--phases");
-    let wide: bool8 = load || lea || alias_code || phases || high || copy || movs || kind in |args|::ArgumentRead::Ok && kind.length == 6u64 && |slice|::bytes_equal(
-        @flag[..6],
-        "--long"
-    );
+    let timers: bool8 = kind in |args|::ArgumentRead::Ok && kind.length == 8u64 && |slice|::bytes_equal(@flag[..8], "--timers");
+    let wide: bool8 = timers || load || lea || alias_code || phases || high || copy || movs || kind in |args|::ArgumentRead::Ok && kind.length == 6u64
+        && |slice|::bytes_equal(@flag[..6], "--long");
     let index: u64 = match wide {
         true -> 2u64,
         false -> 1u64
@@ -376,6 +379,7 @@ public machine main()
         translated: translated,
         compare: compare,
         high: high,
+        timers: timers,
         lea: lea,
         load: load,
         alias_code: alias_code,
@@ -388,7 +392,7 @@ public machine main()
     };
     let status: i32 = match {
         !valid -> {
-            |stderr|::ErrorConsole::write_line("usage: cpu_bench [--long|--high|--lea|--load|--alias|--copy|--movs|--phases|--update [--steady]] [--compare|--target] or cpu_bench --long|--high|--lea|--load|--alias --steady --native");
+            |stderr|::ErrorConsole::write_line("usage: cpu_bench [--long|--timers|--high|--lea|--load|--alias|--copy|--movs|--phases|--update [--steady]] [--compare|--target] or cpu_bench --long|--timers|--high|--lea|--load|--alias --steady --native");
             1i32
         },
         !(blocks? suite(@mutable gate, wide)) -> 1i32,

@@ -723,3 +723,43 @@ machine udp6_boundaries()
     check(|peer|::reply(@mutable p[..], 1514u64) == 1514u64 && p[1513] == 42u8);
     check(|slice|::bytes_equal(@p[58..62], @full[4..]));
 }
+
+machine restored_tx_checksum()
+    satisfies NetTests::run
+{
+    mutable ram: [u8; 32768];
+    mutable board: |pc|::Pc = |pc|::direct_linux(0u64, 1024u64);
+    mutable link: |net|::Link = |net|::isolated();
+    link.device.pair.banks = |virtio|::banks();
+    board.pci.address = 0x8000_2004u32;
+    put(@mutable board, @mutable ram[..], @mutable link, 0xcfcu16, 2u8, 5u32);
+    put(@mutable board, @mutable ram[..], @mutable link, 0xc044u16, 4u8, 0x10021u32);
+    put(@mutable board, @mutable ram[..], @mutable link, 0xc048u16, 4u8, 1u32);
+    put(@mutable board, @mutable ram[..], @mutable link, 0xc04eu16, 2u8, 1u32);
+    put(@mutable board, @mutable ram[..], @mutable link, 0xc048u16, 4u8, 3u32);
+    put(@mutable board, @mutable ram[..], @mutable link, 0xc052u16, 1u8, 7u32);
+    |b|::store_u64_le(@mutable ram[..], 0x1000u64, 0x6000u64);
+    |b|::store_u32_le(@mutable ram[..], 0x1008u64, 2048u32);
+    ram[0x100c] = 2u8;
+    ram[0x1802] = 1u8;
+    |b|::store_u64_le(@mutable ram[..], 0x3000u64, 0x5000u64);
+    |b|::store_u32_le(@mutable ram[..], 0x3008u64, 73u32);
+    ram[0x3802] = 1u8;
+    ram[0x5000] = 1u8;
+    ram[0x5006] = 54u8;
+    ram[0x5008] = 6u8;
+    link_header(@mutable ram[0x500a..0x5049]);
+    ram[0x501d] = 9u8;
+    ram[0x501e] = 17u8;
+    let datagram: [u8; 9] = [0x12, 0x34, 0, 7, 0, 9, 0xfd, 0x1e, 0xa5];
+    _ = |slice|::copy_bytes_range(@datagram[..], @mutable ram[..], 0u64, 0x5040u64, 9u64);
+    mutable saved: [u8; 56];
+    check(|net_state|::save(@link, 32768u64, @mutable saved[..]));
+    mutable replay: |net|::Link = |net|::cold(true);
+    check(|net_state|::restore(@mutable replay, 32768u64, @saved[..]));
+    check(replay.device.features == 0x10021u32);
+    put(@mutable board, @mutable ram[..], @mutable replay, 0xc050u16, 2u8, 1u32);
+    check(replay.tx == 1u64 && replay.rx == 1u64 && replay.missed == 0u64);
+    check(ram[0x2008] == 73u8 && ram[0x6046] == 0x4bu8 && ram[0x6047] == 0x9cu8 && ram[0x6048] == 0xa5u8);
+    check(|slice|::bytes_equal(@ram[0x5040..0x5049], @datagram[..]));
+}

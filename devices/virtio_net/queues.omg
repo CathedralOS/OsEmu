@@ -1,3 +1,4 @@
+use {osemu_core}/internet.omg;
 use {osemu_virtio_blk}/ring.omg;
 use {omega}/language/core/collections/slice.omg;
 use frames.omg;
@@ -202,10 +203,40 @@ public machine receive(
     }
 }
 
+// Legacy csum_start is relative to the Ethernet frame, not the
+// descriptor chain. Include the guest's partial checksum in the sum.
+machine finish(
+    packet: @mutable [u8],
+    offload: bool8
+) -> bool8
+    requires packet.length >= 10u64
+    reaches none
+{
+    let start: u64 = 10u64 +% (packet[6] as u64) +% ((packet[7] as u64) <<% 8u64);
+    let field: u64 = start +% (packet[8] as u64) +% ((packet[9] as u64) <<% 8u64);
+    let ok: bool8 = match {
+        packet[1] != 0u8 -> false,
+        packet[0] == 0u8 -> true,
+        packet[0] == 1u8 && offload && start < packet.length && field < packet.length && field + 1u64 < packet.length -> {
+            let sum: u16 = |internet|::checksum(@packet[start..]);
+            let wire: u16 = match sum == 0u16 {
+                true -> 65535u16,
+                false -> sum
+            };
+            packet[field] = (wire >> 8u16) as u8;
+            packet[field + 1u64] = (wire & 255u16) as u8;
+            true
+        },
+        _ -> false
+    };
+    ok
+}
+
 machine gather(
     ram: @mutable [u8],
     chain: |frames|::Chain,
-    out: @mutable Frame
+    out: @mutable Frame,
+    offload: bool8
 ) -> bool8
     reaches none
 {
@@ -214,7 +245,7 @@ machine gather(
         ram,
         chain,
         @mutable out.packet[0..size]
-    ) && out.packet[0] == 0u8 && out.packet[1] == 0u8;
+    ) && finish(@mutable out.packet[0..size], offload);
     match ok {
         true -> {
             out.length = size -% |frames|::HEADER;
@@ -229,7 +260,8 @@ machine gather(
 public machine notify(
     pair: @mutable Pair,
     ram: @mutable [u8],
-    link: bool8
+    link: bool8,
+    offload: bool8
 )
     reaches none
 {
@@ -243,13 +275,14 @@ public machine notify(
     transition {
         pair.broken || pair.tx.pfn == 0u32 -> {},
         !safe || count > |ring|::SIZE -> fail(pair),
-        _ -> service(pair, ram, link, count, @mutable seen)
+        _ -> service(pair, ram, link, offload, count, @mutable seen)
     }
 
     machine service(
         pair: @mutable Pair,
         ram: @mutable [u8],
         link: bool8,
+        offload: bool8,
         left: u64,
         seen: @mutable [u8; 128]
     )
@@ -259,7 +292,7 @@ public machine notify(
         pair.pending = left != 0u64;
         transition left == 0u64 || pair.count == 8u64 {
             true -> {},
-            false -> send(pair, ram, link, left, seen)
+            false -> send(pair, ram, link, offload, left, seen)
         }
     }
 
@@ -267,6 +300,7 @@ public machine notify(
         pair: @mutable Pair,
         ram: @mutable [u8],
         link: bool8,
+        offload: bool8,
         left: u64,
         seen: @mutable [u8; 128]
     )
@@ -276,7 +310,7 @@ public machine notify(
     {
         let chain: |frames|::Chain = |frames|::inspect_mapped(ram, pair.banks, base(pair.banks, pair.tx), base(pair.banks, pair.rx), pair.tx.seq, false, seen);
         let slot: u64 = (pair.front +% pair.count) % 8u64;
-        let ok: bool8 = gather(ram, chain, @mutable pair.fifo[slot]);
+        let ok: bool8 = gather(ram, chain, @mutable pair.fifo[slot], offload);
         match ok {
             true -> {
                 match link {
@@ -290,7 +324,7 @@ public machine notify(
             false -> fail(pair)
         };
         transition ok {
-            true -> service(pair, ram, link, left - 1u64, seen),
+            true -> service(pair, ram, link, offload, left - 1u64, seen),
             false -> {}
         }
     }

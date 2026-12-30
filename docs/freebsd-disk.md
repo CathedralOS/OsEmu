@@ -769,3 +769,76 @@ and the disk matched across the stream restore at cumulative step
 for OSFC and
 `84a1329c60b67adad8f7f6ec94d5308ab96637b2e2d66c2d49f582ec81d0e4fe`
 for OSAD.
+
+### Concurrent IPv4 and IPv6 at full MTU
+
+Restore the same `full` checkpoint with two CPUs. Use the runner
+from d59820a as `RUN` and a reset runner offering VirtIO transmit
+checksum completion as `NEXT`. Both used Silicon da2e86d. The
+checkpoint predates CSUM negotiation, so the guest continues to
+supply complete checksums. This exercises compatibility across a
+device change. Use a fresh boot to test the new feature.
+
+```bash
+plan=$("$KEYS" 1200000000 400000 'ping -q -c 1024 -s 1472 -i .002 -t 12 192.0.2.1 & ping6 -q -u -c 1024 -s 1452 -i .002 -t 12 fe80::1%vtnet0;wait;netstat -I vtnet0 -b' --compact --enter)
+resume_net "$RUN" full dual "$plan"
+resume_net "$RUN" full dual-cut "230000000,${plan#*,}"
+resume_net "$NEXT" dual-cut dual-replay 970000000
+cmp "$D"/dual{,-replay}.osfc
+cmp "$D"/dual{,-replay}.osad
+cmp <(grep -E '^(progress|AP1 steps)' "$D/dual.log") \
+    <(grep -hE '^(progress|AP1 steps)' "$D"/dual-{cut,replay}.log)
+```
+
+Capture both final frames as above. Each ping process received
+1,024 of 1,024 replies. The interface reported 2,564 input packets,
+zero input errors and zero drops. At the cut VirtIO reported
+1,662 TX and 1,658 RX, an increase of 1,142 in each direction.
+Final counts were 2,568 TX, 2,564 RX and zero missed frames.
+The final screens, 120 paired CPU samples and both complete files
+matched at step 8,220,000,000. The SHA-256 values were
+`ffa40e6e3619b450fe98521d50d397272c5c712d70ff2552ea07f25a5ad75699`
+for OSFC and
+`5ee411188a9311712648c7d77242da3e44de70b75cf6d912b3d390a5dde8f144`
+for OSAD.
+
+### Verify VirtIO transmit checksums
+
+Repeat the uninterrupted two-CPU cold boot with the three keyboard
+sequences through step 5,900,000,000. Use the reset runner offering
+`VIRTIO_NET_F_CSUM` throughout. Save as `new` instead of `joint-net`.
+FreeBSD listed both TXCSUM and TXCSUM_IPV6 in the active interface
+options and received both IPv4 ping replies. Guest RAM and instruction
+counts can change when a driver negotiates new capabilities.
+
+Send two datagrams with 1,500-byte IP packets and read the guest
+driver counters. Repeat the same input with two intermediate saves.
+Use `resume_net` and the frame capture procedure above.
+
+```bash
+plan=$("$KEYS" 930000000 400000 'ifconfig vtnet0 inet6 -ifdisabled;sleep 2;head -c 1472 /dev/zero|nc -u -w 1 192.0.2.1 7|cksum;head -c 1452 /dev/zero|nc -6 -u -w 1 fe80::1%vtnet0 7|cksum;sysctl dev.vtnet.0|grep csum' --compact --enter)
+resume_net "$RUN" new csum "$plan"
+resume_net "$RUN" new between "320000000,${plan#*,}"
+resume_net "$RUN" between during 90000000
+resume_net "$RUN" during end 520000000
+cmp "$D"/{csum,end}.osfc
+cmp "$D"/{csum,end}.osad
+cmp <(grep -E '^(progress|AP1 steps)' "$D/csum.log") \
+    <(grep -hE '^(progress|AP1 steps)' "$D"/{between,during,end}.log)
+head -c 1472 /dev/zero | cksum
+head -c 1452 /dev/zero | cksum
+```
+
+With Silicon da2e86d both the guest and host printed `737157184 1472`
+and `2239305937 1452`. FreeBSD reported 2 in both
+`dev.vtnet.0.txq0.csum` and `dev.vtnet.0.tx_csum_offloaded`.
+The transmit protocol mismatch and unknown EtherType counters were
+zero. VirtIO reported 6 TX and 3 RX at the first cut, 7 TX and 4 RX
+at the second, and 10 TX and 6 RX at the end. No frames were missed.
+
+All 93 paired CPU samples, the final display and both files matched
+at step 6,830,000,000. SHA-256 values were
+`b6e1eaa20cc2978b0ce690926788593052edaebe42ff8832b32e7b5e69e7f964`
+for OSFC and
+`28fe678b8174f59d9bc229ead8e3ca399c678b4d2aad64cbbc167767160f3059`
+for OSAD.

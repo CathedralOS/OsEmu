@@ -66,9 +66,9 @@ machine setup(
     put(d, ram, 18u16, 1u8, 0u32);
     put(d, ram, 18u16, 1u8, 1u32);
     put(d, ram, 18u16, 1u8, 3u32);
-    check(get(d, 0u16, 4u8) == 0x10020u32);
+    check(get(d, 0u16, 4u8) == 0x10021u32);
     put(d, ram, 4u16, 4u8, 0xFFFF_FFFFu32);
-    check(get(d, 4u16, 4u8) == 0x10020u32);
+    check(get(d, 4u16, 4u8) == 0x10021u32);
     put(d, ram, 14u16, 2u8, 0u32);
     check(get(d, 12u16, 2u8) == 128u32);
     put(d, ram, 8u16, 4u8, 1u32);
@@ -251,8 +251,8 @@ machine malformed_transmit()
     tx_failure(@mutable d, @mutable ram[..], 0x2000u64, 70u32, 0u32);
     tx_failure(@mutable d, @mutable ram[..], 0x3800u64, 70u32, 0u32);
     tx_failure(@mutable d, @mutable ram[..], 0xFFFF_FFFF_FFFF_FFF0u64, 70u32, 0u32);
-    // No offload or segmentation negotiation.
-    ram[0x6000] = 1u8;
+    // DATA_VALID and GSO are not supported on TX.
+    ram[0x6000] = 2u8;
     tx_failure(@mutable d, @mutable ram[..], 0x6000u64, 70u32, 0u32);
     ram[0x6000] = 0u8;
     ram[0x6001] = 1u8;
@@ -491,4 +491,62 @@ machine receive_exhaustion()
             false -> {}
         }
     }
+}
+
+machine transmit_checksum()
+    satisfies VirtioNetTests::run
+{
+    mutable d: |net|::Device = |net|::attach();
+    mutable ram: [u8; 32768];
+    mutable out: [u8; 43];
+    setup(@mutable d, @mutable ram[..]);
+    // The last byte of the first buffer and first byte of the second
+    // hold the two halves of the pseudo-header seed.
+    descriptor(@mutable ram[..], 0x3000u64, 0x5000u64, 51u32, 0x10001u32);
+    descriptor(@mutable ram[..], 0x3010u64, 0x5100u64, 2u32, 0u32);
+    ram[0x5000] = 1u8;
+    ram[0x5006] = 34u8;
+    ram[0x5008] = 6u8;
+    ram[0x502b] = 0xffu8;
+    ram[0x502c] = 0x12u8;
+    ram[0x502d] = 0x34u8;
+    ram[0x502f] = 7u8;
+    ram[0x5031] = 9u8;
+    ram[0x5032] = 0xfdu8;
+    ram[0x5100] = 0x1eu8;
+    ram[0x5101] = 0xa5u8;
+    ram[0x3802] = 1u8;
+    put(@mutable d, @mutable ram[..], 16u16, 2u8, 1u32);
+    check(!d.pair.broken && d.pair.count == 1u64 && ram[0x4002] == 1u8);
+    check(|net|::drain(@mutable d, @mutable ram[..], @mutable out[..]) in |queues|::Result::Packet);
+    check(out[40] == 0x4bu8 && out[41] == 0x9cu8 && out[42] == 0xa5u8);
+    check(ram[0x5032] == 0xfdu8 && ram[0x5100] == 0x1eu8);
+}
+
+machine checksum_limits()
+    satisfies VirtioNetTests::run
+{
+    mutable d: |net|::Device = |net|::attach();
+    mutable ram: [u8; 32768];
+    mutable out: [u8; 60];
+    ram[0x3802] = 1u8;
+    ram[0x6000] = 1u8;
+    ram[0x6006] = 34u8;
+    ram[0x6008] = 24u8;
+    ram[0x602c] = 255u8;
+    ram[0x602d] = 255u8;
+    descriptor(@mutable ram[..], 0x3000u64, 0x6000u64, 70u32, 0u32);
+    setup(@mutable d, @mutable ram[..]);
+    put(@mutable d, @mutable ram[..], 4u16, 4u8, 0x10020u32);
+    put(@mutable d, @mutable ram[..], 16u16, 2u8, 1u32);
+    check(d.pair.broken && d.pair.count == 0u64 && ram[0x4002] == 0u8);
+    setup(@mutable d, @mutable ram[..]);
+    ram[0x6008] = 25u8;
+    put(@mutable d, @mutable ram[..], 16u16, 2u8, 1u32);
+    check(d.pair.broken && d.pair.count == 0u64 && ram[0x4002] == 0u8);
+    setup(@mutable d, @mutable ram[..]);
+    ram[0x6008] = 24u8;
+    put(@mutable d, @mutable ram[..], 16u16, 2u8, 1u32);
+    check(|net|::drain(@mutable d, @mutable ram[..], @mutable out[..]) in |queues|::Result::Packet);
+    check(out[58] == 255u8 && out[59] == 255u8 && ram[0x6044] == 0u8 && ram[0x6045] == 0u8);
 }

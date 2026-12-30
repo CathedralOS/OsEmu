@@ -25,7 +25,7 @@ banks. The mapping survives a transport reset.
 | Interrupt | INTA, `IRQ = 10` |
 | Hardware address | `02:00:00:00:00:01` |
 | Link | Up |
-| Features | MAC and STATUS |
+| Features | CSUM, MAC and STATUS |
 
 Route configuration cycles by function to `config_read` and
 `config_write`. Pass the byte offset within the function and access
@@ -71,6 +71,16 @@ ring at +2048 and the used ring at +4096. Sequence indices wrap at
 16 bits. Each frame uses a single chain and a ten-byte legacy header.
 The header and payload may occupy separate descriptors.
 
+Negotiating `VIRTIO_NET_F_CSUM` enables transmit checksum completion.
+Set `VIRTIO_NET_HDR_F_NEEDS_CSUM` in header byte 0 and leave byte 1
+zero. The little-endian fields at offsets 6 and 8 specify the start
+relative to the Ethernet frame and the checksum position relative to
+that start. The device sums from the start through the last byte,
+including the partial checksum supplied by the guest. It writes
+the result in network order to the FIFO copy, encoding zero as
+`0xffff`. Guest buffers retain their original contents. A plain TX
+header ignores the offsets. RX still delivers complete frames.
+
 An out-of-range PFN, overlapping rings, overrun, cyclic chain, invalid
 direction, queue metadata alias or unsupported TX offload stops the
 device with NEEDS_RESET and raises the configuration ISR bit. The device
@@ -80,7 +90,7 @@ segment is limited to 64 KiB. A short RX chain is a driver error.
 Completed requests remain visible. Reset the device to resume service.
 
 The profile omits modern PCI capabilities, MSI-X, indirect descriptors,
-packed rings, event indices, merged RX buffers, checksum and segmentation
+packed rings, event indices, merged RX buffers, guest RX checksum and segmentation
 offload, control queues and MAC filtering.
 
 ## Verification

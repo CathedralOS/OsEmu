@@ -615,6 +615,43 @@ PIIX reported 174,300,158 bytes read, zero written and zero errors.
 The disk still matched the seed. The PPM SHA-256 was
 `5230c33608d2c6a457d1e738e78958f967fe9e3b98a04a26b954542e7ff883be`.
 
+### Subiquity reads the seed and netplan exits 1
+
+Run 15,000,000,000 more steps without input. At 265,470,000,000
+tty1 showed Subiquity finishing `load_autoinstall_config`, applying
+the configuration and completing a filesystem probe. The network
+handler reported that `netplan apply` returned nonzero exit status 1.
+PIIX recorded 183,762,014 bytes read, zero written and zero errors.
+The seed disk was unchanged. PPM SHA-256 was
+`5cec5c83d4385584b1e32378ad03d2dfd851eca20277cd15f5219a056bf9512b`.
+
+Restore this pair with f3f413c and Silicon a78b59b. Switch to tty2
+and request only diagnostic phrases from the installer log. Avoid
+printing the configuration or complete log lines.
+
+```sh
+P=$(build/compact/key_plan 6000000000 400000 \
+  'sudo grep -iEo "connection timed out|call failed|permission denied|network is unreachable|no such file or directory" /var/log/installer/subiquity-server-debug.log|tail;ls /autoinstall.yaml;sudo netplan apply >/dev/null 2>&1;echo apply-$?' \
+  --delay=1000000000 --enter --compact)
+"$RUN" --ram=3072 --load --progress=10000000 \
+  --save-at="6000000000,0:key:17:0:1,2000000:key:6:0:1,4000000:key:6:0:0,6000000:key:17:0:0,${P#*,}" \
+  --load-osad="$D/install265.osad" --save-osad="$D/netdiag.osad" \
+  --map-iso "$ISO" <"$D/install265.osfc" >"$D/netdiag.osfc" 2>"$D/netdiag.log"
+```
+
+At 271,470,000,000 the query returned “Call failed” and “Connection
+timed out”. The file `/autoinstall.yaml` now existed. Resume for
+4,000,000,000 steps without input. At step 275,470,000,000 tty2
+displayed `apply-0` and a new prompt. PIIX reported 185,683,038
+bytes read, zero written and zero errors. Both disk images matched
+the original seed. The PPM SHA-256 was
+`6faa4b5dc2d0210dca849141512d8a3e136af4d88459b592596f9566d4239c1d`.
+
+The [QEMU control](#qemu-seed-control) with instruction counting
+at shift 4 also saw an installer failure followed by success at
+the shell. The filtered output cannot associate a specific log line
+with a process. It does not establish the cause of the failure.
+
 ### Repeat with 1,024 TSC ticks per PIT tick
 
 With the same stock BIOS inputs in a separate disposable directory,

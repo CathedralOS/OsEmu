@@ -753,3 +753,12 @@ without a mirror. At the last cut PIIX reported 234,436,774 bytes read,
 The confirmation and subsequent progress PPMs had SHA-256
 `9d3cffd932663e554393bcbd361b72068e9528fb3b1e2926005f887862d2e9f4`
 and `89e46baf40145de9dbf34a48f3eb28614f662c55b2d4843d3851d4f611c076e7`.
+
+Continue for 10,000,000,000 steps without input. At step 449,660,000,000
+the installer asked about participation in the package usage survey.
+Leave No selected. Use `--save-at=4000000000,0:key:90:0:1,4000000:key:90:0:0`.
+At step 453,660,000,000 software installation showed 15% and
+“Installed tasksel-data (amd64)”. The PPM SHA-256 was
+`e436bf60593e19ae7fe64548cf657e81013f4fbeee4f7b22634b26bd07452d06`.
+PIIX reported 236,386,758 bytes read, 1,353,113,600 written and
+zero errors. The disk held 13,081 pages.

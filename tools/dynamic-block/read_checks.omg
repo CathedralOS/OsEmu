@@ -9,7 +9,7 @@ use {system}/virtual_memory/virtual_memory.omg as vm;
 use native_read.omg as jit;
 use jit_host.omg;
 
-public const CASES: u64 = 9u64;
+public const CASES: u64 = 15u64;
 
 public machine validate(
 ) -> bool8
@@ -18,9 +18,22 @@ public machine validate(
     let code: [u8; 15] = [
         0x39, 0xc8, 0x75, 0x0b, 0x45, 0x03, 0x41, 0x08, 0x4f, 0x2b, 0x54, 0x43, 0xf0, 0xeb, 0xf1
     ];
+    // CMP RAX,-1 / JE exit / ADD RAX,[RSI] / JMP back
+    let cmp: [u8; 11] = [0x48, 0x83, 0xf8, 0xff, 0x74, 5, 0x48, 3, 6, 0xeb, 0xf5];
+    // TEST EAX,1 / JNE exit / XOR EAX,[RSI] / JMP back
+    let test: [u8; 12] = [0xf7, 0xc0, 1, 0, 0, 0, 0x75, 4, 0x33, 6, 0xeb, 0xf4];
+    validate_code(@code[..], 0u64) && validate_code(@cmp[..], 1u64) && validate_code(@test[..], 2u64)
+}
+
+machine validate_code(
+    code: @[u8],
+    kind: u64
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad + |vm|::OsPageMemory
+{
     mutable plan: |emitter|::Plan = |emitter|::Plan { .. };
     mutable bytes: [u8; 1024];
-    let size: u64 = |emitter|::emit(@code[..], @mutable bytes[..], @mutable plan);
+    let size: u64 = |emitter|::emit(code, @mutable bytes[..], @mutable plan);
     let entry: |jit_host|::Symbol in |jit_host|::Entry::Mapped = |jit_host|::Pages::allocate(0u64, 4096u64, 3i32, 34i32, -1i32, 0u64);
     let base: u64 = entry.target as u64;
     let ok: bool8 = match base != 0xffffffffffffffffu64 {
@@ -30,13 +43,54 @@ public machine validate(
                 4096u64,
                 5i32
             ) == 0i32;
-            let valid: bool8 = ready && check(@entry, 0u64);
+            let valid: bool8 = ready && match kind == 0u64 {
+                true -> check(@entry, 0u64),
+                false -> single(@entry, kind == 1u64, false, false) && single(@entry, kind == 1u64, true, false) && single(@entry, kind == 1u64, false, true)
+            };
             let closed: i32 = |jit_host|::Pages::release(base, 4096u64);
             valid && closed == 0i32
         },
         false -> false
     };
     ok
+}
+
+machine single(
+    entry: @|jit_host|::Symbol in |jit_host|::Entry::Mapped,
+    add: bool8,
+    stop: bool8,
+    cross: bool8
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let width: u8 = match add {
+        true -> 8u8,
+        false -> 4u8
+    };
+    let group: u8 = match add {
+        true -> 0u8,
+        false -> 6u8
+    };
+    let offset: u64 = 4096u64 -% (width as u64);
+    mutable data_bytes: [u8; 8192];
+    data_bytes[offset & 4095u64] = 1u8;
+    mutable input: [u64; 20];
+    input[0] = 0xfffffffffffffffeu64 +% (stop as u64);
+    input[6] = 0x1000u64 +% offset +% (cross as u64);
+    input[16] = 0xed7u64;
+    input[17] = 0x1000u64;
+    mutable actual: [u64; 20] = input;
+    let n: u64 = |jit|::Kernel::run(8u64, @mutable actual, @data_bytes, entry);
+    let expected: u64 = match stop || cross {
+        true -> 0u64,
+        false -> {
+            let result: |flags|::Result = |flags|::arithmetic(input[16], input[0], 1u64, width, group);
+            input[0] = result.value;
+            input[16] = result.flags;
+            1u64
+        }
+    };
+    n == expected && same(@actual, @input, 0u64)
 }
 
 machine check(
@@ -99,20 +153,20 @@ machine check(
         true -> check(entry, case_id + 1u64),
         false -> ok
     }
+}
 
-    machine same(
-        a: @[u64; 20],
-        b: @[u64; 20],
-        index: u64
-    ) -> bool8
-        requires index < 20u64
-        terminates by 20u64 - index
-        reaches none
-    {
-        transition {
-            a[index] != b[index] -> false,
-            index == 19u64 -> true,
-            _ -> same(a, b, index + 1u64)
-        }
+machine same(
+    a: @[u64; 20],
+    b: @[u64; 20],
+    index: u64
+) -> bool8
+    requires index < 20u64
+    terminates by 20u64 - index
+    reaches none
+{
+    transition {
+        a[index] != b[index] -> false,
+        index == 19u64 -> true,
+        _ -> same(a, b, index + 1u64)
     }
 }

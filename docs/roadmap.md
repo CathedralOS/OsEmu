@@ -3416,3 +3416,16 @@ All 21 CPU benchmark and 12 dynamic block comparisons passed
 on Psi and native. The host also passed 281 register and nine
 read checks. The firmware generator rejected an extra switch
 with status 1 and no binary output.
+
+### Native loops with a single read
+
+With Silicon fbc21a0 the restored host accepts single reads and
+immediate comparisons or tests. The [64 KiB walk](../tools/dynamic-block/#single-read-with-an-immediate-limit)
+fell from 360.682 ms on the cached PC to 20.759 ms in native mode
+for 50,000,007 steps. Strict verification checked 49,976,760 steps.
+The one-step PC matched all three modes again after restore.
+The earlier alternating ROM remained byte-identical. A conflicting
+switch with the new ROM command returned 1 with empty stdout.
+All 41 Silicon translator, 22 CPU benchmark and 12 host comparisons
+agreed on Psi and native. Direct execution passed 281 register and
+15 read checks. Additional real guest coverage remains open.

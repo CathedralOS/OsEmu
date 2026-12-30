@@ -486,3 +486,12 @@ dependent table lookup. Their shifts differ. The guest repeats
 indefinitely. Use a fixed step budget and compare full checkpoints
 as in the [native read test](../dynamic-block/#alternate-two-read-loops).
 The command accepts no other switches.
+
+## Single read loop firmware
+
+`cpu_bench --read-one` writes a 65,536-byte reset ROM with the same
+bootstrap. It seeds the first and last dwords of a 64 KiB range
+starting at 2 MiB with `0x89672345`. Each traversal compares ESI
+with an immediate limit, advances ESI by four and adds the dword
+at the old address to EAX. It resets ESI at the end and keeps EAX.
+Use the same fixed budget and checkpoint comparison as above.

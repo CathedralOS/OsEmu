@@ -118,19 +118,26 @@ machine capture<'m>(
     let f: u64 = frame(state, system, a, w);
     let data: @[u8] = @system.memory.ram.data_bytes[..];
     let ok: bool8 = f != |tlb|::MISS && |slice|::copy_bytes_range(data, @mutable data_bytes[..], f, 0u64, 4096u64);
-    let v: u64 = match {
-        !ok -> 0u64,
-        w == 1u64 -> data_bytes[offset] as u64,
-        w == 4u64 -> |bytes|::load_u32_le(@data_bytes[..], offset) as u64,
-        _ -> |bytes|::load_u64_le(@data_bytes[..], offset)
-    };
-    let b: u64 = |emitter|::second(plan, @state.gpr, v);
-    let g: u64 = frame(state, system, b, plan.widths[1]);
     projection[16] = state.rflags;
     projection[17] = a & 0xfffffffffffff000u64;
-    projection[18] = b & 0xfffffffffffff000u64;
+    projection[18] = 0u64;
     projection[19] = 0u64;
-    ok && g != |tlb|::MISS && |slice|::copy_bytes_range(data, @mutable data_bytes[..], g, 4096u64, 4096u64)
+    let captured: bool8 = match {
+        !ok -> false,
+        plan.widths[1] == 0u64 -> true,
+        _ -> {
+            let v: u64 = match {
+                w == 1u64 -> data_bytes[offset] as u64,
+                w == 4u64 -> |bytes|::load_u32_le(@data_bytes[..], offset) as u64,
+                _ -> |bytes|::load_u64_le(@data_bytes[..], offset)
+            };
+            let b: u64 = |emitter|::second(plan, @state.gpr, v);
+            let g: u64 = frame(state, system, b, plan.widths[1]);
+            projection[18] = b & 0xfffffffffffff000u64;
+            g != |tlb|::MISS && |slice|::copy_bytes_range(data, @mutable data_bytes[..], g, 4096u64, 4096u64)
+        }
+    };
+    captured
 }
 
 machine project(

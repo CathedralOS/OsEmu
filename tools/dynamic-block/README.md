@@ -855,14 +855,14 @@ back to the ordinary PC. The counters sum both slots, with
 `second read calls` reporting the second slot separately.
 It approaches the head only when the PC has a quiet 1,024-clock
 interval. Admission requires a complete comparison, conditional exit,
-supported body with two reads and a direct backward jump on one
+supported body with one or two reads and a direct backward jump on one
 executable page. Each dispatch rechecks all instruction bytes,
-processor context, alignment controls and both data translations.
+processor context, alignment controls and each data translation.
 The second address may depend on the first read. Positive TLB hits
 must map ordinary RAM. A miss or a crossing returns to normal
 execution without filling the TLB or walking guest tables speculatively.
 
-The host snapshots both 4 KiB pages under the grant. The native code
+The host snapshots one 4 KiB page per read under the grant. The native code
 checks each offset and width before using it. An exit or failed read
 commits only earlier complete trips. The PC charges those steps,
 including the branches, and keeps RIP at the head. Device deadlines
@@ -949,3 +949,45 @@ references. Only the file workload used native code, with 88 checked
 and 29,459,221 native steps on the first page. No second translation
 ran on these intervals. The two-loop speedup applies to the synthetic
 firmware. It does not measure Linux boot time or QEMU performance.
+
+### Single read with an immediate limit
+
+Use Silicon fbc21a0 or later. Repeat the preceding protocol in a
+fresh directory with `--read-one` in place of `--read-rom`. Replace
+the final two grep commands with these checks.
+
+```sh
+grep '^read checked steps 40$' "$D/jit.log"
+grep -E '^read native steps [1-9]' "$D/jit.log"
+grep '^read native steps 0$' "$D/check.log"
+grep -E '^read checked steps [1-9]' "$D/check.log"
+```
+
+The [single read firmware](../cpu-bench/#single-read-loop-firmware)
+walks sixteen pages with a five-instruction loop. Only the first
+page snapshot is needed per grant. Both immediate CMP and TEST can
+guard the header. The last memory ALU supplies the flags, so an
+arithmetic operation after that read still disqualifies the loop.
+
+With release Omega 67a11e155d7 and the same timing protocol as above,
+use OsEmu 85141a6 with Silicon 83b18ca as B. Discard one ABC warm-up
+before measuring all six orders. The host recorded 72 additional
+throttled periods including warm-up.
+
+| Mode | Median ms | Native steps | Checked steps |
+| --- | ---: | ---: | ---: |
+| A cached PC | 360.682 | 0 | 0 |
+| B prior read translator | 394.780 | 0 | 0 |
+| C single read translator | 20.759 | 49,976,720 | 40 |
+
+All 18 timed checkpoints matched the one-step PC, SHA-256
+`b1cf69be4eb86d12b01631889c1b5aff2b9f3ec45fa08c69eae91b6d9db5cdef`.
+Strict mode checked 49,976,760 steps. Resume the native image for
+1,000,003 more steps using base, check and jit separately. All three
+matched the one-step continuation. Native mode checked 40 steps
+again after restore and committed 999,430 more natively.
+
+The two-read ROM retained its earlier counts and matched the one-step
+control in all three modes. All nine Alpine images matched too. Only
+the same checksum loop ran natively. These results measure synthetic
+read throughput and establish no additional native coverage on Alpine.

@@ -1,3 +1,6 @@
+use train.omg;
+use {silicon_x86_translate}/span_emit.omg;
+use {omega}/language/core/collections/slice.omg;
 use main.omg as app;
 use {silicon_x86_translate}/emit.omg;
 public trait ProfileTests {
@@ -79,5 +82,59 @@ machine straight_profiles()
         {
             crash Trap;
         }
+    }
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition !ok {
+        true -> {
+            crash Trap;
+        },
+        false -> {}
+    }
+}
+
+machine assembled_samples()
+    satisfies ProfileTests::run
+{
+    // Three unordered words cover four instructions. The second
+    // instruction is also a legal entry, but its suffix is redundant.
+    mutable out: |emit|::Module;
+    mutable expected: |emit|::Module;
+    check(|train|::generate(
+        @mutable out,
+        "0000000000000006ccccc08548c8394800000000000000000000000000000001\n00000000000000038548c83948d8014800000000000000000000000000000001\n00000000000000003948d80148c8894800000000000000000000000000000001\n"
+    ));
+    check(|app|::append(@mutable expected, "4889c84801d84839c84885c0", true, 0u64));
+    check(|span_emit|::finish(@mutable expected, 1u64));
+    let n: u64 = out.used;
+    check(n == expected.used && n < out.bytes.length && n < expected.bytes.length && |slice|::bytes_equal(@out.bytes[..n], @expected.bytes[..n]));
+}
+
+machine refused_samples()
+    satisfies ProfileTests::run
+{
+    reject("");
+    reject("00000000000000003948d80148c8894800000000000000000000000000000001\n");
+    reject("00000000000000003948d80148c8894800000000000000000000000000000001\n0000000000000006ccccc08548c8394800000000000000010000000000000001\n"); // different context
+    reject("00000000000000003948d80148c8894800000000000000000000000000000001\n0000000000000006ccccc08548c8384800000000000000000000000000000001\n"); // overlapping bytes differ
+    reject("0000000000000ffa3948d80148c8894800000000000000000000000000000001\n0000000000001000ccccc08548c8394800000000000000000000000000000001\n"); // next page
+    reject("00000000000000003948d80148c8894800000000000000000000000000000001\n0000000000000006ccccc08548c8394800000000000000000000000000000001\nx");
+    reject("00000000000000003948d80148c8894800000000000000000000000000000001\n0000000000000006ccccc08548c8394800000000000000000000000000000001");
+    reject("00000000000000003948d80148c8894800000000000000000000000000000001\n0000000000000006CCCCC08548C8394800000000000000000000000000000001\n");
+    reject("00000000000000003948d80148c8894800000000000000000000000000000001\n0000000000000006ccccc08548c8394800000000000000000000000000000001\n0000000000000000000000000000000000000000000000000000000000000001\n");
+    reject("00000000000000003948d80148c8894800000000000000000000000000000001\n0000000000000006ccccc08548c8394800000000000000000000000000000001\n0000000000000000000000000000000100000000000000000000000000000000\n");
+
+    machine reject(
+        input: @[u8]
+    )
+        crashes? Trap
+    {
+        mutable out: |emit|::Module;
+        check(!|train|::generate(@mutable out, input) && out.used == 0u64);
     }
 }

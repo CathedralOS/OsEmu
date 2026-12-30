@@ -1,6 +1,6 @@
 # Profile-guided compilation for x86 read loops and spans
 
-Use this experimental host tool to build a PC runner specialized for a
+Use this experimental host tool to build a PC runner specialized for
 hot code observed in a guest profile. Loop mode takes one hex argument,
 beginning at a CMP or TEST and ending with the complete backward JMP.
 The output is an Omega module for an isolated Silicon build. No guest
@@ -91,3 +91,31 @@ exactly. Compare the sampled logs after checking and removing the
 candidate's extra `profile compiled spans=` line. Time unprofiled
 runs separately. Compilation is offline and can cost more than a
 single boot.
+
+## Learn straight-line spans from samples
+
+Run the reset application with `--train` in the position of `--profile`.
+Keep the log and generated module private. They can expose guest code,
+immediates and addresses. Collect one representative interval and use the
+same isolated build as above. Replace the manual `--spans` command with
+
+```sh
+sed -n 's/^train //p' "$LOG" | build/tool/read_profile --train >../profile.omg
+```
+
+Each input line contains four consecutive 16-digit lowercase hex fields
+and one LF. The fields are PC, instruction word (the first byte is the
+least significant), CR3 and the sample count lower bound. Supply one
+to 512 records with nonzero words and counts. Bad records, extra arguments,
+excess input or no eligible span return status 2 without output.
+
+For each sampled PC the trainer assembles up to 96 bytes from the same
+4 KiB page and CR3. It stops at the first missing or disputed byte. Silicon
+chooses the longest admitted prefix. The score sums the counts for sampled
+PCs inside the prefix and saturates on overflow. Up to eight spans are
+emitted by decreasing score, then decreasing length, then input order.
+Exact byte suffixes of a selected span are skipped. This heuristic can
+miss other entry points. Samples may combine different versions of the
+same code. The compiled runner still checks live bytes, mappings,
+memory accesses and execution budgets. Compare full checkpoints with
+the default build and time runs with sampling off before adopting a profile.

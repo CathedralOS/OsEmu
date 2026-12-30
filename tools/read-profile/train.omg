@@ -1,0 +1,293 @@
+// Training words are hints. Reconstruct bounded windows from mutually
+// consistent observations and leave all admission decisions to Silicon.
+use {silicon_x86_translate}/emit.omg;
+use {silicon_x86_translate}/span_emit.omg;
+use {omega}/language/core/collections/slice.omg;
+
+data Sample [copy] {
+    pc: u64;
+    word: u64;
+    context: u64;
+    count: u64;
+}
+
+data Candidate {
+    code: [u8; 96];
+    length: u64;
+    score: u64;
+}
+
+data Table {
+    rows: [Sample; 512];
+    candidates: [Candidate; 512];
+    size: u64;
+}
+
+machine parse(
+    t: @mutable Table,
+    input: @[u8],
+    line: u64
+) -> bool8
+    requires line < 512u64
+    terminates by 512u64 - line
+    reaches none
+{
+    mutable fields: [u64; 4];
+    let ok: bool8 = input.length >= 65u64 && input[64] == 10u8 && decode(input, @mutable fields, 0u64) && fields[1] != 0u64 && fields[3] != 0u64;
+    t.rows[line] = Sample {
+        pc: fields[0],
+        word: fields[1],
+        context: fields[2],
+        count: fields[3]
+    };
+    t.size = line + 1u64;
+    transition {
+        !ok -> false,
+        input.length == 65u64 -> true,
+        input.length > 65u64 && line < 511u64 -> parse(t, @input[65u64..], line + 1u64),
+        _ -> false
+    }
+
+    machine decode(
+        input: @[u8],
+        fields: @mutable [u64; 4],
+        pos: u64
+    ) -> bool8
+        requires input.length >= 65u64 && pos < 64u64
+        terminates by 64u64 - pos
+        reaches none
+    {
+        let c: u8 = input[pos];
+        let n: u8 = match {
+            c >= 48u8 && c <= 57u8 -> c - 48u8,
+            c >= 97u8 && c <= 102u8 -> c - 87u8,
+            _ -> 255u8
+        };
+        let i: u64 = pos >> 4u64;
+        fields[i] = (fields[i] <<% 4u64) | (n as u64);
+        transition {
+            n > 15u8 -> false,
+            pos == 63u64 -> true,
+            _ -> decode(input, fields, pos + 1u64)
+        }
+    }
+}
+
+// Discard every byte after the first gap, conflicting value or page
+// boundary. An observation starting before the candidate can conflict.
+machine gather(
+    rows: @[Sample],
+    start: Sample,
+    code: @mutable [u8; 96],
+    marks: @mutable [u8; 96],
+    i: u64
+)
+    requires i <= rows.length
+    terminates by rows.length - i
+    reaches none
+{
+    match i < rows.length {
+        true -> {
+            let row: Sample = rows[i];
+            let delta: u64 = row.pc -% start.pc;
+            match row.context == start.context && (row.pc >> 12u64) == (start.pc >> 12u64) && delta +% 7u64 < 103u64 {
+                true -> merge(code, marks, delta, row.word, 0u64),
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition i < rows.length {
+        true -> gather(rows, start, code, marks, i + 1u64),
+        false -> {}
+    }
+
+    machine merge(
+        code: @mutable [u8; 96],
+        marks: @mutable [u8; 96],
+        delta: u64,
+        word: u64,
+        j: u64
+    )
+        requires j < 8u64
+        terminates by 8u64 - j
+        reaches none
+    {
+        let pos: u64 = delta +% j;
+        match pos < 96u64 {
+            true -> {
+                let value: u8 = (word & 255u64) as u8;
+                match marks[pos] {
+                    0u8 -> {
+                        code[pos] = value;
+                        marks[pos] = 1u8;
+                    },
+                    _ ->
+                        match code[pos] != value {
+                            true -> {
+                                marks[pos] = 2u8;
+                            },
+                            false -> {}
+                        }
+                };
+            },
+            false -> {}
+        };
+        transition j < 7u64 {
+            true -> merge(code, marks, delta, word >> 8u64, j + 1u64),
+            false -> {}
+        }
+    }
+}
+
+machine available(
+    marks: @[u8; 96],
+    limit: u64,
+    i: u64
+) -> u64
+    requires i <= 96u64
+    terminates by 96u64 - i
+    reaches none
+{
+    transition {
+        i < 96u64 && i < limit && marks[i] == 1u8 -> available(marks, limit, i + 1u64),
+        _ -> i
+    }
+}
+
+// A span earns the sum of lower-bound counts for sampled instruction
+// starts in its range. Saturate for untrusted input.
+machine weight(
+    rows: @[Sample],
+    start: Sample,
+    length: u64,
+    i: u64,
+    total: u64
+) -> u64
+    requires i <= rows.length
+    terminates by rows.length - i
+    reaches none
+{
+    let count: u64 = match i < rows.length && rows[i].context == start.context && rows[i].pc -% start.pc < length {
+        true -> rows[i].count,
+        false -> 0u64
+    };
+    transition {
+        i >= rows.length -> total,
+        count > 0xffffffffffffffffu64 - total -> 0xffffffffffffffffu64,
+        _ -> weight(rows, start, length, i + 1u64, total + count)
+    }
+}
+
+machine prepare(
+    t: @mutable Table,
+    i: u64
+)
+    requires i < 512u64
+    terminates by 512u64 - i
+    reaches none
+{
+    let start: Sample = t.rows[i];
+    mutable marks: [u8; 96];
+    let size: u64 = t.size;
+    match size <= 512u64 {
+        true -> {
+            gather(@t.rows[..size], start, @mutable t.candidates[i].code, @mutable marks, 0u64);
+            let n: u64 = available(@marks, 4096u64 - (start.pc & 4095u64), 0u64);
+            let length: u64 = match n >= 8u64 && n <= 96u64 {
+                true -> |span_emit|::prefix(@t.candidates[i].code[..n]),
+                false -> 0u64
+            };
+            t.candidates[i].length = length;
+            t.candidates[i].score = weight(@t.rows[..size], start, length, 0u64, 0u64);
+        },
+        false -> {}
+    };
+    transition i < 511u64 && i + 1u64 < size {
+        true -> prepare(t, i + 1u64),
+        false -> {}
+    }
+}
+
+machine best(
+    t: @Table,
+    i: u64,
+    leader: u64
+) -> u64
+    requires i <= 512u64 && leader <= 512u64
+    terminates by 512u64 - i
+    reaches none
+{
+    let replace: bool8 = i < 512u64 && i < t.size && t.candidates[i].score > 0u64 && (leader == 512u64 || t.candidates[i].score > t.candidates[leader].score
+        || (t.candidates[i].score == t.candidates[leader].score && t.candidates[i].length > t.candidates[leader].length));
+    transition {
+        i >= 512u64 || i >= t.size -> leader,
+        replace -> best(t, i + 1u64, i),
+        _ -> best(t, i + 1u64, leader)
+    }
+}
+
+// Suppress exact suffixes even when the same code is mapped elsewhere.
+machine suppress(
+    t: @mutable Table,
+    winner: u64,
+    i: u64
+)
+    requires winner < 512u64 && i < 512u64
+    terminates by 512u64 - i
+    reaches none
+{
+    let n: u64 = t.candidates[winner].length;
+    let m: u64 = t.candidates[i].length;
+    match m > 0u64 && m <= n && n <= 96u64 && |slice|::bytes_equal(@t.candidates[winner].code[n - m..n], @t.candidates[i].code[..m]) {
+        true -> {
+            t.candidates[i].score = 0u64;
+        },
+        false -> {}
+    };
+    transition i < 511u64 && i + 1u64 < t.size {
+        true -> suppress(t, winner, i + 1u64),
+        false -> {}
+    }
+}
+
+machine emit_best(
+    out: @mutable |emit|::Module,
+    t: @mutable Table,
+    index: u64
+) -> bool8
+    requires index <= 8u64
+    terminates by 8u64 - index
+    reaches none
+{
+    let winner: u64 = best(@$t, 0u64, 512u64);
+    let ok: bool8 = match index < 8u64 && winner < 512u64 {
+        true -> {
+            let size: u64 = t.candidates[winner].length;
+            let accepted: bool8 = size <= 96u64 && |span_emit|::append(out, @t.candidates[winner].code[..size], index);
+            suppress(t, winner, 0u64);
+            accepted
+        },
+        false -> false
+    };
+    transition {
+        index == 8u64 || winner == 512u64 -> |span_emit|::finish(out, index),
+        ok -> emit_best(out, t, index + 1u64),
+        _ -> false
+    }
+}
+
+public machine generate(
+    out: @mutable |emit|::Module,
+    input: @[u8]
+) -> bool8
+    reaches none
+{
+    mutable t: Table;
+    let valid: bool8 = input.length > 0u64 && input.length <= 33280u64 && parse(@mutable t, input, 0u64);
+    match valid {
+        true -> prepare(@mutable t, 0u64),
+        false -> {}
+    };
+    valid && emit_best(out, @mutable t, 0u64)
+}

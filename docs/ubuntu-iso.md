@@ -885,6 +885,12 @@ PIIX reported 3,058,701,406 bytes read with no writes or errors.
 The primary still matched the seed. PPM SHA-256 was
 `e3fc09d725d03a0a69510e88e8af5d34d2bdf90f04269a09a2152ffdbcb82065`.
 
+After another 20,000,000,000 steps without input, at 261,120,000,000,
+Curtin had finished the initial step and entered the partitioning
+stage. The disk still matched the seed byte for byte. PIIX reported
+3,410,292,862 bytes read with zero writes and zero errors. PPM SHA-256
+was `7dff382f8265d729a970aad6b6063f6d585e245017dcef727069b80933db2191`.
+
 ### QEMU seed control
 
 On QEMU, use `sendkey ret` at the menu and `sendkey alt-f2` after

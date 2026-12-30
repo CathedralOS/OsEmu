@@ -771,3 +771,11 @@ PIIX reported 236,480,966 bytes read, 1,356,455,936 written,
 13,083 allocated pages and zero errors. An earlier run from the
 survey response was interrupted after 311 progress reports. Repeating
 from the same saved machine and drive reproduced all 311 lines.
+
+Keep the selection. Tab to Continue and press Enter with
+`--save-at=6000000000,0:key:13:0:1,4000000:key:13:0:0,20000000:key:90:0:1,24000000:key:90:0:0`.
+At 464,660,000,000 software installation reached 31% while
+unpacking python3.13-minimal (amd64). PIIX reported 267,123,238
+bytes read, 1,373,442,048 written, 13,152 allocated pages and
+zero errors. The PPM SHA-256 was
+`a454dcf8d8f75633f55de180875a849b7f3ca0b09eba1c933ff49dce0eff9bbf`.

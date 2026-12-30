@@ -718,6 +718,14 @@ confirm a new failure. Two Python processes were runnable.
 The PPM SHA-256 was
 `483e7e22420cce96c760842ef08b3c0df26a9959acdbbc9338a16183c833f0b8`.
 
+From the 305,470,000,000 image, repeat the Alt+F1 schedule
+with a limit of 20,000,000,000. At step 325,470,000,000 the
+restarted installer showed “connecting...” and “waiting for
+cloud-init...”. PPM SHA-256 was
+`81c0fb35ad08de05ba0430af9e11576c1b4134f88bc3d6b782fd029985c6e804`.
+PIIX reported 209,165,406 bytes read and zero writes or errors.
+The disk remained identical to the seed.
+
 ### Repeat with 1,024 TSC ticks per PIT tick
 
 With the same stock BIOS inputs in a separate disposable directory,
@@ -810,6 +818,13 @@ Resume at the same rate with OsEmu 39d8ccb and Silicon 0e8512b.
 After another 20,000,000,000 steps the 141,120,000,000 frame
 matched the 101,120,000,000 frame. PIIX reported 153,572,350 bytes
 read without writes or errors and the disk still matched the seed.
+
+Continue another 20,000,000,000 steps. At 161,120,000,000
+Subiquity showed “connecting...” and “waiting for cloud-init...”.
+PPM SHA-256 was
+`7087d5fd36f410b5650661a38f98826815c11d5d5c972968807b81c20103e025`.
+PIIX reads rose to 637,047,806 bytes with zero writes or errors.
+The primary matched the seed.
 
 ### QEMU seed control
 

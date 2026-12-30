@@ -921,6 +921,68 @@ partition occupied 4,096–33,552,383. The latter contained ext4.
 These checks establish the on-disk layout. Extraction and bootloader
 installation still need separate verification.
 
+### Profile the extraction step
+
+Continue the preceding installation for 40,000,000,000 more steps.
+At 331,120,000,000, Curtin was still extracting. The primary held
+6,703 allocated pages. PIIX DMA reported 3,472,761,982 bytes read,
+453,984,256 written and zero errors. The one-step PPM SHA-256 was
+`b068612bd6f0947dc02aa4a04c5052c56fadfc9882aef4cdf228fa223baf498c`.
+
+Use that OSFC and its matching OSAD for an independent experiment.
+Build the measurement runners with OsEmu 39c4f23, Silicon 9ceb192
+and release Omega 67a11e155d7. Use a private directory. The profile
+and logs can include guest data. The training run returns 1 on
+budget exhaustion.
+
+```bash
+rc=0
+"$RUN" --ram=3072 --load --train --progress=10000000 --steps=100000007 \
+  --load-osad="$D/fast331.osad" --map-iso "$ISO" <"$D/fast331.osfc" \
+  >"$D/train.out" 2>"$D/train.log" || rc=$?
+test "$rc" = 1 && grep 'budget exhausted' "$D/train.log"
+sed -n 's/^train //p' "$D/train.log" >"$D/rows"
+"$TRAINER" --train <"$D/rows" >"$D/span.omg"
+```
+
+Two kernel pages in the same address space accounted for 1,468
+of 1,536 samples. The [trainer](../tools/read-profile/#learn-straight-line-spans-from-samples)
+accepted 504 records and selected eight spans. The loop selector
+returned 2. The span module SHA-256 was
+`314042bbbc979d0920120f7f188a2dd0b383558c72e00efd4cb7275b8162527f`.
+
+Use the default build A and replace only the private span module
+for build B. Repeat the training interval from the original save
+using `--profile --progress=1000000 --save-at=100000007` and a
+separate `--save-osad` after `--load-osad`. Both complete OSFC
+images and logs matched after excluding B's compiled span line
+from the logs. The OSADs matched the starting disk. B committed
+24,435,078 steps in 4,249,200 span calls.
+
+Restore A's resulting OSFC and OSAD in both runners. Use
+`--progress=10000000 --steps=1000000007` without profiling or saving.
+Pin the runner and [progress observer](../tools/progress-time/) to
+CPU 4. Subtract the first timestamp from the last for 990 million
+steps excluding load. Discard one AB warm-up. All complete logs
+and serial streams matched. The host recorded 19 more throttled
+periods including warm-up.
+
+| Order | Default seconds | Profiled seconds |
+| --- | ---: | ---: |
+| BA | 19.233867 | 18.890086 |
+| AB | 18.816147 | 18.186851 |
+| BA | 20.080055 | 18.529125 |
+| Median | 19.233867 | 18.529125 |
+
+The median fell 3.7%. This compares one following interval from
+the same installation and excludes the cost of building B.
+
+In a private variant allow trailing register copies, address
+calculations and ordinary loads after the last arithmetic flag
+writer. Retrain on the same records. The OSFC, disk and adjusted
+logs matched again. Coverage fell to 23,108,018 steps in 4,167,504
+calls. Keep the existing selector. This variant was not timed.
+
 ### QEMU seed control
 
 On QEMU, use `sendkey ret` at the menu and `sendkey alt-f2` after

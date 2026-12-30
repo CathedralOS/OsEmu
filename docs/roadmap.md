@@ -2966,3 +2966,43 @@ Guest runs and compiler jobs shared the CPU quota. Even decompression,
 with little page-walk work, showed a large timing change. Rely on the
 instruction count for evidence of less work in the walker. These
 timings do not establish a whole-guest speedup.
+
+### Forward branches and approaching native read loops
+
+Two private variants passed their checkpoint checks but failed to
+improve consistently. Neither is enabled. Use release Omega
+67a11e155d7 and pin to CPU 4 with other guests and builds active.
+
+The first variant paired cached wide binary operations with a short
+forward conditional branch when both fit the freshly fetched qword.
+It reserved a clock for the additional instruction and left backward
+branches to loop detection. With OsEmu 6b2d55c and Silicon a4ce3b3
+repeat the [page walker protocol](#accessed-entries-in-the-x86-page-walker).
+All six OSFC pairs and progress sequences matched.
+
+| Interval | Prior elapsed s | Paired elapsed s | Paired wins | Added throttled periods |
+| --- | ---: | ---: | ---: | ---: |
+| Mixed startup | 3.889 | 3.911 | 3/5 | 506 |
+| File ready | 2.266 | 2.191 | 3/5 | 362 |
+| Decompression | 1.693 | 2.249 | 0/5 | 293 |
+
+The second variant kept a table of remaining instruction counts
+for the [native read loop](#native-reads-in-the-alpine-checksum-loop).
+On an interior hit the regular PC could issue up to that many steps
+instead of one. Only a guarded head could enter native code.
+Compare the earlier 5754934 host on Silicon 7b79247 with this variant
+on 6b2d55c and a4ce3b3, plus the ordinary cached PC in the variant.
+The builds also differ in MOVSD support. Run all six permutations
+in the order ABC, BCA, CAB, ACB, BAC, CBA and drop the first triplet.
+The medians below cover the execution interval in seconds.
+
+| Steps | A prior native | B adjusted native | C cached | Added throttled periods |
+| ---: | ---: | ---: | ---: | ---: |
+| 50,000,007 | 1.206 | 1.185 | 1.199 | 533 |
+| 100,000,007 | 2.828 | 2.984 | 3.132 | 919 |
+
+Both native modes retired 55,006,644 steps natively on the longer
+run. The new host passed the 281 register and nine read checks.
+Its separate verification runs checked 29,459,309 and 55,006,732
+steps individually. All timed and verification images matched the
+ordinary reset runner on Silicon bc073aa at both cuts.

@@ -667,3 +667,11 @@ The disk held 8,676 pages. The PPM SHA-256 was
 `a0dd2cd6ad7d8d4af73c579129df3f2db73b8402ad481244c084767bb1b29487`.
 Progress records 1,001 through 2,000 of the uninterrupted prefix also
 matched across the intermediate save and restore.
+
+At step 297,360,000,000, another 10,000,000,000 steps without input,
+the base installer reached 75% and displayed “Installed locales (amd64)”.
+PIIX reported 107,119,270 bytes read, 903,036,928 written and zero
+errors. The disk held 9,080 pages. The PPM SHA-256 was
+`6c8692cf6ab267aa15f17ccd1488aa33c9c1356aaba67861b264593e213aab01`.
+The last 888 available progress records matched, covering the entire
+2,888-record prefix through step 296,240,000,000.

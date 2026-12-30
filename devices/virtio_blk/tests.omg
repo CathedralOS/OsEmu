@@ -74,12 +74,27 @@ machine setup<'d>(
 )
     crashes? Trap
 {
+    negotiate(d, ram, false)
+}
+
+machine negotiate<'d>(
+    d: @mutable |blk|::Drive<'d>,
+    ram: @mutable [u8],
+    events: bool8
+)
+    crashes? Trap
+{
     check(|blk|::config_write(d, 4u8, 2u8, 5u32));
     put(d, ram, 18u16, 1u8, 0u32);
     put(d, ram, 18u16, 1u8, 1u32);
     put(d, ram, 18u16, 1u8, 3u32);
     let features: u32 = get(d, 0u16, 4u8);
-    put(d, ram, 4u16, 4u8, features);
+    check((features & 0x20000000u32) != 0u32);
+    let selected: u32 = match events {
+        true -> features,
+        false -> features & 0xdfffffffu32
+    };
+    put(d, ram, 4u16, 4u8, selected);
     put(d, ram, 14u16, 2u8, 0u32);
     check(get(d, 12u16, 2u8) == 128u32 && get(d, 8u16, 4u8) == 0u32);
     put(d, ram, 8u16, 4u8, 1u32);
@@ -411,7 +426,7 @@ machine pci_probe_and_feature_negotiation()
     check(|blk|::config_write(@mutable d, 16u8, 4u8, 0xD03Fu32));
     check(|blk|::config_write(@mutable d, 4u8, 1u8, 1u32));
     check(!|blk|::claims(@d, 0xC000u16, 4u8));
-    check(|blk|::read(@mutable d, 0xD000u16, 4u8).value == 0x266u32);
+    check(|blk|::read(@mutable d, 0xD000u16, 4u8).value == 0x20000266u32);
     check(!|blk|::claims(@d, 0xD001u16, 2u8) && !|blk|::claims(@d, 0xD040u16, 1u8));
     check(|blk|::config_write(@mutable d, 16u8, 4u8, 0xC001u32));
     setup(@mutable d, @mutable ram[..]);
@@ -440,7 +455,7 @@ machine scatter_write_and_read_back()
     mutable ram: [u8; 32768];
     mutable d: |blk|::Drive = |blk|::attach(@mutable storage[..], false);
     setup(@mutable d, @mutable ram[..]);
-    check(get(@mutable d, 0u16, 4u8) == 0x6246u32);
+    check(get(@mutable d, 0u16, 4u8) == 0x20006246u32);
     request(@mutable ram[..], 1u32, 1u64, 300u32, 0u32);
     desc(@mutable ram[..], 1u64, 0x4000u64, 300u32, 1u32, 3u32);
     desc(@mutable ram[..], 3u64, 0x5200u64, 724u32, 1u32, 2u32);
@@ -829,4 +844,36 @@ machine arm_bad_dma()
     check(|mmio|::write(@mutable c, @mutable d, 0x70u64, 4u64, 7u32, @mutable ram[..], BANK));
     check(|mmio|::write(@mutable c, @mutable d, 0x50u64, 4u64, 0u32, @mutable ram[..], BANK));
     check(c.ring.broken && ram[0x3100] == 255u8 && ram[0x2002] == 0u8);
+}
+
+machine event_indices()
+    satisfies VirtioBlkTests::run
+{
+    mutable disk: [u8; 512];
+    mutable ram: [u8; 32768];
+    mutable d: |blk|::Drive = |blk|::attach(@mutable disk[..], false);
+    negotiate(@mutable d, @mutable ram[..], true);
+    check(get(@mutable d, 4u16, 4u8) == 0x20006246u32);
+    request(@mutable ram[..], 0u32, 0u64, 512u32, 2u32);
+    d.controller.ring.sequence = 65535u16;
+    ram[0x1802] = 0u8;
+    ram[0x2002] = 255u8;
+    ram[0x2003] = 255u8;
+    ram[0x2404] = 255u8;
+    ram[0x2405] = 255u8;
+    put(@mutable d, @mutable ram[..], 16u16, 2u8, 0u32);
+    check(!|blk|::interrupt(@d) && d.controller.ring.sequence == 0u16 && ram[0x2404] == 0u8 && ram[0x2405] == 0u8);
+    // Request an interrupt on the second entry in one two-request batch.
+    request(@mutable ram[..], 0u32, 0u64, 512u32, 2u32);
+    desc(@mutable ram[..], 4u64, 0x3200u64, 16u32, 1u32, 5u32);
+    desc(@mutable ram[..], 5u64, 0x3300u64, 1u32, 2u32, 0u32);
+    ram[0x3200] = 4u8;
+    ram[0x3300] = 255u8;
+    ram[0x1800] = 1u8;
+    ram[0x1802] = 2u8;
+    ram[0x1806] = 4u8;
+    ram[0x1904] = 1u8;
+    put(@mutable d, @mutable ram[..], 16u16, 2u8, 0u32);
+    check(get(@mutable d, 19u16, 1u8) == 1u32 && ram[0x2404] == 2u8 && ram[0x1904] == 1u8);
+    check(ram[0x3100] == 0u8 && ram[0x3300] == 0u8 && d.controller.ring.sequence == 2u16);
 }

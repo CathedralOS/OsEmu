@@ -209,14 +209,13 @@ public machine notify_limit<'disk>(
     )
         reaches none
     {
-        let flags: u64 = |ring|::word(ram, base.offset +% |ring|::AVAIL);
         let end: u64 = |ring|::word(ram, base.offset +% |ring|::AVAIL +% 2u64);
         let count: u64 = (end -% (q.sequence as u64)) & 0xFFFFu64;
         mutable seen: [u8; 128];
         |slice|::fill_bytes(@mutable seen[..], 0u8);
         transition count > |ring|::SIZE {
             true -> fail(q),
-            false -> service(q, ram, image, layout, base, features, (flags & 1u64) == 0u64, count, @mutable seen)
+            false -> service(q, ram, image, layout, base, features, count, @mutable seen)
         }
     }
 
@@ -227,7 +226,6 @@ public machine notify_limit<'disk>(
         layout: @mutable |sparse|::Layout,
         base: |ring|::Window,
         features: u32,
-        interrupt: bool8,
         left: u64,
         seen: @mutable [u8; 128]
     )
@@ -236,7 +234,7 @@ public machine notify_limit<'disk>(
     {
         transition left == 0u64 || q.broken {
             true -> {},
-            false -> issue(q, ram, image, layout, base, features, interrupt, left, seen)
+            false -> issue(q, ram, image, layout, base, features, left, seen)
         }
     }
 
@@ -247,7 +245,6 @@ public machine notify_limit<'disk>(
         layout: @mutable |sparse|::Layout,
         base: |ring|::Window,
         features: u32,
-        interrupt: bool8,
         left: u64,
         seen: @mutable [u8; 128]
     )
@@ -280,6 +277,7 @@ public machine notify_limit<'disk>(
                     false -> 0u64
                 };
                 |ring|::publish(ram, base.offset, q.sequence, head, request.status, status, written);
+                let interrupt: bool8 = |ring|::completion_irq(ram, base.offset, q.sequence, (features & |ring|::EVENT_IDX) != 0u32);
                 q.sequence = q.sequence +% 1u16;
                 match interrupt {
                     true -> {
@@ -290,6 +288,6 @@ public machine notify_limit<'disk>(
             },
             false -> fail(q)
         };
-        service(q, ram, image, layout, base, features, interrupt, left - 1u64, seen)
+        service(q, ram, image, layout, base, features, left - 1u64, seen)
     }
 }

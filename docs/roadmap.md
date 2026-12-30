@@ -3535,3 +3535,23 @@ Of 28 loop medians including repeated controls, 14 beat TCG. The
 largest ratio was 1.682× on cpu64 in the long suite. These are
 synthetic results. The checkpoint comparisons establish equivalence
 for the sampled Alpine intervals and say nothing about boot speed.
+
+### Shared VirtIO ring events
+
+Run `omega build --compare-tests` for devices/virtio_blk,
+devices/virtio_net, machines/virtio_checkpoint and machines/pc.
+With Silicon 9ceb192 and release Omega 67a11e155d7 all 25, 14,
+5 and 146 comparisons respectively passed on Psi and native.
+The PCI storage and Ethernet devices use the same per-completion
+threshold check. Legacy flag suppression remains available and
+the MMIO profile has the same offered features as before.
+
+The [block replay](../devices/virtio_blk/#pci-event-indices-and-disk-replay)
+matched the TCG disk contents and restored the earlier driver state.
+Against OsEmu 39c4f23 the [Alpine network run](net.md#compare-virtio-ring-events-on-alpine)
+reproduced the full serial and diagnostic streams. Restore the
+[FreeBSD burst](freebsd-disk.md#verify-virtio-ring-events-on-both-cpus)
+from the cut at 6,380,000,000 steps and run the remaining
+1,220,000,000 with the shared helper. The log and both final
+images matched 39c4f23 byte for byte. These delivery and replay
+checks establish no reduction in interrupt count or host time.

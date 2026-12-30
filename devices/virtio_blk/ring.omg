@@ -363,3 +363,27 @@ public machine publish(
     put_dword(ram, pos +% 4u64, written +% 1u64);
     put_word(ram, base +% USED +% 2u64, (seq as u64) +% 1u64);
 }
+
+public const EVENT_IDX: u32 = 0x2000_0000u32;
+
+// Call once after each published entry with the old used index.
+// The validated queue includes both trailing 16-bit event words.
+public machine completion_irq(
+    ram: @mutable [u8],
+    base: u64,
+    seq: u16,
+    events: bool8
+) -> bool8
+    reaches none
+{
+    let notify: bool8 = match events {
+        true -> {
+            // Rearm kicks at the next available entry. One completion
+            // crosses used_event exactly when it equals seq, even at wrap.
+            put_word(ram, base +% USED +% 4u64 +% (SIZE * 8u64), (seq +% 1u16) as u64);
+            word(ram, base +% AVAIL +% 4u64 +% (SIZE * 2u64)) == (seq as u64)
+        },
+        false -> (word(ram, base +% AVAIL) & 1u64) == 0u64
+    };
+    notify
+}

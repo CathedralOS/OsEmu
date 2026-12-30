@@ -2565,3 +2565,33 @@ The expanded profile beat the previous one in four of six training
 rounds and the default in three. The 27.4% increase in covered
 instructions does not establish a repeatable throughput gain. Keep
 this specialization opt-in.
+
+### Full-word secondary decode validation
+
+Test the default reset runner from 12fa0f5 against the same sources
+at 79d160a with a private Silicon da2e86d change. For both promotions
+in `cpu.batch`, save the complete fetched qword into the secondary
+entry. Require a length of one through eight and exact equality of
+the whole word on reuse. This trades a variable shift for extra
+misses when bytes after an instruction differ. Leave primary hits,
+loop checks and fetch bounds unchanged.
+
+Use release Omega 67a11e155d7 and the [three Alpine inputs](#host-instruction-counts-for-three-alpine-intervals)
+plus the later startup input at 2,221,000,017. All four pairs
+matched on both checkpoints and complete logs for 50,000,007 steps
+with profiling and 1,000,000-step progress followed by 1,000,003
+steps with progress only. Time the first interval with profiling,
+save and progress off on CPU 4. Include restore. Discard a warm-up
+pair and alternate order over seven pairs beginning with the candidate.
+Other guests and compression shared the CPU quota.
+
+| Interval | Default median seconds | Full word | Full word wins | Added throttled periods |
+| --- | ---: | ---: | ---: | ---: |
+| Decompression | 1.639 | 1.828 | 2/7 | 269 |
+| Mixed startup | 3.518 | 3.568 | 1/7 | 578 |
+| File ready | 1.790 | 1.802 | 2/7 | 217 |
+| Later startup | 4.827 | 4.501 | 6/7 | 442 |
+
+Keep length-masked validation. Only later startup improved consistently
+in elapsed time and its median user CPU time changed from 4.210 to
+4.156 seconds. The host throttled heavily throughout the experiment.

@@ -1115,3 +1115,67 @@ successive lines and returned to the shell. PIIX reported
 63,331,328 bytes read, 19,451,904 written and zero errors.
 This verifies persistence across an orderly shutdown on one
 offline installation. Crash recovery remains untested.
+
+## Two processors and isolated VirtIO networking
+
+Use the same installed Debian 13 disk as the first cold boot. Retain
+the original OSAD. Run OsEmu 39d8ccb with Silicon 83b18ca, release
+Omega 67a11e155d7. Enable two processors and the local Ethernet
+responder. No ISO, external network or previous checkpoint is needed.
+
+```sh
+umask 077
+"$RUN" --ram=1024 --piix-dma --net --smp=2 --progress=10000000 \
+  --save-at=30000000000 --sparse=8,4096 --save-osad="$D/dual30.osad" \
+  "$D/ide-vars.fd" "$D/installed.osad" <"$D/display.rom" \
+  >"$D/dual30.osfc" 2>"$D/dual30.log"
+"$RUN" --ram=1024 --load --frame=1 --load-osad="$D/dual30.osad" \
+  <"$D/dual30.osfc" >"$D/dual30.ppm" || test "$?" = 1
+```
+
+The second CPU accounted for 8,372,982,537 steps. The console
+matched the earlier single-CPU tty1 PPM hash. PIIX transferred
+50,437,120 bytes in and 10,784,768 out without errors.
+
+Repeat the [private login schedule](#sign-in-and-write-a-marker)
+from `dual30` with the same relative times and a 2,100,000,000-step
+limit. Save the resulting machine and disk as `dualLogin`.
+Use `--load --frame="$P"` on this pair with the same RAM setting
+and a separate private output for each experiment. A frame run
+returns status 1 at budget exhaustion. The following command at
+step zero with gap 400,000, Return and a 700,000,000-step limit
+reported 2, 0-1, enp0s4 DOWN, UID 1000 and /dev/sda1.
+
+```sh
+nproc;cat /sys/devices/system/cpu/online;ip -br link;id -u;findmnt -no SOURCE /
+```
+
+From `dualLogin` again, send `sudo ip link set enp0s4 up` with the
+same gap and Return. Verify the password prompt separately before
+including the private password plan at 450,000,000, gap 50,000.
+At 1,500,000,000 send the following line, gap 400,000 and Return.
+Use 2,900,000,000 total steps. The link came up with the expected
+address and both IPv4 replies arrived.
+
+```sh
+sudo ip addr add 192.0.2.2/24 dev enp0s4;ip -br addr;ping -c 2 192.0.2.1
+```
+
+Repeat from the same pair, changing the limit to 3,800,000,000
+and replacing only the last command line with this one.
+
+```sh
+sudo ip addr add 192.0.2.2/24 dev enp0s4;sudo ping -q -c 512 -i 0.002 -s 1472 192.0.2.1 & sudo ping -6 -q -c 512 -i 0.002 -s 1452 fe80::1%enp0s4;wait;ip -s link show enp0s4
+```
+
+Both streams returned 512 out of 512 at MTU 1500. Linux reported
+1,026 RX and 1,034 TX packets with no errors or drops. OsEmu
+counted 1,035 TX, 1,026 RX and zero missed. The transmit counts
+differ by one between the guest sample and the end of the run.
+PIIX reported 55,131,136 bytes read, 15,273,984 written and no
+errors. These pings exercise the local responder only.
+
+Run the final schedule a second time with the identical `dualLogin`
+machine and disk. Both the full progress log and PPM matched byte
+for byte. PPM SHA-256 was
+`8fdcb53da766c0764bcc9565aea5365fd4fb937c92929005a78253843d97ab86`.

@@ -11,7 +11,7 @@ qualify a machine.
 | Workload | Evidence | Next gate |
 | --- | --- | --- |
 | Reset and ISOLINUX | [Cold boot benchmark](../tools/boot-bench/) | [Descending fills](#descending-byte-fills-in-cold-firmware) improved time to the prompt. Reach 5× TCG, then 2×. Preserve serial, exceptions, interrupt timing and checkpoints. |
-| x86 execution | [32-bit and 64-bit loops](../tools/cpu-bench/), Silicon byte-fetch oracle and guarded short decode cache | The [paired translations](#native-repeat-with-reduced-contention) beat TCG on one synthetic arithmetic loop. [Register and indexed reductions](#register-and-indexed-reductions) improved the default runner. [Ordered vector copies](#ordered-vector-copies) reached 1.20–1.28× TCG. [Batched qword updates and Linux guest RAM](#batched-qword-updates-and-linux-guest-ram) passed the six steady suites. [Protected-mode reductions](#unpaged-32-bit-register-and-indexed-loops) passed the short ROM gates. [Scaled address calculations](#reusing-decoded-address-arithmetic) passed in the default runner. [Native MOVZX](../tools/dynamic-block/#low-byte-extraction-from-alpine) passed direct-entry checks. [Guarded native loads](../tools/dynamic-block/#guarded-loads-from-paged-ram) passed replay. [Store forwarding](#forwarding-stores-to-loads) closed the gap for one loop. [Native back edges](#native-back-edges-with-timers-and-ram) beat TCG on two loop intervals. [Native store forwarding](#native-store-and-reload-loops) closed another loop gap. Reduce compilation cost. |
+| x86 execution | [32-bit and 64-bit loops](../tools/cpu-bench/), Silicon byte-fetch oracle and guarded short decode cache | [Direct native translation](#direct-native-translation-at-reset) passed both loop and total gates for five synthetic suites. The [paired translations](#native-repeat-with-reduced-contention) beat TCG on one synthetic arithmetic loop. [Register and indexed reductions](#register-and-indexed-reductions) improved the default runner. [Ordered vector copies](#ordered-vector-copies) reached 1.20–1.28× TCG. [Batched qword updates and Linux guest RAM](#batched-qword-updates-and-linux-guest-ram) passed the six steady suites. [Protected-mode reductions](#unpaged-32-bit-register-and-indexed-loops) passed the short ROM gates. [Scaled address calculations](#reusing-decoded-address-arithmetic) passed in the default runner. [Native MOVZX](../tools/dynamic-block/#low-byte-extraction-from-alpine) passed direct-entry checks. [Guarded native loads](../tools/dynamic-block/#guarded-loads-from-paged-ram) passed replay. [Store forwarding](#forwarding-stores-to-loads) closed the gap for one loop. [Native back edges](#native-back-edges-with-timers-and-ram) beat TCG on two loop intervals. [Native store forwarding](#native-store-and-reload-loops) closed another loop gap. Reduce compilation cost. |
 | Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md) | [Profiled cold boot and live checksums](#profiled-cold-boot-and-live-checksums) took 17.97× and 27.90× TCG. [Offline read profiles](#profile-guided-read-loops-in-the-regular-pc) reduced restored time 3.7%. [Automatically selected spans](#automatic-span-selection-during-alpine-decompression) reduced restored decompression time 8.1–10.1%. Measure other boot phases and persistent writes. |
 | Ubuntu | [Stock BIOS menu](ubuntu-iso.md#stock-bios-boot-with-a-nocloud-disk) matched TCG outside the countdown. [OsEmu read the seed instance ID and hostname](ubuntu-iso.md#casper-and-seed-discovery). [Login, kernel and root mount matched TCG](ubuntu-iso.md#verify-the-installed-ubuntu-account) on a TCG-installed disk. | [A file survived shutdown and a fresh disk-only boot](ubuntu-iso.md#verify-persistence-on-a-fresh-pc). The [live ISO finished cloud-init](ubuntu-iso.md#watch-cloud-init-finish). Complete the installation entirely on OsEmu. |
 | Debian | [BIOS menu and installer language screen](debian.md#reach-the-debian-installer) matched QEMU. The [offline installer](debian.md#configure-an-isolated-installation-from-the-shell) retrieved packages from CD and [replayed partition writes](debian.md#first-writes-and-replay). Base installation reached 83% and began unpacking the kernel. | Finish installation and verify boot from disk. |
@@ -2677,3 +2677,70 @@ steady memory control failed the 8 MiB comparison tool limit.
 Both checkpoints and full diagnostics also matched across the four
 [restored Alpine intervals](#full-word-secondary-decode-validation).
 Those comparisons check state only. No real-guest speedup was measured.
+
+### Direct native translation at reset
+
+Silicon cf799f9 emits a fixed set of x86-64 register operations in Omega.
+The Linux [dynamic host](../tools/dynamic-block/#direct-native-register-translation)
+checks the projection against the byte-fetch interpreter. The host
+publishes an anonymous page once, executes under the existing PC
+clock and memory guards and releases the page. No compiler process
+or shared library is needed on the timed path.
+
+Run the [paired benchmark](../tools/cpu-bench/#direct-native-translation)
+on CPU 4 with release Omega 67a11e155d7 and QEMU 10.0.13 TCG. The
+first host build used cf799f9 and the original direct emitter.
+Run in table order, discarding trial zero and the short controls
+from the timings. Take the median of trials 1–5 in milliseconds.
+Sum startup and loop within each trial before taking the total
+median. Other guests and a compiler ran on separate cores. The
+host added 102 throttled periods. Each trial used a fresh process.
+
+| Placement or device | TCG loop | Direct loop | TCG total | Direct total |
+| --- | ---: | ---: | ---: | ---: |
+| Identity | 14.729 | 9.223 | 107.101 | 18.625 |
+| High | 14.755 | 8.696 | 69.664 | 15.286 |
+| Alias | 24.589 | 9.931 | 110.029 | 19.762 |
+| Timers | 35.985 | 16.899 | 123.300 | 41.617 |
+| Timers | 13.292 | 9.140 | 72.255 | 16.196 |
+| Alias | 16.600 | 9.050 | 68.183 | 16.299 |
+| High | 13.324 | 8.617 | 61.287 | 16.010 |
+| Identity | 20.636 | 8.446 | 74.525 | 15.189 |
+
+All eight gates passed, including negative controls. These placements
+use the same synthetic arithmetic body. They do not measure OS boot.
+At step 1,000,003 the identity run had promoted at 5,014 and issued
+994,986 native steps in 61 calls. Compare the full OSFC for each ROM
+at steps 1,000,003 through 1,000,008 inclusive against the regular
+reset runner with Silicon 7b79247. Use 64 MiB RAM and schedule
+`5000:serial:71` on both hosts. All 24 pairs matched. Restore the
+last output for each ROM in the regular runner for another 2,000,003
+steps. All four matched a continuous run through 3,000,011.
+
+Repeat with Silicon c8d2111, adding MOVZX and signed multiplication
+to the emitter. The direct host's `--jit-check` passed all 281 cases
+(274 admitted and seven refusals). The 11 dynamic host and 20 CPU
+benchmark comparisons agreed on Psi and native. Run five suites
+and then reverse the order. The host added 38 throttled periods.
+
+| Placement or body | TCG loop | Direct loop | TCG total | Direct total |
+| --- | ---: | ---: | ---: | ---: |
+| Identity | 14.986 | 8.635 | 71.443 | 15.749 |
+| High | 14.275 | 8.767 | 48.544 | 16.045 |
+| Alias | 13.876 | 8.094 | 58.184 | 15.444 |
+| Timers | 12.525 | 8.324 | 45.991 | 15.052 |
+| IMUL | 26.680 | 26.084 | 62.214 | 33.786 |
+| IMUL | 26.605 | 26.099 | 61.518 | 34.671 |
+| Timers | 12.825 | 8.646 | 45.566 | 15.655 |
+| Alias | 13.422 | 8.940 | 52.880 | 16.753 |
+| High | 17.316 | 9.559 | 71.740 | 17.219 |
+| Identity | 13.855 | 8.392 | 48.275 | 15.512 |
+
+All ten gates passed. The two IMUL loop differences were only
+1.9–2.2%. The larger improvement was at startup. The medians for
+discovery, translation, validation and launch through the first
+serial byte were 7.003 and 6.763 ms. The earlier fresh compiler path
+took 2,047.597 ms on a different run. All 30 additional OSFC pairs
+and five continuations matched. Use the same cuts and RAM as above.
+The next target is native execution of ordinary guest RAM reads
+with exact exits at translation and device boundaries.

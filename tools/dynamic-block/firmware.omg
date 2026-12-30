@@ -1,3 +1,7 @@
+use jit_host.omg;
+use oracle.omg;
+use {silicon_x86_translate}/catalog.omg;
+use {silicon_x86_translate}/jit.omg;
 use {silicon_x86}/cpu.omg;
 use {osemu_devices}/ports.omg;
 use {osemu_timeline}/schedule.omg;
@@ -41,6 +45,7 @@ machine field(
 }
 
 data Timeline {
+    direct: bool8;
     prebuilt: bool8;
     profile: bool8;
     interactive: bool8;
@@ -190,6 +195,147 @@ machine exchange(
     ok
 }
 
+// Both translators share the same interpreter fallback, including
+// all device interaction. Stop before committing any native effects.
+machine seek<'m>(
+    state: @mutable |reset|::State,
+    board: @mutable |pc|::Pc,
+    system: @mutable |cold|::System<'m>,
+    program: @mutable |live|::Program,
+    line: @mutable Timeline,
+    left: u64
+) -> |paged|::Ticket
+    requires left > 0u64
+    blocks?
+    terminates?
+    reaches |proc|::StandardOutput + |proc|::StandardInput + |proc|::StandardError
+{
+    let room: u64 = allowance(@mutable line.plan, board, left);
+    let ticket: |paged|::Ticket = match state.long_mode && board.processor.rip == program.table.rows[0].ip && room > 0u64 {
+        true -> |paged|::authorize(@$board, @$system, @program.table.rows[0], room),
+        false -> |paged|::Ticket { .. }
+    };
+    let used: u64 = match room > 0u64 && ticket.budget == 0u64 {
+        true -> {
+            mutable empty: [|code_cache|::Entry; 1];
+            let ran: |pc|::Advance = |boot|::issue(state, board, system, 1u64, @mutable empty[..0]);
+            let ok: bool8 = match line.interactive {
+                true -> blocks? exchange(line, board, ran.event),
+                false -> observe(line, ran.event)
+            };
+            match ok {
+                true -> ran.steps,
+                false -> 0u64
+            }
+        },
+        false -> 0u64
+    };
+    program.steps = program.steps +% used;
+    transition used > 0u64 && used < left {
+        true -> blocks? seek(state, board, system, program, line, left - used),
+        false -> ticket
+    }
+}
+
+machine settle<'m>(
+    board: @mutable |pc|::Pc,
+    system: @mutable |cold|::System<'m>,
+    program: @mutable |live|::Program,
+    n: u64
+)
+    reaches none
+{
+    |cold|::settle_clocks(board, system, n);
+    program.hits = program.hits +% 1u64;
+    program.native_steps = program.native_steps +% n;
+    program.steps = program.steps +% n;
+}
+
+machine run_jit<'m>(
+    state: @mutable |reset|::State,
+    entry: @|jit_host|::Symbol in |jit_host|::Entry::Mapped,
+    counter: u64,
+    board: @mutable |pc|::Pc,
+    system: @mutable |cold|::System<'m>,
+    program: @mutable |live|::Program,
+    line: @mutable Timeline,
+    limit: u64
+) -> bool8
+    blocks?
+    terminates?
+    reaches |proc|::StandardOutput + |proc|::StandardInput + |unsafe|::ForeignCodeExecution + |proc|::StandardError
+{
+    let ticket: |paged|::Ticket = match program.steps < limit {
+        true -> blocks? seek(state, board, system, program, line, limit - program.steps),
+        false -> |paged|::Ticket { .. }
+    };
+    let n: u64 = match ticket.budget > 0u64 && ticket.width == 0u64 {
+        true ->
+            |jit_host|::issue(entry, @mutable board.processor, counter, program.table.rows[0].length, program.table.rows[0].count, ticket.branch, ticket.budget),
+        false -> 0u64
+    };
+    match n > 0u64 {
+        true -> settle(board, system, program, n),
+        false -> {}
+    };
+    transition n > 0u64 && program.steps < limit {
+        true -> blocks? run_jit(state, entry, counter, board, system, program, line, limit),
+        false -> program.steps == limit && program.native_steps > 0u64
+    }
+}
+
+machine dispatch_jit<'m>(
+    state: @mutable |reset|::State,
+    board: @mutable |pc|::Pc,
+    system: @mutable |cold|::System<'m>,
+    program: @mutable |live|::Program,
+    line: @mutable Timeline,
+    limit: u64
+) -> i32
+    blocks?
+    terminates?
+    reaches |proc|::StandardOutput + |proc|::StandardInput + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad + |time_host|::TimeHost + |proc|::StandardError + |vm|::OsPageMemory
+{
+    let start: |time|::Instant = |time|::instant_now();
+    let row: @|catalog|::Block = @program.table.rows[0];
+    let length: u64 = row.length;
+    let valid: bool8 = program.table.size == 1u64 && row.load_width == 0u8 && !row.store && row.count >= 2u64 && length > 0u64 && length <= 64u64;
+    let status: i32 = match valid && length <= 64u64 {
+        true -> {
+            mutable check: |oracle|::Board = |oracle|::Board { bytes: row.bytes, .. };
+            let counter: u64 = |jit|::counter(@check.bytes[..length]);
+            mutable timing: |jit_host|::Timing = |jit_host|::Timing { .. };
+            let entry: |jit_host|::Symbol in |jit_host|::Entry::Mapped = |jit_host|::Pages::allocate(0u64, 4096u64, 3i32, 34i32, -1i32, 0u64);
+            let base: u64 = entry.target as u64;
+            match base == 0xffffffffffffffffu64 {
+                true -> 16i32,
+                false -> {
+                    let ready: i32 = |jit_host|::publish(@entry, @mutable check, length, row.count, @mutable timing, start);
+                    field("translation and mapping ns ", timing.publish);
+                    field("verification ns ", timing.checks);
+                    let result: i32 = match ready == 0i32 {
+                        true -> {
+                            let at_limit: bool8 = blocks? run_jit(state, @entry, counter, board, system, program, line, limit);
+                            match {
+                                line.interactive && line.replied && line.exit_code != 0i32 && program.native_steps > 0u64 -> line.exit_code,
+                                !line.interactive && at_limit -> 0i32,
+                                _ -> 15i32
+                            }
+                        },
+                        false -> ready
+                    };
+                    match |jit_host|::Pages::release(base, 4096u64) == 0i32 {
+                        true -> result,
+                        false -> 9i32
+                    }
+                }
+            }
+        },
+        false -> 2i32
+    };
+    status
+}
+
 machine continue_run<'m>(
     state: @mutable |reset|::State,
     entry: @|imports|::Symbol in |imports|::Entry::Loaded,
@@ -204,15 +350,12 @@ machine continue_run<'m>(
     terminates?
     reaches |proc|::StandardOutput + |proc|::StandardInput + |unsafe|::ForeignCodeExecution + |proc|::StandardError
 {
-    let room: u64 = allowance(@mutable line.plan, board, left);
-    let ticket: |paged|::Ticket = match state.long_mode && board.processor.rip == program.table.rows[0].ip {
-        true -> |paged|::authorize(@$board, @$system, @program.table.rows[0], room),
-        false -> |paged|::Ticket { .. }
-    };
+    let limit: u64 = program.steps +% left;
+    let ticket: |paged|::Ticket = blocks? seek(state, board, system, program, line, left);
     let start: u64 = ticket.destination;
     let end: u64 = start +% ticket.width;
     let used: u64 = match {
-        room == 0u64 || end < start || end > system.memory.ram.data_bytes.length -> 0u64,
+        end < start || end > system.memory.ram.data_bytes.length -> 0u64,
         ticket.budget > 0u64 && start <= end && end <= system.memory.ram.data_bytes.length -> {
             let n: u64 = |imports|::native_step(
                 entry,
@@ -225,28 +368,14 @@ machine continue_run<'m>(
                 ticket.loaded,
                 @mutable system.memory.ram.data_bytes[start..end]
             );
-            |cold|::settle_clocks(board, system, n);
-            program.hits = program.hits +% 1u64;
-            program.native_steps = program.native_steps +% n;
+            settle(board, system, program, n);
             n
         },
-        _ -> {
-            mutable empty: [|code_cache|::Entry; 1];
-            let ran: |pc|::Advance = |boot|::issue(state, board, system, 1u64, @mutable empty[..0]);
-            let ok: bool8 = match line.interactive {
-                true -> blocks? exchange(line, board, ran.event),
-                false -> observe(line, ran.event)
-            };
-            match ok {
-                true -> ran.steps,
-                false -> 0u64
-            }
-        }
+        _ -> 0u64
     };
-    program.steps = program.steps +% used;
     transition {
-        used == left -> program.native_steps > 0u64,
-        used > 0u64 && used < left -> blocks? continue_run(state, entry, board, system, program, line, left - used),
+        program.steps == limit -> program.native_steps > 0u64,
+        used > 0u64 && program.steps < limit -> blocks? continue_run(state, entry, board, system, program, line, limit - program.steps),
         _ -> false
     }
 }
@@ -343,12 +472,19 @@ machine machine_run(
             field("promotion step ", program.steps);
             field("linear RIP ", board.processor.rip);
             field("physical fetch ", |paged|::fetch(@board, @system));
-            blocks? |compile|::translate(@program.table, line.prebuilt)
+            match line.direct {
+                true -> 0i32,
+                false -> blocks? |compile|::translate(@program.table, line.prebuilt)
+            }
         },
         _ -> 10i32
     };
     let status: i32 = match built == 0i32 && !line.profile {
-        true -> blocks? dispatch(@mutable state, @mutable board, @mutable system, program, line, limit),
+        true ->
+            match line.direct {
+                true -> blocks? dispatch_jit(@mutable state, @mutable board, @mutable system, program, line, limit),
+                false -> blocks? dispatch(@mutable state, @mutable board, @mutable system, program, line, limit)
+            },
         false -> built
     };
     field("native calls ", program.hits);
@@ -388,13 +524,14 @@ machine ingest(
 public machine run(
     text: @[u8],
     paired: bool8,
-    prebuilt: bool8
+    prebuilt: bool8,
+    direct: bool8
 ) -> i32
     blocks?
     terminates?
     reaches |proc|::StandardInput + |proc|::StandardError + |proc|::StandardOutput + |vm|::OsPageMemory + |time_host|::TimeHost + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |access|::FilesystemMetadataQuery + |launch|::ProgramLaunch + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad
 {
-    mutable line: Timeline = Timeline { profile: paired, prebuilt: prebuilt, .. };
+    mutable line: Timeline = Timeline { direct: direct, profile: paired, prebuilt: prebuilt, .. };
     mutable program: |live|::Program = |live|::Program { .. };
     let valid: bool8 = |schedule|::parse(text, @mutable line.plan);
     let result: i32 = match |pages|::allocate_bytes(8388608u64) {
@@ -417,7 +554,7 @@ public machine run(
                         true -> {
                             // Retain only the compiled catalog across boots.
                             program.steps = 0u64;
-                            mutable fresh: Timeline = Timeline { interactive: true, .. };
+                            mutable fresh: Timeline = Timeline { direct: direct, interactive: true, .. };
                             fresh.plan.limit = line.plan.limit;
                             blocks? allocate(@bytes[..n], @mutable fresh, @mutable program)
                         },

@@ -74,6 +74,7 @@ machine sample(
         count > 524288u32,
         gate.translated,
         gate.prebuilt,
+        gate.jit,
         trial
     );
     let b: |runner|::Sample = blocks? |runner|::run(
@@ -87,6 +88,7 @@ machine sample(
         count > 524288u32,
         gate.translated,
         gate.prebuilt,
+        gate.jit,
         trial
     );
     let reference: |runner|::Sample = match first {
@@ -135,6 +137,11 @@ machine sample(
                     gate.phases -> "load-mix64",
                     gate.movs && memory -> "movs64",
                     gate.copy && memory -> "copy64",
+                    gate.jit && gate.imul -> "jit64-imul",
+                    gate.jit && gate.timers -> "jit64-timers",
+                    gate.jit && gate.alias_code -> "jit64-alias",
+                    gate.jit && gate.high -> "jit64-high",
+                    gate.jit -> "jit64",
                     gate.prebuilt && gate.invariant -> "prebuilt64-invariant",
                     gate.prebuilt && gate.timers -> "prebuilt64-timers",
                     gate.prebuilt && gate.load -> "prebuilt64-load",
@@ -388,13 +395,15 @@ public machine main()
     let compare: bool8 = mode in |args|::ArgumentRead::Ok && mode.length == 9u64 && |slice|::bytes_equal(@flag[..9], "--compare");
     let prebuilt: bool8 = mode in |args|::ArgumentRead::Ok && mode.length == 10u64 && |slice|::bytes_equal(@flag[..10], "--prebuilt");
     let native: bool8 = mode in |args|::ArgumentRead::Ok && mode.length == 8u64 && |slice|::bytes_equal(@flag[..8], "--native");
-    let translated: bool8 = sustained && !phases && !copy && !movs && (native || prebuilt);
+    let jit: bool8 = !load && !invariant && !lea && mode in |args|::ArgumentRead::Ok && mode.length == 5u64 && |slice|::bytes_equal(@flag[..5], "--jit");
+    let translated: bool8 = sustained && !phases && !copy && !movs && (native || prebuilt || jit);
     let target: bool8 = mode in |args|::ArgumentRead::Ok && mode.length == 8u64 && |slice|::bytes_equal(@flag[..8], "--target");
     let end: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(pos +% 1u64, @mutable extra[..]);
     let valid: bool8 = mode in |args|::ArgumentRead::End || ((compare || target || translated) && end in |args|::ArgumentRead::End);
     mutable gate: |timing|::Gate = |timing|::Gate {
         translated: translated,
         prebuilt: prebuilt,
+        jit: jit,
         compare: compare,
         high: high,
         timers: timers,
@@ -412,11 +421,11 @@ public machine main()
     };
     let status: i32 = match {
         !valid -> {
-            |stderr|::ErrorConsole::write_line("usage: cpu_bench [--long|--invariant|--timers|--high|--imul|--lea|--load|--alias|--copy|--movs|--phases|--update [--steady]] [--compare|--target] or cpu_bench --long|--invariant|--timers|--high|--imul|--lea|--load|--alias --steady (--native|--prebuilt)");
+            |stderr|::ErrorConsole::write_line("usage: cpu_bench [--long|--invariant|--timers|--high|--imul|--lea|--load|--alias|--copy|--movs|--phases|--update [--steady]] [--compare|--target] or cpu_bench --long|--invariant|--timers|--high|--imul|--lea|--load|--alias --steady (--native|--prebuilt) or cpu_bench --long|--timers|--high|--alias|--imul --steady --jit");
             1i32
         },
         !(blocks? suite(@mutable gate, wide)) -> 1i32,
-        (compare || target || translated) && (!gate.cpu_ok || !translated && !gate.memory_ok || prebuilt && !gate.total_ok) -> {
+        (compare || target || translated) && (!gate.cpu_ok || !translated && !gate.memory_ok || (prebuilt || jit) && !gate.total_ok) -> {
             match !gate.cpu_ok {
                 true ->
                     |stderr|::ErrorConsole::write_line(
@@ -427,8 +436,8 @@ public machine main()
                     ),
                 false -> {}
             };
-            match prebuilt && !gate.total_ok {
-                true -> |stderr|::ErrorConsole::write_line("Prebuilt startup plus loop timing gate failed"),
+            match (prebuilt || jit) && !gate.total_ok {
+                true -> |stderr|::ErrorConsole::write_line("Native startup plus loop timing gate failed"),
                 false -> {}
             };
             match !translated && !gate.memory_ok {
@@ -464,7 +473,7 @@ machine row(
     match count == 524288u32 || count == 8388608u32 {
         true -> {
             |timing|::record(gate, memory, trial, reference_loop, os_loop);
-            match gate.prebuilt {
+            match gate.prebuilt || gate.jit {
                 true -> |timing|::total(gate, trial, reference_start, reference_loop, os_start, os_loop),
                 false -> {}
             };

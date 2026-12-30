@@ -440,3 +440,39 @@ taskset -c 4 "$root/build/pair-tool/cpu_bench" --imul --steady --prebuilt >prebu
 
 The measurements in the [roadmap](../../docs/roadmap.md#signed-register-multiplication)
 use the same 8,388,608-trip CPU ROM in all three cases.
+
+### Direct native translation
+
+Use the [direct emitter](../dynamic-block/#direct-native-register-translation)
+with the same two-boot protocol, negative control, short trials and
+steady trials as the paired translator. Each process discovers the
+block, emits and verifies it afresh. Startup includes that work.
+Both loop and startup-plus-loop medians must be within twice TCG.
+Exit 2 reports a missed timing gate. Exit 1 indicates invalid input
+or an invalid trial.
+
+```sh
+set -eu
+umask 077
+omega build --compare-tests --build-dir build/pair-host tools/dynamic-block/build.omg
+omega build --compare-tests --build-dir build/pair-tool tools/cpu-bench/build.omg
+root="$PWD"
+D=$(mktemp -d "$root/build/jit.XXXXXX")
+mkdir -p "$D/build/cpu-bench"
+ln -s "$(command -v qemu-system-x86_64)" "$D/build/cpu-bench/qemu"
+for t in r 0 1 2 3 4 5 A B C D E F; do
+    mkdir "$D/trial$t"
+    ln -s "$root/build/pair-host/x86_dynamic" "$D/trial$t/x86_dynamic"
+done
+cd "$D"
+for name in long high alias timers imul; do
+    "$root/build/pair-tool/cpu_bench" "--$name" --steady --jit >"$name.csv"
+    cp build/cpu-bench/cpu64.rom "$name.rom"
+done
+```
+
+The first four suites exercise the same integer workload at different
+addresses or timer settings. IMUL uses the signed product workload.
+Save each ROM before the next run
+overwrites it. These results cover the CPU loop only. The direct
+translator currently declines guest RAM operations.

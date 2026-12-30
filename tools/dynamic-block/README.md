@@ -746,3 +746,58 @@ Only the first qualifies for a counted prefix. All three passed
 on the live PC. The host reported 26 native calls, 281 body executions
 and 1,209 native steps out of 1,305. See the [reset ROM workload](../cpu-bench/#signed-register-products)
 for the separate TCG comparison.
+
+## Direct native register translation
+
+On Linux x86-64 the same host can ask Silicon to emit a bounded
+register block directly. This mode skips the compiler subprocess,
+shared objects and on-disk translation cache. It requires permission
+to make a private anonymous page executable. Use trusted fixtures
+and the same host build as above. The regular reset application
+does not request this authority.
+
+```sh
+X=build/pair-host/x86_dynamic
+"$X" --jit 4801c84831d848c1c0074801c348ffc9
+"$X" --jit-check
+```
+
+The input is decoded before execution. Only Silicon's fixed instruction
+templates and validated operands enter the 1,024-byte output buffer.
+The host allocates a private 4 KiB read/write page, copies the emitted
+prefix, changes the whole mapping to read/execute and calls its start
+via a typed function table. The mapping is released on return, including
+verification and protection failures. No guest address becomes a pointer.
+The only mutable arguments are copies of the sixteen registers and two
+words for flags and a sentinel. Recheck the host ABI and emitted templates
+when changing the compiler or target. Differential tests can catch wrong
+results but cannot make an untrusted native backend safe.
+
+For each supported input check zero and 65,537 iterations for refusal
+with unchanged state. Compare one through eight trips over 256 seeds
+against byte-fetch execution. Compare one more call at the maximum
+65,536 trips. The reported verification interval covers the short checks.
+The last timing covers just the maximum-length native call, excluding
+its interpreter comparison. The matrix covers both register banks,
+32- and 64-bit operands, arithmetic, shifts and rotates at boundary
+counts, multi-instruction blocks and admission failures. A failed
+matrix run reports the zero-based index of the first failing case as
+the number passed.
+
+Use `--reset-jit` in place of `--reset` in the
+[firmware comparison](#paged-firmware-mode) or use the
+[paired benchmark](../cpu-bench/#direct-native-translation).
+The firmware host admits one recurring register-only block and runs
+the short checks before the first dispatch. It rechecks the current
+executable bytes, paging context, short back edge and quiet clock
+grant at every entry. It may combine trips only for JNZ after a final
+DEC with no other writer to its counter. The iteration limit is the
+smaller of the time available and the distance to zero at the counter
+width. An initial zero wraps. Other edges are evaluated after one
+body. A short grant or changed instruction returns to ordinary PC
+execution. The host commits the projection only on an exact trip count.
+The checkpoint contains no host code or addresses.
+
+Exit 2 includes unsupported rows, 8 indicates a differential failure,
+9 includes failure to release the mapping, 16 includes allocation
+failure. In direct mode 17 reports failure to copy or protect the emitted code.

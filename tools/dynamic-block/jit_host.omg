@@ -1,0 +1,305 @@
+use {silicon_x86_translate}/loop.omg as hot;
+use {omega}/language/core/memory/c_layout.omg;
+use {omega}/language/core/memory/layout.omg;
+use {omega}/language/core/types/reflect.omg;
+use {omega}/language/core/memory/unsafe.omg;
+use {omega}/language/core/authority/native_execution_authority.omg as native;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {system}/calling/calling.omg as abi;
+use {system}/time/time.omg;
+use {system}/time/time_host.omg;
+use {silicon_x86}/cpu.omg;
+use {silicon_x86}/decode.omg;
+use {silicon_x86_translate}/jit.omg;
+use {silicon_x86_translate}/admit.omg;
+use imports.omg;
+use oracle.omg;
+
+public data Timing {
+    size: u64;
+    publish: u64;
+    checks: u64;
+    run: u64;
+}
+
+// The only possible target is the start of an anonymous mapping.
+// Keep its provenance separate from shared-library exports.
+public data Entry {
+    target: address;
+}
+public data Symbol = |c_layout|::CLayout<Entry>;
+public domain Entry::Mapped access |layout|::IssuedBy<|reflect|::callable(Pages::allocate)>;
+public boundary trait Pages {
+    machine allocate(
+        base: u64,
+        length: u64,
+        prot: i32,
+        flags: i32,
+        fd: i32,
+        offset: u64
+    ) -> Symbol in Entry::Mapped
+        reaches |vm|::OsPageMemory;
+
+    machine copy(
+        base: u64,
+        source: @[u8; 1024],
+        length: u64
+    ) -> u64
+        reaches |unsafe|::ForeignCodeExecution;
+
+    machine protect(
+        base: u64,
+        length: u64,
+        prot: i32
+    ) -> i32
+        reaches |vm|::OsPageMemory + |native|::NativeImageLoad;
+
+    machine release(
+        base: u64,
+        length: u64
+    ) -> i32
+        reaches |vm|::OsPageMemory;
+}
+public boundary trait Kernel: |abi|::Calling<|imports|::X64Calling> {
+    machine run(
+        iterations: u64,
+        gpr: @mutable [u64; 16],
+        flags: @mutable [u64; 2],
+        table: @Symbol in Entry::Mapped
+    ) -> u64
+        reaches |unsafe|::ForeignCodeExecution;
+}
+
+machine elapsed(
+    start: |time|::Instant,
+    end: |time|::Instant
+) -> u64
+    reaches none
+{
+    let duration: |time|::Duration = |time|::instant_duration_since(@end, start);
+    duration.seconds *% 1000000000u64 +% (duration.subsecond_nanoseconds as u64)
+}
+
+machine same(
+    a: @[u64; 16],
+    b: @[u64; 16],
+    index: u64
+) -> bool8
+    requires index < 16u64
+    terminates by 16u64 - index
+    reaches none
+{
+    transition {
+        a[index] != b[index] -> false,
+        index == 15u64 -> true,
+        _ -> same(a, b, index + 1u64)
+    }
+}
+
+machine reference(
+    state: @mutable |cpu|::Cpu,
+    board: @mutable |oracle|::Board,
+    count: u64,
+    length: u64,
+    left: u64
+) -> bool8
+    requires count > 0u64
+    terminates by left
+    reaches none
+{
+    state.rip = 0u64;
+    let accepted: bool8 = left == 0u64 || |oracle|::interpret(state, board, count, length);
+    transition {
+        left == 0u64 -> true,
+        !accepted -> false,
+        _ -> reference(state, board, count, length, left - 1u64)
+    }
+}
+
+machine exercise(
+    entry: @Symbol in Entry::Mapped,
+    board: @mutable |oracle|::Board,
+    length: u64,
+    count: u64,
+    timing: @mutable Timing,
+    start: |time|::Instant,
+    extended: bool8
+) -> i32
+    requires count > 0u64
+    reaches |time_host|::TimeHost + |unsafe|::ForeignCodeExecution
+{
+    let published: |time|::Instant = |time|::instant_now();
+    timing.publish = elapsed(start, published);
+    mutable state: |cpu|::Cpu = |cpu|::create(0u64);
+    let valid: bool8 = compare(entry, board, length, count, @mutable state, 258u64);
+    let checked: |time|::Instant = |time|::instant_now();
+    timing.checks = elapsed(published, checked);
+    let status: i32 = match {
+        !valid -> 8i32,
+        !extended -> 0i32,
+        _ -> {
+            mutable gpr: [u64; 16] = state.gpr;
+            mutable flags: [u64; 2] = [state.rflags, 0x12345678u64];
+            let before: |time|::Instant = |time|::instant_now();
+            let ran: u64 = Kernel::run(65536u64, @mutable gpr, @mutable flags, entry);
+            let after: |time|::Instant = |time|::instant_now();
+            timing.run = elapsed(before, after);
+            match ran == 65536u64 && reference(@mutable state, board, count, length, 65536u64) && same(@state.gpr, @gpr, 0u64) && flags[0] == state.rflags
+                    && flags[1] == 0x12345678u64 {
+                true -> 0i32,
+                false -> 8i32
+            }
+        }
+    };
+    status
+}
+
+machine compare(
+    entry: @Symbol in Entry::Mapped,
+    board: @mutable |oracle|::Board,
+    length: u64,
+    count: u64,
+    state: @mutable |cpu|::Cpu,
+    left: u64
+) -> bool8
+    requires count > 0u64 && left > 0u64
+    terminates by left
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let seed: u64 = left *% 0x9e3779b97f4a7c15u64;
+    |oracle|::seed(state, 0u64, seed);
+    state.rflags = 2u64 | (seed & 0xed5u64);
+    let trips: u64 = match {
+        left == 258u64 -> 0u64,
+        left == 257u64 -> 65537u64,
+        _ -> 1u64 + (left & 7u64)
+    };
+    let expected: u64 = match left > 256u64 {
+        true -> 0u64,
+        false -> trips
+    };
+    mutable gpr: [u64; 16] = state.gpr;
+    mutable flags: [u64; 2] = [state.rflags, seed];
+    let ran: u64 = Kernel::run(trips, @mutable gpr, @mutable flags, entry);
+    let ok: bool8 = ran == expected && reference(state, board, count, length, expected) && same(@state.gpr, @gpr, 0u64) && flags[0] == state.rflags
+        && flags[1] == seed;
+    transition {
+        !ok -> false,
+        left == 1u64 -> true,
+        _ -> compare(entry, board, length, count, state, left - 1u64)
+    }
+}
+
+// Emit from the exact bytes used for the reference checks. An
+// optional catalog count must agree with independent decoding.
+public machine publish(
+    entry: @Symbol in Entry::Mapped,
+    board: @mutable |oracle|::Board,
+    length: u64,
+    expected: u64,
+    timing: @mutable Timing,
+    start: |time|::Instant
+) -> i32
+    reaches |time_host|::TimeHost + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad + |vm|::OsPageMemory
+{
+    mutable code: [u8; 1024];
+    mutable ops: [|decode|::Instruction; 16];
+    let status: i32 = match length > 0u64 && length <= 64u64 {
+        true -> {
+            let report: |admit|::Report = |admit|::scan(@board.bytes[..length], @mutable ops);
+            let size: u64 = |jit|::emit(@board.bytes[..length], @mutable code[..]);
+            timing.size = size;
+            let base: u64 = entry.target as u64;
+            match {
+                report.status != |admit|::Status::Ok || report.count == 0u64 || report.count > 16u64 || (expected != 0u64 && expected != report.count) || size == 0u64 || size > 1024u64 ->
+                    2i32,
+                base == 0u64 || base == 0xffffffffffffffffu64 || Pages::copy(base, @code, size) != base || Pages::protect(base, 4096u64, 5i32) != 0i32 -> 17i32,
+                _ -> exercise(entry, board, length, report.count, timing, start, expected == 0u64)
+            }
+        },
+        false -> 1i32
+    };
+    status
+}
+
+public machine verify(
+    board: @mutable |oracle|::Board,
+    length: u64,
+    timing: @mutable Timing
+) -> i32
+    reaches |time_host|::TimeHost + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad + |vm|::OsPageMemory
+{
+    let start: |time|::Instant = |time|::instant_now();
+    // Private anonymous RW. No write access remains after publication.
+    let entry: Symbol in Entry::Mapped = Pages::allocate(0u64, 4096u64, 3i32, 34i32, -1i32, 0u64);
+    let base: u64 = entry.target as u64;
+    let status: i32 = match base == 0xffffffffffffffffu64 {
+        true -> 16i32,
+        false -> {
+            let result: i32 = publish(@entry, board, length, 0u64, timing, start);
+            match Pages::release(base, 4096u64) == 0i32 {
+                true -> result,
+                false -> 9i32
+            }
+        }
+    };
+    status
+}
+
+// Only a separately validated JNZ and a stable terminal DEC can
+// authorize more than one trip. Zero wraps at either width, so
+// the next zero lies beyond the PC's bounded clock grant.
+public machine iterations(
+    counter: u64,
+    value: u64,
+    branch: u8,
+    count: u64,
+    grant: u64
+) -> u64
+    reaches none
+{
+    let cost: u64 = |hot|::cost(count, branch);
+    let n: u64 = match counter >= 16u64 {
+        true -> value & 0xffffffffu64,
+        false -> value
+    };
+    let room: u64 = match cost > 0u64 && grant <= 16384u64 {
+        true -> grant / cost,
+        false -> 0u64
+    };
+    transition {
+        room == 0u64 -> 0u64,
+        branch != 0x75u8 || counter >= 32u64 -> 1u64,
+        n > 0u64 && n < room -> n,
+        _ -> room
+    }
+}
+
+public machine issue(
+    entry: @Symbol in Entry::Mapped,
+    state: @mutable |cpu|::Cpu,
+    counter: u64,
+    length: u64,
+    count: u64,
+    branch: u8,
+    grant: u64
+) -> u64
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let trips: u64 = iterations(counter, state.gpr[counter & 15u64], branch, count, grant);
+    mutable gpr: [u64; 16] = state.gpr;
+    mutable flags: [u64; 2] = [state.rflags, 0u64];
+    let ok: bool8 = trips > 0u64 && Kernel::run(trips, @mutable gpr, @mutable flags, entry) == trips && flags[1] == 0u64;
+    let steps: u64 = trips *% |hot|::cost(count, branch);
+    let used: u64 = match ok && steps > 0u64 && steps <= grant {
+        true -> {
+            state.gpr = gpr;
+            state.rflags = flags[0];
+            state.rip = |hot|::next(state.rip, length, branch, flags[0]);
+            state.retired = state.retired +% steps;
+            steps
+        },
+        false -> 0u64
+    };
+    used
+}

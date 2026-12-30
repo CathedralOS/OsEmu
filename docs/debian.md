@@ -675,3 +675,9 @@ errors. The disk held 9,080 pages. The PPM SHA-256 was
 `6c8692cf6ab267aa15f17ccd1488aa33c9c1356aaba67861b264593e213aab01`.
 The last 888 available progress records matched, covering the entire
 2,888-record prefix through step 296,240,000,000.
+
+Another 10,000,000,000 steps without input reached 79% at step
+307,360,000,000. The installer displayed “Installing initramfs-tools
+(amd64)”. PIIX reported 108,898,982 bytes read, 923,549,696 written
+and zero errors. The disk held 9,193 pages. The PPM SHA-256 was
+`63a3e46a6c2d649f26ec3a5ce08933420b8cc16ff5af5c3fea90510367ff04c2`.

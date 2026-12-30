@@ -664,3 +664,62 @@ machine neighbor_discovery()
     check(dad[0] == 51u8 && dad[2] == 0u8 && dad[5] == 1u8 && dad[38] == 255u8 && dad[50] == 0u8 && dad[53] == 1u8 && dad[58] == 32u8);
     check(|ipv6|::checksum(@dad[22..54], @dad[54..]) == 0u16);
 }
+
+machine udp6_echo()
+    satisfies NetTests::run
+{
+    mutable p: [u8; 1514];
+    link_header(@mutable p[..]);
+    p[20] = 17u8;
+    p[19] = 9u8;
+    let request: [u8; 9] = [0x12, 0x34, 0, 7, 0, 9, 0x4b, 0x9c, 0xa5];
+    _ = |slice|::copy_bytes_range(@request[..], @mutable p[..], 0u64, 54u64, 9u64);
+    check(|peer|::reply(@mutable p[..], 62u64) == 0u64);
+    p[62] = 0xa4u8;
+    check(|peer|::reply(@mutable p[..], 63u64) == 0u64);
+    p[62] = 0xa5u8;
+    p[54] = 0u8;
+    p[55] = 0u8;
+    p[60] = 0x5du8;
+    p[61] = 0xd0u8;
+    check(|peer|::reply(@mutable p[..], 63u64) == 0u64);
+    p[54] = 0x12u8;
+    p[55] = 0x34u8;
+    p[57] = 8u8;
+    p[60] = 0x4bu8;
+    p[61] = 0x9bu8;
+    check(|peer|::reply(@mutable p[..], 63u64) == 0u64);
+    p[57] = 7u8;
+    p[59] = 8u8;
+    p[61] = 0x9du8;
+    check(|peer|::reply(@mutable p[..], 63u64) == 0u64);
+    p[59] = 9u8;
+    p[61] = 0x9cu8;
+    check(|peer|::reply(@mutable p[..], 70u64) == 63u64);
+    check(p[21] == 64u8 && p[37] == 1u8 && p[53] == 2u8 && p[54] == 0u8 && p[55] == 7u8 && p[56] == 0x12u8 && p[57] == 0x34u8);
+    check(|slice|::bytes_equal(@p[58..63], @request[4..]));
+}
+
+machine udp6_boundaries()
+    satisfies NetTests::run
+{
+    mutable p: [u8; 1514];
+    link_header(@mutable p[..]);
+    p[20] = 17u8;
+    p[19] = 8u8;
+    let request: [u8; 8] = [2, 0xd3, 0, 7, 0, 8, 0, 0];
+    _ = |slice|::copy_bytes_range(@request[..], @mutable p[..], 0u64, 54u64, 8u64);
+    check(|peer|::reply(@mutable p[..], 62u64) == 0u64);
+    p[60] = 255u8;
+    p[61] = 255u8;
+    check(|peer|::reply(@mutable p[..], 62u64) == 62u64);
+    link_header(@mutable p[..]);
+    p[20] = 17u8;
+    p[18] = 5u8;
+    p[19] = 180u8;
+    let full: [u8; 8] = [0x12, 0x34, 0, 7, 5, 180, 0xe5, 0x1c];
+    _ = |slice|::copy_bytes_range(@full[..], @mutable p[..], 0u64, 54u64, 8u64);
+    p[1513] = 42u8;
+    check(|peer|::reply(@mutable p[..], 1514u64) == 1514u64 && p[1513] == 42u8);
+    check(|slice|::bytes_equal(@p[58..62], @full[4..]));
+}

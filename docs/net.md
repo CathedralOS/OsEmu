@@ -37,8 +37,8 @@ Neighbor solicitations must target the peer at hop limit 255.
 Multicast discovery requires the guest source link-layer option.
 A unicast probe may omit it. Duplicate address detection uses the
 unspecified source with no option and gets an unsolicited advertisement
-to all nodes. There are no router advertisements, extension headers,
-fragment reassembly or IPv6 transport services.
+to all nodes. There are no router advertisements, extension headers
+or fragment reassembly.
 
 ## Check UDP payload delivery
 
@@ -51,6 +51,14 @@ The peer validates lengths and the IPv4 header checksum, verifies
 nonzero UDP checksums and calculates a new checksum for every reply.
 Broadcast requests, fragments and invalid checksums receive no reply.
 No host socket is opened.
+
+On IPv6 send to port 7 at `fe80::1` with the interface scope.
+Payloads can contain 0 through 1,452 bytes. Use a nonzero source
+port and a link-local source on the guest interface. The UDP length
+must match the IPv6 payload length. Unlike IPv4, a zero checksum
+field is always rejected. Swapping both endpoint addresses and
+ports preserves the verified UDP checksum, including the all-ones
+encoding of a computed zero. No packet state survives the reply.
 
 ## Configure the guest automatically
 

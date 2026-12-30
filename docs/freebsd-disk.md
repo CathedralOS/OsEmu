@@ -728,3 +728,44 @@ The final SHA-256 values were
 for OSFC and
 `ca06dd872cb4c708d07865bacf5defa8583011b25789c7391e96998e6e74c709`
 for OSAD.
+
+### UDP over link-local IPv6
+
+Restore `full` from the preceding test, with its existing neighbor
+entry. Use the same `resume_net` helper and a reset runner with
+IPv6 UDP echo. Run a stream and a separate full-MTU datagram.
+
+```bash
+plan=$("$KEYS" 750000000 400000 'for i in $(jot 64); do echo $i; sleep .01; done | nc -6 -u -w 1 fe80::1%vtnet0 7 | cksum' --compact --enter)
+resume_net "$RUN" full series "$plan"
+resume_net "$RUN" full cut6 "200000000,${plan#*,}"
+resume_net "$RUN" cut6 replay6 550000000
+cmp "$D"/{series,replay6}.osfc
+cmp "$D"/{series,replay6}.osad
+cmp <(grep -E '^(progress|AP1 steps)' "$D/series.log") \
+    <(grep -hE '^(progress|AP1 steps)' "$D"/{cut6,replay6}.log)
+mtu=$("$KEYS" 340000000 400000 'head -c 1452 /dev/zero | nc -6 -u -w 1 fe80::1%vtnet0 7 | cksum' --compact --enter)
+resume_net "$RUN" full mtu "$mtu"
+for name in series replay6 mtu; do
+    "$RUN" --ram=1024 --load --frame=1 --load-osad="$D/$name.osad" \
+      <"$D/$name.osfc" >"$D/$name.ppm" 2>"$D/$name-frame.log" || test "$?" = 1
+done
+cmp "$D"/{series,replay6}.ppm
+seq 1 64 | cksum
+head -c 1452 /dev/zero | cksum
+```
+
+With Silicon da2e86d, the guest and host both printed
+`4034460882 183` for the stream and `2239305937 1452` for the
+single datagram. The 64 lines went through one pipe to nc.
+VirtIO recorded 63 additional transmissions and replies, with 37
+at the cut. The single datagram added one transmission and one reply.
+Both runs reported zero missed frames and zero PIIX errors.
+
+All 75 paired CPU samples, the final screen, the full machine
+and the disk matched across the stream restore at cumulative step
+7,770,000,000. The SHA-256 values were
+`12b83d85961f52ae974170c77f883c5cf750986a2c26239bcb408a219c471b24`
+for OSFC and
+`84a1329c60b67adad8f7f6ec94d5308ab96637b2e2d66c2d49f582ec81d0e4fe`
+for OSAD.

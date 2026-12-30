@@ -17,8 +17,19 @@ public machine checksum(
     requires addresses.length == 32u64 && message.length <= 1460u64
     reaches none
 {
+    transport_checksum(addresses, message, 58u8)
+}
+
+machine transport_checksum(
+    addresses: @[u8],
+    message: @[u8],
+    protocol: u8
+) -> u16
+    requires addresses.length == 32u64 && message.length <= 1460u64
+    reaches none
+{
     let sum: u32 = (|internet|::checksum(addresses) ^ 65535u16) as u32;
-    |internet|::seeded(message, sum +% 58u32 +% (message.length as u32))
+    |internet|::seeded(message, sum +% (protocol as u32) +% (message.length as u32))
 }
 
 // RFC 4861. A multicast solicitation needs the sender's MAC, except
@@ -59,10 +70,13 @@ public machine reply(
         @p[30..38],
         @UNSPECIFIED[..8]
     );
-    let valid: bool8 = (p[14] >> 4u8) == 6u8 && p[20] == 58u8 && p[21] != 0u8 && p[55] == 0u8 && (dad || link) && |slice|::bytes_equal(@p[6..12], guest)
-        && n >= 8u64 && n <= 1460u64 && end >= 62u64 && end <= p.length && end <= received && end - 54u64 <= 1460u64 && checksum(@p[22..54], @p[54..end]) == 0u16;
-    let echo: bool8 = valid && link && local && p[54] == 128u8;
-    let neighbor: bool8 = valid && solicitation(@p[..], n, guest, local, dad);
+    let icmp: bool8 = p[20] == 58u8 && p[55] == 0u8;
+    let udp: bool8 = p[20] == 17u8 && local && link && (p[54] | p[55]) != 0u8 && p[56] == 0u8 && p[57] == 7u8 && p[58] == p[18] && p[59] == p[19]
+        && (p[60] | p[61]) != 0u8;
+    let valid: bool8 = (p[14] >> 4u8) == 6u8 && (icmp || udp) && p[21] != 0u8 && (dad || link) && |slice|::bytes_equal(@p[6..12], guest) && n >= 8u64
+        && n <= 1460u64 && end >= 62u64 && end <= p.length && end <= received && end - 54u64 <= 1460u64 && transport_checksum(@p[22..54], @p[54..end], p[20]) == 0u16;
+    let echo: bool8 = valid && link && local && (udp || p[54] == 128u8);
+    let neighbor: bool8 = valid && icmp && solicitation(@p[..], n, guest, local, dad);
     let size: u64 = match {
         echo -> end,
         neighbor -> 86u64,
@@ -86,10 +100,16 @@ public machine reply(
             };
             |slice|::fill_bytes(@mutable p[14..18], 0u8);
             p[14] = 0x60u8;
-            p[56] = 0u8;
-            p[57] = 0u8;
-            match neighbor && p.length >= 86u64 {
-                true -> {
+            match {
+                udp -> {
+                    // Swapping address and port pairs preserves the verified UDP checksum.
+                    p[21] = 64u8;
+                    p[56] = p[54];
+                    p[57] = p[55];
+                    p[54] = 0u8;
+                    p[55] = 7u8;
+                },
+                neighbor && p.length >= 86u64 -> {
                     p[19] = 32u8;
                     p[54] = 136u8;
                     p[58] = match dad {
@@ -101,14 +121,21 @@ public machine reply(
                     p[79] = 1u8;
                     _ = |slice|::copy_bytes_range(peer, p, 0u64, 80u64, 6u64);
                 },
-                false -> {
+                _ -> {
                     p[21] = 64u8;
                     p[54] = 129u8;
                 }
             };
-            let sum: u16 = checksum(@p[22..54], @p[54..size]);
-            p[56] = (sum >> 8u16) as u8;
-            p[57] = (sum & 255u16) as u8;
+            match !udp {
+                true -> {
+                    p[56] = 0u8;
+                    p[57] = 0u8;
+                    let sum: u16 = checksum(@p[22..54], @p[54..size]);
+                    p[56] = (sum >> 8u16) as u8;
+                    p[57] = (sum & 255u16) as u8;
+                },
+                false -> {}
+            };
         },
         false -> {}
     };

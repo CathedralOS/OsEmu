@@ -3149,3 +3149,30 @@ throttled periods. Each row shows the two loop ratios against TCG.
 
 The suites reuse controls. These are synthetic loop results only.
 The earlier cold boot measurement used Silicon a78b59b.
+
+### Grouping hot fields in decoded instructions
+
+A private Silicon 0e8512b layout variant put dispatch, the span hint,
+opcode, source, destination, operation, flags-only selector, width and
+RAM selector first in `decode.Instruction`. Immediate, displacement,
+form and common addressing fields followed, with incremental decode
+and most prefixes last. Keep the original field order in production.
+
+Use release Omega 67a11e155d7 and the reset runtime from f3f413c.
+Repeat the [page walker comparisons](#accessed-entries-in-the-x86-page-walker)
+at 50,000,007 and another 1,000,003 steps. All six complete images
+and logs matched the recorded reference. For timing, alternate six
+pairs on CPU 4 with the original first, excluding pair zero from
+medians and wins. Run mixed startup for 150,000,007 steps, then
+decompression and file preparation for 50,000,007 each. Include
+restore and omit save and progress. Timed serial and exit logs
+matched. Three other guests shared the quota.
+
+| Interval | Original s | Grouped s | Original user s | Grouped user s | Grouped elapsed wins | Added throttled periods |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mixed startup | 10.195 | 10.573 | 9.811 | 10.089 | 1/5 | 655 |
+| Decompression | 1.443 | 1.271 | 1.279 | 1.136 | 4/5 | 58 |
+| File ready | 1.541 | 1.647 | 1.248 | 1.247 | 1/5 | 83 |
+
+Decompression improved 11.9% but mixed startup regressed 3.7%.
+File elapsed time rose 6.9% with almost unchanged median user time.

@@ -716,3 +716,16 @@ screen. PIIX reported 218,743,462 bytes read, 1,208,188,928 written
 and zero errors. The disk allocation grew to 11,835 pages. These
 additional writes show storage activity while the screen stayed
 unchanged. Kernel configuration had yet to finish.
+
+A further 20,000,000,000 steps without input reached step
+417,360,000,000. The base-system progress bar advanced to 98%
+and displayed “Installing extra packages - retrieving and installing
+console-setup...”. PIIX reported 222,065,318 bytes read, 1,281,232,896
+written and zero errors. The disk held 12,651 pages. The PPM SHA-256
+was `2bec8862c2233fbfc6f59684b7f764f0ae1888ab7ce0a64e37d8fbdf07f5406e`.
+
+Before continuing, the [larger-bank reset runner](roadmap.md#larger-decode-bank-in-the-reset-runner)
+from f3f413c with Silicon a78b59b replayed the first 150,000,000
+steps from the preceding checkpoint at 397,360,000,000. All 15
+progress records matched. It also restored the 98% checkpoint
+and produced the frame above. Use this runner below.

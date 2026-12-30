@@ -14,7 +14,7 @@ qualify a machine.
 | x86 execution | [32-bit and 64-bit loops](../tools/cpu-bench/), Silicon byte-fetch oracle and guarded short decode cache | [Direct native translation](#direct-native-translation-at-reset) passed both loop and total gates for five synthetic suites. The [paired translations](#native-repeat-with-reduced-contention) beat TCG on one synthetic arithmetic loop. [Register and indexed reductions](#register-and-indexed-reductions) improved the default runner. [Ordered vector copies](#ordered-vector-copies) reached 1.20–1.28× TCG. [Batched qword updates and Linux guest RAM](#batched-qword-updates-and-linux-guest-ram) passed the six steady suites. [Protected-mode reductions](#unpaged-32-bit-register-and-indexed-loops) passed the short ROM gates. [Scaled address calculations](#reusing-decoded-address-arithmetic) passed in the default runner. [Native MOVZX](../tools/dynamic-block/#low-byte-extraction-from-alpine) passed direct-entry checks. [Guarded native loads](../tools/dynamic-block/#guarded-loads-from-paged-ram) passed replay. [Store forwarding](#forwarding-stores-to-loads) closed the gap for one loop. [Native back edges](#native-back-edges-with-timers-and-ram) beat TCG on two loop intervals. [Native store forwarding](#native-store-and-reload-loops) closed another loop gap. Reduce compilation cost. |
 | Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md), [X11 terminal and window drag replay](alpine-x11.md) | [Larger decode bank](#larger-decode-bank-in-the-reset-runner) cold boot and live checksums took 14.98× and 17.66× the midpoint of two TCG runs. [Native reads](#native-reads-in-the-alpine-checksum-loop) matched restored state but saved only 0.4% over 100 million steps. [Offline read profiles](#profile-guided-read-loops-in-the-regular-pc) reduced restored time 3.7%. [Automatically selected spans](#automatic-span-selection-during-alpine-decompression) reduced restored decompression time 8.1–10.1%. Measure other boot phases and persistent writes. |
 | Ubuntu | [Stock BIOS menu](ubuntu-iso.md#stock-bios-boot-with-a-nocloud-disk) matched TCG outside the countdown. [OsEmu read the seed instance ID and hostname](ubuntu-iso.md#casper-and-seed-discovery). [Login, kernel and root mount matched TCG](ubuntu-iso.md#verify-the-installed-ubuntu-account) on a TCG-installed disk. | [A file survived shutdown and a fresh disk-only boot](ubuntu-iso.md#verify-persistence-on-a-fresh-pc). The [live ISO finished cloud-init](ubuntu-iso.md#watch-cloud-init-finish). Complete the installation entirely on OsEmu. |
-| Debian | [BIOS menu and installer language screen](debian.md#reach-the-debian-installer) matched QEMU. The [offline installer](debian.md#configure-an-isolated-installation-from-the-shell) retrieved packages from CD and [replayed partition writes](debian.md#first-writes-and-replay). Base installation reached 83% and began configuring the kernel. | Finish installation and verify boot from disk. |
+| Debian | [BIOS menu and installer language screen](debian.md#reach-the-debian-installer) matched QEMU. The [offline installer](debian.md#configure-an-isolated-installation-from-the-shell) retrieved packages from CD and [replayed partition writes](debian.md#first-writes-and-replay). Base installation reached 98% and began installing console-setup. | Finish installation and verify boot from disk. |
 | FreeBSD | [Installer shell and replay](freebsd.md#reach-the-installer-and-run-a-command), [offline UFS installation, cold boots on OsEmu and TCG, persistent file](freebsd-disk.md) | [Repeated from blank media on one revision](freebsd-disk.md#repeat-the-installation-without-recovery). [Two CPUs and isolated ICMP with replay](freebsd-disk.md#exercise-the-installed-system-with-two-cpus-and-ethernet). [Replayed 256 full MTU echoes](freebsd-disk.md#replay-full-mtu-traffic). [UDP echo](freebsd-disk.md#send-a-full-udp-datagram) matched the host checksum. [Numbered UDP stream](freebsd-disk.md#replay-a-sequence-through-udp-echo) matched across a CPU revision and restore. [512-packet burst and paced control](freebsd-disk.md#burst-traffic-and-guest-delivery) reached the guest ICMP stack and replayed mid-burst. [RX exhaustion and wraparound](../devices/virtio_net/#receive-credit-and-wraparound) passed in the device suite. A refill after restoring with a pending IRQ matched RAM and network state. [Link-local IPv6](freebsd-disk.md#link-local-ipv6) passed discovery and 256 echoes each at 1,280 and 1,500 bytes. The latter replayed mid-transfer. [Concurrent IPv4 and IPv6](freebsd-disk.md#concurrent-ipv4-and-ipv6-at-full-mtu) delivered all 2,048 replies and replayed across the VirtIO checksum change. [A fresh boot](freebsd-disk.md#verify-virtio-transmit-checksums) confirmed both IPv4 and IPv6 UDP offloads. |
 | Windows | Track each boot stage separately | Use verified stock media. Compare first divergence at firmware, bootloader, kernel, installer, installed boot and desktop. |
 | Cathedral | [Current APIC probe](cathedral.md#current-cathedral-apic-mode-probe) matched the TCG success path, [current firmware return from GPT](cathedral.md#cold-firmware-return-from-gpt), [archived kernel replay and timing](cathedral.md#linux-x86-64-kernel-replay-and-cold-timing), [archived desktop replay and persistent workspace](bundle.md#linux-x86-64-desktop-replay) | Exercise the current kernel and investigate the one-unit matrix budget difference on reopen. Keep archived and current image results separate. |
@@ -3063,3 +3063,40 @@ these as observations under load. Against the two TCG runs
 `boot_times --file` reported 14.200× and 15.855× to the shell and
 19.266× and 16.308× on warm checksums. The ratios against the
 midpoints are 14.98× and 17.66×. All four target comparisons missed.
+
+### Larger bank regression checks
+
+With OsEmu f3f413c and Silicon a78b59b all 413 Silicon x86 comparisons
+passed on Psi and native. The reset application itself registered
+zero comparisons. The [X11 replay](alpine-x11.md) matched terminal
+and dragged window pixels across restores. All four CPU replay ROMs
+passed against the smaller bank. The [Debian installer](debian.md)
+advanced to 98% of base installation and the new runner matched 15
+progress samples from its earlier kernel configuration stage.
+
+Run [cpu-bench](../tools/cpu-bench/) with release Omega 67a11e155d7
+and QEMU 10.0.13 TCG on CPU 4. Start with protected mode using
+`--target`, then each named mode with `--steady --target`. Discard
+trial zero and divide the median OsEmu loop time by the median TCG
+loop time for trials 1–5. There were 118 additional throttled periods
+in the first pass. Smaller ratios are better.
+
+| Mode in order | First loop | Second loop |
+| --- | ---: | ---: |
+| Protected | 1.236 | 1.113 |
+| long | 2.017 | 1.041 |
+| invariant | 1.164 | 0.889 |
+| timers | 1.816 | 0.958 |
+| high | 1.796 | 0.980 |
+| imul | 0.970 | 1.004 |
+| lea | 1.413 | 0.834 |
+| load | 1.418 | 1.009 |
+| alias | 1.901 | 0.836 |
+| copy | 1.840 | 0.942 |
+| movs | 1.806 | 0.299 |
+| phases | 0.628 | 1.564 |
+| update | 0.822 | 1.715 |
+
+All guest verdicts passed. Only `--long` missed the timing gate.
+Two immediate repeats of that suite produced 2.126 and 1.406 for
+arithmetic, 0.924 and 1.006 for memory. Retain both failures.

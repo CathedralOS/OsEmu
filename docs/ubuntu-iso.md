@@ -861,6 +861,30 @@ PIIX reported 1,795,042,398 bytes read, zero writes and zero
 errors. The primary still matched the seed byte for byte.
 Keep this pair for a repeat from the confirmation prompt.
 
+On the **disposable** 16 GiB installation target only, confirm
+with the compact key planner. Keep the input pair as `fast201`
+and direct both outputs to fresh paths.
+
+```sh
+P=$(build/compact/key_plan 10000000000 1000000 yes --enter --compact) || exit 1
+"$RUN" --ram=3072 --load --progress=10000000 --save-at="$P" \
+  --load-osad="$D/fast201.osad" --save-osad="$D/fast211.osad" \
+  --map-iso "$ISO" <"$D/fast201.osfc" >"$D/fast211.osfc" 2>"$D/fast211.log"
+```
+
+At 211,120,000,000 the console showed completion of
+`subiquity/apply_autoinstall_config`. The primary still matched
+the seed. PIIX reported 2,019,718,238 bytes read and no writes
+or errors. PPM SHA-256 was
+`771feb41d91521cac6e35f82db5e6cee1a08143a8a3aa46bbccc3cd0d2d45317`.
+
+Resume with Silicon 83b18ca and the same PC runtime, no input
+and a 30,000,000,000-step limit. At 241,120,000,000 Subiquity
+had finished configuring APT and started Curtin's initial step.
+PIIX reported 3,058,701,406 bytes read with no writes or errors.
+The primary still matched the seed. PPM SHA-256 was
+`e3fc09d725d03a0a69510e88e8af5d34d2bdf90f04269a09a2152ffdbcb82065`.
+
 ### QEMU seed control
 
 On QEMU, use `sendkey ret` at the menu and `sendkey alt-f2` after

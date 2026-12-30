@@ -1,3 +1,4 @@
+use desktop.omg;
 use {system}/arguments/arguments.omg as args;
 use {omega}/language/core/collections/slice.omg;
 use {omega}/language/core/authority/filesystem_authority.omg as access;
@@ -196,18 +197,26 @@ public machine main()
     let phases: bool8 = mode in |args|::ArgumentRead::Ok && mode.length == 8u64 && |slice|::bytes_equal(@flag[..], "--phases");
     let faults: bool8 = mode in |args|::ArgumentRead::Ok && mode.length == 8u64 && |slice|::bytes_equal(@flag[..], "--faults");
     let user: bool8 = mode in |args|::ArgumentRead::Ok && mode.length == 8u64 && |slice|::bytes_equal(@flag[..], "--userpf");
+    let x11: bool8 = mode in |args|::ArgumentRead::Ok && mode.length == 5u64 && |slice|::bytes_equal(@flag[..5], "--x11");
     let timer: bool8 = mode in |args|::ArgumentRead::Ok && mode.length == 5u64 && |slice|::bytes_equal(@flag[..5], "--ipi");
     let end: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2u64, @mutable flag[..]);
-    let valid: bool8 = mode in |args|::ArgumentRead::End || (phases || update || faults || user || timer) && end in |args|::ArgumentRead::End;
+    let valid: bool8 = mode in |args|::ArgumentRead::End || (phases || update || faults || user || timer || x11) && end in |args|::ArgumentRead::End;
     let ok: bool8 = match valid {
-        false -> fail("usage: cpu_replay [--phases|--update|--faults|--userpf|--ipi]"),
+        false -> fail("usage: cpu_replay [--phases|--update|--faults|--userpf|--ipi|--x11]"),
         true ->
-            match |pages|::allocate_bytes(TOTAL) {
+            match |pages|::allocate_bytes(
+                    match x11 {
+                        true -> |desktop|::TOTAL,
+                        false -> TOTAL
+                    }
+                ) {
                 |pages|::ZeroedAllocation::<u8>::Failed -> fail("checkpoint allocation failed"),
                 |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
                     mutable buf: |pages|::PageBuffer<u8> = move storage;
                     let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buf);
                     let passed: bool8 = match {
+                        x11 && data.length >= |desktop|::TOTAL -> blocks? |desktop|::suite(data),
+                        x11 -> fail("short X11 allocation"),
                         data.length < TOTAL -> false,
                         timer -> blocks? workload("build/cpu-replay/ipi.rom" as + |paths|::Path, Schedule::Boundary { scenario: |cuts|::Scenario::Timer }, data),
                         user ->

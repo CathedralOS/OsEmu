@@ -1,0 +1,217 @@
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as access;
+use {omega}/language/core/authority/process_authority.omg as proc;
+use {omega}/language/core/process/program_launch.omg as launch;
+use {system}/console/stderr.omg;
+use {system}/console/console.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+use {osemu_cold_checkpoint}/image.omg;
+use capture.omg;
+use check.omg;
+
+const SLOT: u64 = 268435457u64;
+const TWO: u64 = 536870914u64;
+const THREE: u64 = 805306371u64;
+public const TOTAL: u64 = 1073741828u64;
+const FRAME: u64 = 3072016u64;
+
+machine fail(
+    message: @[u8]
+) -> bool8
+    reaches |proc|::StandardError
+{
+    |stderr|::ErrorConsole::write_line(message);
+    false
+}
+
+public machine header(
+    incoming: @[u8],
+    step: u64
+) -> bool8
+    reaches none
+{
+    let h: |image|::Header = |image|::header(incoming);
+    h.valid && h.ram == 536870912u64 && h.step == step
+}
+
+public machine ppm(
+    data: @[u8],
+    size: u64
+) -> bool8
+    reaches none
+{
+    size == FRAME && size < data.length && data.length >= 16u64 && |slice|::bytes_equal(@data[..16], "P6\n1280 800\n255\n")
+}
+
+machine run(
+    baseline: bool8,
+    input: @[u8],
+    schedule: @[u8],
+    step: u64,
+    output: @mutable [u8]
+) -> u64
+    blocks?
+    terminates?
+    reaches |launch|::ProgramLaunch
+{
+    let args: [@[u8]; 5] = [
+        "--ram=512",
+        "--load",
+        schedule,
+        "--map-iso",
+        "build/cpu-replay/x.iso"
+    ];
+    let n: u64 = blocks? |capture|::run(baseline, input, @args[..], output);
+    let ok: bool8 = n > 0u64 && n < output.length && header(@output[..n], step);
+    transition ok {
+        true -> n,
+        false -> 0u64
+    }
+}
+
+machine pixels(
+    input: @[u8],
+    path: @[u8] in |paths|::Path,
+    actual: @mutable [u8],
+    expected: @mutable [u8]
+) -> bool8
+    requires expected.length > FRAME
+    blocks?
+    terminates?
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |proc|::StandardError + |launch|::ProgramLaunch
+{
+    let read: |fs|::IoResult = blocks? |fs|::Filesystem::read_all(path, expected, FRAME + 1u64);
+    let args: [@[u8]; 5] = [
+        "--ram=512",
+        "--load",
+        "--frame=1",
+        "--map-iso",
+        "build/cpu-replay/x.iso"
+    ];
+    // A frame at the step budget exits 1. A successful save exits 0.
+    let n: u64 = blocks? |capture|::expect_status(false, input, @args[..], actual, 1u32);
+    (read in |fs|::IoResult::Ok && ppm(@$expected, read.count) && |check|::equal(@$actual, n, @$expected, read.count)) || fail(path)
+}
+
+// Compare a baseline run with both an uninterrupted and a split
+// candidate run. Reuse the two scratch slots for the frame check.
+machine stage(
+    input: @[u8],
+    size: u64,
+    start: u64,
+    drag: bool8,
+    direct: @mutable [u8],
+    held: @mutable [u8],
+    end: @mutable [u8]
+) -> u64
+    requires size < input.length
+    requires start <= 0xffffffffffffffffu64 - 90000000u64
+    requires end.length > FRAME
+    blocks?
+    terminates?
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |proc|::StandardError + |launch|::ProgramLaunch
+{
+    // Split one step after Shift goes down, or during the title drag.
+    let full: @[u8] = match drag {
+        true -> "--save-at=40000000,0:mouse:0:243:0,6000000:mouse:0:0:1,12000000:mouse:54:42:1,18000000:mouse:0:0:0",
+        false ->
+            "--save-at=50000000,0:mouse:48:32:0,1000000:keys:100000:+074-074+050-050+067-067+049-049+074-074+050-050+060-060+027-027+053-053+050-050+068-068+034-034+041-041+060-060+049-049+028-028+058-058+036-036+041-041+078-078+027-027+045-045+076-076+041-041+036-036+033-033+051-051+068-068+041-041+018+037-037+070-070+070-070-018+054-054+018+062-062-018+061-061+018+069-069+069-069-018+090-090"
+    };
+    let before: @[u8] = match drag {
+        true -> "--save-at=15000000,0:mouse:0:243:0,6000000:mouse:0:0:1,12000000:mouse:54:42:1",
+        false ->
+            "--save-at=6800001,0:mouse:48:32:0,1000000:keys:100000:+074-074+050-050+067-067+049-049+074-074+050-050+060-060+027-027+053-053+050-050+068-068+034-034+041-041+060-060+049-049+028-028+058-058+036-036+041-041+078-078+027-027+045-045+076-076+041-041+036-036+033-033+051-051+068-068+041-041+018"
+    };
+    let after: @[u8] = match drag {
+        true -> "--save-at=25000000,3000000:mouse:0:0:0",
+        false -> "--save-at=43199999,99999:keys:100000:+037-037+070-070+070-070-018+054-054+018+062-062-018+061-061+018+069-069+069-069-018+090-090"
+    };
+    let middle: u64 = start + match drag {
+        true -> 65000000u64,
+        false -> 6800001u64
+    };
+    let finish: u64 = start + match drag {
+        true -> 90000000u64,
+        false -> 50000000u64
+    };
+    let n: u64 = blocks? run(true, @input[..size], full, finish, direct);
+    let m: u64 = blocks? run(false, @input[..size], full, finish, end);
+    let ok: bool8 = match {
+        n == 0u64 || n >= direct.length -> fail("X11 baseline checkpoint failed"),
+        !|check|::equal(@$direct, n, @$end, m) -> fail("X11 candidate diverged from baseline"),
+        _ -> true
+    };
+    let cut: u64 = match ok {
+        true -> blocks? run(false, @input[..size], before, middle, held),
+        false -> 0u64
+    };
+    let pass: bool8 = match {
+        !ok -> false,
+        cut == 0u64 || cut >= held.length -> fail("X11 held input checkpoint failed"),
+        cut < held.length && n < direct.length -> {
+            let restored: u64 = blocks? run(false, @held[..cut], after, finish, end);
+            match {
+                !|check|::equal(@$direct, n, @$end, restored) -> fail("X11 restore differs from uninterrupted execution"),
+                drag -> blocks? pixels(@direct[..n], "build/cpu-replay/moved.ppm" as + |paths|::Path, held, end),
+                _ -> blocks? pixels(@direct[..n], "build/cpu-replay/quick.ppm" as + |paths|::Path, held, end)
+            }
+        },
+        _ -> false
+    };
+    transition pass {
+        true -> n,
+        false -> 0u64
+    }
+}
+
+public machine suite(
+    buffer: @mutable [u8]
+) -> bool8
+    requires buffer.length >= TOTAL
+    blocks?
+    terminates?
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |proc|::StandardOutput + |proc|::StandardError + |launch|::ProgramLaunch
+{
+    let read: |fs|::IoResult = blocks? |fs|::Filesystem::read_all("build/cpu-replay/watch.osfc" as + |paths|::Path, @mutable buffer[..SLOT], SLOT);
+    let ok: bool8 = match read in |fs|::IoResult::Ok && read.count > 0u64 && read.count < SLOT {
+        true -> {
+            let h: |image|::Header = |image|::header(@buffer[..read.count]);
+            let n: u64 = match h.valid && h.ram == 536870912u64 && h.step <= 0xffffffffffffffffu64 - 90000000u64 {
+                true ->
+                    blocks? stage(
+                        @buffer[..SLOT],
+                        read.count,
+                        h.step,
+                        false,
+                        @mutable buffer[SLOT..TWO],
+                        @mutable buffer[TWO..THREE],
+                        @mutable buffer[THREE..TOTAL]
+                    ),
+                false -> 0u64
+            };
+            match n > 0u64 && n < SLOT && h.step <= 0xffffffffffffffffu64 - 90000000u64 {
+                true -> {
+                    |console|::Console::write_line("X11 Shift replay and terminal pixels matched");
+                    let m: u64 = blocks? stage(
+                        @buffer[SLOT..TWO],
+                        n,
+                        h.step,
+                        true,
+                        @mutable buffer[..SLOT],
+                        @mutable buffer[TWO..THREE],
+                        @mutable buffer[THREE..TOTAL]
+                    );
+                    m > 0u64
+                },
+                false -> false
+            }
+        },
+        false -> fail("missing or oversized X11 checkpoint")
+    };
+    match ok {
+        true -> |console|::Console::write_line("X11 drag replay and window pixels matched"),
+        false -> |stderr|::ErrorConsole::write_line("X11 replay failed")
+    };
+    ok
+}

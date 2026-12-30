@@ -30,6 +30,9 @@ through OVMF and GRUB, starts OpenRC and accepts a serial login.
 The [legacy BIOS path](docs/seabios.md) boots the same stock ISO
 through SeaBIOS and ISOLINUX. With a serial SYSLINUX configuration
 it reaches an Alpine root shell and resumes from a checkpoint.
+An [X11 session on the live system](docs/alpine-x11.md) ran twm
+and xterm from an additional disc. Restoring during typing and a
+window drag reproduced the complete checkpoints and screen pixels.
 The same PC also runs [IA32 OVMF](docs/ia32.md) through the UEFI
 shell using 32-bit PAE paging. A restored shell accepts serial commands.
 The optional [`--boot-tlb`](docs/ia32.md#cache-32-bit-translations)

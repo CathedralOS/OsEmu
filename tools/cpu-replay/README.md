@@ -186,3 +186,30 @@ the default. QEMU TCG 10.0.13 with both `thread=single` and
 step 47,317 with 79 AP1 steps. These step counts are specific to
 OsEmu. QEMU provides an independent check of the guest's interrupt
 and EOI assertions through the serial output and exit status.
+
+## X11 desktop
+
+Use `--x11` with the two runner links above and a private
+[Alpine desktop fixture](../../docs/alpine-x11.md). Place four more
+files in `build/cpu-replay/` beside the links.
+
+* `watch.osfc` is the focused xterm in a 512 MiB PC.
+* `x.iso` is the same application disc used at save time.
+* `quick.ppm` and `moved.ppm` are visually verified reference
+  frames after the command and the drag, respectively.
+
+Run `timeout -k 5 360 build/cpu-replay/cpu_replay --x11` from
+the repository root. Allow 1 GiB for four checkpoint buffers in
+addition to the child runner. The two stages take 50 and 40 million
+steps each. At each stage the baseline and candidate run the
+full schedule. The candidate also stops with a modifier or mouse
+button down and resumes for the balance. Require all three OSFC
+outputs to match exactly at the expected step, followed by an
+exact candidate frame match against the corresponding 1280 by 800
+binary PPM. A missing reference or a different frame fails the run.
+Frames use one extra step without advancing the next stage's input.
+
+Require both match lines and exit 0. To investigate a failure, run
+the [input schedules](../../docs/alpine-x11.md#type-and-drag-with-ps2-input)
+with each runner and capture stderr separately. Use the same guest
+keyboard layout, X server settings, media and focused terminal.

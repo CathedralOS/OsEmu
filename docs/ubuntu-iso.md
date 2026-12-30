@@ -685,6 +685,39 @@ Continue without input for another 6,000,000,000 steps. At
 reached 191,077,470 bytes without writes or errors. The disk
 still matched the seed.
 
+After 10,000,000,000 more steps without input, at 301,470,000,000
+the same tty1 frame persisted. Reads reached 194,878,558 bytes
+without writes or errors and the primary still matched the seed.
+
+Use 39d8ccb with Silicon 0e8512b. Repeat the tty2 diagnostic
+schedule above, changing both 6,000,000,000-step limits to
+4,000,000,000. Use the following text as the key planner input.
+
+```text
+systemctl is-active snap.subiquity.subiquity-server snap.subiquity.subiquity-service;sudo tail -120 /var/log/installer/subiquity-server-debug.log|grep -iEo "timeout|netplan|traceback|cloud-init|autoinstall|fail|timezone"|tail;echo diag-end
+```
+
+At 305,470,000,000 both services reported active. The log tail
+included netplan and failure messages. The primary matched the
+seed and PIIX recorded 196,320,350 bytes read without writes or
+errors. The PPM SHA-256 was
+`e4858a5ba2aae2f8121aeab38b428b978b45ace580701c481652265dea8a62bf`.
+
+Inspect the timestamps on a separate branch. Give the planner
+3,000,000,000 steps, gap 400000, the following text and
+`--delay=5000000 --enter --compact`. Use its output with
+`--frame="$P"` instead of saving.
+
+```text
+date -u;sudo stat -c "%y %s" /var/log/installer/subiquity-server-debug.log;systemctl show snap.subiquity.subiquity-server -p ActiveEnterTimestamp -p CPUUsageNSec;ps -eo comm,time,stat --sort=-time|head;echo stamp-end
+```
+
+The guest reported 19:18:42 UTC. The log timestamp of 19:04:25
+preceded service activation at 19:12:35, so the tail cannot
+confirm a new failure. Two Python processes were runnable.
+The PPM SHA-256 was
+`483e7e22420cce96c760842ef08b3c0df26a9959acdbbc9338a16183c833f0b8`.
+
 ### Repeat with 1,024 TSC ticks per PIT tick
 
 With the same stock BIOS inputs in a separate disposable directory,
@@ -767,6 +800,11 @@ and date service. The PPM SHA-256 was
 `41f7b5068f5fbbcc3bad43c54f9d853db080ec8a7f08a87e9a5e6bbea6752e60`.
 PIIX reported 143,631,358 bytes read, zero writes and zero errors.
 The primary still matched the seed.
+
+At 121,120,000,000 after another 10,000,000,000 steps without
+input, the frame again matched the 101,120,000,000 image exactly.
+PIIX reads reached 150,578,174 bytes, with zero writes or errors.
+The disk still matched the seed.
 
 ### QEMU seed control
 

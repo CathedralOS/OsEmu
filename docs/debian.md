@@ -836,3 +836,26 @@ and `os-prober`, then `update-initramfs` generating the kernel
 image. The replay frame SHA-256 was
 `7eef4b1a39ee8bb5b6eb4b3256cc87090496185f35475d184af5a7ac5386d453`.
 This does not yet verify installation of the boot sector.
+
+At 519,660,000,000 the relay completed its fourth interval with
+the same plain display. PIIX recorded 278,059,750 bytes read,
+1,711,198,208 written and zero errors.
+
+Point the relay at the 39d8ccb reset runner with Silicon 0e8512b.
+Run `--relay --ram=1024 --save-at=10000000000 539660000000`.
+Both intervals committed. From each commit the tty4 inspection
+above matched the earlier initramfs frame. The following counters
+include the extra 120,000,000 steps on the inspection branch.
+Neither inspection reported a PIIX error.
+
+| Committed step | Replay bytes read | Replay bytes written |
+| ---: | ---: | ---: |
+| 529,660,000,000 | 281,594,598 | 1,761,660,928 |
+| 539,660,000,000 | 281,938,662 | 1,775,620,096 |
+
+Repeat with target `559660000000`. From step 549,660,000,000
+the separate tty4 replay showed `grub-installer` identifying
+the msdos partition label. It logged warnings about removal of
+absent GRUB variants. The inspection reached 283,031,462 bytes
+read and 1,815,543,808 written without PIIX errors. PPM SHA-256
+was `88b1e7e6c4d3886dea3b2f184785181ab3da429e8c7e8a277465d42b77463f61`.

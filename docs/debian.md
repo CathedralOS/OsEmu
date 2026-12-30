@@ -659,3 +659,11 @@ zero errors. The PPM SHA-256 was
 All 1,000 progress records at ten-million-step intervals matched the
 same portion of an interrupted run from the 48% checkpoint. That run
 had no final disk or memory image available for comparison.
+
+After another 10,000,000,000 steps without input, tty1 displayed
+“Configuring ifupdown...” at 68%. At step 287,360,000,000 PIIX
+reported 101,630,630 bytes read, 860,979,200 written and zero errors.
+The disk held 8,676 pages. The PPM SHA-256 was
+`a0dd2cd6ad7d8d4af73c579129df3f2db73b8402ad481244c084767bb1b29487`.
+Progress records 1,001 through 2,000 of the uninterrupted prefix also
+matched across the intermediate save and restore.

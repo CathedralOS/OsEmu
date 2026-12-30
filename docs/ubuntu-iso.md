@@ -577,6 +577,31 @@ and the sparse disk matched the seed byte for byte. The tty2 PPM
 SHA-256 was
 `b664c24b0b7aba316f1f55fb05ee25119d54c9a37d6ec9f96407cfbec5ec7ce4`.
 
+### Repeat with 1,024 TSC ticks per PIT tick
+
+With the same stock BIOS inputs in a separate disposable directory,
+add `--tsc-per-pit=1024` after `--boot=cd` in the initial command.
+Use the reset runner from d4f3954 with the default Silicon ed78cca
+profiles. This runs sixteen times as many CPU attempts per PIT tick
+as the first experiment. At 120,000,000 steps the display still
+showed “Booting from DVD/CD...”. Resume the machine and disk with
+the later Enter schedule below.
+
+```sh
+"$RUN" --ram=3072 --load --progress=10000000 \
+  '--save-at=5000000000,350000000:key:90:0:1,354000000:key:90:0:0' \
+  --load-osad="$D/menu.osad" --save-osad="$D/linux.osad" \
+  --map-iso "$ISO" <"$D/menu.osfc" >"$D/linux.osfc"
+```
+
+The first long-mode sample was at step 1,580,000,000. At step
+5,120,000,000 the kernel reported freeing unused read-only data
+at guest time 1.628664. The disk matched the seed. The PPM SHA-256
+was `912b3e39a65563e3e5f8644ec536ccfeef785e8bdc1841fc96f626b4b496bb5e`.
+The changed Enter schedule and kernel address randomization make
+this a separate boot. Compare service readiness and installer stages
+instead of expecting identical intermediate checkpoints.
+
 ### QEMU seed control
 
 On QEMU, use `sendkey ret` at the menu and `sendkey alt-f2` after

@@ -2493,3 +2493,31 @@ on IRQ10 and 38 and 39 HDA interrupts via MSI. A separate OsEmu
 counted 51 and 38 on IRQ5 and IRQ7 respectively. The interrupt routes
 and USB device identities differ. Verify the actual reports and
 PCM digest when changing DMA or interrupt delivery.
+
+### Comparing generated instruction bytes
+
+Repeat the [automatic span experiment](#automatic-span-selection-during-alpine-decompression)
+with OsEmu 095b734, Silicon 738fc28 and Omega 67a11e155d7. Compare
+the existing full-span byte equality check with a private emitter
+using constant little-endian qwords. The candidate guards the entire
+page interval, peeks every eight bytes, and overlaps the last word
+when the length is not divisible by eight. Both builds use the same
+144 records and the same eight spans. Run each interval for 50,000,007
+steps and resume for 1,000,003 more. The six OSFCs and all diagnostics,
+including the compiled instruction counts, matched. All 28 translator
+and seven profile tool comparisons passed.
+
+Pin to CPU 4. Alternate the order over six pairs, exclude the first
+and measure restore plus 50,000,007 steps without instrumentation.
+The table shows elapsed medians in seconds. Other guests were running
+on the same host quota.
+
+| Interval | Byte equality | Qwords | Qword wins | Added throttled periods |
+| --- | ---: | ---: | ---: | ---: |
+| Training | 1.227 | 1.211 | 3/5 | 50 |
+| Later decompression | 1.086 | 1.103 | 2/5 | 57 |
+| Mixed startup | 2.836 | 2.853 | 2/5 | 163 |
+
+Keep the byte comparison. The small training gain did not carry over
+to the later decompression window. Neither profile ran a compiled
+span on mixed startup.

@@ -762,3 +762,12 @@ At step 453,660,000,000 software installation showed 15% and
 `e436bf60593e19ae7fe64548cf657e81013f4fbeee4f7b22634b26bd07452d06`.
 PIIX reported 236,386,758 bytes read, 1,353,113,600 written and
 zero errors. The disk held 13,081 pages.
+
+After another 5,000,000,000 steps without input the installer
+offered software selection. At 458,660,000,000 the only item was
+“standard system utilities”, selected by default. The PPM SHA-256 was
+`37908e0e9759ea24640c2b394181320939077a447a79ad1749e5fc13ec94b445`.
+PIIX reported 236,480,966 bytes read, 1,356,455,936 written,
+13,083 allocated pages and zero errors. An earlier run from the
+survey response was interrupted after 311 progress reports. Repeating
+from the same saved machine and drive reproduced all 311 lines.

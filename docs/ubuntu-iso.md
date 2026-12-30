@@ -710,6 +710,15 @@ with OsEmu f3f413c and Silicon a78b59b for subsequent runs. The PPM
 SHA-256 was
 `79de61ebbc840bcb82cd0b581f6fedcd4002f4cb3f3edf49e56e36534eebfc3e`.
 
+Advance 8,000,000,000 steps without input. At step 93,120,000,000
+the console reported that the Snap Daemon had started and the
+refresh hold service had finished. PIIX reported 126,780,414 bytes
+read with zero writes and zero errors. The disk still matched the
+seed. The PPM SHA-256 was
+`6fd6555c3329724be54beae916bd6ed712100f7c4ffd6f0cf6e5e73166208a6a`.
+All 800 progress lines at 10,000,000-step intervals matched the
+corresponding prefix of a longer interrupted run from the same input.
+
 ### QEMU seed control
 
 On QEMU, use `sendkey ret` at the menu and `sendkey alt-f2` after

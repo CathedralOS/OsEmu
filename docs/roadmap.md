@@ -3100,3 +3100,52 @@ in the first pass. Smaller ratios are better.
 All guest verdicts passed. Only `--long` missed the timing gate.
 Two immediate repeats of that suite produced 2.126 and 1.406 for
 arithmetic, 0.924 and 1.006 for memory. Retain both failures.
+
+### Deferring register reduction masks
+
+Use OsEmu f3f413c and Silicon a78b59b versus 0e8512b with release
+Omega 67a11e155d7. The new fold masks before rotation, then truncates
+the two results only on the final trip. All 413 x86 comparisons passed
+including new 32-bit ROL and ROR cases with feedback and dirty high bits.
+
+Run [cpu-bench](../tools/cpu-bench/) in the mode order below, repeating
+`--steady --compare` followed by `--steady --target` three times per
+mode on CPU 4. Each number is a ratio of trial 1–5 median loop times.
+A first pass under load added 536 throttled periods. Three of 12 A/B
+runs failed the 10% regression check. Long arithmetic hit 2.130× TCG
+on the third run, the only miss in that set of TCG comparisons.
+
+Repeat after compilation and checkpoint compression. Two guests
+were running on other cores. The cgroup added zero throttled periods.
+
+| Mode | Arithmetic vs prior | Arithmetic vs TCG 10.0.13 | Memory vs prior | Memory vs TCG |
+| --- | --- | --- | --- | --- |
+| long | 0.880, 0.835, 0.871 | 1.541, 1.424, 1.445 | 0.995, 0.924, 0.893 | 0.968, 0.908, 0.926 |
+| invariant | 0.817, 0.866, 0.821 | 1.027, 1.034, 0.948 | 1.036, 0.994, 1.013 | 0.959, 0.960, 0.944 |
+| high | 0.882, 0.877, 0.849 | 1.487, 1.644, 1.501 | 0.964, 1.147, 0.944 | 0.992, 0.992, 0.973 |
+| timers | 0.845, 0.946, 0.804 | 1.567, 1.562, 1.494 | 1.003, 1.003, 0.975 | 0.969, 0.973, 0.967 |
+
+All 12 arithmetic comparisons improved. The second high-address
+memory comparison failed the regression gate. The other two improved.
+All 12 TCG runs passed. Repeat the full [larger bank suite](#larger-bank-regression-checks)
+once with the new build. All 26 loop gates passed with 28 additional
+throttled periods. Each row shows the two loop ratios against TCG.
+
+| Mode | First loop | Second loop |
+| --- | ---: | ---: |
+| Protected | 0.952 | 1.036 |
+| long | 1.629 | 0.986 |
+| invariant | 1.046 | 0.981 |
+| timers | 1.615 | 0.942 |
+| high | 1.501 | 0.962 |
+| imul | 0.996 | 0.959 |
+| lea | 1.531 | 0.944 |
+| load | 1.089 | 0.967 |
+| alias | 1.477 | 0.931 |
+| copy | 1.332 | 0.943 |
+| movs | 1.511 | 0.388 |
+| phases | 0.682 | 1.564 |
+| update | 0.769 | 1.589 |
+
+The suites reuse controls. These are synthetic loop results only.
+The earlier cold boot measurement used Silicon a78b59b.

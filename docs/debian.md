@@ -790,9 +790,10 @@ completed interval, open the committed image on stdin with
 `--ram=1024 --load --frame=1 --map-iso cd.iso`. From the first commit
 onward the OSFC includes the primary. Each new process logged the
 preceding step and continued with a progress sample 10,000,000 steps
-later. Both cuts below reported zero PIIX errors.
+later. All three cuts below reported zero PIIX errors.
 
 | Step | Software installation | PIIX bytes read | PIIX bytes written | PPM SHA-256 |
 | ---: | --- | ---: | ---: | --- |
 | 469,660,000,000 | 34%, unpacking libpython3.13-stdlib | 267,487,782 | 1,396,224,000 | `591977981bc2522efbdc64123d0b83cc48daf968b63faa885ab6451bd6659dd0` |
 | 474,660,000,000 | 43%, unpacking libcbor0.10 | 267,495,974 | 1,452,695,552 | `09b1b7125ff8fd6c08f5e0926f8672e627cf21dc391e8b277b6f1d91dfca465f` |
+| 479,660,000,000 | 49%, unpacking python3-debian | 267,500,070 | 1,530,109,952 | `5182f5cc52bd695deeab29b9adb55675fd6b3eb7128ec2b337334ebdb028f5a0` |

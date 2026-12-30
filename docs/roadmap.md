@@ -3317,3 +3317,27 @@ the same order on CPU 4. All returned 0 with 161 additional
 throttled periods. Of 26 synthetic loop medians, including repeated
 controls, 15 beat TCG and all passed the 2× gate. The largest
 ratio was 1.553× on subtract-mix64.
+
+### Dispatch continuation experiment
+
+Repeat the three Alpine intervals above on CPU 4 using OsEmu
+39d8ccb with Silicon 0e8512b. In a private variant, return the
+clock decision from the same match that increments the saved
+deferred count. In Silicon's batch loop, use the limit as a
+sentinel for a refused continuation and carry the actual step
+count separately. Keep all timing, budget and page guards.
+
+All six checkpoint images and logs matched the earlier references.
+Use the first timing pass above, discarding one warm-up pair.
+The last two columns count exclusive host instructions in
+`batch` for the shorter Callgrind inputs above.
+
+| Interval | Original median s | Variant median s | Original Ir | Variant Ir |
+| --- | ---: | ---: | ---: | ---: |
+| Mixed startup | 10.700 | 10.968 | 340,042,155 | 340,852,185 |
+| Decompression | 1.412 | 1.569 | 162,728,999 | 162,878,678 |
+| File ready | 1.619 | 1.626 | 764,246,126 | 766,700,713 |
+
+Reject the variant. All three median elapsed times and all three
+instruction counts increased. The host recorded 442 additional
+throttled periods over the series.

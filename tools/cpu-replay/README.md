@@ -146,3 +146,43 @@ is at step 14466 after returning from the last reporting interrupt.
 | Supervisor page read | 14379 | 14380 | 14394 | 44 | 0x8000000020 |
 | Read-only write | 14409 | 14410 | 14424 | 73 | 0x8000000039 |
 | NX fetch | 14440 | 14441 | 14455 | 103 | 0x8000202000 |
+
+## Replay directed interrupts and timer wake-up
+
+Use the two reset links above and the [two-core timer ROM](../smoke-rom/#exchange-two-directed-interrupts).
+This test runs independently of the CPU benchmark images.
+
+```sh
+omega build --compare-tests --build-dir build/smoke tools/smoke-rom/build.omg
+build/smoke/smoke_rom --ipi-tick >build/cpu-replay/ipi.rom
+timeout -k 5 240 build/cpu-replay/cpu_replay --ipi
+```
+
+Expect exit 0 and `build/cpu-replay/ipi.rom`. Cold boots use
+`--ram=128 --smp=2`. Restores use `--ram=128 --load` because the
+checkpoint supplies the topology. The test compares all bytes
+between runners at ten cold cuts, then restores each preceding
+checkpoint on both runners to reproduce the next cut. It also
+checks both instruction pointers, retirement counts, AP1 step
+count and serial suffix against the ROM schedule.
+
+| Steps | Serial | Expected state |
+| --- | --- | --- |
+| 14,447 | 0 | AP1 has received SIPI and has taken no steps |
+| 14,493 and 14,494 | 0 | AP1 enters vector 41h at 6300h |
+| 14,514, 30,000 and 47,280 | 0A | Both cores halted with AP1 at 61 steps |
+| 47,281 | 0A | AP1 enters vector 43h at 6380h with 60 retired |
+| 47,298 and 47,299 | 0AT | BSP enters vector 42h at 6340h with 118 retired |
+| 47,316 | 0ATB | One step before debug exit |
+
+To exercise refusal, replace the input with the ordinary `--ipi`
+ROM. The missing timer path should fail at 14,514 even when the two
+runners agree. Regenerate `--ipi-tick` before repeating the test.
+
+On Linux x86-64 the single-step control and the default runner
+passed, as did the runner with learned read and span modules against
+the default. QEMU TCG 10.0.13 with both `thread=single` and
+`thread=multi` emitted `0ATB` and exited 33. OsEmu exited zero at
+step 47,317 with 79 AP1 steps. These step counts are specific to
+OsEmu. QEMU provides an independent check of the guest's interrupt
+and EOI assertions through the serial output and exit status.

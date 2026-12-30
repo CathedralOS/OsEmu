@@ -104,6 +104,20 @@ the dependency name in a disposable tree exposed the retired
 `core/memory/extent.omg` import in `source/kernel/boot/uefi/main.omg`.
 The unmodified current kernel did not reach EFI generation.
 
+#### Cross-check with the December SDK
+
+At fcfec051, the image tool itself imports
+`{system}/arguments/arguments.omg`, unavailable with Omega 1b54846801d.
+Use the kernel tool built with f4935e5f837 above, but pass the compiler
+and library from 1b54846801d to its `--build` command. The builder's
+self-test passed. Kernel publication stopped at
+`source/kernel/arch/isa/x86_64/interrupts/entry.omg:10` because this
+SDK lacks `{std}/calling/calling.omg`. It has the older flat layout.
+The kernel tree also imports both the older extent API and newer
+region, backing and resident APIs. Keep the full-kernel result below
+attached to its archived source revision until a compatible build
+produces an EFI image for the current kernel.
+
 ### Cold firmware return from GPT
 
 Use the same EFI application and a matched OVMF CODE and VARS pair.

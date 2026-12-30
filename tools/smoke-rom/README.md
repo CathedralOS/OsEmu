@@ -277,3 +277,66 @@ with the same 44 retired instructions. All five checkpoint pairs
 matched byte for byte and all six restores exited at 84 retired
 instructions. The ROM SHA-256 was
 `16d482f0edea5693d10897fc7e2bb9ab3046350df3932d2470e5fe0054e37bc6`.
+
+## Compare byte arithmetic and flags against TCG
+
+Use the firmware build and variables from
+[the supervisor fault check](#repair-and-retry-supervisor-page-faults).
+Use fresh output paths and keep the binary COM1 stream off the terminal.
+
+```bash
+set -eu
+"$D/smoke_rom" --alu8 >"$D/alu.rom"
+rc=0
+timeout 150 "$QEMU" -machine pc,accel=tcg,smm=off -cpu max -m 256M \
+  -nodefaults -monitor none -display none -serial stdio -no-reboot \
+  -bios "$D/alu.rom" -device isa-debug-exit,iobase=0xf4,iosize=4 \
+  >"$D/tcg" || rc=$?
+test "$rc" = 33
+test "$(wc -c <"$D/tcg")" -eq 1966080
+"$RUN" --steps=10000000 <"$D/alu.rom" >"$D/model" 2>"$D/model.log"
+cmp "$D/tcg" "$D/model"
+```
+
+After reset and the long-mode transition, the ROM iterates CX from
+0 to 65535 for each row. CL supplies AL and CH is the second operand.
+The rows in order are ADD, OR, ADC with CF clear and set, SBB with
+CF clear and set, AND, SUB, XOR and CMP. All remaining rows start
+with CF clear. Each three-byte record contains AL after the operation
+and a little-endian flags word. CMP leaves AL intact. PUSHFQ captures
+CF, PF, AF, ZF, SF and OF. Exclude undefined AF for logical operations.
+For a one-based `cmp` byte position p, record number (p-1)/3 rounded
+down gives the row in its high bits and the input CX in its low 16 bits.
+
+QEMU TCG 10.0.13 returned 33 and OsEmu 978c0dd with Silicon
+2d485aa exited successfully after 8,519,722 retired instructions.
+All 655,360 records matched. The serial SHA-256 was
+`55301e966b3417ba742cc0cb11eb053785d47df18e13163f917aefd67c181d3b`.
+An extra argument returned 2 without emitting a ROM.
+
+Check the sixth row at CX = 0x7f80. Subtracting 127 and a borrow
+from -128 produces zero with OF set. The first three remaining bytes
+must be `00 54 08`. Save immediately after STC, SBB and PUSHFQ.
+Compare each cold image to a one-step continuation when available,
+then compare the complete serial suffix from all three restores.
+The loop starts at step 14,375 and executes 13 instructions per pair.
+
+```bash
+pair=$((5*65536+0x7f80))
+start=$((14375+13*pair))
+for cut in 2 3 4; do
+  "$RUN" --save-at=$((start+cut)) <"$D/alu.rom" \
+    >"$D/$cut.osfc" 2>"$D/$cut.save"
+  if test "$cut" -gt 2; then
+    "$RUN" --load --save-at=1 --map-osfc="$D/$((cut-1)).osfc" \
+      </dev/null >"$D/join.osfc" 2>"$D/join.log"
+    cmp "$D/$cut.osfc" "$D/join.osfc"
+  fi
+  "$RUN" --load --steps=4000000 <"$D/$cut.osfc" \
+    >"$D/$cut.suffix" 2>"$D/$cut.resume"
+  tail -c +$((3*pair+1)) "$D/tcg" | cmp - "$D/$cut.suffix"
+  grep -q 'debug exit 0x10 retired=0x000000000082002a' "$D/$cut.resume"
+done
+```
+
+Both images and all three suffixes matched.

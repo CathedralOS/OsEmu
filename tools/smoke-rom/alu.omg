@@ -1,0 +1,74 @@
+// Exercise every pair of byte inputs in long mode. Emit the value
+// and the defined arithmetic flags for each pair, without hashing.
+use {omega}/language/core/collections/slice.omg;
+
+public machine install(
+    rom: @mutable [u8]
+)
+    requires rom.length == 65536u64
+    reaches none
+{
+    // DX = COM1. Each loop wraps CX back to zero.
+    let setup: [u8; 7] = [0xba, 0xf8, 3, 0, 0, 0x31, 0xc9];
+    _ = |slice|::copy_bytes_range(@setup[..], rom, 0u64, 0xd200u64, setup.length);
+    // ADD, OR, ADC twice, SBB twice, AND, SUB, XOR and CMP.
+    let ops: [u8; 10] = [0, 8, 0x10, 0x10, 0x18, 0x18, 0x20, 0x28, 0x30, 0x38];
+    rows(rom, @ops, 0u64);
+    let exit: [u8; 5] = [0xb0, 0x10, 0xe6, 0xf4, 0xf4];
+    _ = |slice|::copy_bytes_range(@exit[..], rom, 0u64, 0xd207u64 + 10u64 * 25u64, exit.length);
+}
+
+machine rows(
+    rom: @mutable [u8],
+    ops: @[u8; 10],
+    i: u64
+)
+    requires i < 10u64
+    terminates by 10u64 - i
+    reaches none
+{
+    let op: u8 = ops[i];
+    let carry: u8 = match i == 3u64 || i == 5u64 {
+        true -> 0xf9u8,
+        false -> 0xf8u8
+    };
+    // Logical instructions leave AF undefined.
+    let mask: u8 = match op == 8u8 || op == 0x20u8 || op == 0x30u8 {
+        true -> 0xc5u8,
+        false -> 0xd5u8
+    };
+    // MOV AL,CL / CLC or STC / op AL,CH / PUSHFQ / POP RBX / OUT DX,AL
+    // MOV EAX,EBX / AND EAX,mask / OUT / SHR EAX,8 / OUT / INC CX / JNZ
+    let body: [u8; 25] = [
+        0x88,
+        0xc8,
+        carry,
+        op,
+        0xe8,
+        0x9c,
+        0x5b,
+        0xee,
+        0x89,
+        0xd8,
+        0x25,
+        mask,
+        8,
+        0,
+        0,
+        0xee,
+        0xc1,
+        0xe8,
+        8,
+        0xee,
+        0x66,
+        0xff,
+        0xc1,
+        0x75,
+        0xe7
+    ];
+    _ = |slice|::copy_bytes_range(@body[..], rom, 0u64, 0xd207u64 + i * 25u64, body.length);
+    transition i < 9u64 {
+        true -> rows(rom, ops, i + 1u64),
+        false -> {}
+    }
+}

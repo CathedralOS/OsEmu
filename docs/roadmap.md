@@ -3655,3 +3655,28 @@ alone. All 416 passed again, including the cuts after each rotate.
 The [Ubuntu kernel setup profile](ubuntu-iso.md#profile-kernel-setup)
 covered 83,524 additional steps per 100,000,007 and gave no reliable
 elapsed improvement over the default. Focus next on direct dispatch.
+
+### Test two adjacent register instructions and byte arithmetic
+
+A private Silicon 4d89812 experiment let a decoded register copy
+share its validated fetch with an immediately following register
+ALU or shift. Both instructions had to fit in the same fetched
+qword. Reserve the second clock before changing either register.
+All six Alpine checkpoints and logs matched. The Ubuntu fast451
+profile interval matched the default OSFC SHA-256, disk and log.
+
+Repeat the [Alpine instruction counts](#host-instruction-counts-for-three-alpine-intervals)
+with mapped input, OsEmu 978c0dd and Silicon 2d485aa as the baseline.
+Use the longer count in each pair and report exclusive batch Ir.
+
+| Interval | Baseline | Paired |
+| --- | ---: | ---: |
+| Decompression | 152,758,255 | 169,825,593 |
+| Mixed startup | 319,362,641 | 358,418,146 |
+| File ready | 715,725,367 | 806,278,940 |
+
+Reject the prototype. The extra dispatch checks increased work
+on all three inputs. Before changing flag calculation, run the
+[new cold arithmetic comparison](../tools/smoke-rom/#compare-byte-arithmetic-and-flags-against-tcg).
+All 655,360 results and defined flag sets matched TCG. The three
+cuts around SBB also passed, including restored output and retirement.

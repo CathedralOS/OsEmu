@@ -12,6 +12,7 @@ use {system}/virtual_memory/pages.omg;
 use {system}/virtual_memory/virtual_memory.omg as vm;
 use capture.omg;
 use check.omg;
+use fault.omg;
 
 machine fail(
     message: @[u8]
@@ -102,6 +103,46 @@ machine sweep(
     }
 }
 
+machine fault_sweep(
+    rom: @[u8],
+    i: u64,
+    saved: @mutable [u8],
+    n: u64,
+    direct: @mutable [u8],
+    other: @mutable [u8]
+) -> bool8
+    requires i < |fault|::COUNT
+    blocks?
+    terminates?
+    reaches |proc|::StandardError + |launch|::ProgramLaunch
+{
+    let cut: |fault|::Cut = |fault|::point(i);
+    let plan: @[u8] = |fault|::plan(cut.step);
+    let boot: [@[u8]; 2] = ["--ram=128", plan];
+    let size: u64 = blocks? pair(rom, rom, @boot[..], cut.step, cut.recent, direct, other);
+    let matched: bool8 = match {
+        size == 0u64 || size >= direct.length -> false,
+        size < direct.length && !|fault|::matches(@direct[..size], cut) -> fail("unexpected fault RIP or retirement count"),
+        i == 0u64 -> true,
+        i > 0u64 && n > 0u64 && n < saved.length -> {
+            let delta: u64 = cut.step -% |fault|::point(i - 1u64).step;
+            let load: [@[u8]; 3] = ["--ram=128", "--load", |fault|::plan(delta)];
+            let a: u64 = blocks? |capture|::run(true, @saved[..n], @load[..], other);
+            let left: bool8 = |check|::equal(@$direct, size, @$other, a);
+            let b: u64 = blocks? |capture|::run(false, @saved[..n], @load[..], other);
+            (left && |check|::equal(@$direct, size, @$other, b)) || fail("fault restore differs from cold boot")
+        },
+        _ -> false
+    };
+    let retained: bool8 = matched && |slice|::copy_bytes_range(@$direct, saved, 0u64, 0u64, size);
+    transition {
+        !matched -> fail(plan),
+        !retained -> fail("cannot retain checkpoint"),
+        i + 1u64 < |fault|::COUNT -> blocks? fault_sweep(rom, i + 1u64, saved, size, direct, other),
+        _ -> true
+    }
+}
+
 // Three OSFC buffers. Reserve one extra byte each to detect overflow.
 // A 2,000,001-step MOVUPS chain writes over six MiB of distinct RAM.
 const SLOT: u64 = 8388609u64;
@@ -120,14 +161,11 @@ machine workload(
 {
     mutable rom: [u8; 65537];
     let read: |fs|::IoResult = blocks? |fs|::Filesystem::read_all(path, @mutable rom[..], 65537u64);
-    let ok: bool8 = read in |fs|::IoResult::Ok && read.count == 65536u64 && (blocks? sweep(
-        @rom[..65536],
-        marker,
-        999999u64,
-        @mutable buffer[..SLOT],
-        @mutable buffer[SLOT..TWO],
-        @mutable buffer[TWO..TOTAL]
-    ));
+    // The fault schedule starts before the first byte of serial output.
+    let ok: bool8 = read in |fs|::IoResult::Ok && read.count == 65536u64 && match marker == 0u64 {
+        true -> blocks? fault_sweep(@rom[..65536], 0u64, @mutable buffer[..SLOT], 0u64, @mutable buffer[SLOT..TWO], @mutable buffer[TWO..TOTAL]),
+        false -> blocks? sweep(@rom[..65536], marker, 999999u64, @mutable buffer[..SLOT], @mutable buffer[SLOT..TWO], @mutable buffer[TWO..TOTAL])
+    };
     match ok {
         true -> |console|::Console::write_line(path),
         false -> |stderr|::ErrorConsole::write_line(path)
@@ -144,10 +182,11 @@ public machine main()
     let mode: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable flag[..]);
     let update: bool8 = mode in |args|::ArgumentRead::Ok && mode.length == 8u64 && |slice|::bytes_equal(@flag[..], "--update");
     let phases: bool8 = mode in |args|::ArgumentRead::Ok && mode.length == 8u64 && |slice|::bytes_equal(@flag[..], "--phases");
+    let faults: bool8 = mode in |args|::ArgumentRead::Ok && mode.length == 8u64 && |slice|::bytes_equal(@flag[..], "--faults");
     let end: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2u64, @mutable flag[..]);
-    let valid: bool8 = mode in |args|::ArgumentRead::End || (phases || update) && end in |args|::ArgumentRead::End;
+    let valid: bool8 = mode in |args|::ArgumentRead::End || (phases || update || faults) && end in |args|::ArgumentRead::End;
     let ok: bool8 = match valid {
-        false -> fail("usage: cpu_replay [--phases|--update]"),
+        false -> fail("usage: cpu_replay [--phases|--update|--faults]"),
         true ->
             match |pages|::allocate_bytes(TOTAL) {
                 |pages|::ZeroedAllocation::<u8>::Failed -> fail("checkpoint allocation failed"),
@@ -156,6 +195,7 @@ public machine main()
                     let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buf);
                     let passed: bool8 = match {
                         data.length < TOTAL -> false,
+                        faults -> blocks? workload("build/cpu-replay/fault64.rom" as + |paths|::Path, 0u64, data),
                         update -> blocks? workload("build/cpu-bench/update64.rom" as + |paths|::Path, |check|::PHASES, data),
                         phases -> blocks? workload("build/cpu-bench/phases64.rom" as + |paths|::Path, |check|::PHASES, data),
                         _ ->

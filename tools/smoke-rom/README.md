@@ -159,3 +159,47 @@ cmp build/replayed.osfc build/reference.osfc
 
 All four paths produced the same bytes. This journal captures the
 reboot policy and expected final checksum without any external input.
+
+## Repair and retry supervisor page faults
+
+`--fault64` boots through the reset vector with CR0.WP and EFER.NXE
+set. It creates three aliases of physical page `0x7000`. The handler
+validates the complete error word, CR2 and saved RIP. It installs a
+present writable executable PTE, invalidates the translation with
+INVLPG and returns with IRETQ. Each three-byte result includes the
+error code plus ASCII '0', the result of the retry and the two leaf
+bits for dirty and accessed as a digit.
+
+| Access | CR2 | Error | Serial | Observation |
+| --- | --- | ---: | --- | --- |
+| Missing page read | 0x200080 | 0 | `0R1` | Read 'R', accessed only |
+| Protected write after read | 0x201080 | 3 | `3W3` | Read 'W' through the first alias, accessed and dirty |
+| Instruction fetch after CALL | 0x202000 | 17 | `AX1` | Saved RIP is the target. RET returns 'X', accessed only |
+
+From the checkout root, point QEMU at the TCG executable and RUN at
+the reset binary. Use a separate directory for the outputs.
+
+```sh
+set -eu
+D=$(mktemp -d build/fault64.XXXXXX)
+omega build --compare-tests --build-dir "$D" tools/smoke-rom/build.omg
+omega build --build-dir "$D" tools/smoke-rom/build.omg
+"$D/smoke_rom" --fault64 >"$D/guest.rom"
+rc=0
+timeout 20 "$QEMU" -machine pc,accel=tcg,smm=off -cpu max -m 256M \
+  -nodefaults -monitor none -display none -serial stdio -no-reboot \
+  -bios "$D/guest.rom" -device isa-debug-exit,iobase=0xf4,iosize=4 \
+  >"$D/tcg" || rc=$?
+test "$rc" = 33
+"$RUN" --steps=16000 <"$D/guest.rom" >"$D/model"
+printf %s 0R13W3AX1 | cmp - "$D/tcg"
+cmp "$D/tcg" "$D/model"
+```
+
+QEMU 10.0.13 returned 33, and OsEmu with Silicon 96d8c0f retired
+117 instructions and returned 0. The ROM SHA-256 was
+`f67ead93d49206b2c70892644f460a2ed3959d1f36486cc95e319a7721ffd265`.
+As a negative control, changing the expected write error from 3 to 1
+at ROM offset `0xd22f` produced `0R1!` on both machines. QEMU returned
+35 and OsEmu reported an unhandled write of 0x11 to port 0xf4.
+See [fault checkpoint replay](../cpu-replay/#fault-checkpoint-replay).

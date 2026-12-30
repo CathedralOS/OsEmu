@@ -1,0 +1,188 @@
+// Three supervisor aliases of one physical page. The bootstrap already
+// enables CR0.WP and EFER.NXE and points IDT[14] at 0xd100.
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+
+public machine install(
+    rom: @mutable [u8]
+)
+    requires rom.length == 65536u64
+    reaches none
+{
+    |bytes|::store_u64_le(rom, 0x9008u64, 0x6003u64);
+    |bytes|::store_u64_le(rom, 0x6000u64, 0x7000u64);
+    |bytes|::store_u64_le(rom, 0x6008u64, 0x7001u64);
+    |bytes|::store_u64_le(rom, 0x6010u64, 0x8000_0000_0000_7001u64);
+    // MOV AL,'X' / RET. Data for the read and write probes lives at +128.
+    |bytes|::store_u32_le(rom, 0x7000u64, 0x00c3_58b0u32);
+    rom[0x7080] = 0x52u8;
+
+    // RDI is the target, RSI the PTE, RBX the expected error code,
+    // RBP the saved RIP and DX the serial port. After each retry print
+    // the result byte and PTE bits 6:5 as one digit.
+    let code: [u8; 101] = [
+        0xba,
+        0xf8,
+        3,
+        0,
+        0,
+        // Read a non-present page. LEA selects the next instruction.
+        0xbf,
+        0x80,
+        0,
+        0x20,
+        0,
+        0xbe,
+        0,
+        0x60,
+        0,
+        0,
+        0x31,
+        0xdb,
+        0x48,
+        0x8d,
+        0x2d,
+        0,
+        0,
+        0,
+        0,
+        0x8a,
+        7,
+        0xee,
+        0x8a,
+        6,
+        0xc0,
+        0xe8,
+        5,
+        4,
+        0x30,
+        0xee,
+        // Warm the second alias with a read, then store through it.
+        0x81,
+        0xc7,
+        0,
+        0x10,
+        0,
+        0,
+        0x83,
+        0xc6,
+        8,
+        0x8a,
+        7,
+        0xb3,
+        3,
+        0x48,
+        0x8d,
+        0x2d,
+        0,
+        0,
+        0,
+        0,
+        0xc6,
+        7,
+        0x57,
+        // Read back through the first alias.
+        0x8a,
+        0x87,
+        0,
+        0xf0,
+        0xff,
+        0xff,
+        0xee,
+        0x8a,
+        6,
+        0xc0,
+        0xe8,
+        5,
+        4,
+        0x30,
+        0xee,
+        // CALL an NX page. The saved RIP must be the target itself.
+        0xbf,
+        0,
+        0x20,
+        0x20,
+        0,
+        0x83,
+        0xc6,
+        8,
+        0xb3,
+        0x11,
+        0x89,
+        0xfd,
+        0xff,
+        0xd7,
+        0xee,
+        0x8a,
+        6,
+        0xc0,
+        0xe8,
+        5,
+        4,
+        0x30,
+        0xee,
+        0xb0,
+        0x10,
+        0xe6,
+        0xf4,
+        0xf4
+    ];
+    let handler: [u8; 50] = [
+        // Match the full error word, CR2 and the interrupted RIP.
+        0x48,
+        0x39,
+        0x1c,
+        0x24,
+        0x75,
+        36,
+        0x0f,
+        0x20,
+        0xd0,
+        0x48,
+        0x39,
+        0xf8,
+        0x75,
+        28,
+        0x48,
+        0x39,
+        0x6c,
+        0x24,
+        8,
+        0x75,
+        21,
+        // Report the code plus '0'. Repair the leaf and INVLPG [RDI].
+        0x89,
+        0xd8,
+        4,
+        0x30,
+        0xee,
+        0x48,
+        0xc7,
+        6,
+        3,
+        0x70,
+        0,
+        0,
+        0x0f,
+        1,
+        0x3f,
+        // Drop the error word, then IRETQ to retry.
+        0x48,
+        0x83,
+        0xc4,
+        8,
+        0x48,
+        0xcf,
+        // Wrong fault. Print '!' and use a distinct debug exit.
+        0xb0,
+        0x21,
+        0xee,
+        0xb0,
+        0x11,
+        0xe6,
+        0xf4,
+        0xf4
+    ];
+    _ = |slice|::copy_bytes_range(@code[..], rom, 0u64, 0xd200u64, code.length);
+    _ = |slice|::copy_bytes_range(@handler[..], rom, 0u64, 0xd100u64, handler.length);
+}

@@ -1,0 +1,79 @@
+// The supervisor fault ROM sends no marker before its first fault.
+use {osemu_cold_checkpoint}/image.omg;
+use {silicon_x86}/checkpoint.omg as processor;
+
+public const COUNT: u64 = 10u64;
+
+public data Cut [copy] {
+    step: u64;
+    rip: u64;
+    retired: u64;
+    recent: u64;
+}
+
+public machine point(
+    i: u64
+) -> Cut
+    requires i < COUNT
+    reaches none
+{
+    // Before each fault, at IDT[14] entry and immediately after
+    // IRETQ. A fault consumes one clock without retiring an instruction.
+    transition i {
+        0u64 -> Cut { step: 14378, rip: 0xd218, retired: 43, recent: 0 },
+        1u64 -> Cut { step: 14379, rip: 0xd100, retired: 43, recent: 0 },
+        2u64 -> Cut { step: 14393, rip: 0xd218, retired: 57, recent: 0x30 },
+        3u64 -> Cut { step: 14404, rip: 0xd237, retired: 68, recent: 0x305231 },
+        4u64 -> Cut { step: 14405, rip: 0xd100, retired: 68, recent: 0x305231 },
+        5u64 -> Cut { step: 14419, rip: 0xd237, retired: 82, recent: 0x30523133 },
+        6u64 -> Cut {
+                step: 14431,
+                rip: 0x202000,
+                retired: 94,
+                recent: 0x5231335733
+            },
+        7u64 -> Cut { step: 14432, rip: 0xd100, retired: 94, recent: 0x5231335733 },
+        8u64 -> Cut {
+                step: 14446,
+                rip: 0x202000,
+                retired: 108,
+                recent: 0x3133573341
+            },
+        _ -> Cut { step: 14453, rip: 0xd260, retired: 115, recent: 0x5733415831 }
+    }
+}
+
+public machine plan(
+    steps: u64
+) -> @[u8]
+    reaches none
+{
+    transition steps {
+        14378 -> "--save-at=14378",
+        14379 -> "--save-at=14379",
+        14393 -> "--save-at=14393",
+        14404 -> "--save-at=14404",
+        14405 -> "--save-at=14405",
+        14419 -> "--save-at=14419",
+        14431 -> "--save-at=14431",
+        14432 -> "--save-at=14432",
+        14446 -> "--save-at=14446",
+        14453 -> "--save-at=14453",
+        1 -> "--save-at=1",
+        14 -> "--save-at=14",
+        11 -> "--save-at=11",
+        12 -> "--save-at=12",
+        7 -> "--save-at=7",
+        _ -> ""
+    }
+}
+
+public machine matches(
+    data: @[u8],
+    cut: Cut
+) -> bool8
+    reaches none
+{
+    let state: |processor|::Summary = |image|::processor_summary(data);
+    state.rip == cut.rip && state.retired == cut.retired
+}

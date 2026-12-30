@@ -1,0 +1,35 @@
+use fault64.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+
+public trait RomTests {
+    machine run()
+        crashes? Trap;
+}
+
+// Verify the overlay on nonzero input too. No leaf may rely on the
+// earlier user-mode fixture having cleared its upper address bits.
+machine fault_overlay()
+    satisfies RomTests::run
+{
+    mutable rom: [u8; 65536];
+    rom[0x6007] = 255u8;
+    rom[0x600f] = 255u8;
+    rom[0x6017] = 255u8;
+    rom[0x900f] = 255u8;
+    rom[0xfff0] = 0xeau8;
+    |fault64|::install(@mutable rom[..]);
+    let ok: bool8 = |bytes|::load_u64_le(@rom[..], 0x9008u64) == 0x6003u64 && |bytes|::load_u64_le(@rom[..], 0x6000u64) == 0x7000u64 && |bytes|::load_u64_le(
+        @rom[..],
+        0x6008u64
+    ) == 0x7001u64 && |bytes|::load_u64_le(@rom[..], 0x6010u64) == 0x8000_0000_0000_7001u64;
+    transition ok && rom[0xfff0] == 0xeau8 && rom[0x7080] == 0x52u8 {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}

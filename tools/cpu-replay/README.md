@@ -96,3 +96,34 @@ read-modify-write execution. Expect `build/cpu-bench/update64.rom`
 as the only path. The serial milestones and checkpoint steps are
 identical. The restored guest continues subtracting from memory
 before switching to the pass that consumes the negative values.
+
+## Fault checkpoint replay
+
+Install the two runner links as above. Use the
+[supervisor page-fault ROM](../smoke-rom/#repair-and-retry-supervisor-page-faults)
+after comparing its complete serial output with TCG.
+
+```sh
+omega build --build-dir build/smoke tools/smoke-rom/build.omg
+build/smoke/smoke_rom --fault64 >build/cpu-replay/fault64.rom
+timeout -k 5 240 build/cpu-replay/cpu_replay --faults
+```
+
+Require exit 0 and the path `build/cpu-replay/fault64.rom`. Each runner
+starts cold for every cut. Compare complete OSFC files between runners
+and check the saved RIP, retirement count and recent serial output
+against the expected state. From the second cut onward, both runners
+also restore the previous checkpoint and advance by the difference.
+Each must reproduce the uninterrupted checkpoint byte for byte.
+
+| Fault | Before | IDT entry | After IRETQ | Retired at entry | Retry RIP |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Missing read | 14378 | 14379 | 14393 | 43 | 0xd218 |
+| Supervisor write | 14404 | 14405 | 14419 | 68 | 0xd237 |
+| NX fetch | 14431 | 14432 | 14446 | 94 | 0x202000 |
+
+All three handlers start at RIP `0xd100`. Each fault consumes a
+step without retiring an instruction. The tenth cut at 14453 follows
+the last serial character and precedes the success exit. The checkpoint
+stores the last five serial bytes. Check the complete nine-byte
+transcript in the separate TCG comparison.

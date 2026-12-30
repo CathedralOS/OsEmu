@@ -11,6 +11,7 @@ use {system}/filesystem/filesystem.omg as fs;
 use {osemu_pc}/smoke.omg;
 use dual.omg;
 use ipi.omg;
+use fault64.omg;
 
 data Rom {
     image: [u8; 65536];
@@ -194,6 +195,7 @@ machine bootstrap(
 data Mode {
     case Default;
     case Paging32;
+    case Fault64;
     case Timer32;
     case Ata;
     case High;
@@ -220,6 +222,8 @@ public machine main()
     let end: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2u64, @mutable extra[..]);
     let status: i32 = match {
         kind in |args|::ArgumentRead::End -> emit(Mode::Default),
+        kind in |args|::ArgumentRead::Ok && kind.length == 9u64 && |slice|::bytes_equal(@flag[..9], "--fault64") && end in |args|::ArgumentRead::End ->
+            emit(Mode::Fault64),
         kind in |args|::ArgumentRead::Ok && kind.length == 10u64 && |slice|::bytes_equal(@flag[..10], "--paging32") && end in |args|::ArgumentRead::End ->
             emit(Mode::Paging32),
         kind in |args|::ArgumentRead::Ok && kind.length == 9u64 && |slice|::bytes_equal(@flag[..9], "--timer32") && end in |args|::ArgumentRead::End ->
@@ -257,7 +261,7 @@ public machine main()
         kind in |args|::ArgumentRead::Ok && kind.length == 6u64 && |slice|::bytes_equal(@flag[..6], "--vars") && end in |args|::ArgumentRead::End ->
             emit(Mode::Vars),
         _ -> {
-            |stderr|::ErrorConsole::write_line("usage: smoke_rom [--paging32|--timer32|--ata-bulk|--high-ram|--high-cpu|--wide-cpu|--smbus|--edid|--dual|--ipi|--ipi-tick|--ipi-reset|--bnd|--bad-rip|--bad-reset|--reset|--persist|--vars]");
+            |stderr|::ErrorConsole::write_line("usage: smoke_rom [--paging32|--fault64|--timer32|--ata-bulk|--high-ram|--high-cpu|--wide-cpu|--smbus|--edid|--dual|--ipi|--ipi-tick|--ipi-reset|--bnd|--bad-rip|--bad-reset|--reset|--persist|--vars]");
             2i32
         }
     };
@@ -1183,6 +1187,7 @@ machine emit(
     bootstrap(@mutable rom.image[..], mode in Mode::Dual || mode in Mode::Ipi);
     match mode {
         Mode::Paging32 -> paging32(@mutable rom.image[..]),
+        Mode::Fault64 -> |fault64|::install(@mutable rom.image[..]),
         Mode::Timer32 -> timer32(@mutable rom.image[..]),
         Mode::Ata -> ata_bulk(@mutable rom.image[..]),
         Mode::High -> high_ram(@mutable rom.image[..]),

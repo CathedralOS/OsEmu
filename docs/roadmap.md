@@ -2306,3 +2306,25 @@ Keep both variants experimental. The smaller page-relative changes
 had inconsistent effects. The runtime cache slowed both longer tests.
 An unsuccessful admission could evict a useful row. Test publishing
 only completed rows and collecting reuse evidence on the branch path.
+
+### Fault delivery, permission repair and retry
+
+Run the [three-alias supervisor ROM](../tools/smoke-rom/#repair-and-retry-supervisor-page-faults)
+and [ten-cut replay](../tools/cpu-replay/#fault-checkpoint-replay) with
+release Omega 67a11e155d7. TCG 10.0.13 and the default 8cb6613 reset
+runner with Silicon 96d8c0f agreed on `0R13W3AX1` and debug exit 0x10.
+Both also produced `0R1!` and exit value 0x11 for the altered error code.
+The negative replay stopped at the expected 14,419-step check.
+
+The default build matched the [single-step PC control](#large-data-translations)
+and the same-revision executable with both optional profiles. In each
+pair the ten cold cuts and both restores across all nine intervals
+agreed byte for byte. The SHA-256 of the final 128 MiB guest's OSFC was
+`320c4e8f0ee6fff6f053ccf517a1d58077e863c7ad57bb34cdb86fa429d5e8eb`.
+This covers synchronous supervisor faults, saved RIP, error word,
+CR2, INVLPG, return and leaf accessed and dirty bits. Test user
+permissions and interrupt delivery during retries separately.
+
+The emitter test and four replay tool comparisons passed on Psi and
+native. The original protected, long-mode, phased and update ROMs
+also passed the replay tool with the default and profiled runners.

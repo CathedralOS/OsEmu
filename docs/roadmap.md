@@ -3680,3 +3680,49 @@ on all three inputs. Before changing flag calculation, run the
 [new cold arithmetic comparison](../tools/smoke-rom/#compare-byte-arithmetic-and-flags-against-tcg).
 All 655,360 results and defined flag sets matched TCG. The three
 cuts around SBB also passed, including restored output and retirement.
+
+### Arithmetic flag calculation
+
+Use the same mapped Alpine inputs and release Omega as in the
+[paired fetch experiment](#test-two-adjacent-register-instructions-and-byte-arithmetic).
+Compare the original with a nibble parity lookup alone, then with
+both parity and the new carry and overflow expressions in Silicon
+c6cee4f. The final candidate reduces the arithmetic function from
+704 to 624 bytes of native code. Callgrind counts below are exclusive
+to `arithmetic` except the last two columns, which include restore.
+
+| Interval | Original | Parity | Both | Original total | Both total |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Decompression | 28,182,659 | 27,290,547 | 25,716,057 | 968,877,048 | 965,908,707 |
+| Mixed startup | 44,301,147 | 42,335,985 | 40,046,231 | 2,157,006,459 | 2,152,609,345 |
+| File ready | 119,802,904 | 114,720,390 | 108,401,464 | 4,130,223,307 | 4,117,556,134 |
+
+Both variants reproduced the full QEMU byte arithmetic stream.
+The combined change passed 417 x86 comparisons on Psi and native
+and matched all six Alpine saves and progress logs. Run the
+[13 suites](#larger-bank-regression-checks) followed by stream on
+CPU 4 with TCG 10.0.13, OsEmu c960e27 and the combined change.
+All gates returned 0 with six additional throttled periods.
+Of 28 long-workload loop medians, including repeated controls, ten
+beat TCG. Ratios are OsEmu divided by TCG, excluding trial zero.
+
+| Suite | First loop | Second loop |
+| --- | ---: | ---: |
+| Protected | 0.173 | 0.734 |
+| long | 1.366 | 1.044 |
+| invariant | 0.926 | 0.994 |
+| timers | 1.754 | 1.134 |
+| high | 1.355 | 1.063 |
+| imul | 0.968 | 1.064 |
+| lea | 1.528 | 1.078 |
+| load | 1.185 | 0.925 |
+| alias | 1.657 | 1.006 |
+| copy | 1.574 | 0.887 |
+| movs | 1.629 | 0.437 |
+| phases | 0.673 | 1.324 |
+| update | 0.697 | 1.486 |
+| stream | 1.588 | 1.046 |
+
+Treat the protected arithmetic ratio with care. Three TCG trials
+took 6.97–7.07 ms and two took 1.26–1.73 ms. The OsEmu median was
+1.20 ms. These gates do not isolate the effect of the flag change.

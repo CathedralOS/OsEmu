@@ -4,7 +4,7 @@ OsEmu and QEMU TCG produced the same 640 × 480 Debian installer menu
 after pressing Down to select **Install**. The guest started at the x86
 reset vector and read the unmodified amd64 ISO through the emulated
 ATAPI drive. This check covers BIOS boot, PS/2 input, display and
-checkpoint restore. It stops before installing to a disk.
+checkpoint restore. The [offline installation](#finish-installation-and-export-the-primary-disk) later completed with an 8 GiB disk.
 
 ## Inputs
 
@@ -915,3 +915,44 @@ followed by another `update-initramfs` run. Its PPM SHA-256 was
 `18160b1f83fdf8fa625e0efc33b7b29ceacd8de36f96a9e7196f02e4c408451d`.
 Both inspections recorded 362,025,606 bytes read, 2,027,941,888
 written and zero PIIX errors.
+
+At 612,660,000,000 the main frame still matched the 25% image
+with 362,091,142 bytes read and 2,043,727,872 written. Use the
+same interval with targets `632660000000` then `652660000000`.
+At 622,660,000,000 the installer showed 39%, running
+`update-initramfs`. All four inspections through 652,660,000,000
+produced the same PPM SHA-256
+`68f9979cf8cbe0706e6701459bd1f25bfbfb6d213b8ccf7770b26f924d15b401`.
+PIIX writes rose from 2,091,302,912 to 2,249,535,488 bytes
+without errors during these four intervals.
+
+## Finish installation and export the primary disk
+
+From 652,660,000,000 use one more interval with
+`--relay --ram=1024 --save-at=5000000000 657660000000`.
+The measured run targeted 662,660,000,000 and stopped the extra
+no-input child after the first commit. At 657,660,000,000 the
+installer displayed **Installation complete** with **Continue**
+selected. PPM SHA-256 was
+`98f518de2910f2dbf847c33f0e0712cd55ba1077909afff7f79686e970e09319`.
+PIIX reported 363,187,942 bytes read, 2,260,512,768 written and
+zero errors.
+
+With OsEmu 39d8ccb and Silicon 0e8512b, send Enter to finish.
+Use a new disk path and inspect the exit reason before booting.
+
+```sh
+rc=0
+"$RUN" --ram=1024 --load --progress=10000000 \
+  --frame=12000000000,0:key:90:0:1,4000000:key:90:0:0 \
+  --sparse=8,4096 --disk-out=installed.osad --map-iso cd.iso \
+  <current.osfc >shutdown.ppm 2>shutdown.log || rc=$?
+test "$rc" = 1 && grep -F 'guest requested a machine reset' shutdown.log
+```
+
+This run ended on a guest-requested reset after 289 progress
+samples. A budget exit also returns 1 and cannot verify this
+transition. PIIX reported 363,343,590 bytes read, 2,280,247,296
+written and zero errors. The exported 8 GiB disk had 21,015
+allocated pages and occupied 1,377,409,536 bytes in OSAD format.
+Treat this as a private installation with local account data.

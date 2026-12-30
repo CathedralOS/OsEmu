@@ -688,3 +688,10 @@ linux-image-6.12.117+deb13-amd64 (amd64)”. PIIX reported 218,100,390
 bytes read, 1,021,104,128 written and zero errors. The disk held
 10,074 pages. The PPM SHA-256 was
 `0e9666e005b3209ff733f6763d21cb2ea3807e18f656a2d17860949b5936e4c2`.
+
+After another 20,000,000,000 steps without input the indicator
+remained at 83% but advanced to “Configuring linux-image-6.12.117+deb13-amd64
+(amd64)”. At step 347,360,000,000 PIIX reported 218,100,390 bytes read,
+1,113,513,984 written and zero errors. The disk held 10,735 pages.
+The PPM SHA-256 was
+`a212d403b18d9afc288936dc2880589c15cb5edb6018e3a8e70c5d89b65fcc4f`.

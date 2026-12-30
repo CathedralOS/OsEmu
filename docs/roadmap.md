@@ -2624,3 +2624,56 @@ The fresh gate covers the loop only. Its median startup was
 checks. The warmed loops and totals beat TCG here. The regular runner
 took 39.38× TCG for the loop. This is one synthetic dependency chain.
 The host does not translate arbitrary guest startup paths.
+
+### Counted products in the regular runner
+
+Use the same IMUL ROM and release Omega with the regular reset
+executable. Compare OsEmu 7e423f4 with Silicon da2e86d, a private
+Silicon build admitting IMUL to ordinary register plans, and
+Silicon 7b79247 with the product reduction documented in Silicon’s x86 README.
+The reset sources were unchanged through f00d491. None of these
+runners builds or loads a library during a trial. Run the three
+`--imul --steady --target` suites in order and then in reverse.
+The host added 345 throttled periods. Times are steady loop medians
+for trials 1–5, in milliseconds.
+
+| Run | TCG | Regular runner | Ratio |
+| --- | ---: | ---: | ---: |
+| Original | 28.786 | 1,197.274 | 41.59× |
+| Register plan | 35.922 | 175.061 | 4.87× |
+| Product reduction | 31.050 | 32.336 | 1.04× |
+| Product reduction | 31.477 | 49.784 | 1.58× |
+| Register plan | 29.174 | 173.639 | 5.95× |
+| Original | 29.086 | 1,154.191 | 39.68× |
+
+The reduction removed 95.7–97.3% of the original loop time in this
+test. Run the [previous timing gates](../tools/cpu-bench/#timing-gates)
+and IMUL on CPU 4. The first run overlapped a build and added 313
+throttled periods. Invariant and update exited 2. Repeat the entire
+set after the build with guest jobs on separate CPUs. The second
+run added 116 throttled periods. All 13 suites exited 0. Each cell
+gives the two independent ratios to TCG for the long cases.
+
+| Suite | First run | Second run |
+| --- | ---: | ---: |
+| Protected | 1.037 / 1.024 | 1.195 / 1.033 |
+| long | 1.806 / 1.034 | 1.591 / 0.914 |
+| high | 1.584 / 0.934 | 1.818 / 0.885 |
+| alias | 1.309 / 1.176 | 1.966 / 0.962 |
+| lea | 1.599 / 0.954 | 1.639 / 0.952 |
+| invariant | 2.174 / 0.677 | 1.223 / 0.879 |
+| timers | 1.899 / 1.007 | 1.524 / 0.997 |
+| load | 1.380 / 0.975 | 1.251 / 0.947 |
+| phases | 0.926 / 0.819 | 0.660 / 1.385 |
+| update | 0.616 / 2.643 | 0.769 / 1.362 |
+| copy | 0.824 / 0.682 | 1.761 / 0.920 |
+| movs | 1.573 / 0.556 | 1.830 / 0.382 |
+| imul | 0.973 / 0.855 | 1.029 / 0.939 |
+
+All 411 x86 comparisons passed. The [replay suite](../tools/cpu-replay/)
+matched the original runner at every cut and continuation on four
+ROMs. Use the steady IMUL CPU ROM and standard memory control. The
+steady memory control failed the 8 MiB comparison tool limit.
+Both checkpoints and full diagnostics also matched across the four
+[restored Alpine intervals](#full-word-secondary-decode-validation).
+Those comparisons check state only. No real-guest speedup was measured.

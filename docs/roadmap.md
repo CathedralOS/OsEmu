@@ -2407,3 +2407,61 @@ Elapsed time fell 8.1% on the training interval and 10.1% on later
 decompression. Mixed startup had substantial contention with concurrent
 jobs and no consistent win. These results cover specific intervals
 and do not establish a whole-boot speedup or parity with TCG.
+
+### Read loop exits and page reuse
+
+Use the [learned loop](../tools/read-profile/README.md#learn-a-read-loop-from-samples)
+and eight learned spans together. Compare OsEmu 7c95f22 and Silicon
+ed78cca with two private builds. One changes the emitted loop to keep
+the incoming registers of the first trip that fails a RAM check. The
+exact walker then starts at that trip's CMP instead of repeating prior
+trips. The other takes read-only page views for the initial base
+registers after checking the translation and full RAM range, with the
+ordinary read check outside these views.
+
+Repeat the [Alpine file test](#multiple-loads-in-a-short-x86-loop).
+Both checkpoint files and both logs agreed across the three variants.
+The final SHA-256 still matched the single-step result. To repeat
+four checksums from one restore, pass the following arguments in
+place of the single-checksum step limit and dialog.
+
+```bash
+--steps=1500000000 \
+  $'--dialog=RUN-72\nfor i in 1 2 3;do cksum /tmp/bench;done;echo END-$((8*9))\nEND-72'
+```
+
+Use release Omega 67a11e155d7 and CPU 4. Run all six permutations of
+the three builds, dropping the initial baseline, exit, page triplet.
+All timed outputs and diagnostics matched, with one or four copies
+of `2739676990 6469696 /tmp/bench` as appropriate. Times are median
+seconds including restore.
+
+| Checksums | Baseline | Keep completed trips | Reuse pages | Added throttled periods |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 2.118 | 2.115 | 2.050 | 163 |
+| 4 | 7.413 | 7.493 | 7.366 | 750 |
+
+Neither change produced a consistent gain across workloads. Retain
+the original emitter. The new CPU regression checks a denied grant
+and a later indexed read fault after four complete trips, including
+the exact register state before and after the fault.
+
+### Alternate data translation slot
+
+A private 64-entry TLB variant retained the usual primary index.
+A small data translation could use the slot at primary XOR 13 when
+the primary was occupied and the alternate held no instruction
+translation. On a primary miss the data path also checked this slot
+before the large mapping. The experiment changes TLB contents and
+checkpoint validation. Keep it out of published builds.
+
+Use the preceding baseline with both trained modules, then compare
+a single checksum and 50,000,007 steps from mixed startup. Pin to
+CPU 4, alternate order across six pairs, start with the default
+and discard the first pair. Serial and stop diagnostics matched.
+No claim of full checkpoint equivalence applies to this variant.
+
+| Interval | Default median s | Alternate median s | Alternate wins | Added throttled periods |
+| --- | ---: | ---: | ---: | ---: |
+| File checksum | 2.203 | 2.260 | 2/5 | 112 |
+| Mixed startup | 2.699 | 2.728 | 1/5 | 169 |

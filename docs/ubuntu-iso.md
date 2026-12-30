@@ -1010,6 +1010,12 @@ Continue with the mapped loader and `--save-at=40000000000`, adding
 was identical. The read and write counters reached 4,387,947,646 and
 1,038,241,792 bytes respectively, with zero DMA errors.
 
+Repeat with 80,000,000,000 more steps. At 571,120,000,000 the
+installer still displayed the same kernel installation screen.
+PIIX DMA had read 4,418,770,046 bytes and written 1,753,612,288
+with no errors. The primary held 25,846 pages. The unchanged
+screen alone does not indicate a stall or a successful install.
+
 ### Profile kernel setup
 
 Repeat the [extraction profile](#profile-the-extraction-step) from

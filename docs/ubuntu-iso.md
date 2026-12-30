@@ -1440,3 +1440,21 @@ printf 'proof-72718\n' | cmp - "$D/marker"
 
 This returned 0 and all 12 bytes matched. Reading the same path
 on installed-here.osad returned 2 with empty stdout.
+
+### Resume the fresh-boot persistence check
+
+A second cold boot of selfWrite.osad reached long mode. The last
+progress sample was at 3,560,000,000 steps when the run was stopped
+for a pause. It produced no checkpoint. The independent ext4 check
+above passed. Reading the marker from a second guest login is pending.
+
+Repeat the [disk-only boot](#login-and-write-on-the-osemu-installation)
+with selfWrite.osad as input and fresh output paths, keeping the
+powered-off disk unchanged. Allow space for another 2.4 GiB sparse
+disk and the OSFC. Check tty1 at 50 billion steps and continue if
+cloud-init is still running. After login use the read-only check below
+and look for `proof-72718` on its own line.
+
+```sh
+cat ~/osemu-install;id;uname -r;findmnt -n -o source /
+```

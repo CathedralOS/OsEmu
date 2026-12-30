@@ -1441,20 +1441,34 @@ printf 'proof-72718\n' | cmp - "$D/marker"
 This returned 0 and all 12 bytes matched. Reading the same path
 on installed-here.osad returned 2 with empty stdout.
 
-### Resume the fresh-boot persistence check
+### Read the marker after a fresh disk-only boot
 
-A second cold boot of selfWrite.osad reached long mode. The last
-progress sample was at 3,560,000,000 steps when the run was stopped
-for a pause. It produced no checkpoint. The independent ext4 check
-above passed. Reading the marker from a second guest login is pending.
+Start a new PC from the powered-off disk. Supply the original empty
+variable file and display ROM. Leave out the ISO, seed and all earlier
+machine checkpoints. Allow space for a new 2.4 GiB disk and the OSFC.
 
-Repeat the [disk-only boot](#login-and-write-on-the-osemu-installation)
-with selfWrite.osad as input and fresh output paths, keeping the
-powered-off disk unchanged. Allow space for another 2.4 GiB sparse
-disk and the OSFC. Check tty1 at 50 billion steps and continue if
-cloud-init is still running. After login use the read-only check below
-and look for `proof-72718` on its own line.
+```sh
+"$RUN" --ram=3072 --piix-dma --progress=10000000 --save-at=50000000000 \
+  --sparse=16,6144 --save-osad="$D/reopen50.osad" \
+  "$D/vars.fd" "$D/selfWrite.osad" <"$DISPLAY_ROM" \
+  >"$D/reopen50.osfc" 2>"$D/reopen50.log"
+```
+
+OsEmu 2dd5a3f with Silicon c6cee4f reached the Ubuntu 24.04.4 login
+prompt by 50 billion steps. PIIX DMA read 173,671,424 bytes and wrote
+32,894,976 with zero errors. The new disk held 37,996 pages.
+
+Restore the new reopen50 pair with OsEmu cf42ab7 and Silicon 89fb4b8.
+Use the [three private keyboard groups](#verify-the-installed-ubuntu-account)
+over 6,700,000,000 steps. Enter the following command after login.
 
 ```sh
 cat ~/osemu-install;id;uname -r;findmnt -n -o source /
 ```
+
+The guest printed `proof-72718` on its own line and reported UID
+and GID 1000, kernel 6.8.0-100-generic and root on sda2. The frame
+SHA-256 was
+`73947a77cb3624dedbedb495df467c040a7204fb8fad4514bd85eca89c22dfa6`.
+The powered-off selfWrite.osad retained its original SHA-256 and
+the independent ext4 reader still returned the same 12 bytes.

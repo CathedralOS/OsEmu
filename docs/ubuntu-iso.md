@@ -602,6 +602,13 @@ The changed Enter schedule and kernel address randomization make
 this a separate boot. Compare service readiness and installer stages
 instead of expecting identical intermediate checkpoints.
 
+Resume the machine and disk for 30,000,000,000 more steps without
+input. At step 35,120,000,000 the display showed the Subiquity
+revision 7020 snap mounted, cloud-init-local starting and the system
+time target reached. PIIX reported 57,973,662 bytes read, zero written
+and zero errors. The disk matched the seed. The PPM SHA-256 was
+`117501bab500e19afab558c16a5768d682da13fd2fad8a651e5ae3b330ca4559`.
+
 ### QEMU seed control
 
 On QEMU, use `sendkey ret` at the menu and `sendkey alt-f2` after

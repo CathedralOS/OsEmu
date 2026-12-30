@@ -681,3 +681,10 @@ Another 10,000,000,000 steps without input reached 79% at step
 (amd64)”. PIIX reported 108,898,982 bytes read, 923,549,696 written
 and zero errors. The disk held 9,193 pages. The PPM SHA-256 was
 `63a3e46a6c2d649f26ec3a5ce08933420b8cc16ff5af5c3fea90510367ff04c2`.
+
+At step 327,360,000,000, after a further 20,000,000,000 steps
+without input, the installer reached 83% and displayed “Unpacking
+linux-image-6.12.117+deb13-amd64 (amd64)”. PIIX reported 218,100,390
+bytes read, 1,021,104,128 written and zero errors. The disk held
+10,074 pages. The PPM SHA-256 was
+`0e9666e005b3209ff733f6763d21cb2ea3807e18f656a2d17860949b5936e4c2`.

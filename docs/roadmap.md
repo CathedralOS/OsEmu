@@ -3726,3 +3726,29 @@ beat TCG. Ratios are OsEmu divided by TCG, excluding trial zero.
 Treat the protected arithmetic ratio with care. Three TCG trials
 took 6.97–7.07 ms and two took 1.26–1.73 ms. The OsEmu median was
 1.20 ms. These gates do not isolate the effect of the flag change.
+
+### Alpine cold boot after the arithmetic change
+
+Repeat the [default Alpine comparison](#default-alpine-boot-between-two-tcg-runs)
+on CPU 4 using Omega 67a11e155d7 and unprofiled reset executables.
+Run both DMA builds between TCG runs. The baseline uses OsEmu 978c0dd
+and Silicon 2d485aa. The candidate uses OsEmu c960e27 and the flag
+calculations from Silicon c6cee4f. Ubuntu installation and a build ran
+on other CPUs under the same quota. All four runs reached stage 14
+with six correct checksums. Times are microseconds, excluding the first
+checksum from the warm median.
+
+| Runner | Shell | Warm median | Final marker | Added throttled periods |
+| --- | ---: | ---: | ---: | ---: |
+| QEMU TCG 10.0.13 | 23,636,626 | 77,916 | 24,225,185 | 2 |
+| Baseline | 338,607,311 | 1,605,348 | 351,914,889 | 57 |
+| Candidate | 337,922,326 | 1,614,487 | 351,500,129 | 44 |
+| QEMU TCG 10.0.13 | 23,710,676 | 79,148 | 24,397,042 | 0 |
+
+All four pairings returned 1 from `boot_times --file`. The candidate
+took 14.25–14.30× TCG to reach the shell and 20.40–20.72× for the
+warm median. Against the baseline the shell time fell 0.20% and the
+warm median rose 0.57%. A single run per build cannot distinguish
+these differences from noise. Keep the full boot test alongside the
+synthetic gates. Focus next on reducing dispatch work across common
+guest code, including loops with dependent memory reads.

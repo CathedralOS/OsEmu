@@ -3214,3 +3214,26 @@ and save. Process elapsed includes both. Wins count paired trials.
 
 All 72 timed images matched. Removing page copies did not give a
 repeatable execution win. Keep the existing snapshot interface.
+
+### Clocked dispatch across executable pages
+
+A private Silicon 0e8512b variant extended the instruction batch on
+a page change when the target passed the normal fast-window checks,
+had a live executable TLB hit with the same permission bits and
+received a clock grant. Every instruction still checked the live
+bytes. The new test warmed both pages, denied a clock, limited
+execution to one extra tick and replaced the target NOP with HLT.
+All 414 x86 comparisons passed.
+
+Use the same runtime, compiler and [three intervals](#grouping-hot-fields-in-decoded-instructions).
+All six images and logs matched again. Repeat six alternating pairs
+on CPU 4 with the original first. Discard the warm-up pair and take
+median times including restore. Other guests and compilation shared
+the host. The original ran faster in 14 of 15 measured pairs. Keep
+the handoff out of the default instruction path.
+
+| Interval | Original s | Handoff s | Original user s | Handoff user s | Handoff elapsed wins | Added throttled periods |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mixed startup | 11.556 | 11.936 | 10.787 | 11.306 | 1/5 | 286 |
+| Decompression | 1.400 | 1.535 | 1.285 | 1.433 | 0/5 | 0 |
+| File ready | 1.538 | 1.673 | 1.365 | 1.451 | 0/5 | 0 |

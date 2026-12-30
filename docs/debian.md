@@ -797,3 +797,12 @@ later. All three cuts below reported zero PIIX errors.
 | 469,660,000,000 | 34%, unpacking libpython3.13-stdlib | 267,487,782 | 1,396,224,000 | `591977981bc2522efbdc64123d0b83cc48daf968b63faa885ab6451bd6659dd0` |
 | 474,660,000,000 | 43%, unpacking libcbor0.10 | 267,495,974 | 1,452,695,552 | `09b1b7125ff8fd6c08f5e0926f8672e627cf21dc391e8b277b6f1d91dfca465f` |
 | 479,660,000,000 | 49%, unpacking python3-debian | 267,500,070 | 1,530,109,952 | `5182f5cc52bd695deeab29b9adb55675fd6b3eb7128ec2b337334ebdb028f5a0` |
+
+Repeat the same command with target `499660000000` from the
+previously committed image. No additional input is needed to
+advance package installation.
+
+| Step | Software installation | PIIX bytes read | PIIX bytes written | PPM SHA-256 |
+| ---: | --- | ---: | ---: | --- |
+| 484,660,000,000 | 62%, unpacking publicsuffix | 267,586,086 | 1,595,191,296 | `ca4a6edc6f8b19521a1a089decb3aa5136f55952c5e504bd0dcfe81e1815f729` |
+| 489,660,000,000 | 82%, configuring python3.13 | 268,073,510 | 1,612,197,888 | `c42f8c3acc11ea5094fbd84f3a7b6d243863a4ea4cf001be7b0f73df96c44dee` |

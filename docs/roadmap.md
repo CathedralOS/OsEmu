@@ -2266,3 +2266,43 @@ exclusive instruction counts. They do not measure cycles, stalls
 or the wall time of a complete boot or checksum. In particular,
 `restore_candidate` alone accounted for 1.06–1.65 billion instructions
 in the one-step controls, including validation of the ISO and checkpoint.
+
+### Page-relative fetch and runtime straight-line caching
+
+Compare two private Silicon 96d8c0f variants with the default runner
+from the [host instruction study](#host-instruction-counts-for-three-alpine-intervals).
+The PC runtime in 9cb6e8a matches 8cb6613. Use release Omega
+67a11e155d7. One variant computes the physical offset and secondary
+index using the invariant page tag and disables static profile probes
+in builds without a profile. The other learns branch successors after
+four visits and caches up to 16 read-only sequences of 4–12 operations,
+checking every byte, data access and clock grant on reuse.
+
+Run the three inputs for 50,000,007 steps with `--profile`,
+`--progress=1000000` and `--save-at`. Continue each for 1,000,003
+steps with the same progress spacing and profiling off. All machine
+images matched at both cuts. Diagnostics matched after removing the
+additional span counter from the runtime prototype. The final file
+checkpoint retained the single-step SHA-256. Runtime spans covered
+11,632,164 steps during decompression, 970,931 during mixed startup
+and 198,945 after the file preparation marker.
+
+Time the same inputs with `--steps`, without progress, profiling or
+saving. Include restore and pin to CPU 4. The first round alternated
+pairs, dropping one warm-up pair. The second rotated the order of
+all three runners across six permutations, dropping the first one.
+Report the median of five times per runner and input in seconds. Other jobs
+ran on different cores. Throttling is the increase across the row.
+
+| Input | Steps | Default | Page-relative | Runtime cache | Throttled |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Decompression | 50,000,007 | 1.195 | 1.115 | — | 52 |
+| Mixed | 50,000,007 | 2.701 | 2.669 | — | 111 |
+| File ready | 50,000,007 | 1.430 | 1.473 | — | 51 |
+| Decompression | 150,000,007 | 3.113 | 3.085 | 3.447 | 285 |
+| Mixed | 150,000,007 | 10.096 | 10.233 | 10.466 | 736 |
+
+Keep both variants experimental. The smaller page-relative changes
+had inconsistent effects. The runtime cache slowed both longer tests.
+An unsuccessful admission could evict a useful row. Test publishing
+only completed rows and collecting reuse evidence on the branch path.

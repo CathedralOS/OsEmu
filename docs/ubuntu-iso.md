@@ -843,6 +843,24 @@ SHA-256 was
 PIIX reads reached 1,069,405,182 bytes. The primary was unchanged
 with zero writes or errors.
 
+At 191,120,000,000 after another 15,000,000,000 steps, Subiquity
+had progressed to applying the autoinstall configuration. The
+console showed the start of Network's `wait_for_apply` and the
+completion of the filesystem probe. Neither confirms successful
+network setup. PPM SHA-256 was
+`5e39ecc7911e4700519079c73e94506505cb0e5f90c989fdc5945dcfa23891e8`.
+PIIX reads reached 1,461,742,686 bytes. The disk still matched
+the seed, with zero writes or errors.
+
+After another 10,000,000,000 steps, the 201,120,000,000 console
+showed `Continue with autoinstall? (yes|no)`. It had advanced
+past the earlier network configuration failure without manual
+intervention. PPM SHA-256 was
+`39b8dedf21855be28e574a0954a892b0c834a55edabfe26cfaf645195da7a293`.
+PIIX reported 1,795,042,398 bytes read, zero writes and zero
+errors. The primary still matched the seed byte for byte.
+Keep this pair for a repeat from the confirmation prompt.
+
 ### QEMU seed control
 
 On QEMU, use `sendkey ret` at the menu and `sendkey alt-f2` after

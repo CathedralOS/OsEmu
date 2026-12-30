@@ -159,6 +159,43 @@ produced byte-identical OSFC files. Both rejected an ISO with the last sector ch
 wrote no checkpoint. The media checker accepted the padded Alpine
 image and refused a file one optical sector over the limit.
 
+## Map a checkpoint
+
+With `--load`, use `--map-osfc=PATH` to read a regular file up to
+8 GiB in place of stdin. The runner maps the file read-only, verifies
+the checkpoint and copies the saved pages into private guest RAM.
+It still reads the entire file for validation. This avoids a second
+private buffer the size of the checkpoint.
+
+Keep the file unchanged until exit. Host writes can invalidate a
+previously checked record, and truncation can crash the runner. Use
+stdin for streams or when you need a private copy. Always direct
+output to a different file.
+
+Place the option after the action and any disk options, before
+`--map-iso`. Omit the ISO on disk-only systems. For a copied CD
+with `--cdrom`, use stdin. Repeat the menu capture above with the
+same build and compare both outputs after checking for status 1
+and `budget exhausted`.
+
+```bash
+build/reset/osemu_reset --ram=4096 --load --frame=1 \
+  --map-osfc=build/menu.osfc --map-iso "$ISO" \
+  >build/menu-mapped.ppm 2>build/menu-mapped.log
+cmp build/menu.ppm build/menu-mapped.ppm
+cmp build/menu-frame.log build/menu-mapped.log
+```
+
+For a checkpoint saved with its disk in a separate OSAD, the
+equivalent resume and save pattern is
+
+```bash
+build/reset/osemu_reset --ram=4096 --load --save-at=1000000 \
+  --load-osad=build/start.osad --save-osad=build/next.osad \
+  --map-osfc=build/start.osfc --map-iso "$ISO" \
+  >build/next.osfc 2>build/next.log
+```
+
 ## Other installers
 
 For a local x64 Windows ISO, run the [EFI media check](../tools/boot-media/)

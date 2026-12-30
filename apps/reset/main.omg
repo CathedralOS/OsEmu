@@ -478,6 +478,7 @@ machine select_media(
     };
     let paths: |primary|::Outputs = |primary|::Outputs {
         vars: destination,
+        checkpoint: "",
         disk: disk_path,
         view: "",
         detached: kind.detached,
@@ -545,6 +546,7 @@ machine select_attachment(
                 true -> {
                     let outputs: |primary|::Outputs = |primary|::Outputs {
                         vars: destination.vars,
+                        checkpoint: "",
                         disk: destination.disk,
                         detached: destination.detached,
                         limit: 0u64,
@@ -595,6 +597,8 @@ machine resume_source(
         arg in |args|::ArgumentRead::Ok && arg.length > 12u64 && arg.length <= 4096u64 && |slice|::bytes_starts_with(@name[..arg.length], "--load-osad=") ->
             blocks? resume_external(first +% 1u64, @name[12..arg.length], budget, @options[..end], saving),
         budget.gib != 0u64 && budget.mib != 0u64 && !budget.output -> blocks? resume_external(first +% 1u64, "", budget, @options[..end], saving),
+        arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && |slice|::bytes_starts_with(@name[..arg.length], "--map-osfc=") ->
+            blocks? resume_external(first, "", budget, @options[..end], saving),
         arg in |args|::ArgumentRead::Ok && arg.length == 9u64 && |slice|::bytes_equal(@name[..9], "--map-iso") ->
             blocks? resume_external(first, "", budget, @options[..end], saving),
         arg in |args|::ArgumentRead::Ok && arg.length == 7u64 && |slice|::bytes_equal(@name[..7], "--cdrom") ->
@@ -631,9 +635,22 @@ machine resume_external(
         true -> @out[kind.skip..item.length],
         false -> ""
     };
-    let at: u64 = match kind.skip > 0u64 {
+    let next: u64 = match kind.skip > 0u64 {
         true -> first +% 1u64,
         false -> first
+    };
+    mutable checkpoint: [u8; 4096];
+    let file: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(next, @mutable checkpoint[..]);
+    let source: @[u8] = match file in |args|::ArgumentRead::Ok && file.length > 11u64 && file.length <= 4096u64 && |slice|::bytes_starts_with(
+            @checkpoint[..file.length],
+            "--map-osfc="
+        ) {
+        true -> @checkpoint[11..file.length],
+        false -> ""
+    };
+    let at: u64 = match source.length > 0u64 {
+        true -> next +% 1u64,
+        false -> next
     };
     let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(at, @mutable tag[..]);
     let name: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(at +% 1u64, @mutable iso_name[..]);
@@ -646,6 +663,7 @@ machine resume_external(
     };
     let outputs: |primary|::Outputs = |primary|::Outputs {
         vars: "",
+        checkpoint: source,
         disk: dest,
         view: match view {
             true -> disc,
@@ -656,8 +674,12 @@ machine resume_external(
     };
     let ready: bool8 = kind.skip == 0u64 || (|disk_target|::accepts(kind, saving, dest.length) && (path.length > 0u64 || budget.gib > 0u64) && blocks? unused_path(dest));
     let result: i32 = match {
+        source.length > 0u64 && !view && disc.length > 0u64 -> {
+            |stderr|::ErrorConsole::write_line("use --map-iso with --map-osfc");
+            2i32
+        },
         !ready || (disc.length == 0u64 && !(arg in |args|::ArgumentRead::End)) -> {
-            |stderr|::ErrorConsole::write_line("use a new --save-osad path with a checkpoint action or --disk-out without one, then optionally --cdrom IMAGE.iso or --map-iso IMAGE.iso");
+            |stderr|::ErrorConsole::write_line("use a new --save-osad path with a checkpoint action or --disk-out without one, then optional --map-osfc=IMAGE and optical media");
             2i32
         },
         _ -> blocks? |primary|::resume::<Resume,

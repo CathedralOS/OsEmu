@@ -20,6 +20,7 @@ use {osemu_pc_host}/arena.omg;
 
 public data Outputs<'p> {
     view: @'p [u8];
+    checkpoint: @'p [u8];
     vars: @'p [u8];
     disk: @'p [u8];
     detached: bool8;
@@ -43,6 +44,8 @@ public machine resume<const Engine: |input|::Guest, const Reader: |mapped|::Read
     };
     mutable empty: [u8; 1];
     transition {
+        destination.checkpoint.length != 0u64 && path.length == 0u64 && budget.gib == 0u64 ->
+            blocks? |mapped|::resume::<Reader>(destination.checkpoint, disc, @mutable empty[..0], flag, destination.limit),
         destination.view.length != 0u64 && path.length == 0u64 && budget.gib == 0u64 ->
             blocks? |mapped|::run_pc::<Reader>("", disc, @mutable empty[..0], flag, destination.limit, ""),
         _ -> blocks? reserve::<Engine,
@@ -196,6 +199,8 @@ machine reserve<const Engine: |input|::Guest, const Reader: |mapped|::ReadOnlyGu
                     blocks? |arena|::close(source);
                     let code: i32 = match {
                         !(status in |stream|::Status::Ok) || size > data.length -> fail(|stream|::message(status)),
+                        destination.checkpoint.length != 0u64 ->
+                            blocks? |mapped|::resume::<Reader>(destination.checkpoint, destination.view, @mutable data[..size], flag, destination.limit),
                         destination.view.length > 0u64 && destination.limit != 0u64 ->
                             blocks? |mapped|::run_pc::<Reader>("", destination.view, @mutable data[..size], flag, destination.limit, ""),
                         destination.view.length > 0u64 ->

@@ -3608,3 +3608,40 @@ diagnostics, empty stdout and status 2. The six Alpine saves and
 logs matched at 50,000,007 and another 1,000,003 steps in each of
 the three intervals. The FreeBSD replay from cut for 1,220,000,000
 steps reproduced the full machine, disk and log byte for byte.
+
+### Map an immutable OSFC on restore
+
+Repeat the [one-step restore](#restore-checksums-on-installation-media-and-sparse-disks)
+with the [mapped checkpoint option](installer-menu.md#map-a-checkpoint).
+Use the same executable for both paths. To isolate mapping, this
+build used f2f5b68 plus the loader changes and Silicon 9ceb192.
+Redirect stdin from /dev/null in mapped runs. The ISO is mapped in
+both cases. Check the exit code and both output streams as above.
+Report medians in seconds and count the pairs faster with mapping.
+Alternate order on CPU 4. Exclude a separate warmup pair for Alpine
+and include all Ubuntu pairs. The CPU cgroup recorded 0 and 165
+additional throttled periods respectively.
+
+| Input | OSFC bytes | stdin wall | mapped wall | stdin system | mapped system | Faster pairs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Alpine | 115,714,080 | 0.427 | 0.350 | 0.133 | 0.053 | 11/12 |
+| Ubuntu | 3,031,747,416 | 44.428 | 25.626 | 17.049 | 3.941 | 4/4 |
+
+Sample Linux `RssAnon` from the runner's /proc status every 250 ms
+on another CPU. The highest observed Ubuntu values across the four
+runs were 6,520,516 KiB using stdin and 3,571,740 KiB mapped. Sampling
+can miss peaks. File-backed pages still use host memory. The difference
+is close to the size of the private input buffer. Timing varied widely,
+with mapped Ubuntu runs between 16.504 and 37.164 s. These numbers
+measure restore and exit, not steady guest throughput.
+
+Combine the mapping path with 4f6ca7a and Silicon 2d485aa.
+With stdin disconnected, all six Alpine saves and progress logs,
+the FreeBSD two-CPU replay including its external disk and the
+Ubuntu fast331 one-step frame matched the earlier references.
+Both the isolated and combined loaders rejected all 12 negative
+cases with status 2 and empty stdout. Repeat the three corruption
+checks above. Also try a missing file, empty option value, directory,
+empty file, 8 GiB plus one byte, copied CD, duplicate option, missing
+required ISO and trailing argument. The reset and images builds
+have no registered test comparisons. These were native CLI runs.

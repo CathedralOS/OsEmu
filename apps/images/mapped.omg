@@ -1,5 +1,5 @@
 use guest_ram.omg;
-// Optional demand-paged optical media. Keep the file unmodified and
+// Optional demand-paged optical media and checkpoints. Keep the file unmodified and
 // untruncated for the entire invocation. The guest receives only an
 // immutable slice. Never expose a file or mapping ticket to a device.
 use {omega}/language/core/authority/process_authority.omg as process;
@@ -86,7 +86,7 @@ public machine run_export<const Engine: ReadOnlyGuest>(
     terminates?
     reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
 {
-    blocks? open_disc::<Engine>(firmware, iso, media, options, limit, destination, false)
+    blocks? open_disc::<Engine>(firmware, iso, media, options, limit, destination, false, "")
 }
 
 public machine run_pc<const Engine: ReadOnlyGuest>(
@@ -101,7 +101,74 @@ public machine run_pc<const Engine: ReadOnlyGuest>(
     terminates?
     reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
 {
-    blocks? open_disc::<Engine>(firmware, iso, media, options, limit, destination, true)
+    blocks? open_disc::<Engine>(firmware, iso, media, options, limit, destination, true, "")
+}
+
+// A mapped checkpoint replaces stdin. No firmware or writable secondary
+// image is needed here. An external sparse drive stays in its own arena.
+public machine resume<const Engine: ReadOnlyGuest>(
+    path: @[u8],
+    iso: @[u8],
+    media: @mutable [u8],
+    options: @[u8],
+    limit: u64
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    transition {
+        path.length == 0u64 -> fail("missing checkpoint path"),
+        iso.length == 0u64 -> blocks? open_checkpoint::<Engine>(path, media, "", options, limit),
+        _ -> blocks? open_disc::<Engine>("", iso, media, options, limit, "", true, path)
+    }
+}
+
+machine open_checkpoint<const Engine: ReadOnlyGuest>(
+    path: @[u8],
+    media: @mutable [u8],
+    iso: @[u8],
+    options: @[u8],
+    limit: u64
+) -> i32
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    let size: u64 = blocks? |input|::image_length(path);
+    let clean: bool8 = |bytes|::no_nul(path);
+    mutable empty: [u8; 1];
+    let result: i32 = match {
+        size == 0u64 || size > limit || limit > 0x200000000u64 -> fail("expected a nonempty regular checkpoint within the input limit"),
+        clean ->
+            match blocks? |fs|::Filesystem::open(path as + |paths|::Path) {
+                |fs|::OpenResult::Ok { file } -> {
+                    let status: i32 = match blocks? |mapping|::map_read_slice(file) {
+                        |mapping|::MapReadResult::Error -> fail("cannot map checkpoint read-only"),
+                        |mapping|::MapReadResult::Ok { mapped } -> {
+                            let data: @[u8] = |mapping|::as_read_slice(@mapped);
+                            let code: i32 = match data.length == size {
+                                true -> start::<Engine>(data, @mutable empty[..0], media, iso, options),
+                                false -> fail("checkpoint size changed while opening")
+                            };
+                            let released: bool8 = blocks? |mapping|::unmap_read_slice(move mapped);
+                            match released {
+                                true -> code,
+                                false -> fail("cannot unmap checkpoint")
+                            }
+                        }
+                    };
+                    let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
+                    match closed in |fs|::UnitResult::Ok {
+                        true -> status,
+                        false -> fail("cannot close checkpoint")
+                    }
+                },
+                _ -> fail("cannot open checkpoint")
+            },
+        _ -> fail("invalid checkpoint path")
+    };
+    result
 }
 
 machine open_disc<const Engine: ReadOnlyGuest>(
@@ -111,7 +178,8 @@ machine open_disc<const Engine: ReadOnlyGuest>(
     options: @[u8],
     limit: u64,
     destination: @[u8],
-    pc: bool8
+    pc: bool8,
+    checkpoint: @[u8]
 ) -> i32
     blocks?
     terminates?
@@ -134,9 +202,10 @@ machine open_disc<const Engine: ReadOnlyGuest>(
                         |mapping|::MapReadResult::Error -> fail("cannot map ISO read-only"),
                         |mapping|::MapReadResult::Ok { mapped } -> {
                             let data: @[u8] = |mapping|::as_read_slice(@mapped);
-                            let code: i32 = match data.length == size {
-                                true -> blocks? load::<Engine>(firmware, media, data, options, bound, destination),
-                                false -> fail("ISO size changed while opening")
+                            let code: i32 = match {
+                                data.length != size -> fail("ISO size changed while opening"),
+                                checkpoint.length > 0u64 -> blocks? open_checkpoint::<Engine>(checkpoint, media, data, options, bound),
+                                _ -> blocks? load::<Engine>(firmware, media, data, options, bound, destination)
                             };
                             let released: bool8 = blocks? |mapping|::unmap_read_slice(move mapped);
                             match released {
@@ -222,7 +291,7 @@ machine ingest<const Engine: ReadOnlyGuest>(
             let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buffer);
             let count: u64 = blocks? |input|::read_primary(data, limit);
             let status: i32 = match count > 0u64 && count <= data.length {
-                true -> start::<Engine>(data, count, secondary, media, iso, options),
+                true -> start::<Engine>(@data[..count], secondary, media, iso, options),
                 false -> 2i32
             };
             |pages|::release_plain::<u8>(move buffer);
@@ -233,8 +302,7 @@ machine ingest<const Engine: ReadOnlyGuest>(
 }
 
 machine start<const Engine: ReadOnlyGuest>(
-    primary: @mutable [u8],
-    count: u64,
+    primary: @[u8],
     secondary: @mutable [u8],
     media: @mutable [u8],
     iso: @[u8],
@@ -247,10 +315,7 @@ machine start<const Engine: ReadOnlyGuest>(
         |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
             mutable ram: |pages|::PageBuffer<u8> = move storage;
             |guest_ram|::prepare(@ram);
-            let result: i32 = match count <= primary.length {
-                true -> Engine::start(@primary[..count], secondary, |pages|::as_mut_slice::<u8>(@mutable ram), media, iso, options),
-                false -> fail("short primary buffer")
-            };
+            let result: i32 = Engine::start(primary, secondary, |pages|::as_mut_slice::<u8>(@mutable ram), media, iso, options);
             |pages|::release_plain::<u8>(move ram);
             result
         }

@@ -365,6 +365,8 @@ arguments. The runner reads the entire disc into private memory. Supply
 whole 2048-byte blocks up to 8 GiB. Allow enough host RAM for the image
 and guest. For a stable ISO up to 16 GiB use
 [`--map-iso IMAGE.iso`](docs/installer-menu.md#map-the-installer-iso).
+On restore, [`--map-osfc=IMAGE`](docs/installer-menu.md#map-a-checkpoint)
+can also read a stable checkpoint directly from a file.
 A PC test exercises packet reads through PCI setup, IRQ15 and
 guest INSD. With a private serial GRUB configuration, Alpine 3.22.2
 reached [OpenRC and a root login](docs/reset-frame.md). The

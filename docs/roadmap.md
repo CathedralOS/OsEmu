@@ -3176,3 +3176,41 @@ matched. Three other guests shared the quota.
 
 Decompression improved 11.9% but mixed startup regressed 3.7%.
 File elapsed time rose 6.9% with almost unchanged median user time.
+
+### Native read loops with independent RAM pages
+
+Revisit [native reads](#native-reads-in-the-alpine-checksum-loop)
+using OsEmu a202b91, Silicon 0e8512b and release Omega 67a11e155d7.
+The control uses one 8 KiB snapshot. A private variant passed two
+independently bounded 4 KiB immutable pages to the emitted code in
+RDX and RCX. It saved the trip limit on the stack to retain eight
+guest register slots. Both loads checked their own address and width
+before accessing RAM. No pointer survived the clock grant.
+
+All 40 translator and 12 host comparisons passed, as did the 281
+register and nine read checks. Repeat the [file marker comparison](../tools/dynamic-block/#native-read-loops-from-a-restored-pc)
+with the 512 MiB Alpine image at step 7,388,809,914. Base, check and
+native modes reproduced the complete reference OSFC at 50,000,007
+steps and after another 1,000,003. The verification run checked
+29,459,309 steps individually. The translated run executed 29,459,221
+steps after an 88-step check. The longer interval included the full
+file checksum and executed 55,006,644 steps natively.
+
+Alternate the order of the two hosts on CPU 4, discarding one
+warm-up pair per row. Compare every save against the reference.
+The first pass ran alongside three other guests. For the second,
+reverse the starting order and place two of the guests on one core.
+Repeat the longer interval with two other guests, starting with the
+control. Times are medians in seconds. Execution excludes restore
+and save. Process elapsed includes both. Wins count paired trials.
+
+| Pass | Steps | Copy execution | Direct execution | Direct wins | Copy elapsed | Direct elapsed | Direct wins | Added throttled periods |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| First | 50,000,007 | 1.003 | 0.984 | 3/5 | 2.542 | 2.472 | 3/5 | 152 |
+| First | 100,000,007 | 2.683 | 2.716 | 2/5 | 4.625 | 4.293 | 3/5 | 272 |
+| Reversed | 50,000,007 | 1.051 | 1.100 | 2/5 | 2.665 | 2.752 | 3/5 | 3 |
+| Reversed | 100,000,007 | 2.660 | 2.806 | 4/5 | 5.132 | 4.754 | 4/5 | 3 |
+| Longer series | 100,000,007 | 2.790 | 2.738 | 5/11 | 4.919 | 4.927 | 4/11 | 18 |
+
+All 72 timed images matched. Removing page copies did not give a
+repeatable execution win. Keep the existing snapshot interface.

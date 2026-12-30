@@ -808,3 +808,31 @@ advance package installation.
 | 489,660,000,000 | 82%, configuring python3.13 | 268,073,510 | 1,612,197,888 | `c42f8c3acc11ea5094fbd84f3a7b6d243863a4ea4cf001be7b0f73df96c44dee` |
 | 494,660,000,000 | 85%, configuring ca-certificates | 268,806,694 | 1,624,010,752 | `24fba389f477c556722553c4c540695be6d40674a1341369c4e2d2c6699a6e6c` |
 | 499,660,000,000 | 90%, configuring python3-debianbts | 270,387,750 | 1,635,438,592 | `8c3303653446c5d099aa8c2088e63120047d081c310427caa0d42d481b4e1c9f` |
+
+Continue the relay with target `519660000000`. At 504,660,000,000
+and 509,660,000,000 the package dialog had cleared to a plain
+background. The two frames matched byte for byte (PPM SHA-256
+`96697dd7a7b461c3ce1413406cb77e78f7ca202a7b61533d3330a57c558b2b56`).
+PIIX counters advanced from 270,514,726 bytes read and 1,643,876,352
+written to 275,540,710 read and 1,661,984,768 written without errors.
+
+From the second image, inspect tty4 in a separate run with OsEmu
+39d8ccb and Silicon 0e8512b. This sends Alt+F4 only to the replay.
+
+```sh
+"$RUN" --ram=1024 --load \
+  --frame=120000000,0:key:17:0:1,2000000:key:12:0:1,4000000:key:12:0:0,6000000:key:17:0:0 \
+  --map-iso cd.iso <current.osfc >log.ppm || test "$?" = 1
+```
+
+The installer log showed the target unpacking `grub-common`.
+The PPM SHA-256 was
+`f698b0234b710fd642f7cbe4b6164331e2f840c52cd9c55d73fe895a1a6aaf03`.
+
+At 514,660,000,000 the main frame was still identical, with PIIX
+at 275,544,806 bytes read, 1,689,608,192 written and zero errors.
+Repeat the same tty4 replay. The log showed setup of `grub-common`
+and `os-prober`, then `update-initramfs` generating the kernel
+image. The replay frame SHA-256 was
+`7eef4b1a39ee8bb5b6eb4b3256cc87090496185f35475d184af5a7ac5386d453`.
+This does not yet verify installation of the boot sector.

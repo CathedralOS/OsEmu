@@ -2744,3 +2744,41 @@ took 2,047.597 ms on a different run. All 30 additional OSFC pairs
 and five continuations matched. Use the same cuts and RAM as above.
 The next target is native execution of ordinary guest RAM reads
 with exact exits at translation and device boundaries.
+
+### Debian kernel configuration spans
+
+Restore the [Debian installer](debian.md) at step 347,360,000,000
+with 1,024 MiB RAM, the matching external disk and the mapped
+13.8.0 netinst ISO. Use OsEmu f00d491, Silicon 7b79247 and release
+Omega 67a11e155d7. Sample 100,000,007 steps using `--train`.
+Three code pages in one context accounted for 1,283 of 1,536 samples.
+Use the [profile tool](../tools/read-profile/) on the 363 records.
+It selected eight spans. The loop selector declined this input.
+The generated span module had SHA-256
+`f559cb330ed07067e6a0aed923ed372aee781aebf573b595807b1593b4c005c1`.
+
+Compare default A with profiled B, built from the same runtime
+sources in a private archive. Save after 100,000,007 steps with
+`--profile --progress=1000000`. Restore A's output on both runners
+and repeat for another 100,000,007 steps. Both pairs matched on
+the full OSFC, OSAD and logs after excluding the compiled span
+counter. B executed 12,547,899 steps in 3,365,932 calls on the
+training interval and 12,258,234 in 3,287,907 calls on the next one.
+
+Repeat from each start with `--steps=100000007 --progress=1000000`,
+no profiling or output checkpoint. Pin each process and the live
+[observer](../tools/progress-time/) to CPU 4. Compare all progress
+records against the saved runs and the serial and diagnostic streams
+within each pair. All matched. Subtract the first timestamp from the
+last for 99 million steps excluding restore. Discard one AB warm-up
+and alternate BA and AB for five pairs. Other guests and builds
+added contention. The host registered 3,119 throttled periods.
+
+| Interval | A median seconds | B median seconds | B wins | Paired B/A range |
+| --- | ---: | ---: | ---: | ---: |
+| Training | 3.671 | 3.245 | 3/5 | 0.77–1.09 |
+| Following | 3.947 | 3.919 | 3/5 | 0.96–1.15 |
+
+The median fell 11.6% on the training interval and only 0.7% on
+the following one. Keep the profile optional. Similar numbers of
+accelerated steps did not predict repeatable savings.

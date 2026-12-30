@@ -779,3 +779,20 @@ unpacking python3.13-minimal (amd64). PIIX reported 267,123,238
 bytes read, 1,373,442,048 written, 13,152 allocated pages and
 zero errors. The PPM SHA-256 was
 `a454dcf8d8f75633f55de180875a849b7f3ca0b09eba1c933ff49dce0eff9bbf`.
+
+### Resume unattended package installation
+
+Use [cpu_replay --relay](../tools/cpu-replay/#resume-a-long-unattended-iso-run)
+from 504bc91, the same reset runner and ISO, the 31% image as
+`current.osfc` and its external primary as `seed.osad`. Run with
+`--relay --ram=1024 --save-at=5000000000 479660000000`. To inspect a
+completed interval, open the committed image on stdin with
+`--ram=1024 --load --frame=1 --map-iso cd.iso`. From the first commit
+onward the OSFC includes the primary. Each new process logged the
+preceding step and continued with a progress sample 10,000,000 steps
+later. Both cuts below reported zero PIIX errors.
+
+| Step | Software installation | PIIX bytes read | PIIX bytes written | PPM SHA-256 |
+| ---: | --- | ---: | ---: | --- |
+| 469,660,000,000 | 34%, unpacking libpython3.13-stdlib | 267,487,782 | 1,396,224,000 | `591977981bc2522efbdc64123d0b83cc48daf968b63faa885ab6451bd6659dd0` |
+| 474,660,000,000 | 43%, unpacking libcbor0.10 | 267,495,974 | 1,452,695,552 | `09b1b7125ff8fd6c08f5e0926f8672e627cf21dc391e8b277b6f1d91dfca465f` |

@@ -1016,6 +1016,24 @@ PIIX DMA had read 4,418,770,046 bytes and written 1,753,612,288
 with no errors. The primary held 25,846 pages. The unchanged
 screen alone does not indicate a stall or a successful install.
 
+Resume for 60,000,000,000 more steps with OsEmu c960e27 and
+Silicon c6cee4f. At 631,120,000,000 Curtin displayed service
+configuration including iSCSI and mdadm. DMA read 4,452,631,678
+bytes and wrote 2,433,228,800 with zero errors. The disk held
+35,122 pages. The one-step frame from OsEmu 2dd5a3f had SHA-256
+`3a22ca5bbc44e38fe8921afc89c213342582301ca521c49991976f39f9db20c6`.
+
+For further intervals, use the [shutdown-aware checkpoint action](../devices/ata_stream/#keep-the-disk-when-an-installer-powers-off).
+It preserves a primary disk if the installer powers off before the
+next cut. Keep the ISO attached until the shutdown.
+
+```sh
+"$RUN" --ram=3072 --load --progress=10000000 --save-until=80000000000 \
+  --load-osad="$D/fast631.osad" --save-osad="$D/fast711.osad" \
+  --map-osfc="$D/fast631.osfc" --map-iso "$ISO" </dev/null \
+  >"$D/fast711.osfc" 2>"$D/fast711.log"
+```
+
 ### Profile kernel setup
 
 Repeat the [extraction profile](#profile-the-extraction-step) from

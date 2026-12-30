@@ -2929,3 +2929,40 @@ times. OsEmu used 379.209 seconds. One candidate run cannot estimate
 its variance. The [earlier DMA result](#paired-ide-boots-and-paced-serial-input)
 used both optional profiles and different sources. These measurements
 do not isolate the effect of any single change.
+
+### Accessed entries in the x86 page walker
+
+Use OsEmu 6b2d55c, release Omega 67a11e155d7 and the default reset
+runner with Silicon a4ce3b3 and bc073aa. The latter computes common
+reserved bits once per PAE or long-mode translation and continues
+directly when the entry needs no accessed or dirty bit write.
+The existing fault priority, supervisor bus access and wait-cycle
+tests passed as part of 412 x86 native and Psi comparisons.
+
+Repeat the [mixed startup instruction count](#host-instruction-counts-for-three-alpine-intervals)
+at 2,000,001 steps using Callgrind. Total host instructions including
+restore fell from 2,778,967,355 to 2,764,516,979. Both restores cost
+1,504,096,110 instructions in `restore_candidate` alone. Exclusive
+instructions in `paging.omg::walk` fell from 78,927,520 to 64,100,712
+(18.8%). The separate 28,105,662 in `decode.omg::accept` were identical.
+Inspect the declaration path as well as the symbol name.
+
+Run each of the three inputs above for 50,000,007 steps with
+`--progress=1000000` and `--save-at`, then restore and save again
+after 1,000,003 steps. Each pair of complete OSFCs and logs matched.
+Time the initial interval separately with `--steps=50000007`, no
+progress and no save. Alternate first runner across six pairs on
+CPU 4, starting with a4ce3b3. Discard the first pair. Times are
+medians in seconds including restore. All timed serial and exit
+diagnostics matched.
+
+| Interval | Prior elapsed | New elapsed | Prior user | New user | Elapsed wins | Throttled periods |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mixed startup | 3.663 | 3.316 | 2.678 | 2.517 | 3/5 | 525 |
+| File ready | 1.907 | 1.733 | 1.295 | 1.206 | 3/5 | 314 |
+| Decompression | 1.518 | 1.399 | 1.144 | 1.034 | 3/5 | 232 |
+
+Guest runs and compiler jobs shared the CPU quota. Even decompression,
+with little page-walk work, showed a large timing change. Rely on the
+instruction count for evidence of less work in the walker. These
+timings do not establish a whole-guest speedup.

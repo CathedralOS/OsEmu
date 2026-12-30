@@ -956,3 +956,66 @@ transition. PIIX reported 363,343,590 bytes read, 2,280,247,296
 written and zero errors. The exported 8 GiB disk had 21,015
 allocated pages and occupied 1,377,409,536 bytes in OSAD format.
 Treat this as a private installation with local account data.
+
+## Cold boot the installed disk
+
+Keep the original OSAD unchanged. Use the same reset and processor
+revisions as for export. Omit the optical drive, boot selector and
+any previous CPU state. Set `D` to the private directory containing
+the disk, the original zero-filled VARS template and the packed
+display firmware.
+
+```sh
+"$RUN" --ram=1024 --piix-dma --progress=10000000 --save-at=10000000000 \
+  --sparse=8,4096 --save-osad="$D/firstboot.osad" \
+  "$D/ide-vars.fd" "$D/installed.osad" <"$D/display.rom" \
+  >"$D/firstboot.osfc" 2>"$D/firstboot.log"
+"$RUN" --ram=1024 --load --frame=1 --load-osad="$D/firstboot.osad" \
+  <"$D/firstboot.osfc" >"$D/f10.ppm" || test "$?" = 1
+```
+
+SeaBIOS transferred control to 0000:7c00. GRUB loaded and Linux
+reported `/dev/sda1: clean` with 30,224 of 493,856 files and
+235,552 of 1,973,504 blocks. The screen also reported
+`mce: Unable to init MCE device (rc: -5)`. The CPU profile has
+both MCE and MCA clear in CPUID leaf 1 EDX. The PPM SHA-256 was
+`474cb52ac8d0405c75e6697b2e711fa3063ee3b69b782ef61b8e1be7e2cf21af`.
+PIIX reported 25,552,896 bytes read, 8,192 written and zero errors.
+
+For an independent check, convert the original export with the
+[Omega disk tool](../tools/osad-raw/) and use a QEMU overlay.
+
+```sh
+build/osad/osad_raw --to-raw "$D/installed.osad" "$D/installed.raw"
+qemu-system-x86_64 -machine pc,accel=tcg,smm=off -m 1024 -nic none \
+  -vga std -serial file:"$D/qd.serial" -display none -boot order=c \
+  -bios "$ROM" -drive file="$D/installed.raw",format=raw,if=ide,index=0,snapshot=on \
+  -no-reboot -monitor stdio
+```
+
+QEMU 10.0.13 TCG reached GRUB and reported the same clean filesystem
+counts without the MCE warning. It reached the Debian GNU/Linux 13
+tty1 login prompt. Use `screendump` from the monitor to inspect
+the console and `quit` to discard writes. This is a compatibility
+check. CPU affinity changed during the QEMU run.
+
+Continue the OsEmu boot with no input.
+
+```sh
+"$RUN" --ram=1024 --load --progress=10000000 --save-at=15000000000 \
+  --load-osad="$D/firstboot.osad" --save-osad="$D/boot25.osad" \
+  <"$D/firstboot.osfc" >"$D/boot25.osfc" 2>"$D/boot25.log"
+"$RUN" --ram=1024 --load --frame=1 --load-osad="$D/boot25.osad" \
+  <"$D/boot25.osfc" >"$D/f25.ppm" || test "$?" = 1
+```
+
+At 25,000,000,000 steps OsEmu also showed the Debian GNU/Linux
+13 tty1 login prompt. PIIX recorded 50,408,448 bytes read,
+19,574,784 written and zero errors. The two 1280 × 800 images
+differed only in the 8 × 2 cursor rectangle at (112, 62).
+All 16 pixels there differed.
+
+| Login frame | PPM SHA-256 |
+| --- | --- |
+| OsEmu | `a133ce40106d30b793c6219cb0680faafd1c81339c4b21250850e5cde24deb5a` |
+| QEMU | `085b0840f9493748df954e14830c0a792ed4b40638acf9dab8b82fbeb7a507b0` |

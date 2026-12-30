@@ -72,3 +72,131 @@ machine rows(
         false -> {}
     }
 }
+
+// Long-mode Group 2 operations with an eight-bit destination. Each
+// row uses CL for the count and starts with a known flags word.
+public machine shifts(
+    rom: @mutable [u8]
+)
+    requires rom.length == 65536u64
+    reaches none
+{
+    let port: [u8; 5] = [0xba, 0xf8, 3, 0, 0];
+    _ = |slice|::copy_bytes_range(@port[..], rom, 0u64, 0xd200u64, port.length);
+    masks(rom, 0u64);
+    shift_rows(rom, 0u64);
+    let exit: [u8; 5] = [0xb0, 0x10, 0xe6, 0xf4, 0xf4];
+    _ = |slice|::copy_bytes_range(@exit[..], rom, 0u64, 0xd205u64 + 14u64 * 45u64, exit.length);
+}
+
+// Three little-endian tables indexed by CL & 31. Keep OF for
+// counts zero and one, AF for rotates and unchanged flags, and
+// CF except for SHL/SHR by at least the width of the operand.
+machine masks(
+    rom: @mutable [u8],
+    n: u64
+)
+    requires rom.length == 65536u64 && n < 32u64
+    terminates by 32u64 - n
+    reaches none
+{
+    let high: u8 = match n <= 1u64 {
+        true -> 8u8,
+        false -> 0u8
+    };
+    let shift: u8 = match n == 0u64 {
+        true -> 0xd5u8,
+        false -> 0xc5u8
+    };
+    let pos: u64 = 0xd800u64 + n * 2u64;
+    rom[pos] = 0xd5u8;
+    rom[pos + 1u64] = high;
+    rom[pos + 64u64] = match n < 8u64 {
+        true -> shift,
+        false -> 0xc4u8
+    };
+    rom[pos + 65u64] = high;
+    rom[pos + 128u64] = shift;
+    rom[pos + 129u64] = high;
+    transition n < 31u64 {
+        true -> masks(rom, n + 1u64),
+        false -> {}
+    }
+}
+
+machine shift_rows(
+    rom: @mutable [u8],
+    i: u64
+)
+    requires rom.length == 65536u64 && i < 14u64
+    terminates by 14u64 - i
+    reaches none
+{
+    let group: u8 = match i >= 12u64 {
+        true -> 7u8,
+        false -> (i >> 1u64) as u8
+    };
+    let table: u8 = match {
+        group < 4u8 -> 0u8,
+        group == 7u8 -> 128u8,
+        _ -> 64u8
+    };
+    let carry: u8 = 0xf8u8 | ((i & 1u64) as u8);
+    let modrm: u8 = 0xc0u8 | (group << 3u8);
+    let body: [u8; 45] = [
+        // XOR ESI,ESI / loop: MOV EAX,ESI / SHR EAX,5 / MOV ECX,ESI
+        0x31,
+        0xf6,
+        0x89,
+        0xf0,
+        0xc1,
+        0xe8,
+        5,
+        0x89,
+        0xf1,
+        // CMP EAX,EAX / CLC or STC / op AL,CL / PUSHFQ / POP RBX / OUT
+        0x39,
+        0xc0,
+        carry,
+        0xd2,
+        modrm,
+        0x9c,
+        0x5b,
+        0xee,
+        // MOV EAX,EBX / AND ECX,31 / AND AX,[RCX*2+table]
+        0x89,
+        0xd8,
+        0x83,
+        0xe1,
+        31,
+        0x66,
+        0x23,
+        4,
+        0x4d,
+        table,
+        0xd8,
+        0,
+        0,
+        // OUT / SHR EAX,8 / OUT / INC ESI / CMP ESI,8192 / JNE loop
+        0xee,
+        0xc1,
+        0xe8,
+        8,
+        0xee,
+        0xff,
+        0xc6,
+        0x81,
+        0xfe,
+        0,
+        0x20,
+        0,
+        0,
+        0x75,
+        0xd5
+    ];
+    _ = |slice|::copy_bytes_range(@body[..], rom, 0u64, 0xd205u64 + i * 45u64, body.length);
+    transition i < 13u64 {
+        true -> shift_rows(rom, i + 1u64),
+        false -> {}
+    }
+}

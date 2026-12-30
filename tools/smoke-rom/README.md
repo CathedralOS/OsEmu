@@ -340,3 +340,32 @@ done
 ```
 
 Both images and all three suffixes matched.
+
+## Compare byte shifts and rotates against TCG
+
+Repeat the [byte arithmetic comparison](#compare-byte-arithmetic-and-flags-against-tcg)
+with `--shift8`, writing the ROM to the same path. Require 344,064
+bytes from TCG. Each row runs 8,192 cases. The first two rows
+are ROL with CF clear and set. Repeat that pair for ROR, RCL, RCR,
+SHL, SHR and SAR in order. Within each row, the input is the case
+number shifted right by five. CL holds the low byte of the case
+number, so the masked count runs from 0 to 31 for each input.
+
+CMP sets a known initial flags word before CLC or STC. Each record
+holds the resulting byte followed by a little-endian flags word.
+Check SF, ZF and PF for every case. Include OF only at masked counts
+zero and one, AF for rotations and zero-count shifts, and CF except
+on SHL and SHR with counts of at least eight.
+
+QEMU TCG 10.0.13 and the reset runner built with the code in
+OsEmu 2dd5a3f and Silicon c6cee4f matched on all 114,688 records.
+SHA-256 was `1d383139a40442c33d641b78bff4719c6912532c9683996f3075d8265a2dabf3`.
+OsEmu retired 2,064,439 instructions. An extra argument returned 2
+with no ROM.
+
+For the replay loop above, use `pair=$((5*8192+128*32+1))` and
+`start=$((14375+5+18*pair))`. Use cuts 5, 6 and 7, change the
+one-step comparison condition to `-gt 5` and require the final
+retired count `0x00000000001f8037`. This tests STC, RCL AL,CL and
+PUSHFQ. The record begins with `01 45 08`. Both one-step images
+and all three restored suffixes matched.

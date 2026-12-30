@@ -1005,6 +1005,44 @@ The console had advanced from extraction to Curtin's curthooks
 stage, showing iSCSI, mdadm, NVMe and kernel setup. This checkpoint
 does not establish that installation finished or that the target boots.
 
+Continue with the mapped loader and `--save-at=40000000000`, adding
+`--save-osad` after `--load-osad`. At 491,120,000,000 the one-step PPM
+was identical. The read and write counters reached 4,387,947,646 and
+1,038,241,792 bytes respectively, with zero DMA errors.
+
+### Profile kernel setup
+
+Repeat the [extraction profile](#profile-the-extraction-step) from
+fast451 with `--map-osfc`. Use OsEmu 978c0dd and Silicon 2d485aa
+for the baseline. Of 1,536 samples, 1,300 were direct dispatches.
+The trainer received 486 records. Use the same records with the
+original span selector and with Silicon 4d89812. The second module
+had SHA-256 `11396208d896e66de7a317a26a30f8788c86f1854c739249c8c5aba89142c368`.
+Keep both private.
+
+Save at 100,000,007 with profiling on and a progress line every
+10,000,000 steps. The original spans ran 792,147 steps in 168,551
+calls. Allowing plain rotates raised coverage to 875,671 steps in
+168,464 calls. The three machines produced the same OSFC SHA-256
+`154f4911051449c8f14e4fb22f42e8fcf92a3db0f5f6f4ff5d124819e54a1deb`.
+Each OSAD matched the starting disk and the logs matched after
+removing only the compiled span counter.
+
+Restore fast451 each time on CPU 4. Use `--steps=1100000007` with
+profiling off and the same progress interval. Subtract the timestamp
+at 110 million steps from that at 1.1 billion. Rotate the order as
+shown. All serial output and diagnostic logs matched.
+
+| Order | Default s | Original spans s | With rotates s |
+| --- | ---: | ---: | ---: |
+| Default, original, rotates | 31.021980 | 31.223724 | 31.448798 |
+| Rotates, default, original | 34.100061 | 37.850560 | 31.846653 |
+| Original, rotates, default | 28.242091 | 33.469559 | 28.113997 |
+
+The additional coverage was under 0.1 percentage point. The host
+recorded 3,109 more throttled periods. The default had the lowest
+median. Keep the guest profile out of the default runner.
+
 ### QEMU seed control
 
 On QEMU, use `sendkey ret` at the menu and `sendkey alt-f2` after

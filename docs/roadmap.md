@@ -3645,3 +3645,13 @@ checks above. Also try a missing file, empty option value, directory,
 empty file, 8 GiB plus one byte, copied CD, duplicate option, missing
 required ISO and trailing argument. The reset and images builds
 have no registered test comparisons. These were native CLI runs.
+
+### Plain register rotates in compiled spans
+
+With Silicon 4d89812 and Omega 67a11e155d7 all 42 translator tests,
+seven read-profile tests and 416 x86 comparisons passed on Psi and
+native. Repeat x86 with the rotate row `c1c02048d3ca48d1c24801d0`
+alone. All 416 passed again, including the cuts after each rotate.
+The [Ubuntu kernel setup profile](ubuntu-iso.md#profile-kernel-setup)
+covered 83,524 additional steps per 100,000,007 and gave no reliable
+elapsed improvement over the default. Focus next on direct dispatch.

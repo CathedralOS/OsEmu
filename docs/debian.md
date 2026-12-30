@@ -1019,3 +1019,57 @@ All 16 pixels there differed.
 | --- | --- |
 | OsEmu | `a133ce40106d30b793c6219cb0680faafd1c81339c4b21250850e5cde24deb5a` |
 | QEMU | `085b0840f9493748df954e14830c0a792ed4b40638acf9dab8b82fbeb7a507b0` |
+
+### Sign in and write a marker
+
+Use the disposable guest account created during setup. Keep the
+compact schedules private. They encode every character, including
+credentials. The key planner takes the step limit, key gap, text,
+optional `--delay=N`, then `--enter --compact`. The schedules
+below are relative to their input images. Join multiple plans by
+keeping only the first step limit and appending each remaining
+comma-separated event list in order.
+
+From `boot25`, send the account name with a gap of 1,000,000 steps.
+An inspection with `--frame` at 150,000,000 was too early for the
+password prompt. At 225,000,000 the prompt was ready. At 250,000,000
+without further input, login had already timed out after 60 guest
+seconds. Idle time can advance faster than the instruction count.
+
+Repeat from `boot25` using the same name schedule followed by the
+disposable password at 225,000,000 with gap 50,000. Use
+`--save-at` with a total limit of 1,500,000,000 and save the new
+machine and disk as `login`. At 26,500,000,000 the guest displayed
+its Linux banner and a shell prompt. Continue from this pair using
+the following command as input to the same planner, gap 400,000,
+no delay and 900,000,000 steps. Save the new pair as `marked`.
+
+```sh
+echo uid=$(id -u);uname -r;findmnt -no SOURCE /;echo persisted73192 >osemu-proof;sync;cat osemu-proof
+```
+
+At 27,400,000,000 steps the console reported UID 1000,
+`6.12.117+deb13-amd64`, `/dev/sda1` and `persisted73192`.
+PIIX recorded 60,804,096 bytes read, 24,760,320 written and
+zero errors. Always use a fresh guest home for this marker.
+
+### Shut down from the installed system
+
+On a separate branch, `systemctl poweroff` failed with a missing
+`pkttyagent` and access denied. That run stopped on its step limit.
+Discard its disk. From `marked`, send `sudo systemctl poweroff`
+with gap 400,000 and Return. At 450,000,000 the sudo password
+prompt was visible. Repeat from `marked`, adding the same private
+password plan at 450,000,000 with gap 50,000 and Return. Use a
+combined limit of 9,000,000,000 steps. With the result in `P`, run
+
+```sh
+"$RUN" --ram=1024 --load --progress=10000000 --frame="$P" \
+  --load-osad="$D/marked.osad" --disk-out="$D/powered.osad" \
+  <"$D/marked.osfc" >"$D/powered.ppm" 2>"$D/powered.log"
+```
+
+Require status zero and `ACPI power off`. This run logged 149
+progress samples and stopped at retired count `0x69afe139d`.
+The exported disk held 21,090 pages. PIIX recorded 69,307,392
+bytes read, 28,426,240 written and zero errors.

@@ -127,3 +127,22 @@ step without retiring an instruction. The tenth cut at 14453 follows
 the last serial character and precedes the success exit. The checkpoint
 stores the last five serial bytes. Check the complete nine-byte
 transcript in the separate TCG comparison.
+
+### Check user-mode returns
+
+Use the same pair of runners and the [ring 3 ROM](../smoke-rom/#retry-from-ring-3).
+Check its full output against TCG first.
+
+```sh
+build/smoke/smoke_rom --userfault >build/cpu-replay/userfault.rom
+timeout -k 5 240 build/cpu-replay/cpu_replay --userpf
+```
+
+Require exit 0 and `build/cpu-replay/userfault.rom`. The final cut
+is at step 14466 after returning from the last reporting interrupt.
+
+| Fault | Before | IDT entry | After IRETQ | Retired at entry | Retry RIP |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Supervisor page read | 14379 | 14380 | 14394 | 44 | 0x8000000020 |
+| Read-only write | 14409 | 14410 | 14424 | 73 | 0x8000000039 |
+| NX fetch | 14440 | 14441 | 14455 | 103 | 0x8000202000 |

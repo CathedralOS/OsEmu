@@ -1,4 +1,4 @@
-// Three supervisor aliases of one physical page. The bootstrap already
+// Three aliases of one physical page. The bootstrap already
 // enables CR0.WP and EFER.NXE and points IDT[14] at 0xd100.
 use {omega}/language/core/collections/byte_observation.omg as bytes;
 use {omega}/language/core/collections/slice.omg;
@@ -13,9 +13,6 @@ public machine install(
     |bytes|::store_u64_le(rom, 0x6000u64, 0x7000u64);
     |bytes|::store_u64_le(rom, 0x6008u64, 0x7001u64);
     |bytes|::store_u64_le(rom, 0x6010u64, 0x8000_0000_0000_7001u64);
-    // MOV AL,'X' / RET. Data for the read and write probes lives at +128.
-    |bytes|::store_u32_le(rom, 0x7000u64, 0x00c3_58b0u32);
-    rom[0x7080] = 0x52u8;
 
     // RDI is the target, RSI the PTE, RBX the expected error code,
     // RBP the saved RIP and DX the serial port. After each retry print
@@ -127,6 +124,20 @@ public machine install(
         0xf4,
         0xf4
     ];
+    _ = |slice|::copy_bytes_range(@code[..], rom, 0u64, 0xd200u64, code.length);
+    repair(rom, 3u8)
+}
+
+machine repair(
+    rom: @mutable [u8],
+    permissions: u8
+)
+    requires rom.length == 65536u64
+    reaches none
+{
+    // MOV AL, X and RET. The operand for the data probes is at +128.
+    |bytes|::store_u32_le(rom, 0x7000u64, 0x00c3_58b0u32);
+    rom[0x7080] = 0x52u8;
     let handler: [u8; 50] = [
         // Match the full error word, CR2 and the interrupted RIP.
         0x48,
@@ -159,7 +170,7 @@ public machine install(
         0x48,
         0xc7,
         6,
-        3,
+        permissions,
         0x70,
         0,
         0,
@@ -183,6 +194,153 @@ public machine install(
         0xf4,
         0xf4
     ];
-    _ = |slice|::copy_bytes_range(@code[..], rom, 0u64, 0xd200u64, code.length);
     _ = |slice|::copy_bytes_range(@handler[..], rom, 0u64, 0xd100u64, handler.length);
+}
+
+// Keep smoke.prepare's IRETQ and DPL3 code, data and stack descriptors.
+// The ring 3 program can neither read the leaf entries nor write COM1.
+// Report after each retry through an interrupt gate on the TSS stack.
+public machine install_user(
+    rom: @mutable [u8]
+)
+    requires rom.length == 65536u64
+    reaches none
+{
+    // The same data page also backs the top of the user stack. The
+    // probes stay near its bottom, away from CALL's return address.
+    |bytes|::store_u64_le(rom, 0x5000u64, 0x7003u64);
+    |bytes|::store_u64_le(rom, 0x5008u64, 0x7005u64);
+    |bytes|::store_u64_le(rom, 0x5010u64, 0x8000_0000_0000_7005u64);
+    |bytes|::store_u64_le(rom, 0xa810u64, 0x0000_ee00_0008_d040u64);
+    let user: [u8; 91] = [
+        0xba,
+        0xf8,
+        3,
+        0,
+        0,
+        // Read a present supervisor leaf at 0x8000200080.
+        0x48,
+        0xbf,
+        0x80,
+        0,
+        0x20,
+        0,
+        0x80,
+        0,
+        0,
+        0,
+        0xbe,
+        0,
+        0x50,
+        0,
+        0,
+        0xbb,
+        5,
+        0,
+        0,
+        0,
+        0x48,
+        0x8d,
+        0x2d,
+        0,
+        0,
+        0,
+        0,
+        0x8a,
+        7,
+        0xcd,
+        0x80,
+        // Read the user alias, write it and observe through the first.
+        0x48,
+        0x81,
+        0xc7,
+        0,
+        0x10,
+        0,
+        0,
+        0x83,
+        0xc6,
+        8,
+        0x8a,
+        7,
+        0xb3,
+        7,
+        0x48,
+        0x8d,
+        0x2d,
+        0,
+        0,
+        0,
+        0,
+        0xc6,
+        7,
+        0x57,
+        0x8a,
+        0x87,
+        0,
+        0xf0,
+        0xff,
+        0xff,
+        0xcd,
+        0x80,
+        // Fetch from 0x8000202000. Preserve all the high address bits.
+        0x48,
+        0x81,
+        0xc7,
+        0x80,
+        0x0f,
+        0,
+        0,
+        0x83,
+        0xc6,
+        8,
+        0xb3,
+        0x15,
+        0x48,
+        0x89,
+        0xfd,
+        0xff,
+        0xd7,
+        0xcd,
+        0x80,
+        0xcd,
+        0x81,
+        0x0f,
+        0x0b
+    ];
+    let report: [u8; 27] = [
+        // The caller must be back in user CS after the repair.
+        0x48,
+        0x83,
+        0x7c,
+        0x24,
+        8,
+        0x2b,
+        0x75,
+        11,
+        0xee,
+        0x8a,
+        6,
+        0xc0,
+        0xe8,
+        5,
+        4,
+        0x30,
+        0xee,
+        0x48,
+        0xcf,
+        0xb0,
+        0x21,
+        0xee,
+        0xb0,
+        0x11,
+        0xe6,
+        0xf4,
+        0xf4
+    ];
+    let success: [u8; 5] = [0xb0, 0x10, 0xe6, 0xf4, 0xf4];
+    _ = |slice|::copy_bytes_range(@user[..], rom, 0u64, 0x6000u64, user.length);
+    _ = |slice|::copy_bytes_range(@report[..], rom, 0u64, 0xd000u64, report.length);
+    _ = |slice|::copy_bytes_range(@success[..], rom, 0u64, 0xd040u64, success.length);
+    repair(rom, 7u8)
 }

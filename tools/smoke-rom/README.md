@@ -203,3 +203,31 @@ As a negative control, changing the expected write error from 3 to 1
 at ROM offset `0xd22f` produced `0R1!` on both machines. QEMU returned
 35 and OsEmu reported an unhandled write of 0x11 to port 0xf4.
 See [fault checkpoint replay](../cpu-replay/#fault-checkpoint-replay).
+
+## Retry from ring 3
+
+Repeat the supervisor comparison with `--userfault` and expect
+`5R17W3EX1`. This variant reuses the original IRETQ bootstrap and
+user stack. Three user accesses fault in sequence. The handler
+checks the full 64-bit address in CR2, the interrupted RIP and the
+error word before authorizing the retry. INT 80h reports the result
+from the TSS stack and verifies the saved user CS is 0x2b. Both
+serial output and the debug exit happen in ring 0.
+
+| CR2 | Reason | Error | Serial |
+| --- | --- | ---: | --- |
+| 0x8000200080 | Supervisor leaf read at CPL 3 | 5 | `5R1` |
+| 0x8000201080 | Write to a read-only user leaf | 7 | `7W3` |
+| 0x8000202000 | Instruction fetch from an NX user leaf | 21 | `EX1` |
+
+The error character is the error word plus ASCII '0'. QEMU TCG
+10.0.13 returned 33. OsEmu with Silicon 96d8c0f returned 0 after
+131 retired instructions. The ROM SHA-256 was
+`93076131620a92cc15bbcb3899f0b6395bcc3729ab3a7b7917d4040e4d0208b9`.
+
+As a negative control, replace the REX.W prefix at offset `0x6050`
+with NOP in a disposable ROM. This truncates the expected RIP to
+`0x202000`. TCG and OsEmu both printed `5R17W3!` and wrote 0x11 to
+the debug exit port. The high bits of the actual fault address were
+still present in CR2. Run the [user replay](../cpu-replay/#check-user-mode-returns)
+with the unmodified image.

@@ -2328,3 +2328,16 @@ permissions and interrupt delivery during retries separately.
 The emitter test and four replay tool comparisons passed on Psi and
 native. The original protected, long-mode, phased and update ROMs
 also passed the replay tool with the default and profiled runners.
+
+### User page permissions and privilege transitions
+
+The [ring 3 ROM](../tools/smoke-rom/#retry-from-ring-3) matched QEMU
+TCG 10.0.13 for the three permission faults. Both runners rejected
+a truncated expected RIP at the instruction fetch. All ten
+[user cuts](../tools/cpu-replay/#check-user-mode-returns) and the nine
+adjacent restores on each side passed against the same single-step
+and profile controls as the supervisor test. Substituting the supervisor
+ROM in the user test failed at step 14379 on the CPU state check.
+Two emitter and four replay tests passed in Psi and native modes.
+Both supervisor and user ROMs passed on the single-step and default
+builds. The six original replay workloads still passed.

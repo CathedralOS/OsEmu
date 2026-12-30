@@ -104,6 +104,7 @@ machine sweep(
 }
 
 machine fault_sweep(
+    user: bool8,
     rom: @[u8],
     i: u64,
     saved: @mutable [u8],
@@ -116,7 +117,7 @@ machine fault_sweep(
     terminates?
     reaches |proc|::StandardError + |launch|::ProgramLaunch
 {
-    let cut: |fault|::Cut = |fault|::point(i);
+    let cut: |fault|::Cut = |fault|::point(i, user);
     let plan: @[u8] = |fault|::plan(cut.step);
     let boot: [@[u8]; 2] = ["--ram=128", plan];
     let size: u64 = blocks? pair(rom, rom, @boot[..], cut.step, cut.recent, direct, other);
@@ -125,7 +126,7 @@ machine fault_sweep(
         size < direct.length && !|fault|::matches(@direct[..size], cut) -> fail("unexpected fault RIP or retirement count"),
         i == 0u64 -> true,
         i > 0u64 && n > 0u64 && n < saved.length -> {
-            let delta: u64 = cut.step -% |fault|::point(i - 1u64).step;
+            let delta: u64 = cut.step -% |fault|::point(i - 1u64, user).step;
             let load: [@[u8]; 3] = ["--ram=128", "--load", |fault|::plan(delta)];
             let a: u64 = blocks? |capture|::run(true, @saved[..n], @load[..], other);
             let left: bool8 = |check|::equal(@$direct, size, @$other, a);
@@ -138,7 +139,7 @@ machine fault_sweep(
     transition {
         !matched -> fail(plan),
         !retained -> fail("cannot retain checkpoint"),
-        i + 1u64 < |fault|::COUNT -> blocks? fault_sweep(rom, i + 1u64, saved, size, direct, other),
+        i + 1u64 < |fault|::COUNT -> blocks? fault_sweep(user, rom, i + 1u64, saved, size, direct, other),
         _ -> true
     }
 }
@@ -149,9 +150,14 @@ const SLOT: u64 = 8388609u64;
 const TWO: u64 = 16777218u64;
 const TOTAL: u64 = 25165827u64;
 
+data Schedule {
+    case Loop(marker: u64);
+    case Fault(user: bool8);
+}
+
 machine workload(
     path: @[u8] in |paths|::Path,
-    marker: u64,
+    schedule: Schedule,
     buffer: @mutable [u8]
 ) -> bool8
     requires buffer.length >= TOTAL
@@ -162,9 +168,11 @@ machine workload(
     mutable rom: [u8; 65537];
     let read: |fs|::IoResult = blocks? |fs|::Filesystem::read_all(path, @mutable rom[..], 65537u64);
     // The fault schedule starts before the first byte of serial output.
-    let ok: bool8 = read in |fs|::IoResult::Ok && read.count == 65536u64 && match marker == 0u64 {
-        true -> blocks? fault_sweep(@rom[..65536], 0u64, @mutable buffer[..SLOT], 0u64, @mutable buffer[SLOT..TWO], @mutable buffer[TWO..TOTAL]),
-        false -> blocks? sweep(@rom[..65536], marker, 999999u64, @mutable buffer[..SLOT], @mutable buffer[SLOT..TWO], @mutable buffer[TWO..TOTAL])
+    let ok: bool8 = read in |fs|::IoResult::Ok && read.count == 65536u64 && match schedule {
+        Schedule::Fault { user } ->
+            blocks? fault_sweep(user, @rom[..65536], 0u64, @mutable buffer[..SLOT], 0u64, @mutable buffer[SLOT..TWO], @mutable buffer[TWO..TOTAL]),
+        Schedule::Loop { marker } ->
+            blocks? sweep(@rom[..65536], marker, 999999u64, @mutable buffer[..SLOT], @mutable buffer[SLOT..TWO], @mutable buffer[TWO..TOTAL])
     };
     match ok {
         true -> |console|::Console::write_line(path),
@@ -183,10 +191,11 @@ public machine main()
     let update: bool8 = mode in |args|::ArgumentRead::Ok && mode.length == 8u64 && |slice|::bytes_equal(@flag[..], "--update");
     let phases: bool8 = mode in |args|::ArgumentRead::Ok && mode.length == 8u64 && |slice|::bytes_equal(@flag[..], "--phases");
     let faults: bool8 = mode in |args|::ArgumentRead::Ok && mode.length == 8u64 && |slice|::bytes_equal(@flag[..], "--faults");
+    let user: bool8 = mode in |args|::ArgumentRead::Ok && mode.length == 8u64 && |slice|::bytes_equal(@flag[..], "--userpf");
     let end: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2u64, @mutable flag[..]);
-    let valid: bool8 = mode in |args|::ArgumentRead::End || (phases || update || faults) && end in |args|::ArgumentRead::End;
+    let valid: bool8 = mode in |args|::ArgumentRead::End || (phases || update || faults || user) && end in |args|::ArgumentRead::End;
     let ok: bool8 = match valid {
-        false -> fail("usage: cpu_replay [--phases|--update|--faults]"),
+        false -> fail("usage: cpu_replay [--phases|--update|--faults|--userpf]"),
         true ->
             match |pages|::allocate_bytes(TOTAL) {
                 |pages|::ZeroedAllocation::<u8>::Failed -> fail("checkpoint allocation failed"),
@@ -195,17 +204,18 @@ public machine main()
                     let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buf);
                     let passed: bool8 = match {
                         data.length < TOTAL -> false,
-                        faults -> blocks? workload("build/cpu-replay/fault64.rom" as + |paths|::Path, 0u64, data),
-                        update -> blocks? workload("build/cpu-bench/update64.rom" as + |paths|::Path, |check|::PHASES, data),
-                        phases -> blocks? workload("build/cpu-bench/phases64.rom" as + |paths|::Path, |check|::PHASES, data),
+                        user -> blocks? workload("build/cpu-replay/userfault.rom" as + |paths|::Path, Schedule::Fault { user: true }, data),
+                        faults -> blocks? workload("build/cpu-replay/fault64.rom" as + |paths|::Path, Schedule::Fault { user: false }, data),
+                        update -> blocks? workload("build/cpu-bench/update64.rom" as + |paths|::Path, Schedule::Loop { marker: |check|::PHASES }, data),
+                        phases -> blocks? workload("build/cpu-bench/phases64.rom" as + |paths|::Path, Schedule::Loop { marker: |check|::PHASES }, data),
                         _ ->
-                            (blocks? workload("build/cpu-bench/cpu.rom" as + |paths|::Path, 67u64, data)) && (blocks? workload(
+                            (blocks? workload("build/cpu-bench/cpu.rom" as + |paths|::Path, Schedule::Loop { marker: 67u64 }, data)) && (blocks? workload(
                                 "build/cpu-bench/mem.rom" as + |paths|::Path,
-                                77u64,
+                                Schedule::Loop { marker: 77u64 },
                                 data
-                            )) && (blocks? workload("build/cpu-bench/cpu64.rom" as + |paths|::Path, 67u64, data)) && (blocks? workload(
+                            )) && (blocks? workload("build/cpu-bench/cpu64.rom" as + |paths|::Path, Schedule::Loop { marker: 67u64 }, data)) && (blocks? workload(
                                 "build/cpu-bench/mem64.rom" as + |paths|::Path,
-                                77u64,
+                                Schedule::Loop { marker: 77u64 },
                                 data
                             ))
                     };

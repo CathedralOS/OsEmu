@@ -2854,3 +2854,47 @@ and `581d79b26f4d90904328370f139383db547f0d54d330d12ddaf3d0949ed3672c`.
 The four original ROMs also passed on that pair. Substituting the
 post-drag frame for the terminal response failed at `quick.ppm`
 with status 1. Compare presentation latency against TCG next.
+
+### REP MOVSD in the live desktop
+
+Use the [two shorter mouse movements](alpine-x11.md#compare-the-desktop-against-qemu-tcg)
+from the focused terminal response. Start at `quick.osfc`. Use
+`--save-at` with the same 95,000,000-step plan in place of `--frame`,
+plus `--progress=1000000`. Release Omega 67a11e155d7, OsEmu 5e147e5
+and Silicon 9bc184d are the source baselines. The comparison runner
+used the unchanged reset path with Silicon 7b79247.
+
+One baseline run with `--profile` sampled 1,456 step boundaries.
+Two REP MOVSB sites accounted for at least 269 samples and one kernel
+REP MOVSD site for at least 93 across three address spaces. At step
+12,000,000 the latter still had 263 dwords to copy. The candidate
+admits disjoint forward copies from ordinary RAM into RAM or the
+linear PCI framebuffer. It charges time per dword, stops before an
+element crossing either page boundary and consults live PCI routing.
+
+Pin each reset process to CPU 4. Run AB, BA, AB, BA, AB, BA with
+the earlier build as A and discard the first pair. Wall time includes
+process launch, restore, ISO checking and writing a roughly 200 MiB
+OSFC to tmpfs. Builds and guests were active. The host registered
+1,639 throttled periods. Each cell is in seconds.
+
+| Pair | Earlier wall | Candidate wall | Earlier user | Candidate user |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 14.192 | 12.815 | 9.457 | 8.547 |
+| 2 | 13.074 | 11.626 | 9.173 | 8.122 |
+| 3 | 13.916 | 11.783 | 9.378 | 8.213 |
+| 4 | 13.550 | 12.578 | 9.457 | 8.250 |
+| 5 | 14.255 | 12.940 | 9.559 | 8.732 |
+| Median | 13.916 | 12.578 | 9.457 | 8.250 |
+
+Median elapsed time fell 9.6% and user time fell 12.8%. Every run
+including warm-up matched the 95 progress samples and complete OSFC.
+The [single-step control](#large-data-translations) also matched,
+with checkpoint SHA-256
+`98e0ea52413af3f521351afb18b1d70a121dd7407ccddecf4e5a4b706de97bda`.
+The TCG comparison above is visual. It gives no timing ratio.
+
+Silicon a4ce3b3 passed 412 native/Psi comparisons. All 145 PC tests
+passed, including live BAR changes, unaligned boundaries, overlap
+and retirement checks. The candidate repeated both X11 replay
+stages and the four original CPU ROMs against the previous runner.

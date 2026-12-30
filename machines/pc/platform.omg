@@ -595,6 +595,102 @@ machine clock_room<'m>(
     board.deferred != 0u64 && (board.local.tpr >> 4u8) == priority && clocks > 0u64 && clocks <= 4096u64 -| board.deferred
 }
 
+// The first attempt is charged. Both complete spans must stay in
+// ordinary low RAM with no physical overlap or bus observers.
+machine copy_ordinary<'m>(
+    board: @mutable System<'m>,
+    priority: u8,
+    source: u64,
+    destination: u64,
+    clocks: u64,
+    count: u64
+) -> bool8
+    reaches none
+{
+    let size: u64 = board.memory.ram.data_bytes.length;
+    let copied: bool8 = match clocks >= 8u64 && count >= 8u64 && count <= 4096u64 && clock_room(@$board, priority, clocks - 1u64) && board.memory.ram.base == 0u64
+            && source <= size && destination <= size && count <= size - source && count <= size - destination && (source -| destination >= count
+            || destination -| source >= count) && ordinary(@$board, source +% count -% 8u64) && ordinary(@$board, destination +% count -% 8u64)
+            && source >= 0x100000u64 && destination >= 0x100000u64 {
+        true -> {
+            transfer(board.memory.ram.data_bytes, source, destination, count);
+            board.deferred = board.deferred +% (clocks -% 1u64);
+            true
+        },
+        false -> false
+    };
+    copied
+
+    machine transfer(
+        bytes: @mutable [u8],
+        source: u64,
+        destination: u64,
+        left: u64
+    )
+        terminates by left
+        reaches none
+    {
+        // The spans are disjoint. Overlap the last two qwords
+        // within each span to cover a non-multiple of eight.
+        let offset: u64 = left -| 8u64;
+        let from: u64 = source +% offset;
+        let to: u64 = destination +% offset;
+        match bytes.length >= 8u64 && from <= bytes.length - 8u64 && to <= bytes.length - 8u64 {
+            true -> {
+                let word: u64 = |bytes|::load_u64_le(@bytes[..], from);
+                |bytes|::store_u64_le(bytes, to, word);
+            },
+            false -> {}
+        };
+        transition left > 8u64 {
+            true -> transfer(bytes, source, destination, left - 8u64),
+            false -> {}
+        }
+    }
+}
+
+// Only the high linear PCI aperture has plain byte storage. Keep the
+// legacy bank, MMIO registers, APICs and any partial overlap on the bus.
+machine copy_framebuffer<'m>(
+    board: @mutable System<'m>,
+    priority: u8,
+    source: u64,
+    destination: u64,
+    count: u64
+) -> bool8
+    reaches none
+{
+    let size: u64 = count <<% 2u64;
+    let base: u64 = board.video.framebuffer;
+    let at: u64 = destination -% base;
+    let cap: u64 = board.video.capacity;
+    let mmio: u64 = board.video.mmio;
+    let allowed: bool8 = count >= 8u64 && count <= 1024u64 && clock_room(@$board, priority, count - 1u64) && board.memory.ram.base == 0u64 && source >= 0x100000u64
+        && source < |physical|::LOW_END && ordinary(@$board, source +% size -% 8u64) && (board.video.command & 2u32) != 0u32 && base >= |physical|::LOW_END
+        && destination >= base && destination <= |ioapic|::BASE -% size && cap <= board.vram.length && at <= cap && size <= cap - at && (mmio == 0u64
+        || destination +% size <= mmio || destination -| mmio >= |vga|::MMIO_BYTES);
+    let copied: bool8 = allowed && transfer(board.memory.ram.data_bytes, board.vram, source, at, size);
+    match copied {
+        true -> {
+            board.deferred = board.deferred +% (count -% 1u64);
+        },
+        false -> {}
+    };
+    copied
+
+    machine transfer(
+        ram: @mutable [u8],
+        vram: @mutable [u8],
+        offset: u64,
+        target: u64,
+        length: u64
+    ) -> bool8
+        reaches none
+    {
+        |slice|::copy_bytes_range(@ram[..], vram, offset, target, length)
+    }
+}
+
 // A subclock decrements a timer at most once. Hand a possible expiry,
 // a queued vector or a priority change back to normal arbitration.
 Clock<'m> satisfies |cpu|::WindowClock<System<'m>> {
@@ -626,8 +722,6 @@ Clock<'m> satisfies |cpu|::WindowClock<System<'m>> {
         result
     }
 
-    // The first attempt is charged. Both complete spans must stay in
-    // ordinary low RAM with no physical overlap or bus observers.
     machine repeat_copy(
         board: @mutable System<'m>,
         priority: u8,
@@ -637,45 +731,22 @@ Clock<'m> satisfies |cpu|::WindowClock<System<'m>> {
     ) -> bool8
         reaches none
     {
-        let size: u64 = board.memory.ram.data_bytes.length;
-        let copied: bool8 = match count >= 8u64 && count <= 4096u64 && clock_room(@$board, priority, count - 1u64) && board.memory.ram.base == 0u64
-                && source <= size && destination <= size && count <= size - source && count <= size - destination && (source -| destination >= count
-                || destination -| source >= count) && ordinary(@$board, source +% count -% 8u64) && ordinary(@$board, destination +% count -% 8u64)
-                && source >= 0x100000u64 && destination >= 0x100000u64 {
-            true -> {
-                transfer(board.memory.ram.data_bytes, source, destination, count);
-                board.deferred = board.deferred +% (count -% 1u64);
-                true
-            },
-            false -> false
-        };
-        copied
+        copy_ordinary(board, priority, source, destination, count, count)
+    }
 
-        machine transfer(
-            bytes: @mutable [u8],
-            source: u64,
-            destination: u64,
-            left: u64
-        )
-            terminates by left
-            reaches none
-        {
-            // The spans are disjoint. Overlap the last two qwords
-            // within each span to cover a non-multiple of eight.
-            let offset: u64 = left -| 8u64;
-            let from: u64 = source +% offset;
-            let to: u64 = destination +% offset;
-            match bytes.length >= 8u64 && from <= bytes.length - 8u64 && to <= bytes.length - 8u64 {
-                true -> {
-                    let word: u64 = |bytes|::load_u64_le(@bytes[..], from);
-                    |bytes|::store_u64_le(bytes, to, word);
-                },
-                false -> {}
-            };
-            transition left > 8u64 {
-                true -> transfer(bytes, source, destination, left - 8u64),
-                false -> {}
-            }
+    machine repeat_dwords(
+        board: @mutable System<'m>,
+        priority: u8,
+        source: u64,
+        destination: u64,
+        count: u64
+    ) -> bool8
+        reaches none
+    {
+        transition {
+            count > 1024u64 -> false,
+            destination >= |physical|::LOW_END -> copy_framebuffer(board, priority, source, destination, count),
+            _ -> copy_ordinary(board, priority, source, destination, count, count <<% 2u64)
         }
     }
 

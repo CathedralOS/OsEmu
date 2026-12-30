@@ -1965,13 +1965,21 @@ machine prepare_repeat_copy<'m>(
     board: @mutable |pc|::Pc,
     system: @mutable |cold|::System<'m>,
     source: u64,
-    destination: u64
+    destination: u64,
+    dwords: bool8
 )
     crashes? Trap
 {
     write_mmio(system, 0u64, 0x1003u64);
     write_mmio(system, 0x1000u64, 0x83u64);
-    write_mmio(system, 0x100000u64, 0x310FA4F3u64);
+    write_mmio(
+        system,
+        0x100000u64,
+        match dwords {
+            true -> 0x310FA5F3u64,
+            false -> 0x310FA4F3u64
+        }
+    );
     write_mmio(system, 0x100004u64, 0xF4u64);
     board.processor.rip = 0x100000u64;
     board.processor.gpr[1] = 84u64;
@@ -1994,7 +2002,7 @@ machine test_repeat_copy_pit_and_tsc()
     mutable board: |pc|::Pc = |pc|::power_on();
     write_mmio(@mutable system, 0x10113Cu64, 0x44332211u64);
     write_mmio(@mutable system, 0x101150u64, 0x88776655u64);
-    prepare_repeat_copy(@mutable board, @mutable system, 0x101100u64, 0x101000u64);
+    prepare_repeat_copy(@mutable board, @mutable system, 0x101100u64, 0x101000u64, false);
     let edge: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 100u64);
     expect(edge.steps == 62u64 && board.processor.retired == 0u64 && board.processor.gpr[1] == 21u64);
     expect(board.processor.rip == 0x100000u64 && board.phase == 63u8 && |cpu|::timestamp(@board.processor) == 63u64);
@@ -2017,7 +2025,7 @@ machine test_repeat_copy_page_and_clock_grant()
     mutable bank: [|code_cache|::Entry; 32];
     write_mmio(@mutable system, 0x100ffcu64, 0x44332211u64);
     write_mmio(@mutable system, 0x101000u64, 0x88776655u64);
-    prepare_repeat_copy(@mutable board, @mutable system, 0x100f10u64, 0x101200u64);
+    prepare_repeat_copy(@mutable board, @mutable system, 0x100f10u64, 0x101200u64, false);
     board.processor.gpr[1] = 300u64;
     board.devices.pit.system.period = 64u64;
     board.devices.pit.system.reload = 64u64;
@@ -2044,7 +2052,7 @@ machine test_repeat_copy_forward_overlap()
     system.memory.ram = |mem|::Ram { base: 0u64, data_bytes: @mutable low.ram[..] };
     mutable board: |pc|::Pc = |pc|::power_on();
     write_mmio(@mutable system, 0x101000u64, 0x44332211u64);
-    prepare_repeat_copy(@mutable board, @mutable system, 0x101000u64, 0x101001u64);
+    prepare_repeat_copy(@mutable board, @mutable system, 0x101000u64, 0x101001u64, false);
     _ = |cold|::active_slice(@mutable board, @mutable system, 24u64);
     expect(board.processor.gpr[1] == 59u64);
     expect(|cold|::read(@mutable system, transaction(0x101016u64, |bus|::BusWidth::Word32)).value == 0x11111111u64);
@@ -2869,4 +2877,106 @@ machine test_bootstrap_page()
     expect(!|cold|::bootstrap_page(@system, 0x100000u64));
     system.video.command = 0u32;
     expect(|cold|::bootstrap_page(@system, 0x100000u64));
+}
+
+machine test_rep_movsd_clips_before_split_element()
+    satisfies BusTests::run
+{
+    mutable low: LowPages = LowPages { .. };
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    system.memory.ram = |mem|::Ram { base: 0u64, data_bytes: @mutable low.ram[..] };
+    mutable board: |pc|::Pc = |pc|::power_on();
+    mutable bank: [|code_cache|::Entry; 32];
+    write_mmio(@mutable system, 0x100ff9u64, 0x44332211u64);
+    write_mmio(@mutable system, 0x100ffdu64, 0x88776655u64);
+    prepare_repeat_copy(@mutable board, @mutable system, 0x100f11u64, 0x101200u64, true);
+    // One element was already copied. Only 58 more fit before the
+    // source straddles the boundary, even on this large mapping.
+    let first: |pc|::Advance = |cold|::active_cached(@mutable board, @mutable system, 512u64, @mutable bank[..]);
+    expect(first.steps == 58u64 && board.phase == 59u8 && board.processor.gpr[1] == 25u64);
+    expect(board.processor.gpr[6] == 0x100ffdu64 && board.processor.gpr[7] == 0x1012ecu64);
+    expect(board.processor.rep_progress && board.processor.retired == 0u64 && |cpu|::timestamp(@board.processor) == 59u64);
+    expect(|cold|::read(@mutable system, transaction(0x1012e8u64, |bus|::BusWidth::Doubleword64)).value == 0x44332211u64);
+    let scalar: |pc|::Advance = |cold|::active_slice(@mutable board, @mutable system, 1u64);
+    expect(scalar.steps == 1u64 && board.processor.gpr[1] == 24u64 && board.processor.gpr[6] == 0x101001u64);
+    expect(|cold|::read(@mutable system, transaction(0x1012ecu64, |bus|::BusWidth::Word32)).value == 0x88776655u64);
+    let rest: |pc|::Advance = |cold|::active_cached(@mutable board, @mutable system, 512u64, @mutable bank[..]);
+    expect(rest.steps == 24u64 && !board.processor.rep_progress && board.processor.retired == 1u64);
+    expect(board.processor.rip == 0x100002u64 && |cpu|::timestamp(@board.processor) == 84u64);
+}
+
+machine test_rep_movsd_overlapping_byte_ranges()
+    satisfies BusTests::run
+{
+    mutable low: LowPages = LowPages { .. };
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    system.memory.ram = |mem|::Ram { base: 0u64, data_bytes: @mutable low.ram[..] };
+    mutable board: |pc|::Pc = |pc|::power_on();
+    write_mmio(@mutable system, 0x101004u64, 0x11223344u64);
+    // 24 attempts span 96 bytes. The second half must observe stores
+    // from the first half even though the displacement exceeds 24.
+    prepare_repeat_copy(@mutable board, @mutable system, 0x101000u64, 0x101030u64, true);
+    _ = |cold|::active_slice(@mutable board, @mutable system, 24u64);
+    expect(board.processor.gpr[1] == 59u64 && |cpu|::timestamp(@board.processor) == 25u64);
+    expect(|cold|::read(@mutable system, transaction(0x101064u64, |bus|::BusWidth::Word32)).value == 0x11223344u64);
+}
+
+machine test_rep_movsd_linear_framebuffer()
+    satisfies BusTests::run
+{
+    mutable low: LowPages = LowPages { .. };
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    system.memory.ram = |mem|::Ram { base: 0u64, data_bytes: @mutable low.ram[..] };
+    mutable board: |pc|::Pc = |pc|::power_on();
+    mutable bank: [|code_cache|::Entry; 32];
+    system.video.command = 2u32;
+    system.video.framebuffer = 0xc0000000u64;
+    write_mmio(@mutable system, 0x1018u64, 0xc0000083u64);
+    write_mmio(@mutable system, 0x101078u64, 0xa1b2c3d4u64);
+    write_mmio(@mutable system, 0x10107cu64, 0x55667788u64);
+    prepare_repeat_copy(@mutable board, @mutable system, 0x101000u64, 0xc0000f81u64, true);
+    let edge: |pc|::Advance = |cold|::active_cached(@mutable board, @mutable system, 512u64, @mutable bank[..]);
+    expect(edge.steps == 30u64 && board.processor.gpr[7] == 0xc0000ffdu64 && board.processor.gpr[1] == 53u64);
+    expect(system.vram.length > 0xffdu64 && system.vram[0xff9] == 0xd4u8 && system.vram[0xffc] == 0xa1u8 && system.vram[0xffd] == 0u8);
+    expect(board.processor.retired == 0u64 && |cpu|::timestamp(@board.processor) == 31u64 && system.deferred == 0u64);
+}
+
+machine reject_framebuffer(
+    registers: bool8
+)
+    crashes? Trap
+{
+    mutable low: LowPages = LowPages { .. };
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    system.memory.ram = |mem|::Ram { base: 0u64, data_bytes: @mutable low.ram[..] };
+    mutable board: |pc|::Pc = |pc|::power_on();
+    mutable bank: [|code_cache|::Entry; 32];
+    system.video.command = 2u32;
+    system.video.framebuffer = 0xc0000000u64;
+    write_mmio(@mutable system, 0x1018u64, 0xc0000083u64);
+    write_mmio(@mutable system, 0x101004u64, 0x44332211u64);
+    prepare_repeat_copy(@mutable board, @mutable system, 0x101000u64, 0xc0000000u64, true);
+    // Change the routing after the writable TLB entry has been filled.
+    match registers {
+        true -> {
+            system.video.mmio = 0xc0000000u64;
+        },
+        false -> {
+            system.video.command = 0u32;
+        }
+    };
+    let fault: |pc|::Advance = |cold|::active_cached(@mutable board, @mutable system, 512u64, @mutable bank[..]);
+    expect(fault.steps == 1u64 && fault.event in |pc|::Event::Stop && fault.event.reason in |cpu|::Exit::BusFault);
+    expect(system.vram.length > 4u64 && system.vram[4] == 0u8 && board.processor.gpr[1] == 83u64 && board.processor.gpr[7] == 0xc0000004u64);
+}
+
+machine test_rep_movsd_live_video_routing()
+    satisfies BusTests::run
+{
+    reject_framebuffer(true);
+    reject_framebuffer(false);
 }

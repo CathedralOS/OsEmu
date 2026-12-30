@@ -983,6 +983,28 @@ writer. Retrain on the same records. The OSFC, disk and adjusted
 logs matched again. Coverage fell to 23,108,018 steps in 4,167,504
 calls. Keep the existing selector. This variant was not timed.
 
+### Curtin post-installation hooks
+
+From fast331 run another 120,000,000,000 steps with the same media,
+TSC and disk settings. Use separate output files for fast451.
+The saved step was 451,120,000,000. The primary had 15,025 allocated
+pages. PIIX DMA counters were 4,105,847,934 bytes read, 1,038,090,240
+written and zero errors. Use the [mapped loader](installer-menu.md#map-a-checkpoint)
+at 978c0dd with Silicon 2d485aa to check the screen. Expect status 1
+and budget exhaustion.
+
+```bash
+"$RUN" --ram=3072 --load --frame=1 --load-osad="$D/fast451.osad" \
+  --map-osfc="$D/fast451.osfc" --map-iso "$ISO" \
+  >"$D/fast451.ppm" 2>"$D/fast451-frame.log"
+```
+
+The one-step PPM SHA-256 was
+`d9cdfc83287cf392144f17eec9d16acef9a234b689431277e5fb4cfeb36a2ece`.
+The console had advanced from extraction to Curtin's curthooks
+stage, showing iSCSI, mdadm, NVMe and kernel setup. This checkpoint
+does not establish that installation finished or that the target boots.
+
 ### QEMU seed control
 
 On QEMU, use `sendkey ret` at the menu and `sendkey alt-f2` after

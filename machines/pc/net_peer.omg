@@ -4,6 +4,8 @@
 use {omega}/language/core/collections/slice.omg;
 use dhcp.omg;
 use dns.omg;
+use internet.omg;
+use ipv6.omg;
 
 const GUEST_MAC: [u8; 6] = [2, 0, 0, 0, 0, 1];
 const PEER_MAC: [u8; 6] = [2, 0, 0, 0, 0, 2];
@@ -17,41 +19,7 @@ public machine checksum(
 ) -> u16
     reaches none
 {
-    seeded(data, 0u32)
-}
-
-machine seeded(
-    data: @[u8],
-    seed: u32
-) -> u16
-    reaches none
-{
-    fold(data, 0u64, seed)
-
-    machine fold(
-        data: @[u8],
-        offset: u64,
-        sum: u32
-    ) -> u16
-        requires offset <= data.length
-        terminates by data.length - offset
-        reaches none
-    {
-        let byte: u32 = match offset < data.length {
-            true -> data[offset] as u32,
-            false -> 0u32
-        };
-        let word: u32 = match (offset & 1u64) == 0u64 {
-            true -> byte <<% 8u32,
-            false -> byte
-        };
-        let part: u32 = sum +% word;
-        let updated: u32 = (part & 65535u32) +% (part >> 16u32);
-        transition {
-            offset == data.length -> ((updated ^ 65535u32) & 65535u32) as u16,
-            _ -> fold(data, offset + 1u64, updated)
-        }
-    }
+    |internet|::checksum(data)
 }
 
 // Add the IPv4 pseudo-header without copying the payload.
@@ -64,7 +32,7 @@ public machine udp_checksum(
     reaches none
 {
     let addresses: u32 = (checksum(@ip[12..20]) ^ 65535u16) as u32;
-    seeded(udp, addresses +% 17u32 +% (udp.length & 65535u64) as u32)
+    |internet|::seeded(udp, addresses +% 17u32 +% (udp.length & 65535u64) as u32)
 }
 
 machine datagram(
@@ -208,7 +176,7 @@ machine echo(
 
 // Transform a drained frame in place, returning the number of reply
 // bytes. Unknown or malformed frames are ignored without mutation.
-public machine reply(
+machine ipv4_reply(
     packet: @mutable [u8],
     received: u64
 ) -> u64
@@ -248,4 +216,16 @@ public machine reply(
         false -> 0u64
     };
     padded
+}
+
+public machine reply(
+    packet: @mutable [u8],
+    received: u64
+) -> u64
+    reaches none
+{
+    transition received >= 62u64 && received <= packet.length && packet[12] == 0x86u8 && packet[13] == 0xddu8 {
+        true -> |ipv6|::reply(packet, received, @GUEST_MAC[..], @PEER_MAC[..]),
+        false -> ipv4_reply(packet, received)
+    }
 }

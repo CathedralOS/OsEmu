@@ -1,4 +1,4 @@
-# An isolated Ethernet link for a Linux guest
+# An isolated Ethernet link for a PC guest
 
 Use `--net-shell=COMMAND` on direct Linux or `--net` on a cold firmware
 boot to attach a
@@ -20,7 +20,25 @@ echo requests from the guest for those addresses. It checks the
 IPv4 and ICMP checksums, rejects fragments and IP options, and
 returns the identifier, sequence and payload. It also handles DHCPv4,
 [local DNS](#resolve-the-two-endpoints) and UDP echo for this single interface.
-Other traffic, including IPv6, is ignored. There is no default route.
+The peer also answers [link-local IPv6](#check-link-local-ipv6) requests.
+Other traffic is ignored. There is no default route.
+
+## Check link-local IPv6
+
+Enable IPv6 on the guest interface and wait for address configuration.
+Ping `fe80::1` with an interface scope, for example `ping -6 -c 2 fe80::1%eth0`
+on Linux. See the [installed FreeBSD test](freebsd-disk.md#link-local-ipv6)
+for VirtIO and checkpoint instructions.
+
+The peer accepts a guest unicast address on `fe80::/64` and checks
+the Ethernet source, IPv6 destination, length and ICMPv6 checksum.
+It answers unicast echo requests with up to 1,452 bytes of data.
+Neighbor solicitations must target the peer at hop limit 255.
+Multicast discovery requires the guest source link-layer option.
+A unicast probe may omit it. Duplicate address detection uses the
+unspecified source with no option and gets an unsolicited advertisement
+to all nodes. There are no router advertisements, extension headers,
+fragment reassembly or IPv6 transport services.
 
 ## Check UDP payload delivery
 

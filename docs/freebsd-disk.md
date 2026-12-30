@@ -690,3 +690,41 @@ The final SHA-256 values were
 for OSFC and
 `c3f5b88c2b6afe5e247da52171c9f7dd794d5da82a7fcc8539291614918a95e5`
 for OSAD.
+
+### Link-local IPv6
+
+Start again at `echo-full` with the two CPUs, VirtIO and the Bash
+`resume_net` helper above. FreeBSD starts with `IFDISABLED` on this
+interface. Clear it and allow duplicate address detection to finish.
+FreeBSD's [ping(8)](https://github.com/freebsd/freebsd-src/blob/releng/15.2/sbin/ping/ping.8)
+normally asks for fragmentation above the IPv6 minimum MTU. Use
+`-u` for unfragmented unicast at the Ethernet MTU. The isolated
+peer ignores fragments.
+
+```bash
+plan=$("$KEYS" 700000000 400000 'ifconfig vtnet0 inet6 -ifdisabled;sleep 2;ping6 -q -u -c 256 -i 0.01 -s 1452 -t 6 fe80::1%vtnet0;ndp -an' --compact --enter)
+resume_net "$RUN" echo-full full "$plan"
+resume_net "$RUN" echo-full cut "370000000,${plan#*,}"
+resume_net "$RUN" cut replay 330000000
+cmp "$D"/{full,replay}.osfc
+cmp "$D"/{full,replay}.osad
+cmp <(grep -E '^(progress|AP1 steps)' "$D/full.log") \
+    <(grep -hE '^(progress|AP1 steps)' "$D"/{cut,replay}.log)
+"$RUN" --ram=1024 --load --frame=1 --load-osad="$D/full.osad" \
+    <"$D/full.osfc" >"$D/full.ppm" 2>"$D/full-frame.log" || test "$?" = 1
+```
+
+With Silicon 738fc28 FreeBSD assigned itself `fe80::ff:fe00:1%vtnet0`
+and learned `02:00:00:00:00:02` for `fe80::1`. It received 256 of
+256 replies with 1,452 data bytes. A separate run with 1,232 bytes
+and no `-u` also received all 256. Each run advanced from 260 TX
+and 259 RX to 520 TX and 516 RX with zero misses. The additional
+257 received packets include a neighbor advertisement.
+
+The cut at 370 million steps showed 399 TX and 395 RX. All 70 paired
+CPU samples and both files matched at cumulative step 7,020,000,000.
+The final SHA-256 values were
+`dc38248b1b113417624aca8beca4df7c9bb447678cdb143920081153868934fb`
+for OSFC and
+`ca06dd872cb4c708d07865bacf5defa8583011b25789c7391e96998e6e74c709`
+for OSAD.

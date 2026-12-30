@@ -1,3 +1,4 @@
+use ipv6.omg;
 use net_peer.omg as peer;
 use net.omg;
 use net_state.omg;
@@ -551,4 +552,115 @@ machine udp_echo_mtu()
     check(|peer|::reply(@mutable p[..], 1514u64) == 1514u64);
     check(p[42] == 90u8 && p[1513] == 90u8 && p[35] == 7u8);
     check(|peer|::udp_checksum(@p[14..34], @p[34..1514]) == 0u16);
+}
+
+machine link_header(
+    p: @mutable [u8]
+)
+    requires p.length >= 62u64
+    reaches none
+{
+    |slice|::fill_bytes(p, 0u8);
+    p[0] = 2u8;
+    p[5] = 2u8;
+    p[6] = 2u8;
+    p[11] = 1u8;
+    p[12] = 0x86u8;
+    p[13] = 0xddu8;
+    p[14] = 0x60u8;
+    p[20] = 58u8;
+    p[21] = 255u8;
+    p[22] = 254u8;
+    p[23] = 128u8;
+    p[37] = 2u8;
+    p[38] = 254u8;
+    p[39] = 128u8;
+    p[53] = 1u8;
+}
+
+machine echo6_odd_and_full()
+    satisfies NetTests::run
+{
+    mutable p: [u8; 1514];
+    link_header(@mutable p[..]);
+    p[19] = 9u8;
+    let request: [u8; 9] = [128, 0, 0x75, 0x0a, 0x12, 0x34, 0x56, 0x78, 0xa5];
+    _ = |slice|::copy_bytes_range(@request[..], @mutable p[..], 0u64, 54u64, 9u64);
+    check(|peer|::reply(@mutable p[..], 62u64) == 0u64);
+    p[62] = 0xa4u8;
+    check(|peer|::reply(@mutable p[..], 63u64) == 0u64 && p[54] == 128u8);
+    p[62] = 0xa5u8;
+    check(|peer|::reply(@mutable p[..], 63u64) == 63u64);
+    check(p[54] == 129u8 && p[56] == 0x74u8 && p[57] == 10u8 && p[21] == 64u8 && p[37] == 1u8 && p[53] == 2u8);
+    check(|slice|::bytes_equal(@p[58..63], @request[4..]));
+    link_header(@mutable p[..]);
+    p[18] = 5u8;
+    p[19] = 180u8;
+    p[54] = 128u8;
+    p[1513] = 42u8;
+    seal6(@mutable p[..]);
+    p[20] = 44u8;
+    check(|peer|::reply(@mutable p[..], 1514u64) == 0u64);
+    p[20] = 58u8;
+    check(|peer|::reply(@mutable p[..], 1514u64) == 1514u64 && p[1513] == 42u8 && |ipv6|::checksum(@p[22..54], @p[54..]) == 0u16);
+}
+
+machine seal6(
+    p: @mutable [u8]
+)
+    requires p.length >= 62u64 && p.length <= 1514u64
+    reaches none
+{
+    p[56] = 0u8;
+    p[57] = 0u8;
+    let sum: u16 = |ipv6|::checksum(@p[22..54], @p[54..]);
+    p[56] = (sum >> 8u16) as u8;
+    p[57] = (sum & 255u16) as u8;
+}
+
+machine neighbor_discovery()
+    satisfies NetTests::run
+{
+    mutable p: [u8; 86];
+    link_header(@mutable p[..]);
+    p[0] = 51u8;
+    p[1] = 51u8;
+    p[2] = 255u8;
+    p[5] = 1u8;
+    p[19] = 32u8;
+    p[38] = 255u8;
+    p[39] = 2u8;
+    p[49] = 1u8;
+    p[50] = 255u8;
+    p[54] = 135u8;
+    p[62] = 254u8;
+    p[63] = 128u8;
+    p[77] = 1u8;
+    p[78] = 1u8;
+    p[79] = 1u8;
+    p[80] = 2u8;
+    p[85] = 1u8;
+    seal6(@mutable p[..]);
+    p[21] = 254u8;
+    check(|peer|::reply(@mutable p[..], 86u64) == 0u64);
+    p[21] = 255u8;
+    p[79] = 0u8;
+    seal6(@mutable p[..]);
+    let invalid: [u8; 86] = p;
+    check(|peer|::reply(@mutable p[..], 86u64) == 0u64 && |slice|::bytes_equal(@p[..], @invalid[..]));
+    p[79] = 1u8;
+    seal6(@mutable p[..]);
+    mutable dad: [u8; 86] = p;
+    check(|peer|::reply(@mutable p[..], 86u64) == 86u64);
+    check(p[5] == 1u8 && p[11] == 2u8 && p[54] == 136u8 && p[58] == 96u8 && p[78] == 2u8 && p[85] == 2u8);
+    check(|ipv6|::checksum(@p[22..54], @p[54..]) == 0u16);
+    |slice|::fill_bytes(@mutable dad[22..38], 0u8);
+    seal6(@mutable dad[..]);
+    check(|peer|::reply(@mutable dad[..], 86u64) == 0u64);
+    dad[19] = 24u8;
+    seal6(@mutable dad[..78]);
+    check(|peer|::reply(@mutable dad[..78], 78u64) == 0u64);
+    check(|peer|::reply(@mutable dad[..], 78u64) == 86u64);
+    check(dad[0] == 51u8 && dad[2] == 0u8 && dad[5] == 1u8 && dad[38] == 255u8 && dad[50] == 0u8 && dad[53] == 1u8 && dad[58] == 32u8);
+    check(|ipv6|::checksum(@dad[22..54], @dad[54..]) == 0u16);
 }

@@ -8,7 +8,8 @@ public const CONFIG_ADDRESS: u32 = 0x8000_2000u32;
 public const BASE: u16 = 0xC040u16;
 public const IRQ: u8 = 10u8;
 public const QUEUE_SIZE: u64 = |ring|::SIZE;
-public const FEATURES: u32 = 0x1_0021u32; // CSUM, MAC and STATUS
+public const EVENT_IDX: u32 = 0x2000_0000u32;
+public const FEATURES: u32 = 0x1_0021u32 | EVENT_IDX; // CSUM, MAC, STATUS and ring events
 
 public data Device {
     command: u32;
@@ -72,10 +73,22 @@ public machine inject(
     reaches none
 {
     let enabled: bool8 = ready(d);
+    let events: bool8 = (d.features & EVENT_IDX) != 0u32;
     transition {
         d.pair.broken -> |queues|::Delivery::Broken,
         !d.link || !enabled -> |queues|::Delivery::Disabled,
-        _ -> |queues|::receive(@mutable d.pair, ram, frame)
+        _ -> |queues|::receive(@mutable d.pair, ram, frame, events)
+    }
+}
+
+machine options_for(
+    features: u32
+) -> |queues|::Options
+    reaches none
+{
+    |queues|::Options {
+        offload: (features & 1u32) != 0u32,
+        events: (features & EVENT_IDX) != 0u32
     }
 }
 
@@ -88,9 +101,9 @@ public machine drain(
 {
     let result: |queues|::Result = |queues|::drain(@mutable d.pair, out);
     let up: bool8 = d.link;
-    let offload: bool8 = (d.features & 1u32) != 0u32;
+    let options: |queues|::Options = options_for(d.features);
     match result in |queues|::Result::Packet && d.pair.pending && ready(d) {
-        true -> |queues|::notify(@mutable d.pair, ram, up, offload),
+        true -> |queues|::notify(@mutable d.pair, ram, up, options),
         false -> {}
     };
     result
@@ -281,7 +294,7 @@ public machine write(
     let at: u32 = (port as u32) -% base(d);
     let selector: u16 = d.selector;
     let link: bool8 = d.link;
-    let offload: bool8 = (d.features & 1u32) != 0u32;
+    let options: |queues|::Options = options_for(d.features);
     match {
         !handled -> {},
         at == 18u32 && width == 1u8 && (value & 255u32) == 0u32 -> {
@@ -300,7 +313,7 @@ public machine write(
             d.selector = (value & 65535u32) as u16;
         },
         at == 8u32 && width == 4u8 && selector < 2u16 -> |queues|::select(@mutable d.pair, ram.length, selector, value),
-        at == 16u32 && width == 2u8 && (value & 65535u32) == 1u32 && ready(d) -> |queues|::notify(@mutable d.pair, ram, link, offload),
+        at == 16u32 && width == 2u8 && (value & 65535u32) == 1u32 && ready(d) -> |queues|::notify(@mutable d.pair, ram, link, options),
         _ -> {}
     };
     handled

@@ -25,7 +25,7 @@ banks. The mapping survives a transport reset.
 | Interrupt | INTA, `IRQ = 10` |
 | Hardware address | `02:00:00:00:00:01` |
 | Link | Up |
-| Features | CSUM, MAC and STATUS |
+| Features | CSUM, MAC, STATUS and EVENT_IDX |
 
 Route configuration cycles by function to `config_read` and
 `config_write`. Pass the byte offset within the function and access
@@ -39,7 +39,8 @@ After any access or external event, synchronize the board interrupt
 line to `interrupt(@device)`. The PCI command interrupt-disable bit
 masks the line without discarding pending ISR bits. Reading the ISR at
 BAR0+19 acknowledges both queue and configuration events. The available
-ring's NO_INTERRUPT bit suppresses queue interrupts. A transition through
+ring's NO_INTERRUPT bit suppresses queue interrupts unless the guest
+negotiates EVENT_IDX. A transition through
 `set_link(@mutable device, up)` signals a configuration interrupt when
 the driver has negotiated STATUS and is ready.
 
@@ -70,6 +71,17 @@ Each queue has 128 direct descriptors at PFN × 4096, the available
 ring at +2048 and the used ring at +4096. Sequence indices wrap at
 16 bits. Each frame uses a single chain and a ten-byte legacy header.
 The header and payload may occupy separate descriptors.
+
+With `VIRTIO_F_EVENT_IDX` (bit 29), each queue reads the little-endian
+`used_event` at queue offset 2308. Each completion publishes one entry,
+so it requests an interrupt exactly when the **old** 16-bit used index
+equals that threshold. Requests remain pending until acknowledged.
+For example, a threshold of zero skips the transition from 65535 to
+zero and selects the following completion. The device writes the new
+index to `avail_event` at offset 5124 to request the next kick. TX
+backpressure still resumes on FIFO drain. Both words live in guest
+RAM. A checkpoint retains the negotiated bit and queue counters in the
+network record. Without bit 29 the adapter leaves both words untouched.
 
 Negotiating `VIRTIO_NET_F_CSUM` enables transmit checksum completion.
 Set `VIRTIO_NET_HDR_F_NEEDS_CSUM` in header byte 0 and leave byte 1

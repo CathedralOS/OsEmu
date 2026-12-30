@@ -314,3 +314,52 @@ acknowledgment. They also exercise odd-length ICMP payloads, padding,
 incorrect checksums, truncated datagrams, fragments and missing RX
 buffers. DNS coverage includes DHCP option selection, mixed-case A
 queries, PTR, AAAA, NXDOMAIN, short reply buffers and malformed EDNS.
+
+## Compare VirtIO ring events on Alpine
+
+Use the stock Alpine 3.22.2 x86-64 virt ISO (SHA-256
+`b6c45d69829b1b0416ada798353805099d57b8bef9093b85a8319fe5373595d5`).
+Extract `boot/vmlinuz-virt` and `boot/initramfs-virt` into a private
+directory `D`. The respective digests were
+`ec9073e710b26f5907024476c084188a01610a5a48a948bd1664ac42faaadbd4`
+and `f7e0d7a342388fa576621d40bc498760e771af6b907ff2f290d9cbd1037af2a4`.
+This is a direct kernel test. The ISO initramfs lacks the af_packet
+module. On TCG udhcpc failed to open its packet socket, so assign the
+address explicitly on both emulators. Use the separate netboot
+initramfs for the [DHCP test](#configure-the-guest-automatically).
+
+```sh
+omega build --build-dir "$D/linux" apps/linux/build.omg
+cmd='b=/bin/busybox; $b mkdir -p /usr/bin /usr/sbin; $b --install -s; mount -t proc proc /proc; mount -t sysfs sysfs /sys; mount -t devtmpfs devtmpfs /dev; modprobe virtio_net; cat /sys/class/net/eth0/device/features; ip link set eth0 up; ip addr add 192.0.2.2/24 dev eth0; ip -4 addr show dev eth0; ping -q -c 260 -s 1472 -i 0.01 -W 2 192.0.2.1; echo PING-$?; cat /proc/net/dev; cat /proc/interrupts'
+"$D/linux/osemu_linux" "--net-shell=$cmd" "$D/initramfs-virt" \
+  <"$D/vmlinuz-virt" >"$D/alpine.out" 2>"$D/alpine.log"
+printf '%s\n' "$cmd"
+"$QEMU" -machine pc,accel=tcg,smm=off -cpu max -m 512M -nodefaults \
+  -monitor none -display none -serial stdio -no-reboot \
+  -kernel "$D/vmlinuz-virt" -initrd "$D/initramfs-virt" \
+  -append 'console=ttyS0 earlyprintk=serial,ttyS0,115200 nokaslr noapic nosmp rdinit=/bin/sh' \
+  -netdev user,id=n,restrict=on,net=192.0.2.0/24,host=192.0.2.1,dhcpstart=192.0.2.2,dns=192.0.2.20 \
+  -device virtio-net-pci,netdev=n,mac=02:00:00:00:00:01,disable-modern=on,event_idx=on,vectors=0,rx_queue_size=256,tx_queue_size=256,indirect_desc=off,mrg_rxbuf=off
+```
+
+Paste the printed command at QEMU's shell prompt and finish with
+`poweroff -f`. Read the sysfs feature string starting with bit zero
+on the left. Character 30 must be 1. Check the ping summary and
+interface errors as well as the return status.
+
+| Emulator | Queue size | IRQ10 count | Guest TX / RX | 1,500-byte IPv4 replies |
+| --- | ---: | ---: | ---: | ---: |
+| QEMU TCG 10.0.13 | 256 | 269 | 268 / 262 | 260 / 260 |
+| OsEmu | 128 | 267 | 267 / 261 | 260 / 260 |
+
+Linux 6.12.51-0-virt negotiated EVENT_IDX on both. The OsEmu
+feature bits were 0, 5, 16 and 29. Both reported zero interface
+errors and drops. OsEmu's isolated peer counted zero misses.
+QEMU rejects RX sizes below 256, offers additional offloads and
+uses a different peer. Compare delivery across multiple queue
+cycles. These counts do not establish a speed advantage.
+
+Two OsEmu boots with Silicon 9ceb192 and release Omega 67a11e155d7
+matched on the entire serial and diagnostic streams. Serial SHA-256
+was `77cbf16745bd8aa305e57da909668e60686d8bad832ce88be4e68bc9582d202e`.
+See also the [two-CPU FreeBSD replay](freebsd-disk.md#verify-virtio-ring-events-on-both-cpus).

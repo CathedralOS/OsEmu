@@ -174,19 +174,29 @@ public machine complete(
     ram: @mutable [u8],
     chain: Chain,
     seq: u16,
-    written: u32
+    written: u32,
+    events: bool8
 ) -> bool8
     reaches none
 {
     let pos: u64 = chain.window.offset +% |ring|::USED +% 4u64 +% (((seq as u64) & 127u64) <<% 3u64);
     let index: u64 = chain.window.offset +% |ring|::USED +% 2u64;
     let next: u16 = seq +% 1u16;
-    let notify: bool8 = (|ring|::word(ram, chain.window.offset +% |ring|::AVAIL) & 1u64) == 0u64;
+    // Each completion advances by exactly one. The requested used
+    // entry is crossed iff it equals the old index, including at wrap.
+    let notify: bool8 = match events {
+        true -> |ring|::word(ram, chain.window.offset +% |ring|::AVAIL +% 4u64 +% (|ring|::SIZE * 2u64)) == (seq as u64),
+        false -> (|ring|::word(ram, chain.window.offset +% |ring|::AVAIL) & 1u64) == 0u64
+    };
     mutable entry: [u8; 10];
     |bytes|::store_u32_le(@mutable entry[..], 0u64, (chain.head & 127u64) as u32);
     |bytes|::store_u32_le(@mutable entry[..], 4u64, written);
     entry[8] = (next & 255u16) as u8;
     entry[9] = (next >> 8u16) as u8;
     let posted: bool8 = |slice|::copy_bytes_range(@entry[..], ram, 0u64, pos, 8u64) && |slice|::copy_bytes_range(@entry[..], ram, 8u64, index, 2u64);
-    posted && notify
+    // Request a kick at the next available entry. The validated ring
+    // window includes this trailing word even in legacy mode.
+    let event: u64 = chain.window.offset +% |ring|::USED +% 4u64 +% (|ring|::SIZE * 8u64);
+    let armed: bool8 = !events || |slice|::copy_bytes_range(@entry[..], ram, 8u64, event, 2u64);
+    posted && armed && notify
 }

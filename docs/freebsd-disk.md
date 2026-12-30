@@ -842,3 +842,39 @@ at step 6,830,000,000. SHA-256 values were
 for OSFC and
 `28fe678b8174f59d9bc229ead8e3ca399c678b4d2aad64cbbc167767160f3059`
 for OSAD.
+
+### Verify VirtIO ring events on both CPUs
+
+Use the [same cold boot](#verify-virtio-transmit-checksums) through
+step 5,900,000,000 with the event-capable adapter and Silicon
+9ceb192. Keep the output name `joint-net` for this run. FreeBSD
+15.2 returned both initial pings. The isolated adapter counted
+four transmitted and three received frames. The little-endian
+feature word was `0x20010021` at offset 8 of the
+[network record](../machines/pc/net_state.omg), confirming
+negotiation of EVENT_IDX along with CSUM, MAC and STATUS.
+
+Use the Bash `resume_net` helper above. Enable IPv6, wait for
+duplicate address detection, then run concurrent IPv4 and IPv6
+echo traffic at the Ethernet MTU. Use new filenames in a private directory.
+
+```bash
+plan=$("$KEYS" 1700000000 400000 'ifconfig vtnet0 inet6 -ifdisabled;sleep 2;ping -q -c 1024 -s 1472 -i .002 -t 12 192.0.2.1 & ping6 -q -u -c 1024 -s 1452 -i .002 -t 12 fe80::1%vtnet0;wait;netstat -I vtnet0 -b' --compact --enter)
+resume_net "$RUN" joint-net burst "$plan"
+resume_net "$RUN" joint-net cut "480000000,${plan#*,}"
+resume_net "$RUN" cut replay 1220000000
+cmp "$D"/{burst,replay}.osfc
+cmp "$D"/{burst,replay}.osad
+cmp <(grep -E '^(progress|AP1 steps)' "$D/burst.log") <(grep -hE '^(progress|AP1 steps)' "$D"/{cut,replay}.log)
+sha256sum "$D"/burst.{osfc,osad}
+```
+
+The cut at 6,380,000,000 steps landed inside the burst. The adapter
+had completed 1,815 TX and 1,811 RX entries. Both guest ping
+processes reported 1,024 transmitted, 1,024 received and 0.0% loss.
+At step 7,600,000,000 the totals were 2,056 TX, 2,052 RX and zero
+missed frames. All 170 pairs of CPU samples matched. The complete
+OSFC and OSAD images matched with SHA-256 values
+`8aadf9878f2a59076ff9c18b2cb4b3afd1d92fe894967154c930ca6f6eebbd92`
+and
+`d2c996e9e01947bf0ba99ad3547ed30cf9fc880fb748fbd544afbd1b65a418e2`.

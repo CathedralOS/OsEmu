@@ -62,13 +62,23 @@ machine setup(
 )
     crashes? Trap
 {
+    negotiate(d, ram, 0x10021u32)
+}
+
+machine negotiate(
+    d: @mutable |net|::Device,
+    ram: @mutable [u8],
+    requested: u32
+)
+    crashes? Trap
+{
     check(|net|::config_write(d, 4u8, 2u8, 5u32));
     put(d, ram, 18u16, 1u8, 0u32);
     put(d, ram, 18u16, 1u8, 1u32);
     put(d, ram, 18u16, 1u8, 3u32);
-    check(get(d, 0u16, 4u8) == 0x10021u32);
-    put(d, ram, 4u16, 4u8, 0xFFFF_FFFFu32);
-    check(get(d, 4u16, 4u8) == 0x10021u32);
+    check(get(d, 0u16, 4u8) == 0x20010021u32);
+    put(d, ram, 4u16, 4u8, requested);
+    check(get(d, 4u16, 4u8) == (requested & 0x20010021u32));
     put(d, ram, 14u16, 2u8, 0u32);
     check(get(d, 12u16, 2u8) == 128u32);
     put(d, ram, 8u16, 4u8, 1u32);
@@ -142,6 +152,12 @@ machine packet_roundtrip()
     ram[0x510C] = 0x88u8;
     ram[0x510D] = 0xb5u8;
     ram[0x513B] = 0xabu8;
+    // Legacy drivers own the trailing words. Nonzero thresholds
+    // must neither suppress interrupts nor cause device writes.
+    ram[0x1904] = 4u8;
+    ram[0x3904] = 5u8;
+    ram[0x2404] = 6u8;
+    ram[0x4404] = 7u8;
     ram[0x3802] = 1u8;
     put(@mutable d, @mutable ram[..], 16u16, 2u8, 0u32);
     check(!|net|::interrupt(@d));
@@ -167,6 +183,7 @@ machine packet_roundtrip()
     check(ram[0x6000] == 0u8 && ram[0x600A] == 2u8 && ram[0x600F] == 1u8);
     check(ram[0x6200] == 2u8 && ram[0x6206] == 0x88u8 && ram[0x6235] == 0xabu8 && ram[0x6236] == 0xbbu8);
     check(ram[0x2002] == 1u8 && ram[0x2004] == 2u8 && ram[0x2008] == 70u8);
+    check(ram[0x1904] == 4u8 && ram[0x3904] == 5u8 && ram[0x2404] == 6u8 && ram[0x4404] == 7u8);
     check(get(@mutable d, 19u16, 1u8) == 1u32 && !|net|::interrupt(@d));
 }
 
@@ -549,4 +566,45 @@ machine checksum_limits()
     put(@mutable d, @mutable ram[..], 16u16, 2u8, 1u32);
     check(|net|::drain(@mutable d, @mutable ram[..], @mutable out[..]) in |queues|::Result::Packet);
     check(out[58] == 255u8 && out[59] == 255u8 && ram[0x6044] == 0u8 && ram[0x6045] == 0u8);
+}
+
+machine event_indices()
+    satisfies VirtioNetTests::run
+{
+    mutable d: |net|::Device = |net|::attach();
+    mutable ram: [u8; 32768];
+    mutable packet: [u8; 60];
+    negotiate(@mutable d, @mutable ram[..], 0xffff_ffffu32);
+    descriptor(@mutable ram[..], 0x1000u64, 0x5000u64, 70u32, 2u32);
+    descriptor(@mutable ram[..], 0x3000u64, 0x6000u64, 70u32, 0u32);
+    // Request RX slot zero after wrap. Completing 65535 must only
+    // update avail_event. Neither queue follows NO_INTERRUPT here.
+    d.pair.rx.seq = 65535u16;
+    ram[0x2002] = 255u8;
+    ram[0x2003] = 255u8;
+    ram[0x2404] = 255u8;
+    ram[0x2405] = 255u8;
+    check(|net|::inject(@mutable d, @mutable ram[..], @packet[..]) in |queues|::Delivery::Delivered);
+    check(!|net|::interrupt(@d) && ram[0x2404] == 0u8 && ram[0x2405] == 0u8);
+    ram[0x1800] = 1u8;
+    ram[0x1802] = 1u8;
+    check(|net|::inject(@mutable d, @mutable ram[..], @packet[..]) in |queues|::Delivery::Delivered);
+    check(get(@mutable d, 19u16, 1u8) == 1u32 && ram[0x2404] == 1u8 && ram[0x1904] == 0u8);
+    // TX requests completion of entry one. The first completion must
+    // rearm kicks even when the guest wants no interrupt yet.
+    ram[0x3904] = 1u8;
+    ram[0x3802] = 1u8;
+    put(@mutable d, @mutable ram[..], 16u16, 2u8, 1u32);
+    check(!|net|::interrupt(@d) && ram[0x4404] == 1u8 && d.pair.count == 1u64);
+    ram[0x3800] = 1u8;
+    ram[0x3802] = 2u8;
+    put(@mutable d, @mutable ram[..], 16u16, 2u8, 1u32);
+    check(get(@mutable d, 19u16, 1u8) == 1u32 && ram[0x4404] == 2u8 && d.pair.count == 2u64);
+    check(ram[0x3904] == 1u8 && ram[0x2404] == 1u8 && !d.pair.broken);
+    // A threshold one full byte ahead must not match by low byte.
+    ram[0x3904] = 2u8;
+    ram[0x3905] = 1u8;
+    ram[0x3802] = 3u8;
+    put(@mutable d, @mutable ram[..], 16u16, 2u8, 1u32);
+    check(!|net|::interrupt(@d) && ram[0x4404] == 3u8 && d.pair.count == 3u64);
 }

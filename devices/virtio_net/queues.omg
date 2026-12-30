@@ -3,6 +3,11 @@ use {osemu_virtio_blk}/ring.omg;
 use {omega}/language/core/collections/slice.omg;
 use frames.omg;
 
+public data Options [copy] {
+    offload: bool8;
+    events: bool8;
+}
+
 public data Frame {
     length: u64;
     packet: [u8; 1528];
@@ -114,7 +119,8 @@ machine post(
     pair: @mutable Pair,
     ram: @mutable [u8],
     chain: |frames|::Chain,
-    written: u32
+    written: u32,
+    events: bool8
 )
     reaches none
 {
@@ -122,7 +128,7 @@ machine post(
         true -> pair.rx.seq,
         false -> pair.tx.seq
     };
-    let irq: bool8 = |frames|::complete(ram, chain, seq, written);
+    let irq: bool8 = |frames|::complete(ram, chain, seq, written, events);
     match chain.receive {
         true -> {
             pair.rx.seq = seq +% 1u16;
@@ -142,7 +148,8 @@ machine post(
 public machine receive(
     pair: @mutable Pair,
     ram: @mutable [u8],
-    frame: @[u8]
+    frame: @[u8],
+    events: bool8
 ) -> Delivery
     reaches none
 {
@@ -157,7 +164,7 @@ public machine receive(
         pair.rx.pfn == 0u32 -> Delivery::NoBuffer,
         !safe || count > |ring|::SIZE -> reject(pair),
         count == 0u64 -> Delivery::NoBuffer,
-        _ -> scatter(pair, ram, frame)
+        _ -> scatter(pair, ram, frame, events)
     }
 
     machine reject(
@@ -172,7 +179,8 @@ public machine receive(
     machine scatter(
         pair: @mutable Pair,
         ram: @mutable [u8],
-        frame: @[u8]
+        frame: @[u8],
+        events: bool8
     ) -> Delivery
         reaches none
     {
@@ -194,7 +202,7 @@ public machine receive(
             && |frames|::transfer(ram, chain, @mutable packet[0..bytes]);
         let result: Delivery = match ok {
             true -> {
-                post(pair, ram, chain, bytes as u32);
+                post(pair, ram, chain, bytes as u32, events);
                 Delivery::Delivered
             },
             false -> reject(pair)
@@ -261,7 +269,7 @@ public machine notify(
     pair: @mutable Pair,
     ram: @mutable [u8],
     link: bool8,
-    offload: bool8
+    options: Options
 )
     reaches none
 {
@@ -275,14 +283,14 @@ public machine notify(
     transition {
         pair.broken || pair.tx.pfn == 0u32 -> {},
         !safe || count > |ring|::SIZE -> fail(pair),
-        _ -> service(pair, ram, link, offload, count, @mutable seen)
+        _ -> service(pair, ram, link, options, count, @mutable seen)
     }
 
     machine service(
         pair: @mutable Pair,
         ram: @mutable [u8],
         link: bool8,
-        offload: bool8,
+        options: Options,
         left: u64,
         seen: @mutable [u8; 128]
     )
@@ -292,7 +300,7 @@ public machine notify(
         pair.pending = left != 0u64;
         transition left == 0u64 || pair.count == 8u64 {
             true -> {},
-            false -> send(pair, ram, link, offload, left, seen)
+            false -> send(pair, ram, link, options, left, seen)
         }
     }
 
@@ -300,7 +308,7 @@ public machine notify(
         pair: @mutable Pair,
         ram: @mutable [u8],
         link: bool8,
-        offload: bool8,
+        options: Options,
         left: u64,
         seen: @mutable [u8; 128]
     )
@@ -310,7 +318,7 @@ public machine notify(
     {
         let chain: |frames|::Chain = |frames|::inspect_mapped(ram, pair.banks, base(pair.banks, pair.tx), base(pair.banks, pair.rx), pair.tx.seq, false, seen);
         let slot: u64 = (pair.front +% pair.count) % 8u64;
-        let ok: bool8 = gather(ram, chain, @mutable pair.fifo[slot], offload);
+        let ok: bool8 = gather(ram, chain, @mutable pair.fifo[slot], options.offload);
         match ok {
             true -> {
                 match link {
@@ -319,12 +327,12 @@ public machine notify(
                     },
                     false -> {}
                 };
-                post(pair, ram, chain, 0u32);
+                post(pair, ram, chain, 0u32, options.events);
             },
             false -> fail(pair)
         };
         transition ok {
-            true -> service(pair, ram, link, offload, left - 1u64, seen),
+            true -> service(pair, ram, link, options, left - 1u64, seen),
             false -> {}
         }
     }

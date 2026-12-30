@@ -22,213 +22,213 @@ public data Parser [copy] {
 }
 
 public machine feed<'a>(
-    p: @mutable Parser,
-    s: @mutable |grid|::Screen<'a>,
+    pos_val: @mutable Parser,
+    screen_val: @mutable |grid|::Screen<'a>,
     data_bytes: @[u8]
 )
     terminates by data_bytes.length
     reaches none
 {
     match data_bytes.length > 0u64 {
-        true -> byte(p, s, data_bytes[0]),
+        true -> byte(pos_val, screen_val, data_bytes[0]),
         false -> {}
     };
     transition data_bytes.length > 0u64 {
-        true -> feed(p, s, @data_bytes[1u64..]),
+        true -> feed(pos_val, screen_val, @data_bytes[1u64..]),
         false -> {}
     }
 }
 
 public machine finish<'a>(
-    p: @mutable Parser,
-    s: @mutable |grid|::Screen<'a>
+    pos_val: @mutable Parser,
+    screen_val: @mutable |grid|::Screen<'a>
 )
     reaches none
 {
-    match p.remaining != 0u8 {
-        true -> |grid|::put(s, 0xFFFDu32),
+    match pos_val.remaining != 0u8 {
+        true -> |grid|::put(screen_val, 0xFFFDu32),
         false -> {}
     };
-    $p = Parser { .. };
+    $pos_val = Parser { .. };
 }
 
 public machine byte<'a>(
-    p: @mutable Parser,
-    s: @mutable |grid|::Screen<'a>,
-    b: u8
+    pos_val: @mutable Parser,
+    screen_val: @mutable |grid|::Screen<'a>,
+    byte_val: u8
 )
     reaches none
 {
-    let next: bool8 = b >= 128u8 && b < 192u8;
-    match p.remaining > 0u8 && !next {
+    let next: bool8 = byte_val >= 128u8 && byte_val < 192u8;
+    match pos_val.remaining > 0u8 && !next {
         true -> {
-            p.remaining = 0u8;
-            |grid|::put(s, 0xFFFDu32);
+            pos_val.remaining = 0u8;
+            |grid|::put(screen_val, 0xFFFDu32);
         },
         false -> {}
     };
     match {
-        p.remaining > 0u8 -> {
-            p.code = (p.code <<% 6u32) | ((b & 63u8) as u32);
-            p.remaining = p.remaining -% 1u8;
-            let c: u32 = p.code;
-            match p.remaining == 0u8 {
+        pos_val.remaining > 0u8 -> {
+            pos_val.code = (pos_val.code <<% 6u32) | ((byte_val & 63u8) as u32);
+            pos_val.remaining = pos_val.remaining -% 1u8;
+            let cell_val: u32 = pos_val.code;
+            match pos_val.remaining == 0u8 {
                 true -> {
-                    let valid: bool8 = c >= p.least && c >= 160u32 && c <= 0x10FFFFu32 && (c < 0xD800u32 || c > 0xDFFFu32);
+                    let valid: bool8 = cell_val >= pos_val.least && cell_val >= 160u32 && cell_val <= 0x10FFFFu32 && (cell_val < 0xD800u32 || cell_val > 0xDFFFu32);
                     match valid {
-                        true -> |grid|::put(s, c),
-                        false -> |grid|::put(s, 0xFFFDu32)
+                        true -> |grid|::put(screen_val, cell_val),
+                        false -> |grid|::put(screen_val, 0xFFFDu32)
                     };
                 },
                 false -> {}
             };
         },
-        p.state == STRING || p.state == STRING_ESC -> {
-            p.state = match {
-                b == 7u8 || b == 24u8 || b == 26u8 || (p.state == STRING_ESC && b == 92u8) -> GROUND,
-                b == 27u8 -> STRING_ESC,
+        pos_val.state == STRING || pos_val.state == STRING_ESC -> {
+            pos_val.state = match {
+                byte_val == 7u8 || byte_val == 24u8 || byte_val == 26u8 || (pos_val.state == STRING_ESC && byte_val == 92u8) -> GROUND,
+                byte_val == 27u8 -> STRING_ESC,
                 _ -> STRING
             };
         },
-        b == 27u8 -> {
-            p.state = ESCAPE;
+        byte_val == 27u8 -> {
+            pos_val.state = ESCAPE;
         },
-        b == 24u8 || b == 26u8 -> {
-            p.state = GROUND;
+        byte_val == 24u8 || byte_val == 26u8 -> {
+            pos_val.state = GROUND;
         },
-        b == 127u8 || s.rows == 0u64 || s.columns == 0u64 -> {},
-        b < 32u8 -> control(s, b),
-        p.state == ESCAPE -> escape(p, s, b),
-        p.state == CSI -> sequence(p, s, b),
-        p.state == CHARSET -> {
-            s.graphics = b == 48u8;
-            p.state = GROUND;
+        byte_val == 127u8 || screen_val.rows == 0u64 || screen_val.columns == 0u64 -> {},
+        byte_val < 32u8 -> control(screen_val, byte_val),
+        pos_val.state == ESCAPE -> escape(pos_val, screen_val, byte_val),
+        pos_val.state == CSI -> sequence(pos_val, screen_val, byte_val),
+        pos_val.state == CHARSET -> {
+            screen_val.graphics = byte_val == 48u8;
+            pos_val.state = GROUND;
         },
-        p.state == IGNORE -> {
-            p.state = GROUND;
+        pos_val.state == IGNORE -> {
+            pos_val.state = GROUND;
         },
-        b < 128u8 -> |grid|::put(s, b as u32),
-        b >= 194u8 && b <= 223u8 -> {
-            p.remaining = 1u8;
-            p.least = 128u32;
-            p.code = (b & 31u8) as u32;
+        byte_val < 128u8 -> |grid|::put(screen_val, byte_val as u32),
+        byte_val >= 194u8 && byte_val <= 223u8 -> {
+            pos_val.remaining = 1u8;
+            pos_val.least = 128u32;
+            pos_val.code = (byte_val & 31u8) as u32;
         },
-        b >= 224u8 && b <= 239u8 -> {
-            p.remaining = 2u8;
-            p.least = 2048u32;
-            p.code = (b & 15u8) as u32;
+        byte_val >= 224u8 && byte_val <= 239u8 -> {
+            pos_val.remaining = 2u8;
+            pos_val.least = 2048u32;
+            pos_val.code = (byte_val & 15u8) as u32;
         },
-        b >= 240u8 && b <= 244u8 -> {
-            p.remaining = 3u8;
-            p.least = 65536u32;
-            p.code = (b & 7u8) as u32;
+        byte_val >= 240u8 && byte_val <= 244u8 -> {
+            pos_val.remaining = 3u8;
+            pos_val.least = 65536u32;
+            pos_val.code = (byte_val & 7u8) as u32;
         },
-        _ -> |grid|::put(s, 0xFFFDu32)
+        _ -> |grid|::put(screen_val, 0xFFFDu32)
     };
 }
 
 machine control<'a>(
-    s: @mutable |grid|::Screen<'a>,
-    b: u8
+    screen_val: @mutable |grid|::Screen<'a>,
+    byte_val: u8
 )
     reaches none
 {
-    match b {
+    match byte_val {
         8u8 -> {
-            s.cursor.pending = false;
-            match s.cursor.x > 0u64 {
+            screen_val.cursor.pending = false;
+            match screen_val.cursor.x > 0u64 {
                 true -> {
-                    s.cursor.x = s.cursor.x -% 1u64;
+                    screen_val.cursor.x = screen_val.cursor.x -% 1u64;
                 },
                 false -> {}
             };
         },
         9u8 -> {
-            s.cursor.pending = false;
-            s.cursor.x = |grid|::minimum(((s.cursor.x >> 3u64) +% 1u64) <<% 3u64, s.columns -% 1u64);
+            screen_val.cursor.pending = false;
+            screen_val.cursor.x = |grid|::minimum(((screen_val.cursor.x >> 3u64) +% 1u64) <<% 3u64, screen_val.columns -% 1u64);
         },
-        10u8 -> |grid|::index(s, false),
-        11u8 -> |grid|::index(s, false),
-        12u8 -> |grid|::index(s, false),
+        10u8 -> |grid|::index(screen_val, false),
+        11u8 -> |grid|::index(screen_val, false),
+        12u8 -> |grid|::index(screen_val, false),
         13u8 -> {
-            s.cursor.pending = false;
-            s.cursor.x = 0u64;
+            screen_val.cursor.pending = false;
+            screen_val.cursor.x = 0u64;
         },
         14u8 -> {
-            s.graphics = true;
+            screen_val.graphics = true;
         },
         15u8 -> {
-            s.graphics = false;
+            screen_val.graphics = false;
         },
         _ -> {}
     };
 }
 
 machine escape<'a>(
-    p: @mutable Parser,
-    s: @mutable |grid|::Screen<'a>,
-    b: u8
+    pos_val: @mutable Parser,
+    screen_val: @mutable |grid|::Screen<'a>,
+    byte_val: u8
 )
     reaches none
 {
-    p.state = GROUND;
+    pos_val.state = GROUND;
     match {
-        b == 91u8 -> {
-            $p = Parser { state: CSI, .. };
+        byte_val == 91u8 -> {
+            $pos_val = Parser { state: CSI, .. };
         },
-        b == 93u8 || b == 80u8 || b == 94u8 || b == 95u8 || b == 88u8 -> {
-            p.state = STRING;
+        byte_val == 93u8 || byte_val == 80u8 || byte_val == 94u8 || byte_val == 95u8 || byte_val == 88u8 -> {
+            pos_val.state = STRING;
         },
-        b == 40u8 -> {
-            p.state = CHARSET;
+        byte_val == 40u8 -> {
+            pos_val.state = CHARSET;
         },
-        b >= 32u8 && b < 48u8 -> {
-            p.state = IGNORE;
+        byte_val >= 32u8 && byte_val < 48u8 -> {
+            pos_val.state = IGNORE;
         },
-        b == 55u8 -> {
-            s.saved = s.cursor;
+        byte_val == 55u8 -> {
+            screen_val.saved = screen_val.cursor;
         },
-        b == 56u8 -> {
-            s.cursor = s.saved;
+        byte_val == 56u8 -> {
+            screen_val.cursor = screen_val.saved;
         },
-        b == 68u8 -> |grid|::index(s, false),
-        b == 69u8 -> {
-            s.cursor.x = 0u64;
-            |grid|::index(s, false);
+        byte_val == 68u8 -> |grid|::index(screen_val, false),
+        byte_val == 69u8 -> {
+            screen_val.cursor.x = 0u64;
+            |grid|::index(screen_val, false);
         },
-        b == 77u8 -> |grid|::index(s, true),
-        b == 99u8 -> |grid|::reset(s),
+        byte_val == 77u8 -> |grid|::index(screen_val, true),
+        byte_val == 99u8 -> |grid|::reset(screen_val),
         _ -> {}
     };
 }
 
 machine sequence<'a>(
-    p: @mutable Parser,
-    s: @mutable |grid|::Screen<'a>,
-    b: u8
+    pos_val: @mutable Parser,
+    screen_val: @mutable |grid|::Screen<'a>,
+    byte_val: u8
 )
     reaches none
 {
-    let i: u64 = p.last;
+    let idx_val: u64 = pos_val.last;
     match {
-        b >= 64u8 && b <= 126u8 -> {
-            p.state = GROUND;
-            match !p.skip {
-                true -> apply(@$p, s, b),
+        byte_val >= 64u8 && byte_val <= 126u8 -> {
+            pos_val.state = GROUND;
+            match !pos_val.skip {
+                true -> apply(@$pos_val, screen_val, byte_val),
                 false -> {}
             };
         },
-        b >= 48u8 && b <= 57u8 && i < 16u64 -> {
-            p.params[i] = |grid|::minimum(p.params[i] *% 10u64 +% (b as u64) -% 48u64, 65535u64);
+        byte_val >= 48u8 && byte_val <= 57u8 && idx_val < 16u64 -> {
+            pos_val.params[idx_val] = |grid|::minimum(pos_val.params[idx_val] *% 10u64 +% (byte_val as u64) -% 48u64, 65535u64);
         },
-        b == 59u8 && i < 15u64 -> {
-            p.last = i +% 1u64;
+        byte_val == 59u8 && idx_val < 15u64 -> {
+            pos_val.last = idx_val +% 1u64;
         },
-        b == 63u8 && i == 0u64 && p.params[0] == 0u64 -> {
-            p.dec = true;
+        byte_val == 63u8 && idx_val == 0u64 && pos_val.params[0] == 0u64 -> {
+            pos_val.dec = true;
         },
         _ -> {
-            p.skip = true;
+            pos_val.skip = true;
         }
     };
 }
@@ -245,179 +245,179 @@ machine count(
 }
 
 machine home<'a>(
-    s: @mutable |grid|::Screen<'a>
+    screen_val: @mutable |grid|::Screen<'a>
 )
     reaches none
 {
-    s.cursor.x = 0u64;
-    s.cursor.y = match s.origin {
-        true -> s.top,
+    screen_val.cursor.x = 0u64;
+    screen_val.cursor.y = match screen_val.origin {
+        true -> screen_val.top,
         false -> 0u64
     };
-    s.cursor.pending = false;
+    screen_val.cursor.pending = false;
 }
 
 machine mode<'a>(
-    p: @Parser,
-    s: @mutable |grid|::Screen<'a>,
+    pos_val: @Parser,
+    screen_val: @mutable |grid|::Screen<'a>,
     enabled: bool8,
-    i: u64
+    idx_val: u64
 )
-    requires i < 16u64
-    terminates by 16u64 - i
+    requires idx_val < 16u64
+    terminates by 16u64 - idx_val
     reaches none
 {
-    let v: u64 = p.params[i];
+    let value_val: u64 = pos_val.params[idx_val];
     match {
-        !p.dec && v == 4u64 -> {
-            s.insert = enabled;
+        !pos_val.dec && value_val == 4u64 -> {
+            screen_val.insert = enabled;
         },
-        !p.dec -> {},
-        v == 25u64 -> {
-            s.visible = enabled;
+        !pos_val.dec -> {},
+        value_val == 25u64 -> {
+            screen_val.visible = enabled;
         },
-        v == 7u64 -> {
-            s.wrap = enabled;
-            s.cursor.pending = false;
+        value_val == 7u64 -> {
+            screen_val.wrap = enabled;
+            screen_val.cursor.pending = false;
         },
-        v == 6u64 -> {
-            s.origin = enabled;
-            home(s);
+        value_val == 6u64 -> {
+            screen_val.origin = enabled;
+            home(screen_val);
         },
-        v == 1048u64 && enabled -> {
-            s.saved = s.cursor;
+        value_val == 1048u64 && enabled -> {
+            screen_val.saved = screen_val.cursor;
         },
-        v == 1048u64 -> {
-            s.cursor = s.saved;
+        value_val == 1048u64 -> {
+            screen_val.cursor = screen_val.saved;
         },
-        (v == 1049u64 || v == 1047u64 || v == 47u64) && s.alternate != enabled -> {
-            s.alternate = enabled;
+        (value_val == 1049u64 || value_val == 1047u64 || value_val == 47u64) && screen_val.alternate != enabled -> {
+            screen_val.alternate = enabled;
             match enabled {
                 true -> {
-                    s.primary = s.cursor;
-                    s.primary_head = s.head;
-                    s.head = 0u64;
-                    home(s);
-                    let end: u64 = s.rows *% s.columns;
-                    |grid|::blank(s, 0u64, end);
+                    screen_val.primary = screen_val.cursor;
+                    screen_val.primary_head = screen_val.head;
+                    screen_val.head = 0u64;
+                    home(screen_val);
+                    let end: u64 = screen_val.rows *% screen_val.columns;
+                    |grid|::blank(screen_val, 0u64, end);
                 },
                 false -> {
-                    s.cursor = s.primary;
-                    s.head = s.primary_head;
+                    screen_val.cursor = screen_val.primary;
+                    screen_val.head = screen_val.primary_head;
                 }
             };
         },
         _ -> {}
     };
-    transition i < p.last && i < 15u64 {
-        true -> mode(p, s, enabled, i + 1u64),
+    transition idx_val < pos_val.last && idx_val < 15u64 {
+        true -> mode(pos_val, screen_val, enabled, idx_val + 1u64),
         false -> {}
     }
 }
 
 machine apply<'a>(
-    p: @Parser,
-    s: @mutable |grid|::Screen<'a>,
-    b: u8
+    pos_val: @Parser,
+    screen_val: @mutable |grid|::Screen<'a>,
+    byte_val: u8
 )
     reaches none
 {
-    let x: u64 = s.cursor.x;
-    let y: u64 = s.cursor.y;
-    let w: u64 = s.columns;
-    let h: u64 = s.rows;
-    let low: u64 = match s.origin {
-        true -> s.top,
+    let x: u64 = screen_val.cursor.x;
+    let y: u64 = screen_val.cursor.y;
+    let width_val: u64 = screen_val.columns;
+    let height_val: u64 = screen_val.rows;
+    let low: u64 = match screen_val.origin {
+        true -> screen_val.top,
         false -> 0u64
     };
-    let high: u64 = match s.origin {
-        true -> s.bottom -% 1u64,
-        false -> h -% 1u64
+    let high: u64 = match screen_val.origin {
+        true -> screen_val.bottom -% 1u64,
+        false -> height_val -% 1u64
     };
-    let row: u64 = y *% w;
+    let row: u64 = y *% width_val;
     let at: u64 = row +% x;
-    let end: u64 = row +% w;
-    let arg: u64 = p.params[0];
-    let n: u64 = count(arg);
-    let next: u64 = p.params[1];
-    let col: u64 = |grid|::minimum(n, w) -% 1u64;
-    let line: u64 = |grid|::minimum(low +% n -% 1u64, high);
-    match !p.dec && ((b >= 64u8 && b <= 84u8) || b == 88u8 || b == 100u8) {
+    let end: u64 = row +% width_val;
+    let arg: u64 = pos_val.params[0];
+    let count_val: u64 = count(arg);
+    let next: u64 = pos_val.params[1];
+    let col: u64 = |grid|::minimum(count_val, width_val) -% 1u64;
+    let line: u64 = |grid|::minimum(low +% count_val -% 1u64, high);
+    match !pos_val.dec && ((byte_val >= 64u8 && byte_val <= 84u8) || byte_val == 88u8 || byte_val == 100u8) {
         true -> {
-            s.cursor.pending = false;
+            screen_val.cursor.pending = false;
         },
         false -> {}
     };
     match {
-        b == 104u8 || b == 108u8 -> mode(p, s, b == 104u8, 0u64),
-        p.dec -> {},
-        b == 109u8 -> {
-            s.cursor.style = rendition(p, s.cursor.style, 0u64);
+        byte_val == 104u8 || byte_val == 108u8 -> mode(pos_val, screen_val, byte_val == 104u8, 0u64),
+        pos_val.dec -> {},
+        byte_val == 109u8 -> {
+            screen_val.cursor.style = rendition(pos_val, screen_val.cursor.style, 0u64);
         },
-        b == 72u8 || b == 102u8 -> {
-            s.cursor.pending = false;
-            s.cursor.y = line;
-            s.cursor.x = |grid|::minimum(count(next), w) -% 1u64;
+        byte_val == 72u8 || byte_val == 102u8 -> {
+            screen_val.cursor.pending = false;
+            screen_val.cursor.y = line;
+            screen_val.cursor.x = |grid|::minimum(count(next), width_val) -% 1u64;
         },
-        b == 65u8 || b == 70u8 -> {
-            s.cursor.y = match y < low {
+        byte_val == 65u8 || byte_val == 70u8 -> {
+            screen_val.cursor.y = match y < low {
                 true -> low,
-                false -> y -% |grid|::minimum(y -% low, n)
+                false -> y -% |grid|::minimum(y -% low, count_val)
             };
-            match b == 70u8 {
+            match byte_val == 70u8 {
                 true -> {
-                    s.cursor.x = 0u64;
+                    screen_val.cursor.x = 0u64;
                 },
                 false -> {}
             };
         },
-        b == 66u8 || b == 69u8 -> {
-            s.cursor.y = |grid|::minimum(high, y +% n);
-            match b == 69u8 {
+        byte_val == 66u8 || byte_val == 69u8 -> {
+            screen_val.cursor.y = |grid|::minimum(high, y +% count_val);
+            match byte_val == 69u8 {
                 true -> {
-                    s.cursor.x = 0u64;
+                    screen_val.cursor.x = 0u64;
                 },
                 false -> {}
             };
         },
-        b == 67u8 -> {
-            s.cursor.x = |grid|::minimum(w -% 1u64, x +% n);
+        byte_val == 67u8 -> {
+            screen_val.cursor.x = |grid|::minimum(width_val -% 1u64, x +% count_val);
         },
-        b == 68u8 -> {
-            s.cursor.x = x -% |grid|::minimum(x, n);
+        byte_val == 68u8 -> {
+            screen_val.cursor.x = x -% |grid|::minimum(x, count_val);
         },
-        b == 71u8 -> {
-            s.cursor.x = col;
+        byte_val == 71u8 -> {
+            screen_val.cursor.x = col;
         },
-        b == 100u8 -> {
-            s.cursor.y = line;
+        byte_val == 100u8 -> {
+            screen_val.cursor.y = line;
         },
-        b == 74u8 && arg == 0u64 -> |grid|::blank(s, at, w *% h),
-        b == 74u8 && arg == 1u64 -> |grid|::blank(s, 0u64, at +% 1u64),
-        b == 74u8 && arg == 2u64 -> |grid|::blank(s, 0u64, w *% h),
-        b == 75u8 && arg == 0u64 -> |grid|::blank(s, at, end),
-        b == 75u8 && arg == 1u64 -> |grid|::blank(s, row, at +% 1u64),
-        b == 75u8 && arg == 2u64 -> |grid|::blank(s, row, end),
-        b == 88u8 -> |grid|::blank(s, at, |grid|::minimum(at +% n, end)),
-        b == 64u8 || b == 80u8 -> |grid|::shift(s, at, end, n, b == 64u8),
-        b == 76u8 || b == 77u8 -> |grid|::scroll(s, y, n, b == 76u8),
-        b == 83u8 || b == 84u8 -> {
-            let first: u64 = s.top;
-            |grid|::scroll(s, first, n, b == 84u8);
+        byte_val == 74u8 && arg == 0u64 -> |grid|::blank(screen_val, at, width_val *% height_val),
+        byte_val == 74u8 && arg == 1u64 -> |grid|::blank(screen_val, 0u64, at +% 1u64),
+        byte_val == 74u8 && arg == 2u64 -> |grid|::blank(screen_val, 0u64, width_val *% height_val),
+        byte_val == 75u8 && arg == 0u64 -> |grid|::blank(screen_val, at, end),
+        byte_val == 75u8 && arg == 1u64 -> |grid|::blank(screen_val, row, at +% 1u64),
+        byte_val == 75u8 && arg == 2u64 -> |grid|::blank(screen_val, row, end),
+        byte_val == 88u8 -> |grid|::blank(screen_val, at, |grid|::minimum(at +% count_val, end)),
+        byte_val == 64u8 || byte_val == 80u8 -> |grid|::shift(screen_val, at, end, count_val, byte_val == 64u8),
+        byte_val == 76u8 || byte_val == 77u8 -> |grid|::scroll(screen_val, y, count_val, byte_val == 76u8),
+        byte_val == 83u8 || byte_val == 84u8 -> {
+            let first: u64 = screen_val.top;
+            |grid|::scroll(screen_val, first, count_val, byte_val == 84u8);
         },
-        b == 115u8 -> {
-            s.saved = s.cursor;
+        byte_val == 115u8 -> {
+            screen_val.saved = screen_val.cursor;
         },
-        b == 117u8 -> {
-            s.cursor = s.saved;
+        byte_val == 117u8 -> {
+            screen_val.cursor = screen_val.saved;
         },
-        b == 114u8 && n <= h && (next == 0u64 || (next >= n && next <= h)) -> {
-            s.top = n -% 1u64;
-            s.bottom = match next == 0u64 {
-                true -> h,
+        byte_val == 114u8 && count_val <= height_val && (next == 0u64 || (next >= count_val && next <= height_val)) -> {
+            screen_val.top = count_val -% 1u64;
+            screen_val.bottom = match next == 0u64 {
+                true -> height_val,
                 false -> next
             };
-            home(s);
+            home(screen_val);
         },
         _ -> {}
     };
@@ -438,26 +438,26 @@ machine palette(
 }
 
 machine quantize(
-    c: u64
+    cell_val: u64
 ) -> u64
     reaches none
 {
-    (|grid|::minimum(c, 255u64) *% 5u64 +% 127u64) / 255u64
+    (|grid|::minimum(cell_val, 255u64) *% 5u64 +% 127u64) / 255u64
 }
 
 machine rendition(
-    p: @Parser,
+    pos_val: @Parser,
     style: u32,
-    i: u64
+    idx_val: u64
 ) -> u32
-    requires i < 16u64
-    terminates by 16u64 - i
+    requires idx_val < 16u64
+    terminates by 16u64 - idx_val
     reaches none
 {
-    let v: u64 = p.params[i];
-    let ext: bool8 = (v == 38u64 || v == 48u64) && i < p.last && i < 15u64;
-    let kind: u64 = match ext && i < 15u64 {
-        true -> p.params[i + 1u64],
+    let value_val: u64 = pos_val.params[idx_val];
+    let ext: bool8 = (value_val == 38u64 || value_val == 48u64) && idx_val < pos_val.last && idx_val < 15u64;
+    let kind: u64 = match ext && idx_val < 15u64 {
+        true -> pos_val.params[idx_val + 1u64],
         false -> 0u64
     };
     let extra: u64 = match {
@@ -467,40 +467,40 @@ machine rendition(
         _ -> 0u64
     };
     let next: u32 = match {
-        kind == 5u64 && i <= 13u64 && i + 2u64 <= p.last -> palette(style, p.params[i + 2u64], v == 38u64),
-        kind == 2u64 && i <= 11u64 && i + 4u64 <= p.last -> {
-            let r: u64 = quantize(p.params[i + 2u64]);
-            let g: u64 = quantize(p.params[i + 3u64]);
-            let b: u64 = quantize(p.params[i + 4u64]);
-            palette(style, 16u64 +% 36u64 *% r +% 6u64 *% g +% b, v == 38u64)
+        kind == 5u64 && idx_val <= 13u64 && idx_val + 2u64 <= pos_val.last -> palette(style, pos_val.params[idx_val + 2u64], value_val == 38u64),
+        kind == 2u64 && idx_val <= 11u64 && idx_val + 4u64 <= pos_val.last -> {
+            let row_idx: u64 = quantize(pos_val.params[idx_val + 2u64]);
+            let glyph_val: u64 = quantize(pos_val.params[idx_val + 3u64]);
+            let byte_val: u64 = quantize(pos_val.params[idx_val + 4u64]);
+            palette(style, 16u64 +% 36u64 *% row_idx +% 6u64 *% glyph_val +% byte_val, value_val == 38u64)
         },
-        v >= 30u64 && v <= 37u64 -> palette(style, v -% 30u64, true),
-        v >= 40u64 && v <= 47u64 -> palette(style, v -% 40u64, false),
-        v >= 90u64 && v <= 97u64 -> palette(style, v -% 82u64, true),
-        v >= 100u64 && v <= 107u64 -> palette(style, v -% 92u64, false),
-        v == 39u64 -> palette(style, 7u64, true),
-        v == 49u64 -> palette(style, 0u64, false),
-        v == 0u64 -> |grid|::NORMAL,
-        v == 1u64 -> style | |grid|::BOLD,
-        v == 2u64 -> style | |grid|::FAINT,
-        v == 3u64 -> style | |grid|::ITALIC,
-        v == 4u64 -> style | |grid|::UNDERLINE,
-        v == 5u64 -> style | |grid|::BLINK,
-        v == 7u64 -> style | |grid|::INVERSE,
-        v == 8u64 -> style | |grid|::CONCEAL,
-        v == 9u64 -> style | |grid|::STRIKE,
-        v == 22u64 -> style & (0xFFFFFFFFu32 ^ (|grid|::BOLD | |grid|::FAINT)),
-        v == 23u64 -> style & (0xFFFFFFFFu32 ^ |grid|::ITALIC),
-        v == 24u64 -> style & (0xFFFFFFFFu32 ^ |grid|::UNDERLINE),
-        v == 25u64 -> style & (0xFFFFFFFFu32 ^ |grid|::BLINK),
-        v == 27u64 -> style & (0xFFFFFFFFu32 ^ |grid|::INVERSE),
-        v == 28u64 -> style & (0xFFFFFFFFu32 ^ |grid|::CONCEAL),
-        v == 29u64 -> style & (0xFFFFFFFFu32 ^ |grid|::STRIKE),
+        value_val >= 30u64 && value_val <= 37u64 -> palette(style, value_val -% 30u64, true),
+        value_val >= 40u64 && value_val <= 47u64 -> palette(style, value_val -% 40u64, false),
+        value_val >= 90u64 && value_val <= 97u64 -> palette(style, value_val -% 82u64, true),
+        value_val >= 100u64 && value_val <= 107u64 -> palette(style, value_val -% 92u64, false),
+        value_val == 39u64 -> palette(style, 7u64, true),
+        value_val == 49u64 -> palette(style, 0u64, false),
+        value_val == 0u64 -> |grid|::NORMAL,
+        value_val == 1u64 -> style | |grid|::BOLD,
+        value_val == 2u64 -> style | |grid|::FAINT,
+        value_val == 3u64 -> style | |grid|::ITALIC,
+        value_val == 4u64 -> style | |grid|::UNDERLINE,
+        value_val == 5u64 -> style | |grid|::BLINK,
+        value_val == 7u64 -> style | |grid|::INVERSE,
+        value_val == 8u64 -> style | |grid|::CONCEAL,
+        value_val == 9u64 -> style | |grid|::STRIKE,
+        value_val == 22u64 -> style & (0xFFFFFFFFu32 ^ (|grid|::BOLD | |grid|::FAINT)),
+        value_val == 23u64 -> style & (0xFFFFFFFFu32 ^ |grid|::ITALIC),
+        value_val == 24u64 -> style & (0xFFFFFFFFu32 ^ |grid|::UNDERLINE),
+        value_val == 25u64 -> style & (0xFFFFFFFFu32 ^ |grid|::BLINK),
+        value_val == 27u64 -> style & (0xFFFFFFFFu32 ^ |grid|::INVERSE),
+        value_val == 28u64 -> style & (0xFFFFFFFFu32 ^ |grid|::CONCEAL),
+        value_val == 29u64 -> style & (0xFFFFFFFFu32 ^ |grid|::STRIKE),
         _ -> style
     };
-    let j: u64 = i +% extra +% 1u64;
-    transition j > i && j < 16u64 && j <= p.last {
-        true -> rendition(p, next, j),
+    let col_idx: u64 = idx_val +% extra +% 1u64;
+    transition col_idx > idx_val && col_idx < 16u64 && col_idx <= pos_val.last {
+        true -> rendition(pos_val, next, col_idx),
         false -> next
     }
 }

@@ -726,6 +726,16 @@ cloud-init...”. PPM SHA-256 was
 PIIX reported 209,165,406 bytes read and zero writes or errors.
 The disk remained identical to the seed.
 
+Run another 15,000,000,000 steps without input. At 340,470,000,000
+Subiquity had started installation and failed in the network
+configuration handler. The screen again showed `netplan apply`
+returning status 1, a network failure report and an offer to
+start a shell. This is a new observed failure after the restart.
+PPM SHA-256 was
+`b4f8b65f10b3e2c01a7905645e487e66cf0679f59b113696fd8cedeab78e4edb`.
+PIIX recorded 363,842,750 bytes read and zero writes or errors.
+The primary still matched the seed.
+
 ### Repeat with 1,024 TSC ticks per PIT tick
 
 With the same stock BIOS inputs in a separate disposable directory,
@@ -825,6 +835,13 @@ PPM SHA-256 was
 `7087d5fd36f410b5650661a38f98826815c11d5d5c972968807b81c20103e025`.
 PIIX reads rose to 637,047,806 bytes with zero writes or errors.
 The primary matched the seed.
+
+After 15,000,000,000 further steps at the faster setting, the
+176,120,000,000 console still showed the cloud-init wait. PPM
+SHA-256 was
+`7ee5ed8875940ea7008bbbef397f148680133df5f2c33d7cf67897ac5a6d62e3`.
+PIIX reads reached 1,069,405,182 bytes. The primary was unchanged
+with zero writes or errors.
 
 ### QEMU seed control
 

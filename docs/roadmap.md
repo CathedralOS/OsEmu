@@ -3341,3 +3341,61 @@ The last two columns count exclusive host instructions in
 Reject the variant. All three median elapsed times and all three
 instruction counts increased. The host recorded 442 additional
 throttled periods over the series.
+
+### Skip unused compiled span hints
+
+Compare OsEmu 39d8ccb with Silicon 0e8512b against the same
+runner with Silicon 83b18ca declaring whether it has compiled
+rows. Use release Omega 67a11e155d7. The ordinary build can skip
+checking the hint before validating a secondary decode. Regenerate
+private span profiles with the matching translator.
+
+An earlier experiment also moved the primary bank fallback into a
+helper. Omega inlined it. That version cost 324,536,481 exclusive
+instructions in the mixed batch profile. A constant guard alone
+reduced the count to 319,362,641 but produced unreachable branch
+warnings. The final version queries a pure machine with the same
+counts and no warnings.
+
+Repeat the [Callgrind runs](#host-instruction-counts-for-three-alpine-intervals)
+on CPU 4. Totals include restore. Batch counts are exclusive.
+
+| Interval | Original Ir | Guarded Ir | Original batch Ir | Guarded batch Ir |
+| --- | ---: | ---: | ---: | ---: |
+| Mixed startup | 2,580,934,512 | 2,560,258,534 | 340,042,155 | 319,362,641 |
+| Decompression | 1,361,363,355 | 1,351,396,147 | 162,728,999 | 152,758,255 |
+| File ready | 4,590,767,981 | 4,542,250,758 | 764,246,126 | 715,725,367 |
+
+All six Alpine checkpoint images and logs matched the earlier
+references. All 40 translator and 413 default x86 comparisons
+passed on Psi and native. Regenerate the [seven-row span module](../tools/read-profile/#compile-straight-line-spans)
+and repeat the x86 suite. All 413 comparisons passed again.
+
+Use the alternating order and warm-up rules above. The first
+two passes used 150,000,007 mixed and 50,000,007 early and file
+steps. The last pass used 200,000,007 mixed and 150,000,007 early
+and file steps. Include restore and report medians in seconds.
+
+| Pass | Interval | Original elapsed | Guarded elapsed | Original user | Guarded user | Guarded elapsed wins |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| First | Mixed | 12.341 | 12.103 | 9.555 | 9.519 | 4/5 |
+| First | Early | 1.618 | 1.561 | 1.219 | 1.177 | 3/5 |
+| First | File | 1.996 | 1.810 | 1.332 | 1.253 | 4/5 |
+| Reversed | Mixed | 10.345 | 10.513 | 9.688 | 10.044 | 4/5 |
+| Reversed | Early | 1.268 | 1.262 | 1.126 | 1.064 | 3/5 |
+| Reversed | File | 1.501 | 1.867 | 1.275 | 1.421 | 1/5 |
+| Longer | Mixed | 12.556 | 12.847 | 12.059 | 12.091 | 2/5 |
+| Longer | Early | 3.339 | 3.020 | 3.113 | 2.864 | 3/5 |
+| Longer | File | 6.842 | 6.657 | 6.027 | 6.457 | 2/5 |
+
+Throttled periods increased by 1,703, 497 and 43 respectively.
+Keep the guard for the 6.1–6.4% reduction in batch instructions
+and the repeated decompression improvement. The longer file run
+used more CPU, and mixed startup changed direction. These results
+do not establish a cold boot speedup.
+
+Repeat the [13 CPU suites](#larger-bank-regression-checks) on
+CPU 4 with one added throttled period. All 13 returned zero.
+Of 26 synthetic loop medians including repeated controls, 13
+beat TCG and all passed the 2× gate. The largest ratio was
+1.559× for cpu64-alias.

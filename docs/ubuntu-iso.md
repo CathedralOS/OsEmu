@@ -652,6 +652,22 @@ at shift 4 also saw an installer failure followed by success at
 the shell. The filtered output cannot associate a specific log line
 with a process. It does not establish the cause of the failure.
 
+At the tty2 prompt, use the same compact key planner to restart
+the installer on the disposable guest.
+
+```sh
+P=$(build/compact/key_plan 6000000000 400000 'sudo snap restart subiquity;echo restart-$?' \
+    --delay=5000000 --enter --compact)
+```
+
+Use `--save-at="$P"` with the preceding machine, primary and ISO.
+At 281,470,000,000 the console reported “Restarted.” and `restart-0`.
+The PPM SHA-256 was
+`305840721eb523879fc1347c5641e5b1051e7f89858b2c2498e9cf0f5a079cf1`.
+PIIX reported 187,276,382 bytes read, zero writes and zero errors.
+The disk still matched the seed. This confirms the service restart
+only. Check tty1 separately for installer progress.
+
 ### Repeat with 1,024 TSC ticks per PIT tick
 
 With the same stock BIOS inputs in a separate disposable directory,

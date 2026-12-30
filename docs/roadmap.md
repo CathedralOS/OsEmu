@@ -3815,3 +3815,24 @@ The new profile improved decompression elapsed time by 4.0% against
 the default. A 1 ms difference against the previous profile cannot
 establish a speedup from branch handling. Both profiles increased
 dispatch work when no row ran. Keep the default build unprofiled.
+
+### Accounting for inactive compiled spans
+
+Repeat the conditional exit test with Silicon 532b79c, the same
+eight-row module and a private change to the instruction count.
+Start with one step and replace that count only on a successful
+compiled dispatch, relying on the generated budget contract.
+The six reference OSFCs and logs agreed after excluding the
+span counters. Decompression coverage was unchanged.
+
+| Interval | Previous total Ir | Variant total Ir | Default s | Previous s | Variant s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Decompression | 921,225,601 | 917,168,649 | 1.1230 | 0.9725 | 1.0110 |
+| Mixed startup | 2,197,138,483 | 2,184,838,181 | 2.3030 | 2.3690 | 2.3325 |
+| File ready | 4,218,309,516 | 4,190,842,693 | 1.1875 | 1.2020 | 1.2135 |
+
+Both a checked assignment and a one-step sentinel cost more
+instructions than the variant on all three short intervals.
+Six timed permutations on CPU 4 recorded no additional throttling.
+The lower instruction count failed to predict the elapsed result
+on two of the three inputs. Keep the original dispatch accounting.

@@ -3429,3 +3429,50 @@ switch with the new ROM command returned 1 with empty stdout.
 All 41 Silicon translator, 22 CPU benchmark and 12 host comparisons
 agreed on Psi and native. Direct execution passed 281 register and
 15 read checks. Additional real guest coverage remains open.
+
+### Streaming reads from reset
+
+Use the [stream suite](../tools/cpu-bench/#streaming-read-reduction-against-qemu)
+with Silicon fbc21a0, release Omega 67a11e155d7, QEMU TCG 10.0.13
+and the default reset binary from OsEmu 39d8ccb built with
+Silicon 83b18ca. The cold native host translates during the serial
+interval. The installed ROM hash for the 64 MiB walk was
+`30551fe9bcc1bb299cb7106cf1a8886c195a159f856c42e08e16446e20017304`.
+
+Pin to CPU 4 and run reset, native, native, reset, reset, native.
+Each row gives the median of trials 1–5 in milliseconds after
+discarding trial 0. The host recorded 166 additional throttled
+periods. Earlier single runs gave 52.889 and 199.207 ms for TCG
+and reset, then 33.604 and 46.967 ms for TCG and native.
+
+| Host | TCG loop | OsEmu loop | Ratio | TCG launch through verdict | OsEmu launch through verdict |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Reset | 31.979 | 205.596 | 6.43 | 99.526 | 208.590 |
+| Native | 46.444 | 53.469 | 1.15 | 95.710 | 56.850 |
+| Native | 53.741 | 52.419 | 0.98 | 96.586 | 55.700 |
+| Reset | 31.881 | 214.648 | 6.73 | 112.420 | 217.783 |
+| Reset | 39.808 | 212.847 | 5.35 | 96.830 | 215.793 |
+| Native | 30.707 | 48.600 | 1.58 | 93.958 | 51.890 |
+
+All guest controls passed. Reset failed the stream timing gate
+each time. Callgrind on the first 3,000,001 steps with the ordinary
+serial dialog counted 190,561,869 host instructions. The folded
+read body used 128,803,618 and the trip loop used 40,452,549.
+Native passed both gates each time. The TCG medians varied enough
+that a single win does not establish a sustained advantage.
+
+With an immediate G after the ROM, the cold host verified 48 steps
+and committed 50,297,142 natively across 16,377 calls before the
+guest exited at step 50,334,845. The short and corrupted controls
+returned C+ and C! with statuses 33 and 35 respectively. Empty input
+and an extra argument both returned 1 with no stdout.
+
+As an independent check, boot the same ROM in the one-step PC with
+the blank ISO from the [two-loop protocol](../tools/dynamic-block/#alternate-two-read-loops)
+and `--save-at=10000,5000:serial:71`. Run 50,000,007 more steps.
+Base, strict verification and native checkpoints matched the
+one-step continuation, SHA-256
+`de85a27f5a996dfb8c0266a26d49783ee160c84fd8379986845cfc34e37e7eb0`.
+Strict mode checked 49,949,742 steps. Both earlier read fixtures
+matched their references in all three modes. All 23 benchmark and
+12 dynamic host comparisons passed on Psi and native.

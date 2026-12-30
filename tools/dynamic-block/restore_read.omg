@@ -49,34 +49,15 @@ machine execute_steps<'m>(
     terminates by left
     reaches |proc|::StandardError + |time_host|::TimeHost + |vm|::OsPageMemory + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad
 {
-    let alternate: bool8 = |jit|::alternate(@board.processor, @$profile);
-    let selected: bool8 = match alternate {
-        true -> |jit|::candidate(@board.processor, @$other),
-        false -> |jit|::candidate(@board.processor, @$profile)
+    let progress: |pc|::Advance = match |jit|::alternate(@board.processor, @$profile) {
+        true -> |jit|::issue(second, other, state, board, system, extra, left),
+        false -> |jit|::issue(entry, profile, state, board, system, extra, left)
     };
-    let candidate: bool8 = !profile.disabled && state.long_mode && left >= 1024u64 && selected && |cold|::quiet_clocks(@$board, @$system, 1024u64);
-    let interior: bool8 = candidate && board.processor.rip != board.processor.register_cache.read_head;
-    let used: u64 = match {
-        !candidate || interior -> 0u64,
-        alternate -> |jit|::attempt(second, other, state, board, system, left),
-        _ -> |jit|::attempt(entry, profile, state, board, system, left)
-    };
-    let n: u64 = match {
-        profile.bad || other.bad -> 0u64,
-        used > 0u64 -> used,
-        _ -> {
-            let cap: u64 = match interior {
-                true -> 1u64,
-                false -> left
-            };
-            let progress: |pc|::Advance = |boot|::issue(state, board, system, cap, extra);
-            let event: |pc|::Event = progress.event;
-            let wake: bool8 = state.long_mode && event in |pc|::Event::Stop && event.reason in |cpu|::Exit::Halted && |cold|::wake(board, system);
-            match wake || |firmware|::observe(line, event) {
-                true -> progress.steps,
-                false -> 0u64
-            }
-        }
+    let event: |pc|::Event = progress.event;
+    let wake: bool8 = state.long_mode && event in |pc|::Event::Stop && event.reason in |cpu|::Exit::Halted && |cold|::wake(board, system);
+    let n: u64 = match wake || |firmware|::observe(line, event) {
+        true -> progress.steps,
+        false -> 0u64
     };
     transition {
         n == left -> true,

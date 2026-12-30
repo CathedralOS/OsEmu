@@ -321,3 +321,34 @@ public machine alternate(
 {
     first.length > 0u64 && first.head != state.register_cache.read_head
 }
+
+// Return a real PC event on fallback. Never issue another instruction
+// after a failed verification or a publication error.
+public machine issue<'m>(
+    entry: @|jit_host|::Symbol in |jit_host|::Entry::Mapped,
+    profile: @mutable Profile,
+    state: @mutable |reset|::State,
+    board: @mutable |pc|::Pc,
+    system: @mutable |cold|::System<'m>,
+    extra: @mutable [|cache|::Entry],
+    left: u64
+) -> |pc|::Advance
+    reaches |proc|::StandardError + |vm|::OsPageMemory + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad
+{
+    let selected: bool8 = !profile.disabled && state.long_mode && left >= 1024u64 && candidate(@board.processor, @$profile) && |cold|::quiet_clocks(
+        @$board,
+        @$system,
+        1024u64
+    );
+    let interior: bool8 = selected && board.processor.rip != board.processor.register_cache.read_head;
+    let n: u64 = match selected && !interior {
+        true -> attempt(entry, profile, state, board, system, left),
+        false -> 0u64
+    };
+    transition {
+        profile.bad -> |pc|::Advance { event: |pc|::Event::Continue, steps: 0u64 },
+        n > 0u64 -> |pc|::Advance { event: |pc|::Event::Continue, steps: n },
+        interior -> |boot|::issue(state, board, system, 1u64, extra),
+        _ -> |boot|::issue(state, board, system, left, extra)
+    }
+}

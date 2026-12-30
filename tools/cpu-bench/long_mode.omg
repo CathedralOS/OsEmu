@@ -706,3 +706,70 @@ public machine read_one(
     ];
     _ = |slice|::copy_bytes_range(@code[..], rom, 0u64, 0u64, code.length);
 }
+
+// Traverse count qwords backwards. Only the two ends are nonzero.
+// RBX accumulates the partial sum before each read, so the high sentinel
+// contributes count-1 times and the low sentinel contributes only to RAX.
+public machine stream(
+    rom: @mutable [u8],
+    count: u32,
+    reject: bool8
+)
+    requires rom.length == 65536u64 && count > 0u32 && count <= 8388608u32
+    reaches none
+{
+    |base|::prefix(rom, false, count);
+    paging(rom);
+    extend_map(rom, 4u64);
+    let code: [u8; 39] = [
+        // MOV ESI,2 MiB / MOVABS RDI,seed / MOV [RSI],RDI / MOV [RSI+RCX*8-8],RDI
+        0xbe,
+        0,
+        0,
+        0x20,
+        0,
+        0x48,
+        0xbf,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0x48,
+        0x89,
+        0x3e,
+        0x48,
+        0x89,
+        0x7c,
+        0xce,
+        0xf8,
+        // CMP ECX,0 / JE done / ADD RBX,RAX / DEC ECX / ADD RAX,[RSI+RCX*8] / JMP back
+        0x83,
+        0xf9,
+        0,
+        0x74,
+        11,
+        0x48,
+        1,
+        0xc3,
+        0xff,
+        0xc9,
+        0x48,
+        3,
+        4,
+        0xce,
+        0xeb,
+        0xf0
+    ];
+    let seed: u64 = 0x8fb14ae291c53765u64;
+    _ = |slice|::copy_bytes_range(@code[..], rom, 0u64, 27u64, code.length);
+    |bytes|::store_u64_le(rom, 34u64, seed);
+    let sum: u64 = match count == 1u32 {
+        true -> seed,
+        false -> seed +% seed
+    };
+    verify(rom, 66u64, Digest { a: sum, b: seed *% ((count as u64) - 1u64) }, false, reject);
+}

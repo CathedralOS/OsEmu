@@ -495,3 +495,44 @@ starting at 2 MiB with `0x89672345`. Each traversal compares ESI
 with an immediate limit, advances ESI by four and adds the dword
 at the old address to EAX. It resets ESI at the end and keeps EAX.
 Use the same fixed budget and checkpoint comparison as above.
+
+## Streaming read reduction against QEMU
+
+`--stream --steady` compares 8,388,608 descending qword reads.
+The guest seeds the first and last qwords of a 64 MiB zeroed
+region with `0x8fb14ae291c53765`. Each iteration adds RAX to RBX,
+decrements ECX and adds the next word to RAX. The final RAX must
+equal twice the seed, and RBX must equal (count − 1) times the seed
+modulo 2⁶⁴. The 256-iteration control uses 2 KiB. The negative
+control flips bit 63 of expected RAX. Both controls must pass.
+
+Use the [ordinary setup](#run) above, plus the
+Linux x86-64 dynamic host with Silicon fbc21a0 or later. From the
+repository root, run in an empty private working directory.
+
+```sh
+root=$PWD
+omega build --build-dir build/read-host tools/dynamic-block/build.omg
+D=$(mktemp -d build/stream-test.XXXXXX)
+cd "$D"
+mkdir -p build/cpu-bench
+ln -s "$root/build/cpu-bench/qemu" build/cpu-bench/qemu
+ln -s "$root/build/cpu-bench/osemu" build/cpu-bench/osemu
+for t in r 0 1 2 3 4 5 A B C D E F; do
+    mkdir "trial$t"
+    ln -s "$root/build/read-host/x86_dynamic" "trial$t/x86_dynamic"
+done
+B="$root/build/cpu-bench/cpu_bench"
+timeout -k 3 180 "$B" --stream --steady --target >reset.csv
+timeout -k 3 180 "$B" --stream --steady --jit >jit.csv
+```
+
+The reset command includes the usual memory64 control. Expect
+24 data rows. Status 2 with a CPU timing failure means the
+`stream64` median missed the gate. Run the second command even if
+the first misses. In JIT mode expect 12 data rows for
+`jit64-stream`. The gate requires both loop time and launch through
+verdict to be within 2× TCG. Each trial uses one cold boot per
+emulator. The [native host](../dynamic-block/#cold-serial-read-benchmark)
+learns the loop during timed execution. No profile run or generated
+module is needed. See the [results](../../docs/roadmap.md#streaming-reads-from-reset).

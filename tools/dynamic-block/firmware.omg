@@ -1,4 +1,5 @@
 use jit_host.omg;
+use native_read.omg as reads;
 use oracle.omg;
 use {silicon_x86_translate}/catalog.omg;
 use {silicon_x86_translate}/jit.omg;
@@ -45,6 +46,7 @@ public machine field(
 }
 
 public data Timeline {
+    read_dialog: bool8;
     direct: bool8;
     prebuilt: bool8;
     profile: bool8;
@@ -481,9 +483,10 @@ machine machine_run(
     };
     let status: i32 = match built == 0i32 && !line.profile {
         true ->
-            match line.direct {
-                true -> blocks? dispatch_jit(@mutable state, @mutable board, @mutable system, program, line, limit),
-                false -> blocks? dispatch(@mutable state, @mutable board, @mutable system, program, line, limit)
+            match {
+                line.read_dialog -> blocks? dispatch_reads(@mutable state, @mutable board, @mutable system, program, line, limit),
+                line.direct -> blocks? dispatch_jit(@mutable state, @mutable board, @mutable system, program, line, limit),
+                _ -> blocks? dispatch(@mutable state, @mutable board, @mutable system, program, line, limit)
             },
         false -> built
     };
@@ -607,4 +610,100 @@ machine allocate(
         }
     };
     status
+}
+
+// One cold boot with no discovery pass. The caller sends exactly one
+// ROM, then answers the first COM1 marker while the guest is running.
+public machine read_dialog(
+) -> i32
+    blocks?
+    terminates?
+    reaches |proc|::StandardInput + |proc|::StandardError + |proc|::StandardOutput + |vm|::OsPageMemory + |time_host|::TimeHost + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |access|::FilesystemMetadataQuery + |launch|::ProgramLaunch + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad
+{
+    mutable rom: [u8; 65536];
+    mutable line: Timeline = Timeline { interactive: true, read_dialog: true, .. };
+    mutable program: |live|::Program = |live|::Program { .. };
+    line.plan.limit = 80000000u64;
+    let n: u64 = blocks? ingest(@mutable rom[..], true, 0u64);
+    transition n == rom.length {
+        true -> blocks? allocate(@rom[..], @mutable line, @mutable program),
+        false -> 1i32
+    }
+}
+
+machine dispatch_reads<'m>(
+    state: @mutable |reset|::State,
+    board: @mutable |pc|::Pc,
+    system: @mutable |cold|::System<'m>,
+    program: @mutable |live|::Program,
+    line: @mutable Timeline,
+    limit: u64
+) -> i32
+    blocks?
+    terminates?
+    reaches |proc|::StandardInput + |proc|::StandardOutput + |proc|::StandardError + |vm|::OsPageMemory + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad
+{
+    let status: i32 = match |pages|::allocate_zeroed::<|code_cache|::Entry>(|code_cache|::EXTRA) {
+        |pages|::ZeroedAllocation::<|code_cache|::Entry>::Failed -> 16i32,
+        |pages|::ZeroedAllocation::<|code_cache|::Entry>::Ready { storage } -> {
+            mutable buffer: |pages|::PageBuffer<|code_cache|::Entry> = move storage;
+            mutable profile: |reads|::Profile = |reads|::Profile { .. };
+            let entry: |jit_host|::Symbol in |jit_host|::Entry::Mapped = |jit_host|::Pages::allocate(0u64, 4096u64, 3i32, 34i32, -1i32, 0u64);
+            let base: u64 = entry.target as u64;
+            let result: i32 = match base != 0xffffffffffffffffu64 {
+                true -> {
+                    blocks? loop (
+                        state,
+                        board,
+                        system,
+                        program,
+                        line,
+                        @entry,
+                        @mutable profile,
+                        |pages|::as_mut_slice::<|code_cache|::Entry>(@mutable buffer),
+                        limit
+                    );
+                    program.hits = profile.hits;
+                    program.native_steps = profile.native_steps;
+                    field("read checked steps ", profile.checked);
+                    match {
+                        |jit_host|::Pages::release(base, 4096u64) != 0i32 -> 9i32,
+                        profile.mapping_failed -> 17i32,
+                        profile.bad -> 8i32,
+                        line.replied && line.exit_code != 0i32 && profile.native_steps > 0u64 -> line.exit_code,
+                        _ -> 15i32
+                    }
+                },
+                false -> 16i32
+            };
+            |pages|::release_plain::<|code_cache|::Entry>(move buffer);
+            result
+        }
+    };
+    status
+
+    machine loop < 'a >(
+        state: @mutable |reset|::State,
+        board: @mutable |pc|::Pc,
+        system: @mutable |cold|::System<'a>,
+        program: @mutable |live|::Program,
+        line: @mutable Timeline,
+        entry: @|jit_host|::Symbol in |jit_host|::Entry::Mapped,
+        profile: @mutable |reads|::Profile,
+        extra: @mutable [|code_cache|::Entry],
+        left: u64
+    )
+        blocks?
+        terminates?
+        reaches |proc|::StandardInput + |proc|::StandardOutput + |proc|::StandardError + |vm|::OsPageMemory + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad
+    {
+        let progress: |pc|::Advance = |reads|::issue(entry, profile, state, board, system, extra, left);
+        let n: u64 = progress.steps;
+        program.steps = program.steps +% n;
+        let keep: bool8 = n > 0u64 && (blocks? exchange(line, board, progress.event));
+        transition keep && n < left {
+            true -> blocks? loop (state, board, system, program, line, entry, profile, extra, left - n),
+            false -> {}
+        }
+    }
 }

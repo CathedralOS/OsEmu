@@ -991,3 +991,20 @@ The two-read ROM retained its earlier counts and matched the one-step
 control in all three modes. All nine Alpine images matched too. Only
 the same checksum loop ran natively. These results measure synthetic
 read throughput and establish no additional native coverage on Alpine.
+
+### Cold serial read benchmark
+
+`x86_dynamic --read-dialog` reads a framed 65,536-byte reset ROM
+from stdin, boots a 128 MiB PC, forwards COM1 to stdout and accepts
+one reply byte after the first transmitted byte. Use it with the
+[stream benchmark](../cpu-bench/#streaming-read-reduction-against-qemu).
+The runner uses one native page and the same read guards, clock
+accounting, eight-trip verification and fallback as the checkpoint
+host. It reports checked steps, native calls, native steps and
+total steps on stderr. The limit is 80,000,000 attempted steps.
+
+Exit 33 or 35 requires a reply, actual native execution and a guest
+byte write of 16 or 17 to port 244 respectively. Check serial output
+as well. An unsupported loop cannot pass via interpreter fallback
+alone. A short ROM or an extra argument returns 1. Verification
+failure returns 8. A missing guest exit or no native steps returns 15.

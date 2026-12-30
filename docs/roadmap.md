@@ -11,7 +11,7 @@ qualify a machine.
 | Workload | Evidence | Next gate |
 | --- | --- | --- |
 | Reset and ISOLINUX | [Cold boot benchmark](../tools/boot-bench/) | [Descending fills](#descending-byte-fills-in-cold-firmware) improved time to the prompt. Reach 5× TCG, then 2×. Preserve serial, exceptions, interrupt timing and checkpoints. |
-| x86 execution | [32-bit and 64-bit loops](../tools/cpu-bench/), Silicon byte-fetch oracle and guarded short decode cache | [Direct native translation](#direct-native-translation-at-reset) passed both loop and total gates for five synthetic suites. The [paired translations](#native-repeat-with-reduced-contention) beat TCG on one synthetic arithmetic loop. [Register and indexed reductions](#register-and-indexed-reductions) improved the default runner. [Ordered vector copies](#ordered-vector-copies) reached 1.20–1.28× TCG. [Batched qword updates and Linux guest RAM](#batched-qword-updates-and-linux-guest-ram) passed the six steady suites. [Protected-mode reductions](#unpaged-32-bit-register-and-indexed-loops) passed the short ROM gates. [Scaled address calculations](#reusing-decoded-address-arithmetic) passed in the default runner. [Native MOVZX](../tools/dynamic-block/#low-byte-extraction-from-alpine) passed direct-entry checks. [Guarded native loads](../tools/dynamic-block/#guarded-loads-from-paged-ram) passed replay. [Store forwarding](#forwarding-stores-to-loads) closed the gap for one loop. [Native back edges](#native-back-edges-with-timers-and-ram) beat TCG on two loop intervals. [Native store forwarding](#native-store-and-reload-loops) closed another loop gap. Reduce compilation cost. |
+| x86 execution | [32-bit and 64-bit loops](../tools/cpu-bench/), Silicon byte-fetch oracle and guarded short decode cache | [Direct native translation](#direct-native-translation-at-reset) passed both loop and total gates for five synthetic suites. The [paired translations](#native-repeat-with-reduced-contention) beat TCG on one synthetic arithmetic loop. [Register and indexed reductions](#register-and-indexed-reductions) improved the default runner. [Ordered vector copies](#ordered-vector-copies) reached 1.20–1.28× TCG. [Batched qword updates and Linux guest RAM](#batched-qword-updates-and-linux-guest-ram) passed the six steady suites. [Protected-mode reductions](#unpaged-32-bit-register-and-indexed-loops) passed the short ROM gates. [Scaled address calculations](#reusing-decoded-address-arithmetic) passed in the default runner. [Native MOVZX](../tools/dynamic-block/#low-byte-extraction-from-alpine) passed direct-entry checks. [Guarded native loads](../tools/dynamic-block/#guarded-loads-from-paged-ram) passed replay. [Store forwarding](#forwarding-stores-to-loads) closed the gap for one loop. [Native back edges](#native-back-edges-with-timers-and-ram) beat TCG on two loop intervals. [Native store forwarding](#native-store-and-reload-loops) closed another loop gap. [Streaming reads](#streaming-reads-in-the-default-runner) reached 1.37–1.65× TCG with the default runner. Reduce compilation cost. |
 | Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md), [X11 terminal and window drag replay](alpine-x11.md) | [Shared timer intervals](#sharing-a-timer-interval-across-short-cpu-windows) cold boot and live checksums took 13.16× and 19.71× the midpoint of two TCG runs. [Native reads](#native-reads-in-the-alpine-checksum-loop) matched restored state but saved only 0.4% over 100 million steps. [Offline read profiles](#profile-guided-read-loops-in-the-regular-pc) reduced restored time 3.7%. [Automatically selected spans](#automatic-span-selection-during-alpine-decompression) reduced restored decompression time 8.1–10.1%. Measure other boot phases and persistent writes. |
 | Ubuntu | [Stock BIOS menu](ubuntu-iso.md#stock-bios-boot-with-a-nocloud-disk) matched TCG outside the countdown. [OsEmu read the seed instance ID and hostname](ubuntu-iso.md#casper-and-seed-discovery). [Login, kernel and root mount matched TCG](ubuntu-iso.md#verify-the-installed-ubuntu-account) on a TCG-installed disk. | [A file survived shutdown and a fresh disk-only boot](ubuntu-iso.md#verify-persistence-on-a-fresh-pc). The [live ISO finished cloud-init](ubuntu-iso.md#watch-cloud-init-finish). [Subiquity loaded autoinstall data](ubuntu-iso.md#subiquity-reads-the-seed-and-netplan-exits-1) but netplan exited 1. [A faster clock setting](ubuntu-iso.md#repeat-with-1024-tsc-ticks-per-pit-tick) reached autoinstall confirmation. [Curtin partitioned the target and started extraction](ubuntu-iso.md#partitioning-and-the-start-of-extraction). Complete the installation entirely on OsEmu. |
 | Debian | [BIOS menu and installer language screen](debian.md#reach-the-debian-installer) matched QEMU. The [offline installer](debian.md#configure-an-isolated-installation-from-the-shell) retrieved packages from CD and [replayed partition writes](debian.md#first-writes-and-replay). [Installation completed](debian.md#finish-installation-and-export-the-primary-disk) and exported an 8 GiB disk at guest reset. [Cold boot](debian.md#cold-boot-the-installed-disk) reached tty1 on OsEmu and TCG. | [Interactive login](debian.md#sign-in-and-write-a-marker) and ACPI shutdown passed. A [second cold boot](debian.md#read-the-marker-after-a-cold-boot) recovered the marker from disk. [Two CPUs and VirtIO networking](debian.md#two-processors-and-isolated-virtio-networking) passed simultaneous IPv4 and IPv6 pings and replay. Test a desktop under load. |
@@ -3476,3 +3476,62 @@ one-step continuation, SHA-256
 Strict mode checked 49,949,742 steps. Both earlier read fixtures
 matched their references in all three modes. All 23 benchmark and
 12 dynamic host comparisons passed on Psi and native.
+
+### Streaming reads in the default runner
+
+Repeat the [stream experiment](#streaming-reads-from-reset) with
+OsEmu 8306608, Silicon 9ceb192 and release Omega 67a11e155d7.
+Use the previous reset binary from OsEmu 39d8ccb and Silicon
+83b18ca as `build/cpu-bench/baseline`. Run `--stream --steady`
+with `--compare` for that baseline and `--target` for QEMU TCG
+10.0.13. Pin to CPU 4. Use the order below. Each value in ms
+is the median of trials 1–5 after discarding trial 0.
+
+| Reference | Reference loop | New loop | New / reference |
+| --- | ---: | ---: | ---: |
+| Previous | 227.292 | 65.377 | 0.29 |
+| TCG | 38.122 | 55.764 | 1.46 |
+| TCG | 39.045 | 57.482 | 1.47 |
+| Previous | 218.684 | 47.617 | 0.22 |
+| Previous | 163.517 | 44.609 | 0.27 |
+| TCG | 34.417 | 47.175 | 1.37 |
+
+The cgroup recorded 97 more throttled periods.
+Repeat in the same order after the default test build finished.
+Only one more throttled period occurred.
+
+| Reference | Reference loop | New loop | New / reference |
+| --- | ---: | ---: | ---: |
+| Previous | 162.370 | 46.937 | 0.29 |
+| TCG | 34.973 | 57.731 | 1.65 |
+| TCG | 33.197 | 46.169 | 1.39 |
+| Previous | 160.667 | 46.665 | 0.29 |
+| Previous | 161.003 | 48.429 | 0.30 |
+| TCG | 32.833 | 46.726 | 1.42 |
+
+All 12 commands returned 0. The new runner was 3.32–3.46× faster
+than the previous one on the second pass and passed the 2× gate in
+every TCG comparison on both passes.
+
+The ordinary runner recognizes an equality-terminated cursor update
+and RAM reduction with an optional second accumulator. A read-only
+grant can reuse a positive translation within a page. Each qword
+still goes through the board's range check and memory probe.
+Repeat Callgrind on the first 3,000,001 steps. A private version
+without page reuse needed 87,281,130 host instructions. The final
+version needed 63,810,107, down 66.5% from 190,561,869. The fold
+itself accounted for 43,036,286. No native host or training is needed.
+
+Repeat the one-step checkpoint comparisons for stream, one-read
+and two-read firmware. All three 50,000,007-step saves matched.
+All six Alpine checkpoints and progress logs matched in the mixed,
+decompression and file intervals. The 415 Silicon x86 tests passed on
+Psi and native both with the default modules and with the generated
+Alpine checksum and seven-row span profiles.
+
+Run the [13 suites](#larger-bank-regression-checks) and then stream
+on CPU 4. All 14 returned 0 with 65 more throttled periods.
+Of 28 loop medians including repeated controls, 14 beat TCG. The
+largest ratio was 1.682× on cpu64 in the long suite. These are
+synthetic results. The checkpoint comparisons establish equivalence
+for the sampled Alpine intervals and say nothing about boot speed.

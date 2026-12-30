@@ -806,3 +806,5 @@ advance package installation.
 | ---: | --- | ---: | ---: | --- |
 | 484,660,000,000 | 62%, unpacking publicsuffix | 267,586,086 | 1,595,191,296 | `ca4a6edc6f8b19521a1a089decb3aa5136f55952c5e504bd0dcfe81e1815f729` |
 | 489,660,000,000 | 82%, configuring python3.13 | 268,073,510 | 1,612,197,888 | `c42f8c3acc11ea5094fbd84f3a7b6d243863a4ea4cf001be7b0f73df96c44dee` |
+| 494,660,000,000 | 85%, configuring ca-certificates | 268,806,694 | 1,624,010,752 | `24fba389f477c556722553c4c540695be6d40674a1341369c4e2d2c6699a6e6c` |
+| 499,660,000,000 | 90%, configuring python3-debianbts | 270,387,750 | 1,635,438,592 | `8c3303653446c5d099aa8c2088e63120047d081c310427caa0d42d481b4e1c9f` |

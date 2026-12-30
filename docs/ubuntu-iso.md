@@ -666,7 +666,19 @@ The PPM SHA-256 was
 `305840721eb523879fc1347c5641e5b1051e7f89858b2c2498e9cf0f5a079cf1`.
 PIIX reported 187,276,382 bytes read, zero writes and zero errors.
 The disk still matched the seed. This confirms the service restart
-only. Check tty1 separately for installer progress.
+only.
+
+Switch to tty1 with Alt+F1 using the following schedule.
+
+```sh
+P=4000000000,0:key:17:0:1,2000000:key:5:0:1,4000000:key:5:0:0,6000000:key:17:0:0
+```
+
+At 285,470,000,000 the display showed the Ubuntu 24.04.4 LTS
+tty1 banner. The PPM SHA-256 was
+`77071885d7018d380bdb48a6a6340842bf41622d56920c2d2a472261d6b8e432`.
+PIIX reported 188,718,174 bytes read, zero writes and zero errors.
+The primary still matched the seed.
 
 ### Repeat with 1,024 TSC ticks per PIT tick
 

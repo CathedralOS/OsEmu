@@ -4,6 +4,7 @@ use {omega}/language/core/collections/slice.omg;
 public data Options [copy] {
     active: bool8;
     file: bool8;
+    devices: bool8;
     reference: bool8;
     dma: bool8;
 }
@@ -13,6 +14,7 @@ public machine parse(
 ) -> Options
     reaches none
 {
+    let devices: bool8 = |slice|::bytes_equal(flag, "--devices") || |slice|::bytes_equal(flag, "--devices-tcg");
     let file: bool8 = |slice|::bytes_starts_with(flag, "--file");
     let shell: bool8 = |slice|::bytes_starts_with(flag, "--shell");
     let start: u64 = match file {
@@ -24,9 +26,44 @@ public machine parse(
     let reference: bool8 = ok && start <= flag.length && |slice|::bytes_equal(@flag[start..], "-tcg");
     let active: bool8 = ok && (start == flag.length || dma || reference);
     Options {
-        active: active,
+        active: active || devices,
+        devices: devices,
         file: active && file,
-        reference: reference,
-        dma: dma
+        reference: reference || |slice|::bytes_equal(flag, "--devices-tcg"),
+        dma: dma || |slice|::bytes_equal(flag, "--devices")
+    }
+}
+
+// Wait for echoes within the boot command. A single uninterrupted
+// FIFO feed can outrun the bootloader while firmware polls USB.
+public machine device_dialog(
+) -> @[u8]
+    reaches none
+{
+    "--dialog-raw=boot:\nvirt \n \nconsole=\n=\nttyS0,\n,\n115200 \n \nnokaslr\r\nlocalhost login:\nroot\r\n:~# \nuname -m; cat /etc/alpine-release; echo BIOS-$((6*7))\r\n:~# \nmodprobe uhci-hcd; modprobe usbhid; modprobe hid-generic; modprobe snd_hda_intel; modprobe snd_hda_codec_generic; sleep 2; test -c /dev/hidraw0 && test -c /dev/hidraw1 && echo HID-$((6*7)); dd if=/dev/sda of=/tmp/probe bs=512 count=128 && chmod +x /tmp/probe; /tmp/probe 3<>/dev/snd/pcmC0D0p 4<>/dev/snd/controlC0; echo AUDIO-$?; cat /proc/asound/cards; grep -E \"uhci|snd_hda\" /proc/interrupts; echo RUN-$((9*8))\r\nRUN-72"
+}
+
+// Send the same final command, including its CR, to the TCG guest.
+public machine device_command(
+) -> @[u8]
+    reaches none
+{
+    field(device_dialog(), 0u64)
+
+    machine field(
+        dialog: @[u8],
+        start: u64
+    ) -> @[u8]
+        requires start <= dialog.length
+        terminates by dialog.length - start
+        reaches none
+    {
+        let end: u64 = |slice|::find_byte(dialog, 10u8, start);
+        let last: bool8 = end < dialog.length && |slice|::bytes_equal(@dialog[end + 1u64..], "RUN-72");
+        transition {
+            end >= dialog.length -> "",
+            last -> @dialog[start..end],
+            _ -> field(dialog, end + 1u64)
+        }
     }
 }

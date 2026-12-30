@@ -361,11 +361,11 @@ public machine main()
     terminates?
     reaches |proc|::ProcessArguments + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |proc|::StandardOutput + |proc|::StandardError + |launch|::ProgramLaunch + |time_host|::TimeHost + |vm|::OsPageMemory + |exit|::ProcessExit
 {
-    mutable flag: [u8; 11];
+    mutable flag: [u8; 13];
     mutable extra: [u8; 1];
     let kind: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable flag[..]);
     let dual: bool8 = kind in |args|::ArgumentRead::Ok && kind.length == 7u64 && |slice|::bytes_equal(@flag[..7], "--smp=2");
-    let cathedral: bool8 = kind in |args|::ArgumentRead::Ok && kind.length == 11u64 && |slice|::bytes_equal(@flag[..], "--cathedral");
+    let cathedral: bool8 = kind in |args|::ArgumentRead::Ok && kind.length == 11u64 && |slice|::bytes_equal(@flag[..11], "--cathedral");
     let end: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2u64, @mutable extra[..]);
     let mode: |live|::Options = match kind in |args|::ArgumentRead::Ok && kind.length <= flag.length {
         true -> |live|::parse(@flag[..kind.length]),
@@ -381,7 +381,7 @@ public machine main()
         mode.active && end in |args|::ArgumentRead::End -> blocks? shell(mode),
         cathedral && end in |args|::ArgumentRead::End -> blocks? kernel(),
         !(kind in |args|::ArgumentRead::End || (dual && end in |args|::ArgumentRead::End)) ->
-            failure("usage: boot_bench [--smp=2 | --cathedral | --shell | --shell-dma | --shell-tcg | --file | --file-dma | --file-tcg]"),
+            failure("usage: boot_bench [--smp=2 | --cathedral | --shell | --shell-dma | --shell-tcg | --file | --file-dma | --file-tcg | --devices | --devices-tcg]"),
         _ -> blocks? alpine(dual)
     };
     |exit|::ProcessExit::exit_process(
@@ -490,7 +490,7 @@ machine shell(
 {
     let file: bool8 = mode.file;
     let reference: bool8 = mode.reference;
-    let qemu: [@[u8]; 24] = [
+    let qemu: [@[u8]; 38] = [
         "-machine",
         "pc,accel=tcg,smm=off",
         "-m",
@@ -514,7 +514,21 @@ machine shell(
         "-monitor",
         "none",
         "-rtc",
-        "base=2026-12-28T00:00:00,clock=vm"
+        "base=2026-12-28T00:00:00,clock=vm",
+        "-drive",
+        "file=build/av/hda.raw,format=raw,if=ide,index=0,snapshot=on",
+        "-audiodev",
+        "none,id=sink",
+        "-device",
+        "intel-hda",
+        "-device",
+        "hda-output,audiodev=sink",
+        "-device",
+        "piix3-usb-uhci",
+        "-device",
+        "usb-tablet",
+        "-device",
+        "usb-kbd"
     ];
     let emulator: [@[u8]; 6] = [
         "--ram=512",
@@ -547,8 +561,24 @@ machine shell(
         emulator[4],
         emulator[5]
     ];
+    let devices: [@[u8]; 12] = [
+        emulator[0],
+        "--piix-dma",
+        emulator[1],
+        "--tablet",
+        "--usb-kbd",
+        "--hda",
+        emulator[2],
+        |live|::device_dialog(),
+        emulator[4],
+        emulator[5],
+        "build/av/vars.fd",
+        "build/av/hda.raw"
+    ];
     let spawned: |cp|::SpawnOutcome = match {
-        reference -> blocks? |cp|::ConsoleProcessService::spawn("build/bench/qemu", @qemu[..], "", @env[..], streams),
+        reference && mode.devices -> blocks? |cp|::ConsoleProcessService::spawn("build/bench/qemu", @qemu[..], "", @env[..], streams),
+        reference -> blocks? |cp|::ConsoleProcessService::spawn("build/bench/qemu", @qemu[..24], "", @env[..], streams),
+        mode.devices -> blocks? |cp|::ConsoleProcessService::spawn("build/bench/candidate", @devices[..], "", @env[..], streams),
         mode.dma -> blocks? |cp|::ConsoleProcessService::spawn("build/bench/candidate", @dma[..], "", @env[..], streams),
         _ -> blocks? |cp|::ConsoleProcessService::spawn("build/bench/candidate", @emulator[..], "", @env[..], streams)
     };
@@ -563,7 +593,7 @@ machine shell(
                     Replies::Scripted
                 }
             };
-            let ok: bool8 = ready && (blocks? watch(@child.stdout, @replies, start, file, 0u64, 0u64, 0u64));
+            let ok: bool8 = ready && (blocks? watch(@child.stdout, @replies, start, mode, 0u64, 0u64, 0u64));
             match replies {
                 Replies::Interactive { pipe } -> {
                     _ = |cp|::ConsoleProcessService::close_writer(pipe);
@@ -622,7 +652,7 @@ machine watch(
     reader: @|cp|::PipeReader,
     writer: @Replies,
     start: |time|::Instant,
-    file: bool8,
+    mode: |live|::Options,
     stage: u64,
     pos: u64,
     count: u64
@@ -634,11 +664,14 @@ machine watch(
 {
     mutable buf: [u8; 1];
     let read: |cp|::PipeTransferOutcome = blocks? |cp|::ConsoleProcessService::read_pipe(reader, @mutable buf[..], 1u64);
-    let expected: @[u8] = |prompt|::shell_marker(stage, file);
+    let expected: @[u8] = |prompt|::live_marker(stage, mode.file, mode.devices);
     let index: u64 = |prompt|::advance(expected, pos, buf[0]);
     let ok: bool8 = read in |cp|::PipeTransferOutcome::Ok && read.count == 1u64;
     let hit: bool8 = ok && index == expected.length;
-    let done: bool8 = |prompt|::finished(stage, file);
+    let done: bool8 = match mode.devices {
+        true -> stage == 9u64,
+        false -> |prompt|::finished(stage, mode.file)
+    };
     match hit {
         true -> {
             let elapsed: |time|::Duration = |time|::elapsed_since(start);
@@ -654,7 +687,8 @@ machine watch(
         stage == 0u64 -> blocks? boot_input(reader, @writer.pipe, "virt console=ttyS0,115200 nokaslr", false, 256u64),
         stage == 1u64 -> blocks? send(@writer.pipe, "root\r"),
         stage == 2u64 -> blocks? send(@writer.pipe, "uname -m; cat /etc/alpine-release; echo BIOS-$((6*7))\r"),
-        stage == 6u64 && file ->
+        stage == 6u64 && mode.devices -> blocks? send(@writer.pipe, |live|::device_command()),
+        stage == 6u64 && mode.file ->
             blocks? send(
                 @writer.pipe,
                 "for i in 1 2 3 4 5 6 7 8; do cat /bin/busybox; done >/tmp/bench && echo FILE-$((9*8)) && for i in 1 2 3 4 5 6; do cksum /tmp/bench; done; echo RUN-$((9*8))\r"
@@ -666,7 +700,7 @@ machine watch(
         !ok || !sent -> false,
         hit && done -> true,
         count >= 262143u64 -> false,
-        hit -> blocks? watch(reader, writer, start, file, stage +% 1u64, 0u64, count + 1u64),
-        _ -> blocks? watch(reader, writer, start, file, stage, index, count + 1u64)
+        hit -> blocks? watch(reader, writer, start, mode, stage +% 1u64, 0u64, count + 1u64),
+        _ -> blocks? watch(reader, writer, start, mode, stage, index, count + 1u64)
     }
 }

@@ -329,3 +329,112 @@ warm checksum intervals. The file lives in guest RAM by the time the
 checksums run. A difference in checksum time alone cannot establish
 a change in disk throughput. These modes test controller exposure and
 guest behavior. The guest driver decides when to use DMA.
+
+## USB enumeration and HD Audio playback
+
+Start with the [stock Alpine shell setup](#boot-the-stock-alpine-iso-to-a-shell).
+Add the [Omega ALSA guest probe](../hda-probe/) on a raw 64 KiB IDE disk.
+Set `VARS` to the OVMF variable template used by the reset CLI when
+specifying a disk. Both machines boot SeaBIOS. Use a QEMU build with
+PIIX3 UHCI, USB tablet and keyboard, Intel HDA and the output codec.
+QEMU uses a temporary disk overlay and a null audio sink.
+
+```sh
+mkdir -p build/av
+omega build --target linux_x86_64 --build-dir build/av/guest tools/hda-probe/build.omg
+omega build --compare-tests --build-dir build/av/host tools/hda-probe/pack/build.omg
+build/av/host/hda_disk <build/av/guest/hda_probe >build/av/hda.raw
+cp "$VARS" build/av/vars.fd
+omega build --compare-tests --build-dir build/boot-bench tools/boot-bench/build.omg
+timeout -k 5 5400 build/boot-bench/boot_bench --devices-tcg >build/av/tcg.csv
+timeout -k 5 5400 build/boot-bench/boot_bench --devices >build/av/osemu.csv
+```
+
+Require exit 0 and stages 0 through 9. Stages 0 through 6 use the shell
+milestones above. The remaining markers must arrive in order.
+
+| Stage | Line | Guest observation |
+| ---: | --- | --- |
+| 7 | `HID-42` | Both /dev/hidraw0 and /dev/hidraw1 exist as character devices after loading the drivers. |
+| 8 | `AUDIO-0` | The probe completed mixer setup, PCM configuration, a 4,096-frame write and drain. |
+| 9 | `RUN-72` | The shell finished printing the sound card and interrupt diagnostics. |
+
+The [dialog](live.omg) waits for partial echoes while entering the boot
+line on OsEmu. With the USB keyboard active, sending the whole line
+in FIFO batches left SeaBIOS executing at 90 million steps after
+ISOLINUX echoed only part of the line. Waiting for echoes reached
+64-bit Linux by step 65 million. TCG uses the per-character echo
+loop shared with the other shell modes. Both receive the same final
+command, extracted from the dialog including its carriage return.
+
+Stage 7 includes a two-second guest sleep. Stage 8 includes copying
+the probe from the IDE disk. These intervals include scheduling and
+serial I/O. The HID check covers enumeration. For actual input and
+checkpoint coverage see [UHCI](../../devices/uhci/). The ALSA exit
+status alone cannot verify the emitted PCM samples.
+
+### Restore during playback and USB input
+
+Use Bash from the OsEmu checkout with the same stock ISO, firmware,
+probe disk and `candidate` as above. Use fresh paths. The first save
+captures the kernel after bootloader input. The next resumes the dialog
+at its pending login wait. Use the offset printed by the runner if
+editing the input. A later pause at `ARMED-42` places two Linux
+readers on the HID interfaces before running the probe a second time.
+
+```bash
+set -eu
+D=build/av
+R=build/bench/candidate
+iso=build/bench/alpine.iso
+dialog=$'--save-dialog-raw=boot:\nvirt \n \nconsole=\n=\nttyS0,\n,\n115200 \n \nnokaslr\r\nlocalhost login:\nroot\r\n:~# \nuname -m; cat /etc/alpine-release; echo BIOS-$((6*7))\r\n:~# \nmodprobe uhci-hcd; modprobe usbhid; modprobe hid-generic; modprobe snd_hda_intel; modprobe snd_hda_codec_generic; sleep 2; test -c /dev/hidraw0 && test -c /dev/hidraw1 && echo HID-$((6*7)); dd if=/dev/sda of=/tmp/probe bs=512 count=128 && chmod +x /tmp/probe; /tmp/probe 3<>/dev/snd/pcmC0D0p 4<>/dev/snd/controlC0; echo AUDIO-$?; cat /proc/asound/cards; grep -E "uhci|snd_hda" /proc/interrupts; echo RUN-$((9*8))\r\nRUN-72'
+"$R" --ram=512 --piix-dma --rtc=2026-12-28 --tablet --usb-kbd --hda \
+    --progress=10000000 --steps=65000000 --save-on-budget "$dialog" \
+    --map-iso "$iso" "$D/vars.fd" "$D/hda.raw" <build/bench/bios.bin \
+    >"$D/paced.osfc" 2>"$D/paced.log"
+grep 'serial dialog pending --save-on-budget=53,0' "$D/paced.log"
+"$R" --ram=512 --load --progress=10000000 --steps=14000000000 \
+    --save-on-budget=53,0 "$dialog" --map-iso "$iso" <"$D/paced.osfc" \
+    >"$D/linux.osfc" 2>"$D/linux.log"
+grep 'serial dialog matched' "$D/linux.log"
+
+resume_av() {
+    "$R" --ram=512 --load "$3" --map-iso "$iso" \
+        <"$D/$1.osfc" >"$D/$2.osfc" 2>"$D/$2.log"
+}
+resume_av linux ready '--save-send=cat /proc/bus/input/devices; dd if=/dev/hidraw0 bs=6 count=3 of=/tmp/t 2>/tmp/terr & dd if=/dev/hidraw1 bs=8 count=4 of=/tmp/k 2>/tmp/kerr & sleep 1; echo ARMED-$((6*7)); /tmp/probe 3<>/dev/snd/pcmC0D0p 4<>/dev/snd/controlC0; echo DRAIN-$?; wait; hexdump -C /tmp/t; hexdump -C /tmp/k; grep -E "uhci|snd_hda" /proc/interrupts; echo COMPLETE-$((8*9))
+ARMED-42'
+resume_av ready mixed '--save-at=65000000,1000000:point:4660:258:1:-2,2000000:hid:225:1,3000000:point:32767:0:0:1,4000000:hid:4:1,6000000:point:111:222:2:0,7000000:hid:4:0,8000000:hid:225:0'
+resume_av ready stream '--save-at=700000'
+resume_av stream finish '--save-at=64300000,300000:point:4660:258:1:-2,1300000:hid:225:1,2300000:point:32767:0:0:1,3300000:hid:4:1,5300000:point:111:222:2:0,6300000:hid:4:0,7300000:hid:225:0'
+grep 'frames=0x0000000000001409' "$D/stream.log"
+grep '^DRAIN-0' "$D/mixed.log"
+grep '^COMPLETE-72' "$D/mixed.log"
+cmp "$D"/{finish,mixed}.osfc
+cmp <(sed -n '/^DRAIN-0/,/^COMPLETE-72/p' "$D/finish.log") \
+    <(sed -n '/^DRAIN-0/,/^COMPLETE-72/p' "$D/mixed.log")
+```
+
+With OsEmu 12fa0f5 and Silicon 738fc28, the
+first probe finished at step 8,418,350,240. Linux counted 51 UHCI
+interrupts on IRQ5 and 38 HDA interrupts on IRQ7. The second probe
+started from a save at step 8,429,898,924. The 700,000-step cut was
+1,031 output frames into the second playback. Input times are relative
+to each restore, so the first tablet event moves from 1,000,000 to
+300,000. The interleaved reports cover press, release and motion alongside
+left Shift, A with Shift held, A released and finally Shift released.
+
+| Boundary | Frames | Nonzero | Audio digest |
+| --- | ---: | ---: | --- |
+| First drain | 4,098 | 1 | `fd8ad815db5fdb29` |
+| Midstream | 5,129 | 2 | `e69c1dfb990da338` |
+| Second drain | 8,196 | 2 | `43b0e1abe9fdd968` |
+
+The final hexdumps contained 18 tablet and 32 keyboard bytes. The
+[report values](../../devices/uhci/#read-pointer-reports-from-linux)
+matched those observed with OVMF. Both runs ended with 60 UHCI and
+43 HDA interrupts and zero audio ring, audio DMA or IDE DMA errors.
+The OSFC images matched at step 8,494,898,924 with SHA-256
+`69da86b48989a05e89e04011cd5f6ddc75c721def302afea26f6daa66230e3af`.
+A separate restore 5 million steps after `ARMED-42`, while Shift and
+A were held, produced that same final image.

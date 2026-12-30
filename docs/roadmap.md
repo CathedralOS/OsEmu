@@ -18,7 +18,7 @@ qualify a machine.
 | FreeBSD | [Installer shell and replay](freebsd.md#reach-the-installer-and-run-a-command), [offline UFS installation, cold boots on OsEmu and TCG, persistent file](freebsd-disk.md) | [Repeated from blank media on one revision](freebsd-disk.md#repeat-the-installation-without-recovery). [Two CPUs and isolated ICMP with replay](freebsd-disk.md#exercise-the-installed-system-with-two-cpus-and-ethernet). [Replayed 256 full MTU echoes](freebsd-disk.md#replay-full-mtu-traffic). [UDP echo](freebsd-disk.md#send-a-full-udp-datagram) matched the host checksum. [Numbered UDP stream](freebsd-disk.md#replay-a-sequence-through-udp-echo) matched across a CPU revision and restore. [512-packet burst and paced control](freebsd-disk.md#burst-traffic-and-guest-delivery) reached the guest ICMP stack and replayed mid-burst. [RX exhaustion and wraparound](../devices/virtio_net/#receive-credit-and-wraparound) passed in the device suite. A refill after restoring with a pending IRQ matched RAM and network state. [Link-local IPv6](freebsd-disk.md#link-local-ipv6) passed discovery and 256 echoes each at 1,280 and 1,500 bytes. The latter replayed mid-transfer. Test longer concurrent traffic next. |
 | Windows | Track each boot stage separately | Use verified stock media. Compare first divergence at firmware, bootloader, kernel, installer, installed boot and desktop. |
 | Cathedral | [Current APIC probe](cathedral.md#current-cathedral-apic-mode-probe) matched the TCG success path, [current firmware return from GPT](cathedral.md#cold-firmware-return-from-gpt), [archived kernel replay and timing](cathedral.md#linux-x86-64-kernel-replay-and-cold-timing), [archived desktop replay and persistent workspace](bundle.md#linux-x86-64-desktop-replay) | Exercise the current kernel and investigate the one-unit matrix budget difference on reopen. Keep archived and current image results separate. |
-| PC devices | [Two CPUs](smp.md), [isolated networking](net.md) | Compare IRQ counts, DMA output, block throughput, input and frame traces with QEMU. Add audio and USB workloads. |
+| PC devices | [Two CPUs](smp.md), [isolated networking](net.md) | [Combined USB and audio](#usb-and-audio-on-the-live-iso) reached all ten stages on TCG and OsEmu. Replay during playback preserved HID reports, IRQ counts and the final OSFC. Compare DMA throughput and frame traces next. |
 
 ## Execution tiers
 
@@ -2465,3 +2465,31 @@ No claim of full checkpoint equivalence applies to this variant.
 | --- | ---: | ---: | ---: | ---: |
 | File checksum | 2.203 | 2.260 | 2/5 | 112 |
 | Mixed startup | 2.699 | 2.728 | 1/5 | 169 |
+
+### USB and audio on the live ISO
+
+Using OsEmu 12fa0f5, Silicon 738fc28, Omega 67a11e155d7 and QEMU
+10.0.13 TCG, run the [combined device workload](../tools/boot-bench/#usb-enumeration-and-hd-audio-playback).
+Pin each runner to Linux CPU 4 in turn. Other guest jobs were running
+on separate CPUs under the same host quota. All ten serial stages passed
+in each cold boot, including the HID character devices and ALSA drain.
+Use [boot_times](../tools/boot-times/) with each TCG reference and the
+same single OsEmu run. The two comparisons show reference variation.
+More OsEmu runs are needed to estimate its variance.
+
+| Runner in order | Boot to shell, s | Disk copy through ALSA drain, ms | Completion, s |
+| --- | ---: | ---: | ---: |
+| TCG | 34.406 | 119.963 | 36.686 |
+| OsEmu | 531.205 | 328.511 | 537.214 |
+| TCG | 34.268 | 126.646 | 36.640 |
+
+The boot ratios were 15.439× and 15.501×. The probe ratios were 2.738×
+and 2.594×. Both phases missed the 2× target on both comparisons.
+The probe interval excludes the two-second guest sleep and includes
+the disk read, executable setup and playback. It cannot isolate audio
+device overhead. The two TCG runs counted 131 and 128 UHCI interrupts
+on IRQ10 and 38 and 39 HDA interrupts via MSI. A separate OsEmu
+[checkpoint run](../tools/boot-bench/#restore-during-playback-and-usb-input)
+counted 51 and 38 on IRQ5 and IRQ7 respectively. The interrupt routes
+and USB device identities differ. Verify the actual reports and
+PCM digest when changing DMA or interrupt delivery.

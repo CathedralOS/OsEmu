@@ -3836,3 +3836,51 @@ instructions than the variant on all three short intervals.
 Six timed permutations on CPU 4 recorded no additional throttling.
 The lower instruction count failed to predict the elapsed result
 on two of the three inputs. Keep the original dispatch accounting.
+
+### Regression check after the Silicon x86 split
+
+Build OsEmu cf42ab7 with Silicon 89fb4b8 and release Omega 67a11e155d7.
+Use the default profiles. The reset runner SHA-256 was
+`35980fee21c3cf93f58853f1081fc0faa2b3367b618f57554a4dbfbd6bf94929`.
+The Linux and desktop applications also built. In a separate copy,
+the generated read loop and five span rows passed the same 419 x86
+comparisons as the default build. The rows covered two conditional
+branches, products, rotates and the decompression deadline case.
+
+The [smoke ROMs](../tools/smoke-rom/) reproduced all 655,360 arithmetic
+and 114,688 shift records from QEMU TCG 10.0.13 byte for byte.
+The supervisor, user and REP fault retries also agreed. Replaying
+50,000,007 steps from each Alpine decompression, mixed startup and
+file-ready checkpoint, then restoring each result for 1,000,003 more
+steps, matched all six reference checkpoints. Progress logs agreed
+after excluding the compiled span counter.
+
+Run the [CPU benchmark](../tools/cpu-bench/) on CPU 2 with the same
+TCG version. Use `--target` for protected mode, followed by each
+named mode with `--steady --target` in the order shown. The Ubuntu
+reboot ran on CPU 4. The host recorded no additional throttled periods.
+Each ratio divides the median OsEmu loop time by the median TCG loop
+time for trials 1–5 of the longer workload.
+
+| Suite | First loop | Second loop |
+| --- | ---: | ---: |
+| Protected | 1.117 | 1.200 |
+| long | 1.580 | 0.797 |
+| invariant | 1.051 | 0.911 |
+| timers | 1.513 | 0.874 |
+| high | 1.430 | 0.857 |
+| imul | 0.982 | 0.918 |
+| lea | 1.346 | 0.898 |
+| load | 1.149 | 0.835 |
+| alias | 1.601 | 0.891 |
+| copy | 1.522 | 0.890 |
+| movs | 1.396 | 0.383 |
+| phases | 0.582 | 1.537 |
+| update | 0.678 | 1.510 |
+| stream | 1.540 | 0.849 |
+
+All 14 suites passed the 2× gates. Fourteen of the 28 ratios were
+below one, counting repeated controls. CPU placement and host load
+differed from the earlier run, so the change in the number of wins
+cannot be attributed to the refactor. This run did not retime the
+full Alpine boot or warm file workload.

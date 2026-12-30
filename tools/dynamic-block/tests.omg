@@ -1,3 +1,4 @@
+use native_read.omg as reads;
 use jit_host.omg;
 use firmware.omg;
 use paged.omg;
@@ -256,6 +257,15 @@ machine firmware_load()
     mutable p: |live|::Program = |live|::Program { .. };
     check(!|paged|::promote(@b, @s, @mutable p, 64u64) && p.table.size == 0u64);
     |tlb|::insert(@mutable b.processor.cache, b.processor.cr3, data, 4096u64);
+    check(|reads|::frame(@b.processor, @s, 0x8ff8u64, 8u64) == 4096u64);
+    check(|reads|::frame(@b.processor, @s, 0x8ff9u64, 8u64) == |tlb|::MISS);
+    check(|reads|::frame(@b.processor, @s, 0x8fffu64, 1u64) == 4096u64);
+    check(|reads|::frame(@b.processor, @s, 0x8ffcu64, 4u64) == 4096u64);
+    check(|reads|::frame(@b.processor, @s, 0x8ffdu64, 4u64) == |tlb|::MISS);
+    check(|reads|::frame(@b.processor, @s, 0x9000u64, 1u64) == |tlb|::MISS);
+    s.memory.mask_a20 = true;
+    check(|reads|::frame(@b.processor, @s, 0x8000u64, 1u64) == |tlb|::MISS);
+    s.memory.mask_a20 = false;
     check(|paged|::promote(@b, @s, @mutable p, 64u64));
     let first: |paged|::Ticket = |paged|::authorize(@b, @s, @p.table.rows[0], 64u64);
     check(first.budget == 63u64 && first.branch == 0x75u8 && first.loaded == 0x800000000000002au64);
@@ -353,4 +363,25 @@ machine jit_single_and_refusal()
     check(|jit_host|::iterations(1u64, 10u64, 0x75u8, 5u64, 5u64) == 0u64);
     check(|jit_host|::iterations(1u64, 10u64, 0x75u8, 5u64, 16385u64) == 0u64);
     check(|jit_host|::iterations(1u64, 10u64, 0x75u8, 0u64, 60u64) == 0u64);
+}
+
+machine learned_read_head()
+    satisfies BlockTests::run
+{
+    mutable s: |cpu|::Cpu = |cpu|::create(100u64);
+    s.register_cache.read_head = 96u64;
+    s.register_cache.read_end = 120u64;
+    mutable p: |reads|::Profile = |reads|::Profile { .. };
+    check(|reads|::candidate(@s, @p));
+    p.attempted = true;
+    p.last = 96u64;
+    check(!|reads|::candidate(@s, @p));
+    p.length = 26u64;
+    p.head = 96u64;
+    check(|reads|::candidate(@s, @p));
+    s.debug_pending = true;
+    check(!|reads|::candidate(@s, @p));
+    s.debug_pending = false;
+    s.register_cache.read_head = 97u64;
+    check(!|reads|::candidate(@s, @p));
 }

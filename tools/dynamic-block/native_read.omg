@@ -1,0 +1,305 @@
+use {osemu_pc}/pc.omg;
+use {osemu_pc}/platform.omg as cold;
+use {osemu_pc_host}/boot.omg;
+use {silicon_x86}/code_cache.omg as cache;
+use {silicon_x86_reset}/reset.omg;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/authority/process_authority.omg as proc;
+use {omega}/language/core/authority/native_execution_authority.omg as native;
+use {omega}/language/core/memory/unsafe.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use jit_host.omg;
+use {system}/calling/calling.omg as abi;
+use {silicon_x86}/tlb.omg;
+use {silicon_x86}/cpu.omg;
+use {silicon_x86}/paging.omg;
+use {silicon_x86_translate}/guard.omg;
+use {silicon_x86_translate}/read_jit.omg as emitter;
+use {silicon_x86_translate}/read_decode.omg;
+use imports.omg;
+use paged.omg;
+
+public boundary trait Kernel: |abi|::Calling<|imports|::X64Calling> {
+    machine run(
+        trips: u64,
+        projection: @mutable [u64; 20],
+        data_bytes: @[u8; 8192],
+        table: @|jit_host|::Symbol in |jit_host|::Entry::Mapped
+    ) -> u64
+        reaches |unsafe|::ForeignCodeExecution;
+}
+
+public data Profile {
+    plan: |emitter|::Plan;
+    code: [u8; 128];
+    length: u64;
+    head: u64;
+    last: u64;
+    attempted: bool8;
+    bad: bool8;
+    mapping_failed: bool8;
+    strict: bool8;
+    disabled: bool8;
+    skipped: u64;
+    checked: u64;
+    hits: u64;
+    native_steps: u64;
+}
+
+// A decode hint can only nominate a candidate. The entire interval
+// must be on this executable RAM page, including the back edge.
+machine learn(
+    entry: @|jit_host|::Symbol in |jit_host|::Entry::Mapped,
+    profile: @mutable Profile,
+    ip: u64,
+    bytes_in: @[u8]
+)
+    reaches |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad + |vm|::OsPageMemory
+{
+    profile.last = ip;
+    profile.attempted = true;
+    let n: u64 = |read_decode|::prefix(bytes_in);
+    mutable code: [u8; 1024];
+    let size: u64 = match n > 0u64 && n <= bytes_in.length && n <= 128u64 && |slice|::copy_bytes_range(bytes_in, @mutable profile.code[..], 0u64, 0u64, n) {
+        true -> |emitter|::emit(@profile.code[..n], @mutable code[..], @mutable profile.plan),
+        false -> 0u64
+    };
+    let base: u64 = entry.target as u64;
+    match size > 0u64 && size <= 1024u64 {
+        true -> {
+            let ready: bool8 = base != 0u64 && base != 0xffffffffffffffffu64 && |jit_host|::Pages::copy(base, @code, size) == base && |jit_host|::Pages::protect(
+                base,
+                4096u64,
+                5i32
+            ) == 0i32;
+            profile.bad = !ready;
+            profile.mapping_failed = !ready;
+            profile.head = ip;
+            profile.length = n;
+        },
+        false -> {}
+    };
+}
+
+// A hit must cover the full page. Reject alignment checking, MMIO,
+// masked A20 and every access that would require a fresh page walk.
+public machine frame<'m>(
+    state: @|cpu|::Cpu,
+    system: @|cold|::System<'m>,
+    address: u64,
+    width: u64
+) -> u64
+    reaches none
+{
+    let k: |tlb|::Key = |tlb|::key(address, false, false, state.cpl == 3u8, state.write_protect, state.nxe);
+    let physical: u64 = |tlb|::data_frame(@state.cache, state.cr3, address, (k.tag & |tlb|::PERMISSIONS) as u8, false);
+    let valid: bool8 = state.paged && state.cache.enabled && system.memory.ram.base == 0u64 && !system.memory.mask_a20 && !(state.cpl == 3u8 && (state.cr0 & state.rflags & 0x40000u64) != 0u64)
+        && (width == 1u64 || width == 4u64 || width == 8u64) && (address & 4095u64) +% width <= 4096u64 && |paging|::is_canonical(address) && (physical & 4095u64) == 0u64
+        && |paged|::plain(system, physical);
+    transition valid {
+        true -> physical,
+        false -> |tlb|::MISS
+    }
+}
+
+machine capture<'m>(
+    state: @|cpu|::Cpu,
+    system: @|cold|::System<'m>,
+    plan: @|emitter|::Plan,
+    projection: @mutable [u64; 20],
+    data_bytes: @mutable [u8; 8192]
+) -> bool8
+    reaches none
+{
+    let a: u64 = |emitter|::first(plan, @state.gpr);
+    let w: u64 = plan.widths[0];
+    let offset: u64 = a & 4095u64;
+    let f: u64 = frame(state, system, a, w);
+    let data: @[u8] = @system.memory.ram.data_bytes[..];
+    let ok: bool8 = f != |tlb|::MISS && |slice|::copy_bytes_range(data, @mutable data_bytes[..], f, 0u64, 4096u64);
+    let v: u64 = match {
+        !ok -> 0u64,
+        w == 1u64 -> data_bytes[offset] as u64,
+        w == 4u64 -> |bytes|::load_u32_le(@data_bytes[..], offset) as u64,
+        _ -> |bytes|::load_u64_le(@data_bytes[..], offset)
+    };
+    let b: u64 = |emitter|::second(plan, @state.gpr, v);
+    let g: u64 = frame(state, system, b, plan.widths[1]);
+    projection[16] = state.rflags;
+    projection[17] = a & 0xfffffffffffff000u64;
+    projection[18] = b & 0xfffffffffffff000u64;
+    projection[19] = 0u64;
+    ok && g != |tlb|::MISS && |slice|::copy_bytes_range(data, @mutable data_bytes[..], g, 4096u64, 4096u64)
+}
+
+machine project(
+    gpr: @[u64; 16],
+    projection: @mutable [u64; 20],
+    i: u64
+)
+    requires i < 16u64
+    terminates by 16u64 - i
+    reaches none
+{
+    projection[i] = gpr[i];
+    transition i < 15u64 {
+        true -> project(gpr, projection, i + 1u64),
+        false -> {}
+    }
+}
+
+machine apply(
+    gpr: @mutable [u64; 16],
+    projection: @[u64; 20],
+    i: u64,
+    check: bool8
+) -> bool8
+    requires i < 16u64
+    terminates by 16u64 - i
+    reaches none
+{
+    let ok: bool8 = !check || gpr[i] == projection[i];
+    match !check {
+        true -> {
+            gpr[i] = projection[i];
+        },
+        false -> {}
+    };
+    transition {
+        !ok -> false,
+        i < 15u64 -> apply(gpr, projection, i + 1u64, check),
+        _ -> true
+    }
+}
+
+// A verification grant retires actual guest instructions on the
+// regular PC. A discrepancy aborts without publishing a checkpoint.
+machine reference<'m>(
+    state: @mutable |reset|::State,
+    board: @mutable |pc|::Pc,
+    system: @mutable |cold|::System<'m>,
+    left: u64
+) -> bool8
+    requires left > 0u64
+    terminates by left
+    reaches |proc|::StandardError
+{
+    mutable empty: [|cache|::Entry; 1];
+    let used: |pc|::Advance = |boot|::issue(state, board, system, 1u64, @mutable empty[..0]);
+    transition {
+        !(used.event in |pc|::Event::Continue) || used.steps != 1u64 -> false,
+        left == 1u64 -> true,
+        _ -> reference(state, board, system, left - 1u64)
+    }
+}
+
+machine execute<'m>(
+    entry: @|jit_host|::Symbol in |jit_host|::Entry::Mapped,
+    profile: @mutable Profile,
+    state: @mutable |reset|::State,
+    board: @mutable |pc|::Pc,
+    system: @mutable |cold|::System<'m>,
+    budget: u64
+) -> u64
+    reaches |proc|::StandardError + |unsafe|::ForeignCodeExecution
+{
+    mutable projection: [u64; 20];
+    projection[19] = 0u64;
+    mutable data_bytes: [u8; 8192];
+    let count: u64 = profile.plan.count;
+    let max: u64 = match count >= 4u64 && count <= 16u64 && budget <= 16384u64 {
+        true -> budget / count,
+        false -> 0u64
+    };
+    let tries: u64 = match !profile.strict && profile.checked == 0u64 && max > 8u64 {
+        true -> 8u64,
+        false -> max
+    };
+    let ready: bool8 = tries > 0u64 && capture(@board.processor, @$system, @profile.plan, @mutable projection, @mutable data_bytes);
+    project(@board.processor.gpr, @mutable projection, 0u64);
+    let n: u64 = match ready {
+        true -> Kernel::run(tries, @mutable projection, @data_bytes, entry),
+        false -> 0u64
+    };
+    let steps: u64 = n *% count;
+    let ip: u64 = board.processor.rip;
+    let retired: u64 = board.processor.retired;
+    match {
+        n > tries || steps > budget || projection[19] != 0u64 -> {
+            profile.bad = true;
+        },
+        n == 0u64 -> {
+            profile.skipped = profile.skipped +% 1u64;
+        },
+        (profile.strict || profile.checked == 0u64) && steps > 0u64 -> {
+            let exact: bool8 = reference(state, board, system, steps) && board.processor.rip == ip && board.processor.retired == retired +% steps
+                && board.processor.rflags == projection[16] && apply(@mutable board.processor.gpr, @projection, 0u64, true);
+            profile.checked = profile.checked +% steps;
+            profile.bad = !exact;
+        },
+        _ -> {
+            _ = apply(@mutable board.processor.gpr, @projection, 0u64, false);
+            board.processor.rflags = projection[16];
+            board.processor.retired = retired +% steps;
+            |cold|::settle_clocks(board, system, steps);
+            profile.native_steps = profile.native_steps +% steps;
+        }
+    };
+    profile.hits = profile.hits +% ((n > 0u64) as u64);
+    steps
+}
+
+public machine attempt<'m>(
+    entry: @|jit_host|::Symbol in |jit_host|::Entry::Mapped,
+    profile: @mutable Profile,
+    state: @mutable |reset|::State,
+    board: @mutable |pc|::Pc,
+    system: @mutable |cold|::System<'m>,
+    remaining: u64
+) -> u64
+    reaches |proc|::StandardError + |vm|::OsPageMemory + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad
+{
+    let ip: u64 = board.processor.rip;
+    let user_ac: bool8 = board.processor.cpl == 3u8 && (board.processor.cr0 & board.processor.rflags & 0x40000u64) != 0u64;
+    let budget: u64 = match !user_ac && board.processor.code_cache.enabled && (board.processor.rflags & 0x10000u64) == 0u64 && system.memory.ram.base == 0u64
+            && !system.memory.mask_a20 {
+        true -> |paged|::grant(@$board, @$system, remaining),
+        false -> 0u64
+    };
+    let p: u64 = |paged|::fetch(@$board, @$system);
+    let length: u64 = 4096u64 - (p & 4095u64);
+    let n: u64 = match length > 128u64 {
+        true -> 128u64,
+        false -> length
+    };
+    let end: u64 = p +% n;
+    let valid: bool8 = budget >= 4u64 && p < end && end <= system.memory.ram.data_bytes.length;
+    match valid && profile.length == 0u64 && p < end && end <= system.memory.ram.data_bytes.length {
+        true -> learn(entry, profile, ip, @system.memory.ram.data_bytes[p..end]),
+        false -> {}
+    };
+    let size: u64 = profile.length;
+    let after: u64 = p +% size;
+    let admitted: bool8 = valid && !profile.bad && profile.head == ip && size > 0u64 && size <= 128u64 && p < after && after <= system.memory.ram.data_bytes.length
+        && |guard|::mapped(@board.processor, p, @system.memory.ram.data_bytes[p..after], @profile.code[..size], budget, profile.plan.count);
+    transition admitted {
+        true -> execute(entry, profile, state, board, system, budget),
+        false -> 0u64
+    }
+}
+
+// An interior hit may approach the head a single step at a time.
+// A rejected block stops alignment until the learned loop changes.
+public machine candidate(
+    s: @|cpu|::Cpu,
+    p: @Profile
+) -> bool8
+    reaches none
+{
+    let head: u64 = s.register_cache.read_head;
+    |cpu|::read_candidate(s) && match p.length > 0u64 {
+        true -> head == p.head,
+        false -> !p.attempted || head != p.last
+    }
+}

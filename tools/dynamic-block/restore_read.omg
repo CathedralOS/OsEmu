@@ -1,0 +1,401 @@
+use {silicon_x86}/cpu.omg;
+use {system}/time/time.omg;
+use {system}/time/time_host.omg;
+use {osemu_pc}/pc.omg;
+use {osemu_pc}/platform.omg as cold;
+use {osemu_pc_host}/boot.omg;
+use {silicon_x86}/code_cache.omg as cache;
+use {silicon_x86_reset}/reset.omg;
+
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/authority/process_authority.omg as proc;
+use {omega}/language/core/authority/native_execution_authority.omg as native;
+use {omega}/language/core/memory/unsafe.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use jit_host.omg;
+use {osemu_cold_checkpoint}/image.omg;
+use {osemu_pc}/assembly.omg;
+use {osemu_pc_host}/checkpoint.omg;
+use {osemu_vga}/vga.omg;
+use {osemu_timeline}/schedule.omg;
+use {system}/virtual_memory/pages.omg;
+use {system}/arguments/arguments.omg as args;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+use {system}/filesystem/mapping.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as access;
+use firmware.omg;
+use native_read.omg as jit;
+
+public data Mode [copy] {
+    case Base;
+    case Verify;
+    case Native;
+}
+
+machine execute_steps<'m>(
+    state: @mutable |reset|::State,
+    board: @mutable |pc|::Pc,
+    system: @mutable |cold|::System<'m>,
+    extra: @mutable [|cache|::Entry],
+    entry: @|jit_host|::Symbol in |jit_host|::Entry::Mapped,
+    profile: @mutable |jit|::Profile,
+    line: @mutable |firmware|::Timeline,
+    left: u64
+) -> bool8
+    requires left > 0u64
+    terminates by left
+    reaches |proc|::StandardError + |time_host|::TimeHost + |vm|::OsPageMemory + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad
+{
+    let candidate: bool8 = !profile.disabled && state.long_mode && left >= 1024u64 && |jit|::candidate(@board.processor, @$profile) && |cold|::quiet_clocks(
+        @$board,
+        @$system,
+        1024u64
+    );
+    let interior: bool8 = candidate && board.processor.rip != board.processor.register_cache.read_head;
+    let used: u64 = match candidate && !interior {
+        true -> |jit|::attempt(entry, profile, state, board, system, left),
+        false -> 0u64
+    };
+    let n: u64 = match {
+        profile.bad -> 0u64,
+        used > 0u64 -> used,
+        _ -> {
+            let cap: u64 = match interior {
+                true -> 1u64,
+                false -> left
+            };
+            let progress: |pc|::Advance = |boot|::issue(state, board, system, cap, extra);
+            let event: |pc|::Event = progress.event;
+            let wake: bool8 = state.long_mode && event in |pc|::Event::Stop && event.reason in |cpu|::Exit::Halted && |cold|::wake(board, system);
+            match wake || |firmware|::observe(line, event) {
+                true -> progress.steps,
+                false -> 0u64
+            }
+        }
+    };
+    transition {
+        n == left -> true,
+        n > 0u64 && n < left -> execute_steps(state, board, system, extra, entry, profile, line, left - n),
+        _ -> false
+    }
+}
+
+machine run<'m>(
+    state: @mutable |reset|::State,
+    board: @mutable |pc|::Pc,
+    system: @mutable |cold|::System<'m>,
+    extra: @mutable [|cache|::Entry],
+    header: |image|::Header,
+    limit: u64,
+    mode: Mode
+) -> i32
+    requires limit > 0u64
+    reaches |proc|::StandardError + |time_host|::TimeHost + |vm|::OsPageMemory + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad + |proc|::StandardOutput
+{
+    mutable profile: |jit|::Profile = |jit|::Profile {
+        disabled: mode == Mode::Base,
+        strict: mode == Mode::Verify,
+        ..
+    };
+    mutable line: |firmware|::Timeline = |firmware|::Timeline { recent: header.recent, .. };
+    let start: |time|::Instant = |time|::instant_now();
+    let entry: |jit_host|::Symbol in |jit_host|::Entry::Mapped = |jit_host|::Pages::allocate(0u64, 4096u64, 3i32, 34i32, -1i32, 0u64);
+    let base: u64 = entry.target as u64;
+    let status: i32 = match base == 0xffffffffffffffffu64 {
+        true -> 16i32,
+        false -> {
+            let ok: bool8 = execute_steps(state, board, system, extra, @entry, @mutable profile, @mutable line, limit);
+            let closed: i32 = |jit_host|::Pages::release(base, 4096u64);
+            |firmware|::field("execution ns ", |jit_host|::elapsed(start, |time|::instant_now()));
+            |firmware|::field("read bytes ", profile.length);
+            |firmware|::field("read calls ", profile.hits);
+            |firmware|::field("read refusals ", profile.skipped);
+            |firmware|::field("read checked steps ", profile.checked);
+            |firmware|::field("read native steps ", profile.native_steps);
+            match {
+                closed != 0i32 -> 9i32,
+                profile.mapping_failed -> 17i32,
+                profile.bad -> 8i32,
+                !ok -> 15i32,
+                _ -> |checkpoint|::emit(@$board, @$system, header.step +% limit, line.recent)
+            }
+        }
+    };
+    status
+}
+
+machine resume(
+    input: @[u8],
+    iso: @[u8],
+    ram: @mutable [u8],
+    video: @mutable [u8],
+    vars: @mutable [u8],
+    h: |image|::Header,
+    limit: u64,
+    mode: Mode
+) -> i32
+    requires limit > 0u64
+    reaches |proc|::StandardError + |time_host|::TimeHost + |vm|::OsPageMemory + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad + |proc|::StandardOutput
+{
+    mutable primary: [u8; 1];
+    mutable secondary: [u8; 1];
+    let end: u64 = |image|::FIXED +% h.code;
+    let result: i32 = match end >= |image|::FIXED && end <= input.length {
+        true -> {
+            mutable system: |cold|::System = |assembly|::bind(
+                |assembly|::Profile { .. },
+                @input[|image|::FIXED..end],
+                vars,
+                ram,
+                video,
+                @mutable primary[..0],
+                iso,
+                @mutable secondary[..0]
+            );
+            mutable state: |reset|::State = |reset|::create();
+            let mib: u64 = h.ram >> 20u64;
+            mutable board: |pc|::Pc = match mib >= 64u64 && mib <= 4096u64 {
+                true -> |pc|::power_on_with_ram(mib),
+                false -> |pc|::power_on()
+            };
+            let configured: bool8 = |boot|::configure(@mutable state, @mutable board, h.ram, false, |image|::processor_summary(input).rdtscp, 0u64, false);
+            let ready: bool8 = configured && |checkpoint|::resume_single(@mutable state, @mutable board, @mutable system, input);
+            match ready && state.long_mode {
+                true ->
+                    match |pages|::allocate_zeroed::<|cache|::Entry>(|cache|::EXTRA) {
+                        |pages|::ZeroedAllocation::<|cache|::Entry>::Failed -> 16i32,
+                        |pages|::ZeroedAllocation::<|cache|::Entry>::Ready { storage } -> {
+                            mutable buffer: |pages|::PageBuffer<|cache|::Entry> = move storage;
+                            let status: i32 = run(
+                                @mutable state,
+                                @mutable board,
+                                @mutable system,
+                                |pages|::as_mut_slice::<|cache|::Entry>(@mutable buffer),
+                                h,
+                                limit,
+                                mode
+                            );
+                            |pages|::release_plain::<|cache|::Entry>(move buffer);
+                            status
+                        }
+                    },
+                false -> 2i32
+            }
+        },
+        false -> 2i32
+    };
+    result
+}
+
+machine restore(
+    input: @[u8],
+    iso: @[u8],
+    limit: u64,
+    mode: Mode
+) -> i32
+    requires limit > 0u64
+    reaches |proc|::StandardError + |time_host|::TimeHost + |vm|::OsPageMemory + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad + |proc|::StandardOutput
+{
+    let h: |image|::Header = |image|::header(input);
+    let accepted: bool8 = h.valid && !h.dual && !h.detached && !h.network && !h.tablet && !h.keyboard && !h.audio && !h.ac97 && !h.virtio && !h.nvme
+        && h.ram >= 67108864u64 && h.ram <= 0x100000000u64 && (h.ram & 0xfffffu64) == 0u64 && h.vram == |vga|::DEFAULT_BYTES && h.vars <= 0x1000000u64
+        && limit <= 0xffffffffffffffffu64 - h.step;
+    let status: i32 = match accepted {
+        true ->
+            match |pages|::allocate_bytes(h.ram) {
+                |pages|::ZeroedAllocation::<u8>::Failed -> 16i32,
+                |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
+                    mutable memory: |pages|::PageBuffer<u8> = move storage;
+                    let ram: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable memory);
+                    let value: i32 = video_memory(input, iso, ram, h, limit, mode);
+                    |pages|::release_plain::<u8>(move memory);
+                    value
+                }
+            },
+        false -> 2i32
+    };
+    status
+}
+
+machine video_memory(
+    input: @[u8],
+    iso: @[u8],
+    ram: @mutable [u8],
+    h: |image|::Header,
+    limit: u64,
+    mode: Mode
+) -> i32
+    requires limit > 0u64
+    reaches |proc|::StandardError + |time_host|::TimeHost + |vm|::OsPageMemory + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad + |proc|::StandardOutput
+{
+    let value: i32 = match |pages|::allocate_bytes(h.vram) {
+        |pages|::ZeroedAllocation::<u8>::Failed -> 16i32,
+        |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
+            mutable graphics: |pages|::PageBuffer<u8> = move storage;
+            let video: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable graphics);
+            let result: i32 = var_memory(input, iso, ram, video, h, limit, mode);
+            |pages|::release_plain::<u8>(move graphics);
+            result
+        }
+    };
+    value
+}
+
+machine var_memory(
+    input: @[u8],
+    iso: @[u8],
+    ram: @mutable [u8],
+    video: @mutable [u8],
+    h: |image|::Header,
+    limit: u64,
+    mode: Mode
+) -> i32
+    requires limit > 0u64
+    reaches |proc|::StandardError + |time_host|::TimeHost + |vm|::OsPageMemory + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad + |proc|::StandardOutput
+{
+    let result: i32 = match |pages|::allocate_bytes(h.vars) {
+        |pages|::ZeroedAllocation::<u8>::Failed -> 16i32,
+        |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
+            mutable buffer: |pages|::PageBuffer<u8> = move storage;
+            let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buffer);
+            let code: i32 = match h.ram <= ram.length && h.vram <= video.length && h.vars <= data.length {
+                true -> resume(input, iso, @mutable ram[..h.ram], @mutable video[..h.vram], @mutable data[..h.vars], h, limit, mode),
+                false -> 16i32
+            };
+            |pages|::release_plain::<u8>(move buffer);
+            code
+        }
+    };
+    result
+}
+
+machine mapped_file(
+    path: @[u8]
+) -> |mapping|::MapReadResult
+    blocks?
+    terminates?
+    reaches |proc|::StandardError + |time_host|::TimeHost + |vm|::OsPageMemory + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad + |proc|::StandardOutput + |proc|::ProcessArguments + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    let result: |mapping|::MapReadResult = match path.length > 0u64 && |bytes|::no_nul(path) {
+        true ->
+            match blocks? |fs|::Filesystem::open(path as + |paths|::Path) {
+                |fs|::OpenResult::Ok { file } -> {
+                    let data: |mapping|::MapReadResult = blocks? |mapping|::map_read_slice(file);
+                    let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
+                    match move data {
+                        |mapping|::MapReadResult::Error -> |mapping|::MapReadResult::Error,
+                        |mapping|::MapReadResult::Ok { mapped } ->
+                            match closed in |fs|::UnitResult::Ok {
+                                true -> |mapping|::MapReadResult::Ok { mapped: move mapped },
+                                false -> {
+                                    _ = blocks? |mapping|::unmap_read_slice(move mapped);
+                                    |mapping|::MapReadResult::Error
+                                }
+                            }
+                    }
+                },
+                _ -> |mapping|::MapReadResult::Error
+            },
+        false -> |mapping|::MapReadResult::Error
+    };
+    move result
+}
+
+machine open_pair(
+    path: @[u8],
+    iso: @[u8],
+    limit: u64,
+    mode: Mode
+) -> i32
+    requires limit > 0u64
+    blocks?
+    terminates?
+    reaches |proc|::StandardError + |time_host|::TimeHost + |vm|::OsPageMemory + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad + |proc|::StandardOutput + |proc|::ProcessArguments + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    let result: i32 = match blocks? mapped_file(path) {
+        |mapping|::MapReadResult::Error -> 1i32,
+        |mapping|::MapReadResult::Ok { mapped } -> {
+            let input: @[u8] = |mapping|::as_read_slice(@mapped);
+            let rc: i32 = blocks? open_iso(input, iso, limit, mode);
+            let clean: bool8 = blocks? |mapping|::unmap_read_slice(move mapped);
+            match clean {
+                true -> rc,
+                false -> 1i32
+            }
+        }
+    };
+    result
+}
+
+public machine command(
+    mode: Mode
+) -> i32
+    blocks?
+    terminates?
+    reaches |proc|::StandardError + |time_host|::TimeHost + |vm|::OsPageMemory + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad + |proc|::StandardOutput + |proc|::ProcessArguments + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    mutable text: [u8; 20];
+    mutable first: [u8; 4096];
+    mutable second: [u8; 4096];
+    mutable extra: [u8; 1];
+    let n: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2u64, @mutable text[..]);
+    let a: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(3u64, @mutable first[..]);
+    let b: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(4u64, @mutable second[..]);
+    let end: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(5u64, @mutable extra[..]);
+    mutable plan: |schedule|::Plan = |schedule|::Plan { .. };
+    let ok: bool8 = n in |args|::ArgumentRead::Ok && n.length > 0u64 && n.length <= 20u64 && digits(@text[..n.length], 0u64) && |schedule|::parse(
+        @text[..n.length],
+        @mutable plan
+    );
+    transition ok && plan.limit > 0u64 && end in |args|::ArgumentRead::End && a in |args|::ArgumentRead::Ok && a.length <= 4096u64 && b in |args|::ArgumentRead::Ok
+            && b.length <= 4096u64 {
+        true -> blocks? open_pair(@first[..a.length], @second[..b.length], plan.limit, mode),
+        false -> 1i32
+    }
+
+    machine digits(
+        data: @[u8],
+        i: u64
+    ) -> bool8
+        requires i <= data.length
+        terminates by data.length - i
+        reaches none
+    {
+        transition {
+            i == data.length -> true,
+            data[i] < 48u8 || data[i] > 57u8 -> false,
+            _ -> digits(data, i + 1u64)
+        }
+    }
+}
+
+machine open_iso(
+    input: @[u8],
+    iso: @[u8],
+    limit: u64,
+    mode: Mode
+) -> i32
+    requires limit > 0u64
+    blocks?
+    terminates?
+    reaches |proc|::StandardError + |time_host|::TimeHost + |vm|::OsPageMemory + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad + |proc|::StandardOutput + |proc|::ProcessArguments + |access|::FilesystemMetadataQuery + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    let rc: i32 = match blocks? mapped_file(iso) {
+        |mapping|::MapReadResult::Error -> 1i32,
+        |mapping|::MapReadResult::Ok { mapped } -> {
+            let data: @[u8] = |mapping|::as_read_slice(@mapped);
+            let status: i32 = match input.length >= |image|::FIXED && input.length <= |image|::MAX_IMAGE && data.length > 0u64 && (data.length & 2047u64) == 0u64
+                    && data.length <= 0x400000000u64 {
+                true -> restore(input, data, limit, mode),
+                false -> 1i32
+            };
+            let released: bool8 = blocks? |mapping|::unmap_read_slice(move mapped);
+            match released {
+                true -> status,
+                false -> 1i32
+            }
+        }
+    };
+    rc
+}

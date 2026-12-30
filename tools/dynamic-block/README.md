@@ -801,3 +801,74 @@ The checkpoint contains no host code or addresses.
 Exit 2 includes unsupported rows, 8 indicates a differential failure,
 9 includes failure to release the mapping, 16 includes allocation
 failure. In direct mode 17 reports failure to copy or protect the emitted code.
+
+## Native read loops from a restored PC
+
+These experimental modes start with the same Linux x86-64 host as
+`--jit`. Use a trusted long-mode OSFC with one CPU, plain RAM, standard
+IDE optical media, default timing and no primary disk or additional
+peripherals. The input files are mapped read-only. Keep them stable
+throughout the command, including when redirecting output. Never
+overwrite either input. All native code is private to this process.
+
+Start with the [Alpine file marker](../../docs/roadmap.md#multiple-loads-in-a-short-x86-loop).
+Use `S` for the saved OSFC, `ISO` for the original optical image and
+`R` for a regular reset runner. The step count is relative to the
+checkpoint. The only output on stdout is the new OSFC. Serial,
+timings, counters and diagnostics go to stderr.
+
+```sh
+set -eu
+umask 077
+X=build/pair-host/x86_dynamic
+D=$(mktemp -d build/reads.XXXXXX)
+"$X" --jit-check
+for mode in base check jit; do
+    "$X" "--read-$mode" 50000007 "$S" "$ISO" >"$D/$mode.osfc" 2>"$D/$mode.log"
+done
+"$R" --ram=512 --load --save-at=50000007 --map-iso "$ISO" \
+    <"$S" >"$D/control.osfc" 2>"$D/control.log"
+for mode in base check jit; do
+    cmp "$D/control.osfc" "$D/$mode.osfc"
+    "$R" --ram=512 --load --save-at=1000003 --map-iso "$ISO" \
+        <"$D/$mode.osfc" >"$D/$mode.next" 2>"$D/$mode.restore"
+done
+cmp "$D/base.next" "$D/check.next"
+cmp "$D/base.next" "$D/jit.next"
+```
+
+* `--read-base` runs the ordinary cached PC in the same host.
+* `--read-check` executes every proposed batch on copies, runs
+  one PC step at a time for its reported length and checks all
+  registers, flags, RIP and retirement count. The ordinary PC
+  supplies the state for the next batch.
+* `--read-jit` checks the first successful batch, capped at eight
+  trips, then commits complete native iterations under a clock grant.
+  Zero native steps is a valid fallback. Check the counters before
+  attributing a time difference to translation.
+
+The host learns one eligible loop using Silicon's read-loop hint.
+It approaches the head only when the PC has a quiet 1,024-clock
+interval. Admission requires a complete comparison, conditional exit,
+supported body with two reads and a direct backward jump on one
+executable page. Each dispatch rechecks all instruction bytes,
+processor context, alignment controls and both data translations.
+The second address may depend on the first read. Positive TLB hits
+must map ordinary RAM. A miss or a crossing returns to normal
+execution without filling the TLB or walking guest tables speculatively.
+
+The host snapshots both 4 KiB pages under the grant. The native code
+checks each offset and width before using it. An exit or failed read
+commits only earlier complete trips. The PC charges those steps,
+including the branches, and keeps RIP at the head. Device deadlines
+and all other instructions remain with the PC. No host mapping,
+translated block or page copy enters a checkpoint.
+
+Exit 1 indicates invalid arguments or a file error. Exit 2 includes
+an unsupported checkpoint profile. Exit 8 reports a differential
+failure or invalid native result. A premature PC stop exits 15.
+Allocation, publication and unmap failures use 16, 17 and 9.
+The reported execution interval includes translation, verification
+and releasing the code page. It excludes mapping the input files,
+restoring the PC and writing the final snapshot. Compare process
+elapsed time separately.

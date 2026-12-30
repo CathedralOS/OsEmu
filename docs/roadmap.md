@@ -12,7 +12,7 @@ qualify a machine.
 | --- | --- | --- |
 | Reset and ISOLINUX | [Cold boot benchmark](../tools/boot-bench/) | [Descending fills](#descending-byte-fills-in-cold-firmware) improved time to the prompt. Reach 5× TCG, then 2×. Preserve serial, exceptions, interrupt timing and checkpoints. |
 | x86 execution | [32-bit and 64-bit loops](../tools/cpu-bench/), Silicon byte-fetch oracle and guarded short decode cache | [Direct native translation](#direct-native-translation-at-reset) passed both loop and total gates for five synthetic suites. The [paired translations](#native-repeat-with-reduced-contention) beat TCG on one synthetic arithmetic loop. [Register and indexed reductions](#register-and-indexed-reductions) improved the default runner. [Ordered vector copies](#ordered-vector-copies) reached 1.20–1.28× TCG. [Batched qword updates and Linux guest RAM](#batched-qword-updates-and-linux-guest-ram) passed the six steady suites. [Protected-mode reductions](#unpaged-32-bit-register-and-indexed-loops) passed the short ROM gates. [Scaled address calculations](#reusing-decoded-address-arithmetic) passed in the default runner. [Native MOVZX](../tools/dynamic-block/#low-byte-extraction-from-alpine) passed direct-entry checks. [Guarded native loads](../tools/dynamic-block/#guarded-loads-from-paged-ram) passed replay. [Store forwarding](#forwarding-stores-to-loads) closed the gap for one loop. [Native back edges](#native-back-edges-with-timers-and-ram) beat TCG on two loop intervals. [Native store forwarding](#native-store-and-reload-loops) closed another loop gap. Reduce compilation cost. |
-| Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md) | [Profiled cold boot and live checksums](#profiled-cold-boot-and-live-checksums) took 17.97× and 27.90× TCG. [Offline read profiles](#profile-guided-read-loops-in-the-regular-pc) reduced restored time 3.7%. [Automatically selected spans](#automatic-span-selection-during-alpine-decompression) reduced restored decompression time 8.1–10.1%. Measure other boot phases and persistent writes. |
+| Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md) | [Profiled cold boot and live checksums](#profiled-cold-boot-and-live-checksums) took 17.97× and 27.90× TCG. [Native reads](#native-reads-in-the-alpine-checksum-loop) matched restored state but saved only 0.4% over 100 million steps. [Offline read profiles](#profile-guided-read-loops-in-the-regular-pc) reduced restored time 3.7%. [Automatically selected spans](#automatic-span-selection-during-alpine-decompression) reduced restored decompression time 8.1–10.1%. Measure other boot phases and persistent writes. |
 | Ubuntu | [Stock BIOS menu](ubuntu-iso.md#stock-bios-boot-with-a-nocloud-disk) matched TCG outside the countdown. [OsEmu read the seed instance ID and hostname](ubuntu-iso.md#casper-and-seed-discovery). [Login, kernel and root mount matched TCG](ubuntu-iso.md#verify-the-installed-ubuntu-account) on a TCG-installed disk. | [A file survived shutdown and a fresh disk-only boot](ubuntu-iso.md#verify-persistence-on-a-fresh-pc). The [live ISO finished cloud-init](ubuntu-iso.md#watch-cloud-init-finish). Complete the installation entirely on OsEmu. |
 | Debian | [BIOS menu and installer language screen](debian.md#reach-the-debian-installer) matched QEMU. The [offline installer](debian.md#configure-an-isolated-installation-from-the-shell) retrieved packages from CD and [replayed partition writes](debian.md#first-writes-and-replay). Base installation reached 83% and began unpacking the kernel. | Finish installation and verify boot from disk. |
 | FreeBSD | [Installer shell and replay](freebsd.md#reach-the-installer-and-run-a-command), [offline UFS installation, cold boots on OsEmu and TCG, persistent file](freebsd-disk.md) | [Repeated from blank media on one revision](freebsd-disk.md#repeat-the-installation-without-recovery). [Two CPUs and isolated ICMP with replay](freebsd-disk.md#exercise-the-installed-system-with-two-cpus-and-ethernet). [Replayed 256 full MTU echoes](freebsd-disk.md#replay-full-mtu-traffic). [UDP echo](freebsd-disk.md#send-a-full-udp-datagram) matched the host checksum. [Numbered UDP stream](freebsd-disk.md#replay-a-sequence-through-udp-echo) matched across a CPU revision and restore. [512-packet burst and paced control](freebsd-disk.md#burst-traffic-and-guest-delivery) reached the guest ICMP stack and replayed mid-burst. [RX exhaustion and wraparound](../devices/virtio_net/#receive-credit-and-wraparound) passed in the device suite. A refill after restoring with a pending IRQ matched RAM and network state. [Link-local IPv6](freebsd-disk.md#link-local-ipv6) passed discovery and 256 echoes each at 1,280 and 1,500 bytes. The latter replayed mid-transfer. [Concurrent IPv4 and IPv6](freebsd-disk.md#concurrent-ipv4-and-ipv6-at-full-mtu) delivered all 2,048 replies and replayed across the VirtIO checksum change. [A fresh boot](freebsd-disk.md#verify-virtio-transmit-checksums) confirmed both IPv4 and IPv6 UDP offloads. |
@@ -2782,3 +2782,61 @@ added contention. The host registered 3,119 throttled periods.
 The median fell 11.6% on the training interval and only 0.7% on
 the following one. Keep the profile optional. Similar numbers of
 accelerated steps did not predict repeatable savings.
+
+### Native reads in the Alpine checksum loop
+
+Use Silicon 9bc184d, release Omega 67a11e155d7 and the
+[restored PC host](../tools/dynamic-block/#native-read-loops-from-a-restored-pc).
+Restore the 512 MiB live Alpine checkpoint at the file marker,
+step `0x1b8684aba`. The first eligible body learned by the host
+occupied 27 bytes. No training file or guest address was supplied.
+
+In the first prototype a 50,000,007-step run completed 35,577,740
+steps natively in 142,847 successful calls including the initial check.
+Another run verified 35,577,795 steps individually. The OSFC matched
+the regular reset runner with Silicon 7b79247. After a further
+1,000,003 steps all matched the earlier single-step result
+`00ca04cfc12ac3b026599fc120cf69c5015809557a3ec4fd6b8ad79f41385e28`.
+
+The first version copied two full pages even for short deadlines.
+Require at least 1,024 quiet clocks before attempting alignment or
+translation. That lowered successful calls to 29,122 including the
+first 88 checked steps. The native path executed 29,459,221 more
+steps. A private variant used two separate read-only RAM pointers,
+reducing available host registers from eight to seven. Its output
+and continuation also matched.
+
+Pin both processes to CPU 4, alternate order starting with the
+baseline and discard one warm-up pair. Take the median of the next
+five runs per mode. Compare every checkpoint against the regular
+runner. Times in seconds cover the host execution interval.
+Other guests and builds were active. The initial three comparisons
+use the ordinary PC in the same executable as baseline.
+
+| Steps | Variant | Baseline | Variant time | Wins | Throttled periods |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 50,000,007 | All grants | 1.193 | 1.344 | 1/5 | 353 |
+| 50,000,007 | Quiet grants | 1.256 | 1.191 | 4/5 | 369 |
+| 50,000,007 | Separate pointers | 0.965 | 0.904 | 4/5 | 145 |
+| 50,000,007 | Pointers vs quiet copies | 0.933 | 0.951 | 2/5 | 141 |
+| 100,000,007 | Quiet grants | 2.457 | 2.447 | 3/5 | 219 |
+
+Keep the page copies in this opt-in host. Separate pointers did not
+win a direct comparison. The 5.2% median saving at 50 million steps
+narrowed to 0.4% in the longer test, which included the full checksum
+and the return to the shell. That run reported 55,006,644 native steps.
+The checksum was `2739676990 6469696 /tmp/bench` on every trial.
+Process medians including restore and output were 3.689 seconds
+for the ordinary path and 3.752 seconds with translation.
+Repeat 50,000,007 steps from decompression, mixed startup and its
+later checkpoint. Neither path issued native steps on these three
+controls. All six OSFCs matched the regular runner.
+
+The final build passed 12 native/Psi comparisons and all 281 register
+and nine read checks. The verification mode single-stepped 29,459,309
+proposed steps in the shorter checksum interval. Both modes reproduced
+the reference snapshots and continuation above. Zero steps, a surplus
+argument, empty media, an ISO as checkpoint and a mismatched image
+all failed with empty stdout. The five steady JIT suites from
+[direct native translation](#direct-native-translation-at-reset)
+each passed again in one run with 17 additional throttled periods.

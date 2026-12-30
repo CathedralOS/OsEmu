@@ -1,3 +1,6 @@
+use {system}/console/stderr.omg;
+use read_checks.omg;
+use restore_read.omg;
 use jit_checks.omg;
 use jit_host.omg;
 use firmware.omg;
@@ -28,6 +31,9 @@ public machine main()
     mutable input: [u8; 128];
     mutable extra: [u8; 1];
     let first: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable input[..]);
+    let read_jit: bool8 = first in |args|::ArgumentRead::Ok && first.length == 10u64 && |slice|::bytes_equal(@input[..10], "--read-jit");
+    let read_base: bool8 = first in |args|::ArgumentRead::Ok && first.length == 11u64 && |slice|::bytes_equal(@input[..11], "--read-base");
+    let read_check: bool8 = first in |args|::ArgumentRead::Ok && first.length == 12u64 && |slice|::bytes_equal(@input[..12], "--read-check");
     let jit_pair: bool8 = first in |args|::ArgumentRead::Ok && first.length == 12u64 && |slice|::bytes_equal(@input[..12], "--paired-jit");
     let jit_reset: bool8 = first in |args|::ArgumentRead::Ok && first.length == 11u64 && |slice|::bytes_equal(@input[..11], "--reset-jit");
     let checks: bool8 = first in |args|::ArgumentRead::Ok && first.length == 11u64 && |slice|::bytes_equal(@input[..11], "--jit-check");
@@ -62,10 +68,20 @@ public machine main()
         _ -> 0u64
     };
     let status: i32 = match {
+        read_jit || read_check || read_base ->
+            blocks? |restore_read|::command(
+                match {
+                    read_base -> |restore_read|::Mode::Base,
+                    read_check -> |restore_read|::Mode::Verify,
+                    _ -> |restore_read|::Mode::Native
+                }
+            ),
         checks && arg in |args|::ArgumentRead::End -> {
             let passed: u64 = |jit_checks|::run(0u64);
-            field("JIT checks passed ", passed);
-            match passed == |jit_checks|::CASES {
+            field("JIT register checks passed ", passed);
+            let valid_reads: bool8 = |read_checks|::validate();
+            field("JIT read checks passed ", (valid_reads as u64) *% |read_checks|::CASES);
+            match passed == |jit_checks|::CASES && valid_reads {
                 true -> 0i32,
                 false -> 8i32
             }
@@ -123,6 +139,22 @@ public machine main()
             };
             field("total steps ", program.steps);
         },
+        false -> {}
+    };
+    match (read_jit || read_check || read_base) && status != 0i32 {
+        true ->
+            |stderr|::ErrorConsole::write_line(
+                match status {
+                    1i32 -> "expected positive steps, a readable OSFC and a stable ISO",
+                    2i32 -> "invalid or unsupported long-mode checkpoint profile",
+                    8i32 -> "native read projection disagreed with the PC or exceeded its grant",
+                    9i32 -> "cannot unmap translation page",
+                    15i32 -> "PC stopped before requested checkpoint",
+                    16i32 -> "cannot allocate PC or translation storage",
+                    17i32 -> "cannot publish executable translation",
+                    _ -> "cannot emit checkpoint"
+                }
+            ),
         false -> {}
     };
     |exit|::ProcessExit::exit_process(status);

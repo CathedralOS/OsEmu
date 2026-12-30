@@ -213,3 +213,66 @@ Require both match lines and exit 0. To investigate a failure, run
 the [input schedules](../../docs/alpine-x11.md#type-and-drag-with-ps2-input)
 with each runner and capture stderr separately. Use the same guest
 keyboard layout, X server settings, media and focused terminal.
+
+## Resume a long, unattended ISO run
+
+Use a private job directory with a single writer. Keep the original
+checkpoint and media outside it. The relay owns `current.osfc` and
+`relay.partial` in the working directory. It replaces the former and
+removes any leftover staging file before a new commit. A symlink to the
+seed works because rename replaces the link itself.
+
+For example, start with an Alpine checkpoint at step 120,000,000
+and advance twice by 10,000,000 steps. Build the tool as above.
+Set `RESET`, `ISO` and `SEED` to absolute paths.
+
+```sh
+umask 077
+replay="$PWD/build/cpu-replay/cpu_replay"
+mkdir build/job && cd build/job || exit 1
+ln -s "$RESET" osemu_reset
+ln -s "$ISO" cd.iso
+ln -s "$SEED" current.osfc
+"$replay" --relay --ram=512 --save-at=10000000 140000000
+```
+
+For an external primary, also link its matching disk as `seed.osad`
+before starting. The runner embeds the disk on the first successful
+save. Keep enough space for the current and next complete images.
+The relay reserves just over 8 GiB of virtual address space and reuses
+one buffer for input and output. Budget resident memory for the largest
+checkpoint plus the reset runner.
+
+After interruption, repeat the last command in the same directory.
+The last argument is the absolute target. The remaining distance must
+be a whole number of intervals. An already reached target checks the
+envelope and RAM size without launching a guest. Each interval uses
+a fresh runner, which checks the disc and restores machine state.
+The relay requires a successful exit, embedded storage, a valid OSFC
+header and checksum, and the exact next step before syncing the staging
+file and renaming it. This protects against process interruption on
+local Linux filesystems. It does not sync the parent directory or promise
+power-loss durability. A guest stop before the requested step leaves
+the last commit in place. Use the reset runner directly for scheduled
+input, inspection and interactive stops.
+
+### Recovery checks
+
+Using release Omega 67a11e155d7, reset f3f413c and Silicon a78b59b,
+compare with one direct `--save-at=20000000` from each original input.
+Use the same RAM setting, `--load`, `--map-iso cd.iso` and, for
+Debian, `--load-osad=seed.osad`. Compare complete stdout with
+`current.osfc` after two relay intervals. Both matched.
+
+| Guest | RAM MiB | Initial step | Final step | OSFC SHA-256 |
+| --- | ---: | ---: | ---: | --- |
+| Alpine | 512 | 120000000 | 140000000 | `7c14e749264e4ca9d260f7ea3bc23ac4799795d5ba45088899b4992b788169ee` |
+| Debian with external OSAD | 1024 | 230000000 | 250000000 | `39bd4aec1fc262e298f7b3e8ab8b410680b871b2d584bbd6ec3df5c9930220e5` |
+
+For Alpine, run the first attempt inside a Bash subshell with
+`ulimit -c 0` and `ulimit -f 128`. SIGXFSZ interrupted the first
+staging write after 128 KiB. The original checkpoint still matched.
+Repeating without the limit replaced the partial file and produced
+the same complete image as the direct run. A completed target did
+no work. An earlier or misaligned target, leading-zero interval,
+scheduled key, wrong RAM size and damaged checksum were refused.

@@ -1,0 +1,305 @@
+use {osemu_reset_scanout}/options.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {system}/arguments/arguments.omg as args;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/authority/filesystem_authority.omg as access;
+use {omega}/language/core/authority/process_authority.omg as proc;
+use {omega}/language/core/process/program_launch.omg as launch;
+use {system}/console/stderr.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+use {system}/console/console.omg;
+use {system}/virtual_memory/pages.omg;
+use capture.omg;
+use {system}/console_process/console_process.omg as cp;
+use {osemu_cold_checkpoint}/image.omg;
+use {osemu_cold_checkpoint}/envelope_hash.omg as hash;
+use {omega}/language/core/collections/byte_observation.omg as b;
+
+// Zero denotes a malformed or nonpositive argument. Eighteen digits
+// keep intermediates in range even on invalid input.
+public machine number(
+    text: @[u8],
+    prefix: @[u8]
+) -> u64
+    reaches none
+{
+    let present: bool8 = text.length > prefix.length && text[prefix.length] != 48u8 && text.length - prefix.length <= 18u64 && |slice|::bytes_equal(
+        @text[..prefix.length],
+        prefix
+    );
+    transition present {
+        true -> digits(text, prefix.length, 0u64),
+        false -> 0u64
+    }
+
+    machine digits(
+        text: @[u8],
+        pos: u64,
+        n: u64
+    ) -> u64
+        requires pos < text.length
+        terminates by text.length - pos
+        reaches none
+    {
+        let d: u8 = text[pos] -% 48u8;
+        let total: u64 = n *% 10u64 +% (d as u64);
+        transition {
+            d > 9u8 -> 0u64,
+            pos + 1u64 == text.length -> total,
+            _ -> digits(text, pos + 1u64, total)
+        }
+    }
+}
+
+public machine fits(
+    step: u64,
+    target: u64,
+    chunk: u64
+) -> bool8
+    reaches none
+{
+    step <= target && chunk > 0u64 && (target -step) % chunk == 0u64
+}
+
+machine valid(
+    data: @[u8],
+    ram: u64,
+    step: u64
+) -> bool8
+    reaches none
+{
+    let h: |image|::Header = |image|::header(data);
+    h.valid && h.step == step && h.ram == ram && data.length >= 8u64 && |b|::load_u64_le(data, 0u64) == |hash|::digest(@data[8..])
+}
+
+machine load(
+    file: |fs|::File,
+    data: @mutable [u8],
+    pos: u64
+) -> u64
+    requires pos < data.length
+    blocks?
+    terminates by data.length - pos
+    reaches |access|::FilesystemContentRead
+{
+    let r: |fs|::IoResult = blocks? |fs|::Filesystem::read(file, @mutable data[pos..], data.length - pos);
+    transition {
+        !(r in |fs|::IoResult::Ok) -> 0u64,
+        r.count == 0u64 -> pos,
+        r.count < data.length - pos -> blocks? load(file, data, pos + r.count),
+        _ -> 0u64
+    }
+}
+
+machine store(
+    file: |fs|::File,
+    data: @[u8]
+) -> bool8
+    blocks?
+    terminates by data.length
+    reaches |access|::FilesystemContentWrite
+{
+    let r: |fs|::IoResult = blocks? |fs|::Filesystem::write(file, data);
+    transition {
+        r in |fs|::IoResult::Ok && r.count == data.length -> true,
+        r in |fs|::IoResult::Ok && r.count > 0u64 && r.count < data.length -> blocks? store(file, @data[r.count..]),
+        _ -> false
+    }
+}
+
+machine publish(
+    bytes: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    // Private, single-writer directory. Never truncate through a stale link.
+    _ = blocks? |fs|::Filesystem::remove("relay.partial" as + |paths|::Path);
+    let opened: |fs|::OpenResult = blocks? |fs|::Filesystem::create_new("relay.partial" as + |paths|::Path);
+    let ok: bool8 = match opened {
+        |fs|::OpenResult::Ok { file } -> {
+            let wrote: bool8 = blocks? store(file, bytes) && (blocks? |fs|::Filesystem::sync(file)) in |fs|::UnitResult::Ok;
+            let closed: |fs|::UnitResult = blocks? |fs|::Filesystem::close(file);
+            wrote && closed in |fs|::UnitResult::Ok && (blocks? |fs|::Filesystem::rename("relay.partial" as + |paths|::Path, "current.osfc" as + |paths|::Path)) in |fs|::UnitResult::Ok
+        },
+        _ -> false
+    };
+    ok
+}
+
+// The child consumes the complete input before saving. Reuse those
+// pages for the new checkpoint only after closing the input pipe.
+machine advance(
+    data: @mutable [u8],
+    size: u64,
+    argv: @[@[u8]]
+) -> u64
+    requires size <= data.length
+    blocks?
+    terminates?
+    reaches |launch|::ProgramLaunch
+{
+    let streams: |cp|::StdioConfig = |cp|::StdioConfig {
+        stdin: |cp|::StreamMode::Pipe,
+        stdout: |cp|::StreamMode::Pipe,
+        stderr: |cp|::StreamMode::Inherit
+    };
+    let env: [@[u8]; 0] = [];
+    let spawned: |cp|::SpawnOutcome = blocks? |cp|::ConsoleProcessService::spawn("./osemu_reset", argv, "", @env[..], streams);
+    let count: u64 = match spawned {
+        |cp|::SpawnOutcome::Ok { child } -> {
+            _ = |cp|::ConsoleProcessService::close_reader(child.stderr);
+            let sent: bool8 = blocks? |capture|::send(@child.stdin, @data[..size]);
+            _ = |cp|::ConsoleProcessService::close_writer(child.stdin);
+            let n: u64 = match sent && data.length > 0u64 {
+                true -> blocks? |capture|::receive(@child.stdout, data, 0u64),
+                false -> 0u64
+            };
+            _ = |cp|::ConsoleProcessService::close_reader(child.stdout);
+            let result: |cp|::WaitOutcome = blocks? |cp|::ConsoleProcessService::wait(child.process);
+            match result in |cp|::WaitOutcome::Ok && result.status in |cp|::ExitStatus::Exited && result.status.code == 0u32 {
+                true -> n,
+                false -> 0u64
+            }
+        },
+        _ -> 0u64
+    };
+    count
+}
+
+machine fail(
+    msg: @[u8]
+) -> bool8
+    reaches |proc|::StandardError
+{
+    |stderr|::ErrorConsole::write_line(msg);
+    false
+}
+
+machine chain(
+    data: @mutable [u8],
+    size: u64,
+    ram: @[u8],
+    save: @[u8],
+    target: u64,
+    chunk: u64
+) -> bool8
+    requires size <= data.length
+    blocks?
+    terminates?
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |proc|::StandardOutput + |proc|::StandardError + |launch|::ProgramLaunch
+{
+    let h: |image|::Header = |image|::header(@data[..size]);
+    let normal: [@[u8]; 6] = [
+        ram,
+        "--load",
+        "--progress=10000000",
+        save,
+        "--map-iso",
+        "cd.iso"
+    ];
+    let external: [@[u8]; 7] = [
+        ram,
+        "--load",
+        "--progress=10000000",
+        save,
+        "--load-osad=seed.osad",
+        "--map-iso",
+        "cd.iso"
+    ];
+    let aligned: bool8 = h.valid && fits(h.step, target, chunk);
+    let n: u64 = match {
+        !aligned || h.step == target -> 0u64,
+        h.detached -> blocks? advance(data, size, @external[..]),
+        _ -> blocks? advance(data, size, @normal[..])
+    };
+    let ready: bool8 = n > 0u64 && n <= data.length && valid(@data[..n], h.ram, h.step +% chunk) && !(|image|::header(@data[..n]).detached);
+    let done: bool8 = ready && n <= data.length && blocks? publish(@data[..n]);
+    match done {
+        true -> |console|::Console::write_line("committed current.osfc"),
+        false -> {}
+    };
+    transition {
+        !aligned -> fail("target must be a whole number of intervals ahead"),
+        h.step == target -> true,
+        !ready -> fail("runner failed or returned an invalid checkpoint"),
+        !done -> fail("could not commit checkpoint"),
+        _ -> blocks? chain(data, n, ram, save, target, chunk)
+    }
+}
+
+machine start(
+    data: @mutable [u8],
+    ram: @[u8],
+    save: @[u8],
+    target: u64,
+    chunk: u64,
+    mib: u64
+) -> bool8
+    blocks?
+    terminates?
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |proc|::StandardOutput + |proc|::StandardError + |launch|::ProgramLaunch
+{
+    let n: u64 = match blocks? |fs|::Filesystem::open("current.osfc" as + |paths|::Path) {
+        |fs|::OpenResult::Ok { file } -> {
+            let used: u64 = match data.length > 0u64 {
+                true -> blocks? load(file, data, 0u64),
+                false -> 0u64
+            };
+            _ = blocks? |fs|::Filesystem::close(file);
+            used
+        },
+        _ -> 0u64
+    };
+    let ok: bool8 = match n > 0u64 && n <= data.length && valid(@data[..n], mib <<% 20u64, |image|::header(@data[..n]).step) {
+        true -> blocks? chain(data, n, ram, save, target, chunk),
+        false -> fail("invalid current.osfc or wrong RAM size")
+    };
+    ok
+}
+
+public machine run(
+) -> bool8
+    blocks?
+    terminates?
+    reaches |proc|::ProcessArguments + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |proc|::StandardOutput + |proc|::StandardError + |launch|::ProgramLaunch + |vm|::OsPageMemory
+{
+    mutable ram: [u8; 32];
+    mutable save: [u8; 32];
+    mutable goal: [u8; 32];
+    mutable extra: [u8; 1];
+    let r: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2u64, @mutable ram[..]);
+    let s: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(3u64, @mutable save[..]);
+    let g: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(4u64, @mutable goal[..]);
+    let end: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(5u64, @mutable extra[..]);
+    let mib: u64 = match r in |args|::ArgumentRead::Ok && r.length <= 32u64 {
+        true -> |options|::ram_mib(@ram[..r.length]),
+        false -> 0u64
+    };
+    let chunk: u64 = match s in |args|::ArgumentRead::Ok && s.length <= 32u64 {
+        true -> number(@save[..s.length], "--save-at="),
+        false -> 0u64
+    };
+    let target: u64 = match g in |args|::ArgumentRead::Ok && g.length <= 32u64 {
+        true -> number(@goal[..g.length], ""),
+        false -> 0u64
+    };
+    let ok: bool8 = match mib > 0u64 && chunk > 0u64 && chunk <= |options|::MAX_STEPS && target > 0u64 && end in |args|::ArgumentRead::End && r in |args|::ArgumentRead::Ok
+            && r.length <= 32u64 && s in |args|::ArgumentRead::Ok && s.length <= 32u64 {
+        true ->
+            match |pages|::allocate_bytes(|image|::MAX_IMAGE + 1u64) {
+                |pages|::ZeroedAllocation::<u8>::Failed -> fail("checkpoint allocation failed"),
+                |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
+                    mutable buf: |pages|::PageBuffer<u8> = move storage;
+                    let data: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable buf);
+                    let passed: bool8 = blocks? start(data, @ram[..r.length], @save[..s.length], target, chunk, mib);
+                    |pages|::release_plain::<u8>(move buf);
+                    passed
+                }
+            },
+        false -> fail("usage: cpu_replay --relay --ram=MiB --save-at=INTERVAL TARGET_STEP")
+    };
+    ok
+}

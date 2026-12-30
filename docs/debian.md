@@ -649,3 +649,13 @@ After another 50,000,000,000 steps without input, tty1 displayed
 reported 101,630,630 bytes read, 705,884,160 written and zero errors.
 The disk held 7,826 sparse pages. The frame SHA-256 was
 `49627e374afe246d54fadc869591f321ea066661cac7db50569724de73d78944`.
+
+Continue 10,000,000,000 more steps with no input, using the saved
+machine and disk together. At step 277,360,000,000 tty1 reached 54%
+and displayed “Unpacking libpopt0:amd64...”. The disk held 8,156
+pages. PIIX reported 101,630,630 bytes read, 783,491,072 written and
+zero errors. The PPM SHA-256 was
+`f3e11b80e0a9a2ab80a36cd526389e60b8fd2bd8503624300356e2656dbe2d3e`.
+All 1,000 progress records at ten-million-step intervals matched the
+same portion of an interrupted run from the 48% checkpoint. That run
+had no final disk or memory image available for comparison.

@@ -735,6 +735,15 @@ seed. The PPM SHA-256 was
 All 800 progress lines at 10,000,000-step intervals matched the
 corresponding prefix of a longer interrupted run from the same input.
 
+Restore and repeat the same interval. The first 730 lines matched
+the remainder of the interrupted log. This reproduced all 1,530
+recorded samples across the new checkpoint boundary. At step
+101,120,000,000 the time and date service had started. The console
+PPM SHA-256 was
+`0c81a669e4ca35f7e1a1788dacfd269c232b28d57bd29a560400968fdf1dc0b1`.
+PIIX reported 133,608,446 bytes read, zero writes and zero errors.
+The disk was byte-identical to the seed.
+
 ### QEMU seed control
 
 On QEMU, use `sendkey ret` at the menu and `sendkey alt-f2` after

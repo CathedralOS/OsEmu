@@ -1073,3 +1073,45 @@ Require status zero and `ACPI power off`. This run logged 149
 progress samples and stopped at retired count `0x69afe139d`.
 The exported disk held 21,090 pages. PIIX recorded 69,307,392
 bytes read, 28,426,240 written and zero errors.
+
+### Read the marker after a cold boot
+
+Start a new machine with the disk exported at ACPI shutdown.
+Supply neither the installer nor a machine checkpoint.
+
+```sh
+"$RUN" --ram=1024 --piix-dma --progress=10000000 --save-at=25000000000 \
+  --sparse=8,4096 --save-osad="$D/reboot.osad" \
+  "$D/ide-vars.fd" "$D/powered.osad" <"$D/display.rom" \
+  >"$D/reboot.osfc" 2>"$D/reboot.log"
+"$RUN" --ram=1024 --load --frame=1 --load-osad="$D/reboot.osad" \
+  <"$D/reboot.osfc" >"$D/rebootFrame.ppm" || test "$?" = 1
+cmp "$D/f25.ppm" "$D/rebootFrame.ppm"
+```
+
+Both tty1 frames matched byte for byte. PIIX reported 54,414,336
+bytes read, 17,240,064 written and zero errors on the new boot.
+The password prompt was again ready 225,000,000 steps after
+starting the username schedule.
+
+Repeat both private login schedules from `reboot` with a combined
+limit of 2,200,000,000. Append the following third plan at
+1,500,000,000 with gap 400,000 and Return. Keep the joined plan in
+`P`. The command supplies no marker value.
+
+```sh
+cat osemu-proof;findmnt -no SOURCE /;id -u
+```
+
+```sh
+"$RUN" --ram=1024 --load --progress=10000000 --frame="$P" \
+  --load-osad="$D/reboot.osad" <"$D/reboot.osfc" \
+  >"$D/verified.ppm" 2>"$D/verified.log" || test "$?" = 1
+grep 'budget exhausted' "$D/verified.log"
+```
+
+The guest printed `persisted73192`, `/dev/sda1` and `1000` on
+successive lines and returned to the shell. PIIX reported
+63,331,328 bytes read, 19,451,904 written and zero errors.
+This verifies persistence across an orderly shutdown on one
+offline installation. Crash recovery remains untested.

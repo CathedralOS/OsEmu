@@ -2521,3 +2521,47 @@ on the same host quota.
 Keep the byte comparison. The small training gain did not carry over
 to the later decompression window. Neither profile ran a compiled
 span on mixed startup.
+
+### Register products in mixed startup
+
+Use the [mixed Alpine interval](#sampling-mixed-code-during-alpine-startup)
+at step 2,170,000,007. Collect 50,000,007 steps with `--train`,
+`--progress=1000000` and `--save-at`. Pass the same 188 records to
+[read_profile](../tools/read-profile/#learn-straight-line-spans-from-samples)
+using Silicon 738fc28 and da2e86d. The latter handles register IMUL,
+INC, DEC, NOT and NEG before a final arithmetic flag write. The
+longest new row here covers 18 instructions including four products.
+Keep the default unprofiled runner as a third control.
+
+The new module SHA-256 was
+`8c82cd4da86f8141df78127d0f00eda489c52ac113f67a57b0bfc471205ec0a5`.
+The preceding module had SHA-256
+`8c82c9760e55cc93f3ce56c923281dee159a7d84ffd1206efcf7f017cc0d14d0`.
+All 29 translator and seven profile comparisons passed. All 411 x86
+comparisons passed with both the default CPU and an isolated
+eight-instruction test profile from Silicon’s x86-translate README.
+The latter build additionally asserted exactly one span call for
+the full grant and none for a deadline or modified ADD.
+
+Use the same [50,000,007 plus 1,000,003 step protocol](seabios.md#replay-kernel-decompression-from-the-live-iso)
+on that input and on its final checkpoint at 2,221,000,017. The
+three runners matched on both complete checkpoints per input and
+all diagnostics apart from span counters. The older profile covered
+4,317,573 steps in 825,734 calls and the new one covered 5,499,877 in
+783,467 calls. Neither profile ran a span in the following interval.
+
+Use release Omega 67a11e155d7, one Linux CPU (4), the same ISO and
+the reset sources from 12fa0f5. After a warm-up per build run all six
+orderings on each input, with restore included and profiling, progress
+and save off. Other guest jobs ran concurrently on separate CPUs.
+Medians below are elapsed seconds for 50,000,007 steps.
+
+| Input | Default | Prior profile | Expanded profile | Added throttled periods |
+| --- | ---: | ---: | ---: | ---: |
+| Training | 2.9085 | 2.9545 | 2.8635 | 303 |
+| Following | 4.519 | 4.791 | 4.925 | 522 |
+
+The expanded profile beat the previous one in four of six training
+rounds and the default in three. The 27.4% increase in covered
+instructions does not establish a repeatable throughput gain. Keep
+this specialization opt-in.

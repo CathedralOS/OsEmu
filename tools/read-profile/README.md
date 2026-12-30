@@ -62,7 +62,8 @@ Use `read_profile --spans HEX [HEX ...]` for one to eight complete
 instruction sequences. Each argument covers 8–96 bytes and 2–24
 instructions. Use a final ALU operation that sets all arithmetic flags.
 The generator accepts simple RAM reads and register operations with
-no carry input. Branches, stores and incomplete instructions fail the
+no carry input. With Silicon da2e86d this includes register IMUL,
+INC, DEC, NOT and NEG before the final flag write. Branches, stores and incomplete instructions fail the
 whole invocation with status 2. A write failure exits 1.
 
 To replay the Alpine decompression experiment, follow the private

@@ -1034,6 +1034,45 @@ next cut. Keep the ISO attached until the shutdown.
   >"$D/fast711.osfc" 2>"$D/fast711.log"
 ```
 
+### Ubuntu self-installation through ACPI power-off
+
+The run above reached 711,120,000,000 with a resumable checkpoint.
+At that point the console reported a failed unmount of
+`cdrom.mount`. A separate one-billion-step frame probe showed the
+same screen. Keep the ISO attached and resume the original cut
+without sending keys. Use OsEmu 2dd5a3f and Silicon c6cee4f.
+
+```sh
+set -eu
+umask 077
+"$RUN" --ram=3072 --load --progress=10000000 --save-until=20000000000 \
+  --load-osad="$D/fast711.osad" --save-osad="$D/installed-here.osad" \
+  --map-osfc="$D/fast711.osfc" --map-iso "$ISO" </dev/null \
+  >"$D/stop.osfc" 2>"$D/stop.log"
+test ! -s "$D/stop.osfc"
+grep '^ACPI power off retired=' "$D/stop.log"
+cmp "$D/fast711.osad" "$D/installed-here.osad"
+```
+
+The last progress sample was at 715,420,000,000 steps. The runner
+exited 0 on ACPI power-off after 708,625,663,909 retired instructions.
+PIIX DMA read 4,572,259,998 bytes and wrote 2,641,453,056 with no
+errors. The 16 GiB disk held 37,467 pages and matched the 711 billion
+cut byte for byte. The 2,455,739,392-byte OSAD had SHA-256
+`061eae0256bb03b07fe95cad02ff90f944eeaf4b408e5a880f038b3ad54ef0ae`.
+The Ubuntu 24.04.4 Server ISO was unmodified. This path used the
+disposable NoCloud disk, the earlier interactive confirmation and
+multiple checkpoint restores.
+
+For an independent boot check, export with
+`build/osad/osad_raw --to-raw "$D/installed-here.osad" "$D/from-os.raw"`.
+Use the [installed disk command](#boot-the-installed-disk-without-the-iso)
+with this new raw file, fresh snapshot overlay and no optical drive.
+On QEMU TCG 10.0.13 with the default clock, the guest reported a
+wait-online failure without a network device. Switch to tty2 and
+send Return after cloud-init finishes. The console showed
+`Ubuntu 24.04.4`, `tty2` and `orbit login:`.
+
 ### Profile kernel setup
 
 Repeat the [extraction profile](#profile-the-extraction-step) from

@@ -12,7 +12,7 @@ qualify a machine.
 | --- | --- | --- |
 | Reset and ISOLINUX | [Cold boot benchmark](../tools/boot-bench/) | [Descending fills](#descending-byte-fills-in-cold-firmware) improved time to the prompt. Reach 5× TCG, then 2×. Preserve serial, exceptions, interrupt timing and checkpoints. |
 | x86 execution | [32-bit and 64-bit loops](../tools/cpu-bench/), Silicon byte-fetch oracle and guarded short decode cache | [Direct native translation](#direct-native-translation-at-reset) passed both loop and total gates for five synthetic suites. The [paired translations](#native-repeat-with-reduced-contention) beat TCG on one synthetic arithmetic loop. [Register and indexed reductions](#register-and-indexed-reductions) improved the default runner. [Ordered vector copies](#ordered-vector-copies) reached 1.20–1.28× TCG. [Batched qword updates and Linux guest RAM](#batched-qword-updates-and-linux-guest-ram) passed the six steady suites. [Protected-mode reductions](#unpaged-32-bit-register-and-indexed-loops) passed the short ROM gates. [Scaled address calculations](#reusing-decoded-address-arithmetic) passed in the default runner. [Native MOVZX](../tools/dynamic-block/#low-byte-extraction-from-alpine) passed direct-entry checks. [Guarded native loads](../tools/dynamic-block/#guarded-loads-from-paged-ram) passed replay. [Store forwarding](#forwarding-stores-to-loads) closed the gap for one loop. [Native back edges](#native-back-edges-with-timers-and-ram) beat TCG on two loop intervals. [Native store forwarding](#native-store-and-reload-loops) closed another loop gap. Reduce compilation cost. |
-| Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md), [X11 terminal and window drag replay](alpine-x11.md) | [Larger decode bank](#larger-decode-bank-in-the-reset-runner) cold boot and live checksums took 14.98× and 17.66× the midpoint of two TCG runs. [Native reads](#native-reads-in-the-alpine-checksum-loop) matched restored state but saved only 0.4% over 100 million steps. [Offline read profiles](#profile-guided-read-loops-in-the-regular-pc) reduced restored time 3.7%. [Automatically selected spans](#automatic-span-selection-during-alpine-decompression) reduced restored decompression time 8.1–10.1%. Measure other boot phases and persistent writes. |
+| Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md), [X11 terminal and window drag replay](alpine-x11.md) | [Shared timer intervals](#sharing-a-timer-interval-across-short-cpu-windows) cold boot and live checksums took 13.16× and 19.71× the midpoint of two TCG runs. [Native reads](#native-reads-in-the-alpine-checksum-loop) matched restored state but saved only 0.4% over 100 million steps. [Offline read profiles](#profile-guided-read-loops-in-the-regular-pc) reduced restored time 3.7%. [Automatically selected spans](#automatic-span-selection-during-alpine-decompression) reduced restored decompression time 8.1–10.1%. Measure other boot phases and persistent writes. |
 | Ubuntu | [Stock BIOS menu](ubuntu-iso.md#stock-bios-boot-with-a-nocloud-disk) matched TCG outside the countdown. [OsEmu read the seed instance ID and hostname](ubuntu-iso.md#casper-and-seed-discovery). [Login, kernel and root mount matched TCG](ubuntu-iso.md#verify-the-installed-ubuntu-account) on a TCG-installed disk. | [A file survived shutdown and a fresh disk-only boot](ubuntu-iso.md#verify-persistence-on-a-fresh-pc). The [live ISO finished cloud-init](ubuntu-iso.md#watch-cloud-init-finish). [Subiquity loaded autoinstall data](ubuntu-iso.md#subiquity-reads-the-seed-and-netplan-exits-1) but netplan exited 1. Complete the installation entirely on OsEmu. |
 | Debian | [BIOS menu and installer language screen](debian.md#reach-the-debian-installer) matched QEMU. The [offline installer](debian.md#configure-an-isolated-installation-from-the-shell) retrieved packages from CD and [replayed partition writes](debian.md#first-writes-and-replay). Base installation finished. [Offline package configuration](debian.md#continue-package-configuration-without-a-mirror) reached software installation. | Finish installation and verify boot from disk. |
 | FreeBSD | [Installer shell and replay](freebsd.md#reach-the-installer-and-run-a-command), [offline UFS installation, cold boots on OsEmu and TCG, persistent file](freebsd-disk.md) | [Repeated from blank media on one revision](freebsd-disk.md#repeat-the-installation-without-recovery). [Two CPUs and isolated ICMP with replay](freebsd-disk.md#exercise-the-installed-system-with-two-cpus-and-ethernet). [Replayed 256 full MTU echoes](freebsd-disk.md#replay-full-mtu-traffic). [UDP echo](freebsd-disk.md#send-a-full-udp-datagram) matched the host checksum. [Numbered UDP stream](freebsd-disk.md#replay-a-sequence-through-udp-echo) matched across a CPU revision and restore. [512-packet burst and paced control](freebsd-disk.md#burst-traffic-and-guest-delivery) reached the guest ICMP stack and replayed mid-burst. [RX exhaustion and wraparound](../devices/virtio_net/#receive-credit-and-wraparound) passed in the device suite. A refill after restoring with a pending IRQ matched RAM and network state. [Link-local IPv6](freebsd-disk.md#link-local-ipv6) passed discovery and 256 echoes each at 1,280 and 1,500 bytes. The latter replayed mid-transfer. [Concurrent IPv4 and IPv6](freebsd-disk.md#concurrent-ipv4-and-ipv6-at-full-mtu) delivered all 2,048 replies and replayed across the VirtIO checksum change. [A fresh boot](freebsd-disk.md#verify-virtio-transmit-checksums) confirmed both IPv4 and IPv6 UDP offloads. |
@@ -3237,3 +3237,83 @@ the handoff out of the default instruction path.
 | Mixed startup | 11.556 | 11.936 | 10.787 | 11.306 | 1/5 | 286 |
 | Decompression | 1.400 | 1.535 | 1.285 | 1.433 | 0/5 | 0 |
 | File ready | 1.538 | 1.673 | 1.365 | 1.451 | 0/5 | 0 |
+
+### Sharing a timer interval across short CPU windows
+
+Move the handoff to the PC scheduler. A RAM window ending on a
+budget exit can return to Silicon under the same timer deadline
+if the deferred count still matches, interrupt state stays quiet
+and no priority change or device synchronization is pending.
+Continue through the normal fetch and TLB checks. Controller
+access settles the clocks and prevents reuse of that interval.
+
+Use the [same three intervals](#grouping-hot-fields-in-decoded-instructions)
+with the reset runtime from f3f413c, Silicon 0e8512b and release
+Omega 67a11e155d7. All six complete Alpine saves and logs matched.
+From the [Debian installer](debian.md) at 494,660,000,000 steps,
+run another 150,000,000 with `--progress=10000000`. All 15 samples
+matched the a78b59b installation run.
+
+Repeat six alternating pairs per workload on CPU 4 and discard
+the first pair. Start with the original runner, then repeat with
+the candidate first and place the two Ubuntu guests on one core.
+Compare medians in seconds including restore. Each run ended on
+budget exhaustion with matching output and diagnostics.
+
+| Pass | Interval | Original s | Shared s | Original user s | Shared user s | Shared elapsed wins | Added throttled periods |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| First | Mixed startup | 11.658 | 11.140 | 10.772 | 10.212 | 4/5 | 947 |
+| First | Decompression | 1.292 | 1.456 | 1.209 | 1.287 | 2/5 | 94 |
+| First | File ready | 1.551 | 1.666 | 1.292 | 1.344 | 1/5 | 95 |
+| Reversed | Mixed startup | 10.573 | 10.444 | 10.213 | 9.917 | 4/5 | 13 |
+| Reversed | Decompression | 1.421 | 1.383 | 1.320 | 1.279 | 3/5 | 1 |
+| Reversed | File ready | 1.625 | 1.379 | 1.325 | 1.229 | 5/5 | 2 |
+| Longer | Decompression | 3.596 | 3.634 | 3.446 | 3.496 | 3/5 | 3 |
+| Longer | File ready | 2.763 | 2.778 | 2.617 | 2.583 | 3/5 | 0 |
+
+The longer series starts with the original and uses 150,000,007
+decompression steps and 100,000,007 file steps. The startup win
+repeated. File and decompression changed direction between passes.
+
+Repeat [Callgrind](#host-instruction-counts-for-three-alpine-intervals)
+at the longer of the two step counts there. Totals include restore.
+Scheduler counts are exclusive instructions in `issue` and the
+new `ram_windows` helper combined. The CPU batch counts were
+identical. Both sidecars left one instruction unattributed per run.
+
+| Steps | Original total | Shared total | Original scheduler | Shared scheduler |
+| ---: | ---: | ---: | ---: | ---: |
+| 2,000,001 mixed | 2,628,600,728 | 2,580,934,512 | 73,482,076 | 33,382,130 |
+| 1,000,001 early | 1,360,503,041 | 1,361,363,355 | 4,828,434 | 5,687,864 |
+| 15,000,001 file | 4,686,944,409 | 4,590,767,981 | 194,969,354 | 116,127,149 |
+
+Repeat the [cold Alpine comparison](#default-alpine-boot-between-two-tcg-runs)
+using the same two reset builds and PIIX DMA. Each guest reached
+stage 14 with all six expected checksums. User time covers the
+whole process. The two runs of TCG 10.0.13 bracket the OsEmu runs.
+
+| Runner | Shell s | Warm file ms | Final marker s | User CPU s | Added throttled periods |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| TCG | 33.974598 | 108.692 | 34.860774 | 26.520 | 318 |
+| Original | 427.146184 | 2196.876 | 444.611067 | 435.249 | 388 |
+| Shared | 414.693637 | 1921.874 | 430.931575 | 429.897 | 24 |
+| TCG | 29.066302 | 86.284 | 29.844683 | 28.365 | 7 |
+
+Keep the scheduler change. Time to shell fell 2.9% and warm file
+time fell 12.5% in this pair. Host throttling differed, user CPU
+fell only 1.2% and there is only one cold pair. Against the TCG
+midpoints the shared version still took 13.16× to the shell and
+19.71× for the warm file. All four `boot_times --file` comparisons
+returned 1. The next large cost is still CPU dispatch, which used
+340,042,155 host instructions in both mixed startup profiles.
+
+All 146 PC comparisons passed on Psi and native. The new test
+alternates between two executable pages with the local timer and
+HPET active, then replaces one jump with HLT and checks the exact
+elapsed clocks.
+
+Repeat the [13 CPU suites](#larger-bank-regression-checks) in
+the same order on CPU 4. All returned 0 with 161 additional
+throttled periods. Of 26 synthetic loop medians, including repeated
+controls, 15 beat TCG and all passed the 2× gate. The largest
+ratio was 1.553× on subtract-mix64.

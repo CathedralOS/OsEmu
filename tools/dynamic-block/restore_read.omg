@@ -40,6 +40,8 @@ machine execute_steps<'m>(
     extra: @mutable [|cache|::Entry],
     entry: @|jit_host|::Symbol in |jit_host|::Entry::Mapped,
     profile: @mutable |jit|::Profile,
+    second: @|jit_host|::Symbol in |jit_host|::Entry::Mapped,
+    other: @mutable |jit|::Profile,
     line: @mutable |firmware|::Timeline,
     left: u64
 ) -> bool8
@@ -47,18 +49,20 @@ machine execute_steps<'m>(
     terminates by left
     reaches |proc|::StandardError + |time_host|::TimeHost + |vm|::OsPageMemory + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad
 {
-    let candidate: bool8 = !profile.disabled && state.long_mode && left >= 1024u64 && |jit|::candidate(@board.processor, @$profile) && |cold|::quiet_clocks(
-        @$board,
-        @$system,
-        1024u64
-    );
+    let alternate: bool8 = |jit|::alternate(@board.processor, @$profile);
+    let selected: bool8 = match alternate {
+        true -> |jit|::candidate(@board.processor, @$other),
+        false -> |jit|::candidate(@board.processor, @$profile)
+    };
+    let candidate: bool8 = !profile.disabled && state.long_mode && left >= 1024u64 && selected && |cold|::quiet_clocks(@$board, @$system, 1024u64);
     let interior: bool8 = candidate && board.processor.rip != board.processor.register_cache.read_head;
-    let used: u64 = match candidate && !interior {
-        true -> |jit|::attempt(entry, profile, state, board, system, left),
-        false -> 0u64
+    let used: u64 = match {
+        !candidate || interior -> 0u64,
+        alternate -> |jit|::attempt(second, other, state, board, system, left),
+        _ -> |jit|::attempt(entry, profile, state, board, system, left)
     };
     let n: u64 = match {
-        profile.bad -> 0u64,
+        profile.bad || other.bad -> 0u64,
         used > 0u64 -> used,
         _ -> {
             let cap: u64 = match interior {
@@ -76,7 +80,7 @@ machine execute_steps<'m>(
     };
     transition {
         n == left -> true,
-        n > 0u64 && n < left -> execute_steps(state, board, system, extra, entry, profile, line, left - n),
+        n > 0u64 && n < left -> execute_steps(state, board, system, extra, entry, profile, second, other, line, left - n),
         _ -> false
     }
 }
@@ -99,24 +103,31 @@ machine run<'m>(
         ..
     };
     mutable line: |firmware|::Timeline = |firmware|::Timeline { recent: header.recent, .. };
+    mutable other: |jit|::Profile = |jit|::Profile { strict: mode == Mode::Verify, .. };
     let start: |time|::Instant = |time|::instant_now();
     let entry: |jit_host|::Symbol in |jit_host|::Entry::Mapped = |jit_host|::Pages::allocate(0u64, 4096u64, 3i32, 34i32, -1i32, 0u64);
     let base: u64 = entry.target as u64;
     let status: i32 = match base == 0xffffffffffffffffu64 {
         true -> 16i32,
         false -> {
-            let ok: bool8 = execute_steps(state, board, system, extra, @entry, @mutable profile, @mutable line, limit);
+            let second: |jit_host|::Symbol in |jit_host|::Entry::Mapped = |jit_host|::Pages::allocate(0u64, 4096u64, 3i32, 34i32, -1i32, 0u64);
+            let address: u64 = second.target as u64;
+            let allocated: bool8 = address != 0xffffffffffffffffu64;
+            let ok: bool8 = allocated && execute_steps(state, board, system, extra, @entry, @mutable profile, @second, @mutable other, @mutable line, limit);
+            let released: bool8 = !allocated || |jit_host|::Pages::release(address, 4096u64) == 0i32;
             let closed: i32 = |jit_host|::Pages::release(base, 4096u64);
             |firmware|::field("execution ns ", |jit_host|::elapsed(start, |time|::instant_now()));
-            |firmware|::field("read bytes ", profile.length);
-            |firmware|::field("read calls ", profile.hits);
-            |firmware|::field("read refusals ", profile.skipped);
-            |firmware|::field("read checked steps ", profile.checked);
-            |firmware|::field("read native steps ", profile.native_steps);
+            |firmware|::field("read bytes ", profile.length +% other.length);
+            |firmware|::field("read calls ", profile.hits +% other.hits);
+            |firmware|::field("read refusals ", profile.skipped +% other.skipped);
+            |firmware|::field("read checked steps ", profile.checked +% other.checked);
+            |firmware|::field("read native steps ", profile.native_steps +% other.native_steps);
+            |firmware|::field("second read calls ", other.hits);
             match {
-                closed != 0i32 -> 9i32,
-                profile.mapping_failed -> 17i32,
-                profile.bad -> 8i32,
+                closed != 0i32 || !released -> 9i32,
+                !allocated -> 16i32,
+                profile.mapping_failed || other.mapping_failed -> 17i32,
+                profile.bad || other.bad -> 8i32,
                 !ok -> 15i32,
                 _ -> |checkpoint|::emit(@$board, @$system, header.step +% limit, line.recent)
             }

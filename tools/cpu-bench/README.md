@@ -476,3 +476,13 @@ addresses or timer settings. IMUL uses the signed product workload.
 Save each ROM before the next run
 overwrites it. These results cover the CPU loop only. The direct
 translator currently declines guest RAM operations.
+
+## Alternating read loop firmware
+
+`cpu_bench --read-rom` writes a 65,536-byte reset ROM to stdout.
+It reuses the protected and long-mode bootstrap, then alternates
+between two read loops in RAM. Both walk 64 KiB of bytes and use a
+dependent table lookup. Their shifts differ. The guest repeats
+indefinitely. Use a fixed step budget and compare full checkpoints
+as in the [native read test](../dynamic-block/#alternate-two-read-loops).
+The command accepts no other switches.

@@ -842,12 +842,17 @@ cmp "$D/base.next" "$D/jit.next"
   one PC step at a time for its reported length and checks all
   registers, flags, RIP and retirement count. The ordinary PC
   supplies the state for the next batch.
-* `--read-jit` checks the first successful batch, capped at eight
-  trips, then commits complete native iterations under a clock grant.
+* `--read-jit` checks the first successful batch of each translation,
+  capped at eight trips, then commits complete native iterations under a clock grant.
   Zero native steps is a valid fallback. Check the counters before
   attributing a time difference to translation.
 
-The host learns one eligible loop using Silicon's read-loop hint.
+The host learns up to two distinct loop heads using Silicon's
+read-loop hint. Each has its own code page, plan, original bytes
+and verification counter. A page goes from writable to executable
+once. Neither page is replaced. A third head or changed code falls
+back to the ordinary PC. The counters sum both slots, with
+`second read calls` reporting the second slot separately.
 It approaches the head only when the PC has a quiet 1,024-clock
 interval. Admission requires a complete comparison, conditional exit,
 supported body with two reads and a direct backward jump on one
@@ -872,3 +877,75 @@ The reported execution interval includes translation, verification
 and releasing the code page. It excludes mapping the input files,
 restoring the PC and writing the final snapshot. Compare process
 elapsed time separately.
+
+### Alternate two read loops
+
+Use Linux x86-64 and the [firmware generator](../cpu-bench/#alternating-read-loop-firmware).
+Build the matching reset runner and dynamic host. The optical
+image is an unused attachment required by the read host. The
+firmware supplies the program. This test runs indefinitely without
+a step budget.
+
+```sh
+set -eu
+umask 077
+D=$(mktemp -d build/read-pair.XXXXXX)
+omega build --build-dir "$D/bench" tools/cpu-bench/build.omg
+omega build --build-dir "$D/reset" apps/reset/build.omg
+omega build --build-dir "$D/host" tools/dynamic-block/build.omg
+X="$D/host/x86_dynamic"
+R="$D/reset/osemu_reset"
+"$X" --jit-check
+"$D/bench/cpu_bench" --read-rom >"$D/pair.rom"
+truncate -s 2048 "$D/blank.iso"
+ISO="$D/blank.iso"
+"$R" --ram=128 --save-at=10000 --map-iso "$ISO" \
+    <"$D/pair.rom" >"$D/start.osfc"
+N=50000007
+"$R" --ram=128 --load --save-at="$N" --map-iso "$ISO" \
+    <"$D/start.osfc" >"$D/control.osfc"
+for mode in base check jit; do
+    "$X" "--read-$mode" "$N" "$D/start.osfc" "$ISO" \
+        >"$D/$mode.osfc" 2>"$D/$mode.log"
+    cmp "$D/control.osfc" "$D/$mode.osfc"
+done
+grep -E '^second read calls [1-9]' "$D/jit.log"
+grep '^read checked steps 176$' "$D/jit.log"
+```
+
+Each head needs its own initial verification of 8 trips × 11
+instructions. The second head must actually run. A matching image
+alone would allow a fallback to go unnoticed.
+
+Using Silicon 83b18ca and release Omega 67a11e155d7, compare the
+ordinary cached PC and the previous host from OsEmu 9da4fd0 with
+the two-page version. Pin to CPU 4 and rotate through all six
+orders ABC, BCA, CAB, ACB, BAC, CBA. Drop the first triplet. These
+are medians of the host's execution interval, including translation
+and initial verification. They exclude restore and save.
+
+| Mode | Median ms | Native steps | Checked steps |
+| --- | ---: | ---: | ---: |
+| A cached PC | 175.685 | 0 | 0 |
+| B one translation | 98.182 | 25,218,798 | 88 |
+| C two translations | 28.729 | 49,989,258 | 176 |
+
+All 18 timed images matched the [one-step control](../../docs/roadmap.md#large-data-translations).
+The strict run checked 49,989,434 steps against the one-step PC.
+The host recorded seven additional throttled periods. The last C
+trial used both pages, with 1,651 of 3,332 successful calls on the
+second. OSFC SHA-256 was
+`90711436f809de1cbfc27d742917f10816bd14cbd4d3f29c068a32f1ff898de6`.
+
+Repeat with the live Alpine ISO attached, still booting the test ROM,
+and N=2000007. Verification checked 1,999,459 steps. Native mode
+checked 176 and committed 1,999,283 more. All three images matched
+the one-step control. Continuing each with the same mode for
+1,000,003 more steps matched the corresponding one-step continuation.
+
+Also run all three modes on the [three Alpine intervals](../../docs/roadmap.md#host-instruction-counts-for-three-alpine-intervals)
+for 50,000,007 steps each. All nine images matched the earlier
+references. Only the file workload used native code, with 88 checked
+and 29,459,221 native steps on the first page. No second translation
+ran on these intervals. The two-loop speedup applies to the synthetic
+firmware. It does not measure Linux boot time or QEMU performance.

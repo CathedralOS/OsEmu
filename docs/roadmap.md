@@ -3399,3 +3399,20 @@ CPU 4 with one added throttled period. All 13 returned zero.
 Of 26 synthetic loop medians including repeated controls, 13
 beat TCG and all passed the 2× gate. The largest ratio was
 1.559× for cpu64-alias.
+
+### Two independent native read translations
+
+The [restored PC experiment](../tools/dynamic-block/#alternate-two-read-loops)
+now retains two loop heads. Both code pages are immutable once
+published. Each head has its own plan, byte guard and single-step
+verification. The synthetic alternating test improved from
+98.182 to 28.729 ms for 50,000,007 steps with Silicon 83b18ca.
+All 18 timed images and a strict verification run matched the
+one-step PC. All nine Alpine comparisons matched, though none
+used the second translation. Measure coverage on additional
+guests before changing default dispatch.
+
+All 21 CPU benchmark and 12 dynamic block comparisons passed
+on Psi and native. The host also passed 281 register and nine
+read checks. The firmware generator rejected an extra switch
+with status 1 and no binary output.

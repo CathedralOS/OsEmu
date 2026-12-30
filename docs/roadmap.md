@@ -3555,3 +3555,56 @@ from the cut at 6,380,000,000 steps and run the remaining
 1,220,000,000 with the shared helper. The log and both final
 images matched 39c4f23 byte for byte. These delivery and replay
 checks establish no reduction in interrupt count or host time.
+
+### Restore checksums on installation media and sparse disks
+
+Compare f2f5b68 with Silicon 9ceb192 against the same reset runner
+with Silicon 2d485aa and its shared incremental FNV-1a loop in
+devices/ata_stream. Use release Omega 67a11e155d7 on Linux x86-64.
+Keep the existing OSFC envelope routine for zero-filled memory.
+The OSAD reader still checks the stream as it loads records. Restore
+also checks the resulting disk against the saved OSFC binding.
+
+Run one step from each checkpoint on CPU 4. Time the whole process
+with Bash `time`, including stdin, verification and cleanup. Require
+status 1, budget exhaustion, identical stdout and identical stderr.
+Use the [Alpine mixed startup input](#host-instruction-counts-for-three-alpine-intervals)
+at 2,170,000,007 steps. For [FreeBSD cut](freebsd-disk.md#verify-virtio-ring-events-on-both-cpus)
+use 1024 MiB and its detached disk. For [Ubuntu fast331](ubuntu-iso.md#profile-the-extraction-step)
+use 3072 MiB, its detached disk and the stock mapped ISO.
+
+```bash
+taskset -c 4 "$RUN" --ram=1024 --load --steps=1 \
+  --load-osad="$D/cut.osad" <"$D/cut.osfc" >"$OUT" 2>"$LOG"
+taskset -c 4 "$RUN" --ram=3072 --load --steps=1 \
+  --load-osad="$D/fast331.osad" --map-iso "$ISO" \
+  <"$D/fast331.osfc" >"$OUT" 2>"$LOG"
+```
+
+Alternate pairs starting with the original. Discard a separate warmup
+pair on Alpine and FreeBSD. Include all four Ubuntu pairs. Collect
+Callgrind 3.24 counts separately as above without subtracting startup.
+
+| Guest | Pairs | Original Ir | Shared Ir | Original median s | Shared median s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Alpine | 12 | 1,552,489,061 | 1,149,214,849 | 0.455 | 0.488 |
+| FreeBSD | 6 | 13,807,225,567 | 6,029,668,550 | 3.095 | 3.111 |
+| Ubuntu | 4 | — | — | 45.866 | 38.127 |
+
+Host instructions fell 26% and 56% respectively. Time did not improve
+consistently. The shared loop won three Ubuntu pairs, but the original
+ranged from 25.191 to 54.333 seconds. The host recorded 0, 7 and 51
+additional throttled periods respectively. In an earlier six-pair
+Alpine comparison, changing only Silicon took 0.405 s vs 0.443 s.
+Using the zero-word envelope routine for the ISO took 0.525 s
+and 1,278,234,937 instructions. Leave that variant out.
+
+The six Silicon core comparisons cover every prefix and split of
+an unaligned 32-byte sample. All seven ATA stream, 20 storage state and 21 cold
+checkpoint comparisons passed on Psi and native. Changing one ISO
+byte without changing its length, truncating the checkpoint by one
+byte and changing one checkpoint byte reproduced the original
+diagnostics, empty stdout and status 2. The six Alpine saves and
+logs matched at 50,000,007 and another 1,000,003 steps in each of
+the three intervals. The FreeBSD replay from cut for 1,220,000,000
+steps reproduced the full machine, disk and log byte for byte.

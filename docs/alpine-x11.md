@@ -181,3 +181,65 @@ Run the [automated comparison](../tools/cpu-replay/#x11-desktop)
 when changing runners. The test covers a single 2D terminal,
 window manager, input and replay. It leaves installation of a
 persistent desktop, accelerated graphics and additional clients open.
+
+## Compare the desktop against QEMU TCG
+
+Use QEMU 10.0.13 with the same two media images, SeaBIOS and standard
+VGA. QEMU can take the second disc from reset. In the host command
+below, set `DIR` to the private fixture directory.
+
+```sh
+qemu-system-x86_64 -machine pc,accel=tcg,smm=off -m 512 -nic none \
+  -vga std -display none -serial mon:stdio -boot order=d \
+  -bios build/bench/bios.bin -cdrom build/bench/alpine.iso \
+  -drive file="$DIR/x.iso",format=raw,media=cdrom,if=ide,index=3,readonly=on \
+  -no-reboot -rtc base=2026-12-28T00:00:00,clock=vm
+```
+
+At the ISOLINUX prompt enter `virt console=ttyS0,115200 nokaslr`.
+Log in as root, load evdev, check device numbering, and use
+`/dev/sr1` in the mount command above. Leave the boot disc mounted.
+Start Xorg, xterm and twm as above. Switch to the monitor with
+Ctrl+A then C. Use `screendump PATH` for each comparison.
+Wait for the terminal prompt before the first capture.
+
+The initial PPM matched `watch.ppm` byte for byte. Use
+`mouse_move 48 -32`, then issue `sendkey KEY 20` for each of these
+keys individually, waiting for each release before the next key.
+
+```
+slash b i n slash b u s y b o x spc u n a m e spc minus s r semicolon spc e c h o spc shift-4 shift-9 shift-9 6 shift-8 7 shift-0 shift-0 ret
+```
+
+The frame with the two command results matched `quick.ppm` exactly.
+Capture it before the pointer hides. The monitor uses positive Y
+down. A single `mouse_move 0 -243` overshot the title bar on TCG.
+After repositioning the pointer the window moved correctly. Undo
+the drag and return to the same starting position, or repeat from
+the terminal response. Use these smaller movements on both guests.
+
+```
+mouse_move 0 -120
+mouse_move 0 -123
+mouse_button 1
+mouse_move 54 -42
+mouse_button 0
+```
+
+Allow repainting between events. The comparison used about 700 ms
+of host time between monitor commands. Run this counterpart on OsEmu.
+
+```sh
+"$R" --ram=512 --load \
+  '--frame=95000000,0:mouse:0:120:0,5000000:mouse:0:123:0,11000000:mouse:0:0:1,17000000:mouse:54:42:1,23000000:mouse:0:0:0' \
+  --map-iso x.iso <quick.osfc >short.ppm
+```
+
+The resulting PPMs matched exactly. Their SHA-256 was
+`7451181799c3ae00f55f1bae853674fcba51f4eebb1848a67df81026c5eb2aaa`.
+At the earlier 40-million-step cut in the single-movement test
+`moved.ppm` differed from the final TCG frame at 3,036 border
+pixels. Advancing `moved.osfc` another 50 million steps with no input
+also reproduced the final TCG frame exactly. Keep the intermediate
+frame for replay testing. Input timing, pointer motion for the large
+delta and wall-clock performance remain separate questions.

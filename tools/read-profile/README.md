@@ -61,12 +61,15 @@ or restoring on the default runner requires no checkpoint conversion.
 Use `read_profile --spans HEX [HEX ...]` for one to eight complete
 instruction sequences. Each argument covers 8–96 bytes and 2–24
 instructions. Use a final ALU operation that sets all arithmetic flags.
+An optional short or near conditional jump can follow that operation
+if the row has at least two instructions before the jump. The jump
+counts toward the 24-instruction limit.
 The generator accepts simple RAM reads and register operations with
 no carry input. With Silicon da2e86d this includes register IMUL,
 INC, DEC, NOT and NEG before the final flag write. Silicon 4d89812
 adds 32- and 64-bit register ROL and ROR with an immediate, CL or
 implicit count. RCL and RCR still require the interpreter.
-Branches, stores and incomplete instructions fail the
+Interior branches, unconditional jumps, stores and incomplete instructions fail the
 whole invocation with status 2. A write failure exits 1.
 
 To replay the Alpine decompression experiment, follow the private

@@ -3769,3 +3769,49 @@ to 4,188,826,050 including restore. The separate header and body
 used 79,599,848 and 374,943,945 instructions. The combined loop
 used 524,696,220, a 15.4% increase over their sum. Reject the
 variant without promoting it to longer replay or timing trials.
+
+### Conditional exits in compiled spans
+
+Use Omega 67a11e155d7, OsEmu b866367 and Silicon c6cee4f or
+532b79c. Follow the [span training instructions](../tools/read-profile/#learn-straight-line-spans-from-samples)
+on the Alpine decompression checkpoint. Use `--ram=512 --load --train
+--steps=50000007`, mapped OSFC and mapped ISO. Feed the same
+144 records to both tools. Seven of the new module's eight rows
+ended in conditional jumps. Keep both modules in private builds.
+
+All 43 translator tests and seven tool comparisons passed.
+All 418 x86 comparisons passed in the default build and with
+the two [conditional branch probes](https://github.com/CathedralOS/Silicon/tree/532b79c/processors/x86-translate#compiling-straight-line-spans).
+In the latter build an extra assertion required three compiled
+steps only with a full grant and unchanged displacement.
+Repeat the [three Alpine comparisons](#page-relative-fetch-and-runtime-straight-line-caching)
+with mapped inputs. All six OSFC files and all diagnostics except
+the compiled counters matched across all three builds.
+
+At 50,000,007 decompression steps the prior profile committed
+17,833,450 steps in 2,935,701 calls. Conditional exits raised this
+to 21,910,360 steps in 3,603,861 calls. Neither profile ran in the
+other intervals. Pin to CPU 4 and omit progress, profiling and
+saving. Time a warm-up in column order, then all six permutations.
+Medians in seconds include restore. No new throttled periods were
+recorded. All timed serial and diagnostic outputs matched.
+
+| Interval | Default | Previous profile | Conditional exits |
+| --- | ---: | ---: | ---: |
+| Decompression | 1.0940 | 1.0510 | 1.0500 |
+| Mixed startup | 2.4420 | 2.4585 | 2.4235 |
+| File ready | 1.2875 | 1.2865 | 1.3130 |
+
+Repeat the [short Callgrind intervals](#test-two-adjacent-register-instructions-and-byte-arithmetic).
+Host instructions including restore were as follows.
+
+| Interval | Default | Previous profile | Conditional exits |
+| --- | ---: | ---: | ---: |
+| Decompression | 966,024,706 | 931,896,034 | 921,225,601 |
+| Mixed startup | 2,152,866,104 | 2,197,137,565 | 2,197,138,483 |
+| File ready | 4,118,543,369 | 4,218,308,598 | 4,218,309,516 |
+
+The new profile improved decompression elapsed time by 4.0% against
+the default. A 1 ms difference against the previous profile cannot
+establish a speedup from branch handling. Both profiles increased
+dispatch work when no row ran. Keep the default build unprofiled.

@@ -231,3 +231,49 @@ with NOP in a disposable ROM. This truncates the expected RIP to
 the debug exit port. The high bits of the actual fault address were
 still present in CR2. Run the [user replay](../cpu-replay/#check-user-mode-returns)
 with the unmodified image.
+
+## Restart a repeated copy across a missing page
+
+Repeat the [supervisor comparison](#repair-and-retry-supervisor-page-faults)
+with `--repfault` and expect `AB2ABCD0` instead of `0R13W3AX1`.
+The guest copies 258 bytes from 0x7100 to 0x200f00 using REP MOVSB.
+The first 256 fit in a writable page. The next byte faults. The handler
+checks error 2, the saved prefix RIP, CR2 and RDI at 0x201000, RSI at
+0x7200 and RCX at 2. A mismatch emits `!` and requests exit 0x11.
+
+The handler prints the final two committed bytes and the remaining
+count (`AB2`). It overwrites those source bytes with exclamation marks,
+maps the next page, invalidates it and returns. Restarting the whole
+copy would corrupt the prefix. The caller prints four destination
+bytes straddling the boundary and the low count byte plus ASCII '0'.
+
+Use the same variables and guest. Compare uninterrupted checkpoints
+with continuations from each preceding cut. The first three saves
+precede COM1 output. The last three follow IRETQ, after zero, one and
+two more bytes respectively.
+
+```sh
+for t in 14400 14635 14636 14662 14663 14664; do
+  "$RUN" --save-at=$t <"$D/guest.rom" >"$D/$t.osfc" 2>"$D/$t.save"
+  if test "$t" != 14400; then
+    "$RUN" --load --save-at=$((t-prev)) <"$D/$prev.osfc" >"$D/rejoined.osfc"
+    cmp "$D/$t.osfc" "$D/rejoined.osfc"
+  fi
+  "$RUN" --load --steps=1280 <"$D/$t.osfc" >"$D/$t.suffix" 2>"$D/$t.resume"
+  if test "$t" -le 14636; then
+    cmp "$D/tcg" "$D/$t.suffix"
+  else
+    printf %s ABCD0 | cmp - "$D/$t.suffix"
+  fi
+  grep -q 'debug exit 0x10 retired=0x0000000000000054' "$D/$t.resume"
+  prev=$t
+done
+```
+
+With Silicon 9ceb192 and Omega 67a11e155d7, both cold transcripts
+matched. QEMU 10.0.13 returned 33 and OsEmu returned 0. At step
+14,635 OsEmu stopped at 0xd21c. One step later it entered 0xd100
+with the same 44 retired instructions. All five checkpoint pairs
+matched byte for byte and all six restores exited at 84 retired
+instructions. The ROM SHA-256 was
+`16d482f0edea5693d10897fc7e2bb9ab3046350df3932d2470e5fe0054e37bc6`.

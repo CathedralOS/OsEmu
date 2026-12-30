@@ -561,6 +561,22 @@ The sparse disk still matched the seed. The last two restores used
 `d2624fc7bcf02b3a62374cea0f937346987243e63c2eeef4d7693a593c1c1f42`.
 Check the snap-specific units before inferring installer state.
 
+From tty2, use the same key planner with a 100,000,000-step initial
+delay, 400,000-step event spacing and a 5,500,000,000-step budget.
+Send the following line and Enter.
+
+```sh
+systemctl list-units --all "*subiquity*" --no-pager;systemctl --failed --no-pager;ls /snap;ls /autoinstall.yaml
+```
+
+At 195,970,000,000 steps both `snap.subiquity.subiquity-server.service`
+and `snap.subiquity.subiquity-service.service` were active and running.
+Revision 7020 was mounted. The failed units were polkit and udisks2.
+`/autoinstall.yaml` was still missing, PIIX reported zero bytes written
+and the sparse disk matched the seed byte for byte. The tty2 PPM
+SHA-256 was
+`b664c24b0b7aba316f1f55fb05ee25119d54c9a37d6ec9f96407cfbec5ec7ce4`.
+
 ### QEMU seed control
 
 On QEMU, use `sendkey ret` at the menu and `sendkey alt-f2` after

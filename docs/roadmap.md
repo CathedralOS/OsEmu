@@ -12,7 +12,7 @@ qualify a machine.
 | --- | --- | --- |
 | Reset and ISOLINUX | [Cold boot benchmark](../tools/boot-bench/) | [Descending fills](#descending-byte-fills-in-cold-firmware) improved time to the prompt. Reach 5× TCG, then 2×. Preserve serial, exceptions, interrupt timing and checkpoints. |
 | x86 execution | [32-bit and 64-bit loops](../tools/cpu-bench/), Silicon byte-fetch oracle and guarded short decode cache | The [paired translations](#native-repeat-with-reduced-contention) beat TCG on one synthetic arithmetic loop. [Register and indexed reductions](#register-and-indexed-reductions) improved the default runner. [Ordered vector copies](#ordered-vector-copies) reached 1.20–1.28× TCG. [Batched qword updates and Linux guest RAM](#batched-qword-updates-and-linux-guest-ram) passed the six steady suites. [Protected-mode reductions](#unpaged-32-bit-register-and-indexed-loops) passed the short ROM gates. [Scaled address calculations](#reusing-decoded-address-arithmetic) passed in the default runner. [Native MOVZX](../tools/dynamic-block/#low-byte-extraction-from-alpine) passed direct-entry checks. [Guarded native loads](../tools/dynamic-block/#guarded-loads-from-paged-ram) passed replay. [Store forwarding](#forwarding-stores-to-loads) closed the gap for one loop. [Native back edges](#native-back-edges-with-timers-and-ram) beat TCG on two loop intervals. [Native store forwarding](#native-store-and-reload-loops) closed another loop gap. Reduce compilation cost. |
-| Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md) | [Profiled cold boot and live checksums](#profiled-cold-boot-and-live-checksums) took 17.97× and 27.90× TCG. [Offline read profiles](#profile-guided-read-loops-in-the-regular-pc) reduced restored time 3.7%. [Compiled spans](#compiled-spans-during-kernel-decompression) reduced restored decompression time 6.3–7.0%. Measure other boot phases and persistent writes. |
+| Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md) | [Profiled cold boot and live checksums](#profiled-cold-boot-and-live-checksums) took 17.97× and 27.90× TCG. [Offline read profiles](#profile-guided-read-loops-in-the-regular-pc) reduced restored time 3.7%. [Automatically selected spans](#automatic-span-selection-during-alpine-decompression) reduced restored decompression time 8.1–10.1%. Measure other boot phases and persistent writes. |
 | Ubuntu | [Stock BIOS menu](ubuntu-iso.md#stock-bios-boot-with-a-nocloud-disk) matched TCG outside the countdown. [OsEmu read the seed instance ID and hostname](ubuntu-iso.md#casper-and-seed-discovery). [Login, kernel and root mount matched TCG](ubuntu-iso.md#verify-the-installed-ubuntu-account) on a TCG-installed disk. | [A file survived shutdown and a fresh disk-only boot](ubuntu-iso.md#verify-persistence-on-a-fresh-pc). The [live ISO finished cloud-init](ubuntu-iso.md#watch-cloud-init-finish). Complete the installation entirely on OsEmu. |
 | Debian | [BIOS menu and installer language screen](debian.md#reach-the-debian-installer) matched QEMU. The [offline installer](debian.md#configure-an-isolated-installation-from-the-shell) retrieved packages from CD and [replayed partition writes](debian.md#first-writes-and-replay). Base installation reached 54%. | Finish installation and verify boot from disk. |
 | FreeBSD | [Installer shell and replay](freebsd.md#reach-the-installer-and-run-a-command), [offline UFS installation, cold boots on OsEmu and TCG, persistent file](freebsd-disk.md) | [Repeated from blank media on one revision](freebsd-disk.md#repeat-the-installation-without-recovery). [Two CPUs and isolated ICMP with replay](freebsd-disk.md#exercise-the-installed-system-with-two-cpus-and-ethernet). [Replayed 256 full MTU echoes](freebsd-disk.md#replay-full-mtu-traffic). [UDP echo](freebsd-disk.md#send-a-full-udp-datagram) matched the host checksum. [Numbered UDP stream](freebsd-disk.md#replay-a-sequence-through-udp-echo) matched across a CPU revision and restore. [512-packet burst and paced control](freebsd-disk.md#burst-traffic-and-guest-delivery) reached the guest ICMP stack and replayed mid-burst. [RX exhaustion and wraparound](../devices/virtio_net/#receive-credit-and-wraparound) passed in the device suite. A refill after restoring with a pending IRQ matched RAM and network state. Test longer concurrent traffic next. |
@@ -2369,3 +2369,41 @@ discarding the first of six pairs. Values are median seconds.
 The revision lost all five measured pairs on both inputs. More coverage
 alone did not justify plan assembly, byte validation, local register
 copies and the second dispatch loop. Keep it out of the default CPU.
+
+### Automatic span selection during Alpine decompression
+
+Use OsEmu 1696de2, Silicon ed78cca and release Omega 67a11e155d7.
+Follow the [decompression replay](seabios.md#replay-kernel-decompression-from-the-live-iso)
+from step 120,000,000. Run the first 50,000,007 steps with
+`--train` in place of `--profile`. Pass the 144 retained records to
+[read_profile](../tools/read-profile/README.md#learn-straight-line-spans-from-samples).
+The eight-span module had SHA-256
+`0860c398e7637ac403c0e2a00e11090264ea4dd9015fdf086ee2402779c5ba46`.
+The default and specialized reset builds took 93.973 and 97.684
+seconds respectively. All 409 x86 tests passed on Psi and native with the learned spans.
+The default runner remains independent of the
+trainer. This is offline compilation and requires a rebuild.
+
+Use that same module on all three inputs. Start the second interval
+from the replay's final checkpoint at 171,000,010. Use the
+[mixed startup](#sampling-mixed-code-during-alpine-startup) checkpoint
+at 2,170,000,007 for the third. Run each for 50,000,007 steps and
+restore for another 1,000,003 steps. The default and generated builds
+matched on both full machine images per input and all diagnostics
+except the span counters. The training checkpoint also matched the
+default. No mixed startup steps hit this profile.
+
+| Start | Span calls | Steps covered | Default s | Compiled s | Compiled wins | Throttled periods |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Training | 2,948,640 | 17,205,418 | 1.159 | 1.065 | 4/5 | 93 |
+| Later decompression | 2,909,850 | 16,965,644 | 1.179 | 1.060 | 5/5 | 79 |
+| Mixed startup | 0 | 0 | 3.271 | 3.192 | 2/5 | 408 |
+
+Times include restore and 50,000,007 steps without sampling, progress
+or save. Pin to CPU 4 and alternate the first runner over six pairs
+starting with the default. Discard the first pair and take medians.
+The timed runs matched on serial output and final diagnostics.
+Elapsed time fell 8.1% on the training interval and 10.1% on later
+decompression. Mixed startup had substantial contention with concurrent
+jobs and no consistent win. These results cover specific intervals
+and do not establish a whole-boot speedup or parity with TCG.

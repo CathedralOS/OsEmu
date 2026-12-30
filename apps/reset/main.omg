@@ -1009,9 +1009,13 @@ machine boot_media(
     ));
     let capture: bool8 = !serial && !action.save && layout.flag_size != 0u64;
     mutable plan: |schedule|::Plan = |schedule|::Plan { limit: budget, .. };
+    let prefix: u64 = match action.until_poweroff {
+        true -> 13u64,
+        false -> 10u64
+    };
     let scheduled: bool8 = match {
         action.timed ->
-            layout.flag_size > 10u64 && layout.flag_size <= options.length && |schedule|::cold(@options[10u64..layout.flag_size], @mutable plan)
+            layout.flag_size > prefix && layout.flag_size <= options.length && |schedule|::cold(@options[prefix..layout.flag_size], @mutable plan)
                 && plan.frame_count == 0u64 && plan.limit == budget,
         capture -> layout.flag_size > 8u64 && layout.flag_size <= options.length && |schedule|::cold(@options[8u64..layout.flag_size], @mutable plan),
         _ -> true
@@ -1032,7 +1036,7 @@ machine boot_media(
             2i32
         },
         action.timed && !valid -> {
-            |stderr|::ErrorConsole::write_line("expected --save-at=1..1000000000000 with optional comma-separated PS/2 or serial events before the stop");
+            |stderr|::ErrorConsole::write_line("expected --save-at or --save-until with =1..1000000000000 and optional comma-separated PS/2 or serial events before the stop");
             2i32
         },
         image.length != 0u64 && valid && layout.media == 0u8 && layout.valid ->
@@ -1296,6 +1300,10 @@ machine start_system<'s>(
     board.config.spcr = action.spcr;
     board.config.waet = action.waet;
     let result: i32 = match {
+        action.until_poweroff && !profile.detached -> {
+            |stderr|::ErrorConsole::write_line("--save-until requires --save-osad for the primary disk");
+            2i32
+        },
         action.boot != 0u8 && (!attached || memory.disc.length == 0u64 || !|order|::valid(board.config.boot)) -> {
             |stderr|::ErrorConsole::write_line("--boot requires an optical image and a primary disk");
             2i32
@@ -1337,6 +1345,7 @@ machine start_system<'s>(
                 boot_tlb: action.boot_tlb || (!state.long_mode && state.cpu.cache.enabled),
                 dual: action.dual || saved.dual,
                 saving: saving,
+                until_poweroff: action.until_poweroff,
                 on_stop: action.on_stop,
                 on_budget: action.on_budget,
                 follow: action.reboot,
@@ -1567,6 +1576,12 @@ machine start_system<'s>(
                 false -> {}
             };
             match {
+                // The outer disk writer publishes OSAD on success. Never
+                // serialize a powered-off machine as a resumable checkpoint.
+                stop.powered_off && result == 0i32 && !memory.disk.drive.layout.exhausted -> {
+                    |stderr|::ErrorConsole::write_line("power off reached before checkpoint export. Saving primary disk only");
+                    0i32
+                },
                 saving && result == 3i32 && !memory.disk.drive.layout.exhausted -> {
                     mutable check: |savepoint|::Verification = |savepoint|::Verification { publish: true, detached: profile.detached, .. };
                     let rc: i32 = match stop.dual {
@@ -1666,6 +1681,8 @@ data Stop {
     period: u64;
     next: u64;
     saving: bool8;
+    until_poweroff: bool8;
+    powered_off: bool8;
     on_stop: bool8;
     on_budget: bool8;
     follow: bool8;
@@ -1960,9 +1977,11 @@ machine execute<'m, 's>(
         },
         false -> {}
     };
+    stop.powered_off = stop.until_poweroff && event in |pc|::Event::PowerOff;
     transition {
         failed -> frame_failure(),
         missed -> refused(plan.limit -% left),
+        stop.powered_off -> power_off(board.processor.retired, session),
         left == 0u64 && stop.on_budget && session.active -> incomplete_send(),
         left == 0u64 && stop.saving && stop.on_budget && session.dialog.enabled -> 3i32,
         left == 0u64 && stop.saving && session.command.length == 0u64 -> 3i32,

@@ -12,7 +12,7 @@ qualify a machine.
 | --- | --- | --- |
 | Reset and ISOLINUX | [Cold boot benchmark](../tools/boot-bench/) | [Descending fills](#descending-byte-fills-in-cold-firmware) improved time to the prompt. Reach 5× TCG, then 2×. Preserve serial, exceptions, interrupt timing and checkpoints. |
 | x86 execution | [32-bit and 64-bit loops](../tools/cpu-bench/), Silicon byte-fetch oracle and guarded short decode cache | [Direct native translation](#direct-native-translation-at-reset) passed both loop and total gates for five synthetic suites. The [paired translations](#native-repeat-with-reduced-contention) beat TCG on one synthetic arithmetic loop. [Register and indexed reductions](#register-and-indexed-reductions) improved the default runner. [Ordered vector copies](#ordered-vector-copies) reached 1.20–1.28× TCG. [Batched qword updates and Linux guest RAM](#batched-qword-updates-and-linux-guest-ram) passed the six steady suites. [Protected-mode reductions](#unpaged-32-bit-register-and-indexed-loops) passed the short ROM gates. [Scaled address calculations](#reusing-decoded-address-arithmetic) passed in the default runner. [Native MOVZX](../tools/dynamic-block/#low-byte-extraction-from-alpine) passed direct-entry checks. [Guarded native loads](../tools/dynamic-block/#guarded-loads-from-paged-ram) passed replay. [Store forwarding](#forwarding-stores-to-loads) closed the gap for one loop. [Native back edges](#native-back-edges-with-timers-and-ram) beat TCG on two loop intervals. [Native store forwarding](#native-store-and-reload-loops) closed another loop gap. Reduce compilation cost. |
-| Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md), [X11 terminal and window drag replay](alpine-x11.md) | [Default cold boot and live checksums](#default-alpine-boot-between-two-tcg-runs) took 16.82× and 25.50× the midpoint of two TCG runs. [Native reads](#native-reads-in-the-alpine-checksum-loop) matched restored state but saved only 0.4% over 100 million steps. [Offline read profiles](#profile-guided-read-loops-in-the-regular-pc) reduced restored time 3.7%. [Automatically selected spans](#automatic-span-selection-during-alpine-decompression) reduced restored decompression time 8.1–10.1%. Measure other boot phases and persistent writes. |
+| Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md), [X11 terminal and window drag replay](alpine-x11.md) | [Larger decode bank](#larger-decode-bank-in-the-reset-runner) cold boot and live checksums took 14.98× and 17.66× the midpoint of two TCG runs. [Native reads](#native-reads-in-the-alpine-checksum-loop) matched restored state but saved only 0.4% over 100 million steps. [Offline read profiles](#profile-guided-read-loops-in-the-regular-pc) reduced restored time 3.7%. [Automatically selected spans](#automatic-span-selection-during-alpine-decompression) reduced restored decompression time 8.1–10.1%. Measure other boot phases and persistent writes. |
 | Ubuntu | [Stock BIOS menu](ubuntu-iso.md#stock-bios-boot-with-a-nocloud-disk) matched TCG outside the countdown. [OsEmu read the seed instance ID and hostname](ubuntu-iso.md#casper-and-seed-discovery). [Login, kernel and root mount matched TCG](ubuntu-iso.md#verify-the-installed-ubuntu-account) on a TCG-installed disk. | [A file survived shutdown and a fresh disk-only boot](ubuntu-iso.md#verify-persistence-on-a-fresh-pc). The [live ISO finished cloud-init](ubuntu-iso.md#watch-cloud-init-finish). Complete the installation entirely on OsEmu. |
 | Debian | [BIOS menu and installer language screen](debian.md#reach-the-debian-installer) matched QEMU. The [offline installer](debian.md#configure-an-isolated-installation-from-the-shell) retrieved packages from CD and [replayed partition writes](debian.md#first-writes-and-replay). Base installation reached 83% and began configuring the kernel. | Finish installation and verify boot from disk. |
 | FreeBSD | [Installer shell and replay](freebsd.md#reach-the-installer-and-run-a-command), [offline UFS installation, cold boots on OsEmu and TCG, persistent file](freebsd-disk.md) | [Repeated from blank media on one revision](freebsd-disk.md#repeat-the-installation-without-recovery). [Two CPUs and isolated ICMP with replay](freebsd-disk.md#exercise-the-installed-system-with-two-cpus-and-ethernet). [Replayed 256 full MTU echoes](freebsd-disk.md#replay-full-mtu-traffic). [UDP echo](freebsd-disk.md#send-a-full-udp-datagram) matched the host checksum. [Numbered UDP stream](freebsd-disk.md#replay-a-sequence-through-udp-echo) matched across a CPU revision and restore. [512-packet burst and paced control](freebsd-disk.md#burst-traffic-and-guest-delivery) reached the guest ICMP stack and replayed mid-burst. [RX exhaustion and wraparound](../devices/virtio_net/#receive-credit-and-wraparound) passed in the device suite. A refill after restoring with a pending IRQ matched RAM and network state. [Link-local IPv6](freebsd-disk.md#link-local-ipv6) passed discovery and 256 echoes each at 1,280 and 1,500 bytes. The latter replayed mid-transfer. [Concurrent IPv4 and IPv6](freebsd-disk.md#concurrent-ipv4-and-ipv6-at-full-mtu) delivered all 2,048 replies and replayed across the VirtIO checksum change. [A fresh boot](freebsd-disk.md#verify-virtio-transmit-checksums) confirmed both IPv4 and IPv6 UDP offloads. |
@@ -3006,3 +3006,60 @@ run. The new host passed the 281 register and nine read checks.
 Its separate verification runs checked 29,459,309 and 55,006,732
 steps individually. All timed and verification images matched the
 ordinary reset runner on Silicon bc073aa at both cuts.
+
+### Larger decode bank in the reset runner
+
+Compare the [page walker](#accessed-entries-in-the-x86-page-walker)
+build (OsEmu 6b2d55c with Silicon bc073aa) to the same runner with
+Silicon a78b59b, requesting `LARGE_BANK` in place of `EXTRA` and
+using the corresponding index for profiling. The CPU uses 18 index
+bits when given 262,144 entries and 16 for smaller slices. The
+desktop, Linux and dynamic-block applications still request 65,536
+entries. Each hit still requires a match against live bytes. The
+secondary cache stays outside the checkpoint.
+
+With release Omega 67a11e155d7 on Linux x86-64, repeat the same
+three 50,000,007-step restores and 1,000,003-step continuations.
+Repeat mixed startup with an initial 150,000,007 steps too. All
+eight pairs of complete checkpoints and logs matched. The mixed
+Callgrind run at 2,000,001 steps including restore went from
+2,764,516,979 to 2,628,600,728 host instructions. Exclusive
+`decode.omg::prepare` fell from 77,305,866 to 44,245,336 and
+`code_cache.omg::validate` from 58,003,765 to 34,828,681.
+
+A fixed 18-bit prototype took 9.944 s against 11.156 s over the
+longer interval (5/5 wins). In separate runs on CPU 2 sampling
+Linux VmHWM once per second, the highest readings were 331,268 KiB
+for the original and 348,296 KiB for the prototype, up 16.6 MiB.
+The prototype could lose coverage with a smaller caller-owned bank.
+Repeat timings with capacity selection, CPU 4, six alternating
+pairs starting with the smaller bank. Discard the first pair.
+The following medians include restore without progress or save.
+
+| Interval | Steps | Small s | Large s | Small user s | Large user s | Large elapsed wins | Throttled periods |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| File ready | 50,000,007 | 2.001 | 2.064 | 1.320 | 1.315 | 2/5 | 306 |
+| Decompression | 50,000,007 | 1.536 | 1.616 | 1.139 | 1.177 | 1/5 | 224 |
+| Mixed startup | 150,000,007 | 12.817 | 12.123 | 9.976 | 9.277 | 4/5 | 1,728 |
+
+Repeat the [cold Alpine comparison](#default-alpine-boot-between-two-tcg-runs)
+in the order below on CPU 4. Both OsEmu runs used PIIX DMA. All
+four processes reached stage 14 and returned success after the six
+expected checksum lines. Use stage 2 for shell time and the median
+of the five warm differences for the file. User CPU covers the whole
+process. Builds and other guests shared the quota.
+
+| Runner | Shell s | Warm file ms | Final marker s | User CPU s | Added throttled periods |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| QEMU 10.0.13 TCG | 29.399702 | 97.997 | 30.164510 | 23.138 | 302 |
+| Small | 456.483725 | 2113.440 | 475.033554 | 377.012 | 4,722 |
+| Large | 417.466346 | 1887.963 | 434.260769 | 345.109 | 4,282 |
+| QEMU 10.0.13 TCG | 26.329709 | 115.768 | 27.252477 | 15.297 | 274 |
+
+The longer startup and cold boot favor the larger bank despite
+the cost in decompression. In this single cold pair shell time fell
+8.5%, warm checksum time fell 10.7% and user CPU fell 8.5%. Treat
+these as observations under load. Against the two TCG runs
+`boot_times --file` reported 14.200× and 15.855× to the shell and
+19.266× and 16.308× on warm checksums. The ratios against the
+midpoints are 14.98× and 17.66×. All four target comparisons missed.

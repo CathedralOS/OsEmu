@@ -577,6 +577,29 @@ and the sparse disk matched the seed byte for byte. The tty2 PPM
 SHA-256 was
 `b664c24b0b7aba316f1f55fb05ee25119d54c9a37d6ec9f96407cfbec5ec7ce4`.
 
+Return to tty1 with Alt+F1 at step 195,970,000,000. Advance
+10,000,000,000 steps, then another 25,000,000,000 without input.
+At 230,970,000,000 tty1 showed Ubuntu Server and a successful
+systemd-timedated start. PIIX reported 164,672,510 bytes read,
+zero written and zero errors. The PPM SHA-256 was
+`b050d0bda8b21d102de12d08e42da7376f3fa01e11b4999be43e8182907219a1`.
+
+Repeat the Alt+F2 schedule above with the 3,500,000,000-step
+budget and replace the command with the following.
+
+```sh
+ps -eo pid,stat,time,comm --sort=-time | head -20;ls -l /var/log/installer;ls /run/subiquity /autoinstall.yaml
+```
+
+At 234,470,000,000 the process list showed systemd-udevd with
+11 minutes and 32 seconds of accumulated CPU time, ssh-keygen with
+3 minutes and 33 seconds and two runnable python3.10 processes.
+The installer log directory was empty. Both /run/subiquity and
+/autoinstall.yaml were absent. PIIX reported 165,590,014 bytes
+read, zero written and zero errors. The disk still matched the seed.
+The PPM SHA-256 was
+`dc39f439ef55050ae93ce995d46a47b94bd688e966b1b34f4a31fee012bafd72`.
+
 ### Repeat with 1,024 TSC ticks per PIT tick
 
 With the same stock BIOS inputs in a separate disposable directory,

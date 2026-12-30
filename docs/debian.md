@@ -893,3 +893,25 @@ The PPM SHA-256 was
 `3aaca74a4b5d2e162d551eabd3e11d17ad73fcc704038b625fce67a35fcd3967`.
 PIIX reported 320,641,382 bytes read, 1,871,429,632 written and
 zero errors.
+
+Use the verified result as `current.osfc` with the same relay,
+5,000,000,000-step intervals and successive targets `582660000000`
+and `592660000000`. These are the installer’s finalization steps.
+All four inspections had zero PIIX errors. Adding `--sparse=8,4096`
+immediately before `--map-iso` at the second cut reported 17,439
+allocated pages out of 65,536.
+
+| Step | Finishing the installation | PIIX bytes read | PIIX bytes written | PPM SHA-256 |
+| ---: | --- | ---: | ---: | --- |
+| 577,660,000,000 | 7%, setting users and passwords | 323,725,670 | 1,879,134,208 | `8650f79bfa917112521505a07eb8750902a192bbaa0cb36852dd09baab8bd1a1` |
+| 582,660,000,000 | 25%, retrieving file 2 of 2 | 342,270,598 | 1,893,810,176 | `cc64493e601d56fa9aca6604bfd29b62aefaa76faf2c6b2b5e18bc9b59718f09` |
+| 587,660,000,000 | 25%, installed intel-microcode | 345,240,198 | 1,925,357,568 | `479294b71fa8cd34a1dc757b81ceefaf1a4b0d2d0e694fda7e4269910c54dd94` |
+| 592,660,000,000 | Same frame | 346,100,358 | 1,949,216,768 | Same |
+
+Return to 10,000,000,000-step intervals with target `612660000000`.
+At 602,660,000,000 the main frame was unchanged. The separate
+tty4 inspection showed setup of `iucode-tool` and `intel-microcode`
+followed by another `update-initramfs` run. Its PPM SHA-256 was
+`18160b1f83fdf8fa625e0efc33b7b29ceacd8de36f96a9e7196f02e4c408451d`.
+Both inspections recorded 362,025,606 bytes read, 2,027,941,888
+written and zero PIIX errors.

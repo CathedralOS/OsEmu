@@ -806,6 +806,11 @@ input, the frame again matched the 101,120,000,000 image exactly.
 PIIX reads reached 150,578,174 bytes, with zero writes or errors.
 The disk still matched the seed.
 
+Resume at the same rate with OsEmu 39d8ccb and Silicon 0e8512b.
+After another 20,000,000,000 steps the 141,120,000,000 frame
+matched the 101,120,000,000 frame. PIIX reported 153,572,350 bytes
+read without writes or errors and the disk still matched the seed.
+
 ### QEMU seed control
 
 On QEMU, use `sendkey ret` at the menu and `sendkey alt-f2` after

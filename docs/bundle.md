@@ -713,3 +713,42 @@ Of 53 sorted Cathedral lines, 52 matched. One matrix budget was
 `0009 001b 0011` in OsEmu and `0009 001c 0011` in QEMU.
 This verifies persistence across a cold firmware reboot for the
 archived guest. It does not establish identical scheduling.
+
+### Reader pages on desktop reopen
+
+Repeat the archived reboot with OsEmu 2dd5a3f and Silicon c6cee4f.
+Replace the frame action with `--progress=100000000 --save-at=6500000000`.
+Redirect stdout to pre.osfc. The checkpoint SHA-256 was
+`7b8cbc51867b9afc9d3a780b726ddf06363d416a3a2b3f759aff79bcaad0db5a`.
+Restore with `--ram=256 --load --frame="$PLAN" --map-osfc=pre.osfc`.
+Use the same 11 mouse events with 6,500,000,000 subtracted from each
+time and a limit of 2,300,000,000. Repeat twice with all events
+delayed by 50,000,000 and 100,000,000 respectively, keeping that limit.
+Concatenate the checkpoint log and each continuation separately.
+Compare lines beginning with Cathedral after sorting.
+
+All three frames matched the original orange PPM and both new QEMU
+captures byte for byte. The original schedule reproduced the cold
+retired count. The delayed runs retired 0x206a5bfab and 0x206a53a22.
+All three sets of 53 guest lines matched the original OsEmu log.
+
+The archived guest's
+[reporter](https://github.com/CathedralOS/Cathedral/blob/d01215f64b54ce8514bf9e3b31e00ef7e2f64879/source/distribution/matrix/process/shared/probes/report.omg#L237)
+prints private pages, reader pages and channels in hexadecimal.
+Read the middle field of the budget after launch 4, before clicking
+Colors. Also check reader pages on the earlier reclaimed line
+following the picker exit. Use the same two disks and fresh variables
+for each TCG reboot. Send the first movement at the user prompt
+or after a delay, then wait for the launcher before selecting Colors.
+Monitor input was paced by the host, so QEMU event steps are unknown.
+
+| Run | After picker exit | After launch 4 | Following budget |
+| --- | ---: | ---: | ---: |
+| OsEmu, all three schedules | 0007 | 001b | 0009 |
+| TCG 10.0.13, prompt | 0007 | 001c | 0009 |
+| TCG 10.0.13, delayed | 0008 | 001c | 0009 |
+
+The earlier count varied within QEMU. The launch 4 difference
+persisted in every comparison. The common following budget and
+matching pixels do not explain its cause. Trace reader grants and
+releases by process before attributing it to a CPU or timer defect.

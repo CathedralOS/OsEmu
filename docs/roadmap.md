@@ -12,7 +12,7 @@ qualify a machine.
 | --- | --- | --- |
 | Reset and ISOLINUX | [Cold boot benchmark](../tools/boot-bench/) | [Descending fills](#descending-byte-fills-in-cold-firmware) improved time to the prompt. Reach 5× TCG, then 2×. Preserve serial, exceptions, interrupt timing and checkpoints. |
 | x86 execution | [32-bit and 64-bit loops](../tools/cpu-bench/), Silicon byte-fetch oracle and guarded short decode cache | [Direct native translation](#direct-native-translation-at-reset) passed both loop and total gates for five synthetic suites. The [paired translations](#native-repeat-with-reduced-contention) beat TCG on one synthetic arithmetic loop. [Register and indexed reductions](#register-and-indexed-reductions) improved the default runner. [Ordered vector copies](#ordered-vector-copies) reached 1.20–1.28× TCG. [Batched qword updates and Linux guest RAM](#batched-qword-updates-and-linux-guest-ram) passed the six steady suites. [Protected-mode reductions](#unpaged-32-bit-register-and-indexed-loops) passed the short ROM gates. [Scaled address calculations](#reusing-decoded-address-arithmetic) passed in the default runner. [Native MOVZX](../tools/dynamic-block/#low-byte-extraction-from-alpine) passed direct-entry checks. [Guarded native loads](../tools/dynamic-block/#guarded-loads-from-paged-ram) passed replay. [Store forwarding](#forwarding-stores-to-loads) closed the gap for one loop. [Native back edges](#native-back-edges-with-timers-and-ram) beat TCG on two loop intervals. [Native store forwarding](#native-store-and-reload-loops) closed another loop gap. Reduce compilation cost. |
-| Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md), [X11 terminal and window drag replay](alpine-x11.md) | [Profiled cold boot and live checksums](#profiled-cold-boot-and-live-checksums) took 17.97× and 27.90× TCG. [Native reads](#native-reads-in-the-alpine-checksum-loop) matched restored state but saved only 0.4% over 100 million steps. [Offline read profiles](#profile-guided-read-loops-in-the-regular-pc) reduced restored time 3.7%. [Automatically selected spans](#automatic-span-selection-during-alpine-decompression) reduced restored decompression time 8.1–10.1%. Measure other boot phases and persistent writes. |
+| Alpine | [SeaBIOS](seabios.md), [OVMF](reset-frame.md), [persistent disk](alpine-disk.md), [X11 terminal and window drag replay](alpine-x11.md) | [Default cold boot and live checksums](#default-alpine-boot-between-two-tcg-runs) took 16.82× and 25.50× the midpoint of two TCG runs. [Native reads](#native-reads-in-the-alpine-checksum-loop) matched restored state but saved only 0.4% over 100 million steps. [Offline read profiles](#profile-guided-read-loops-in-the-regular-pc) reduced restored time 3.7%. [Automatically selected spans](#automatic-span-selection-during-alpine-decompression) reduced restored decompression time 8.1–10.1%. Measure other boot phases and persistent writes. |
 | Ubuntu | [Stock BIOS menu](ubuntu-iso.md#stock-bios-boot-with-a-nocloud-disk) matched TCG outside the countdown. [OsEmu read the seed instance ID and hostname](ubuntu-iso.md#casper-and-seed-discovery). [Login, kernel and root mount matched TCG](ubuntu-iso.md#verify-the-installed-ubuntu-account) on a TCG-installed disk. | [A file survived shutdown and a fresh disk-only boot](ubuntu-iso.md#verify-persistence-on-a-fresh-pc). The [live ISO finished cloud-init](ubuntu-iso.md#watch-cloud-init-finish). Complete the installation entirely on OsEmu. |
 | Debian | [BIOS menu and installer language screen](debian.md#reach-the-debian-installer) matched QEMU. The [offline installer](debian.md#configure-an-isolated-installation-from-the-shell) retrieved packages from CD and [replayed partition writes](debian.md#first-writes-and-replay). Base installation reached 83% and began configuring the kernel. | Finish installation and verify boot from disk. |
 | FreeBSD | [Installer shell and replay](freebsd.md#reach-the-installer-and-run-a-command), [offline UFS installation, cold boots on OsEmu and TCG, persistent file](freebsd-disk.md) | [Repeated from blank media on one revision](freebsd-disk.md#repeat-the-installation-without-recovery). [Two CPUs and isolated ICMP with replay](freebsd-disk.md#exercise-the-installed-system-with-two-cpus-and-ethernet). [Replayed 256 full MTU echoes](freebsd-disk.md#replay-full-mtu-traffic). [UDP echo](freebsd-disk.md#send-a-full-udp-datagram) matched the host checksum. [Numbered UDP stream](freebsd-disk.md#replay-a-sequence-through-udp-echo) matched across a CPU revision and restore. [512-packet burst and paced control](freebsd-disk.md#burst-traffic-and-guest-delivery) reached the guest ICMP stack and replayed mid-burst. [RX exhaustion and wraparound](../devices/virtio_net/#receive-credit-and-wraparound) passed in the device suite. A refill after restoring with a pending IRQ matched RAM and network state. [Link-local IPv6](freebsd-disk.md#link-local-ipv6) passed discovery and 256 echoes each at 1,280 and 1,500 bytes. The latter replayed mid-transfer. [Concurrent IPv4 and IPv6](freebsd-disk.md#concurrent-ipv4-and-ipv6-at-full-mtu) delivered all 2,048 replies and replayed across the VirtIO checksum change. [A fresh boot](freebsd-disk.md#verify-virtio-transmit-checksums) confirmed both IPv4 and IPv6 UDP offloads. |
@@ -2898,3 +2898,34 @@ Silicon a4ce3b3 passed 412 native/Psi comparisons. All 145 PC tests
 passed, including live BAR changes, unaligned boundaries, overlap
 and retirement checks. The candidate repeated both X11 replay
 stages and the four original CPU ROMs against the previous runner.
+
+### Default Alpine boot between two TCG runs
+
+Build the reset executable from OsEmu 6b2d55c and Silicon a4ce3b3
+with release Omega 67a11e155d7, leaving the read and span profiles
+empty. Use the [IDE workload](../tools/boot-bench/#compare-ide-transports-on-the-live-iso)
+on the stock Alpine 3.22.2 ISO. Pin the runner to Linux CPU 4.
+Run `--file-tcg`, `--file-dma`, then `--file-tcg` again, saving a
+separate CSV for each. All three cold boots returned success at
+stage 14 after six checksums of `2739676990 6469696 /tmp/bench`.
+Times are microseconds. Each row excludes the first checksum from
+the five intervals and their median.
+
+| Runner | Shell | Five warm intervals | Median | Final marker | Added throttled periods |
+| --- | ---: | --- | ---: | ---: | ---: |
+| TCG 10.0.13 | 22907522 | 74428, 77932, 74565, 156931, 64259 | 74565 | 23697355 | 89 |
+| OsEmu with DMA | 434093337 | 2253981, 2037218, 2151330, 2003417, 2406125 | 2151330 | 453474639 | 3876 |
+| TCG 10.0.13 | 28719059 | 100088, 94147, 93945, 89865, 94411 | 94147 | 29512161 | 294 |
+
+[boot_times](../tools/boot-times/) with `--file` returned 1 against
+each TCG reference. Shell ratios were 18.950× and 15.115×. Warm file
+ratios were 28.852× and 22.851×. Using the arithmetic midpoint of
+each pair of reference values gives 16.82× and 25.50×. Both phases
+miss the 2× target even against the slower TCG run.
+
+Other guests and compilers shared the host quota. The TCG processes
+used 22.279 and 22.330 seconds of user CPU despite different wall
+times. OsEmu used 379.209 seconds. One candidate run cannot estimate
+its variance. The [earlier DMA result](#paired-ide-boots-and-paced-serial-input)
+used both optional profiles and different sources. These measurements
+do not isolate the effect of any single change.

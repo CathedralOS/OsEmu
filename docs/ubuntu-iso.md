@@ -600,6 +600,15 @@ read, zero written and zero errors. The disk still matched the seed.
 The PPM SHA-256 was
 `dc39f439ef55050ae93ce995d46a47b94bd688e966b1b34f4a31fee012bafd72`.
 
+Use Alt+F1 with the four key edges at steps 0, 2,000,000,
+4,000,000 and 6,000,000 and a budget of 7,000,000,000.
+At 241,470,000,000 tty1 displayed “connecting...” and “waiting for
+cloud-init...”. PIIX reported 169,188,350 bytes read, zero written
+and zero errors. The disk matched the seed. The first 676 progress
+records matched all available samples from an interrupted attempt.
+The PPM SHA-256 was
+`caa4e3194046673297ec6ef1293a820b085ffc0553d3f5905a91f5534d6f903c`.
+
 ### Repeat with 1,024 TSC ticks per PIT tick
 
 With the same stock BIOS inputs in a separate disposable directory,
@@ -631,6 +640,14 @@ revision 7020 snap mounted, cloud-init-local starting and the system
 time target reached. PIIX reported 57,973,662 bytes read, zero written
 and zero errors. The disk matched the seed. The PPM SHA-256 was
 `117501bab500e19afab558c16a5768d682da13fd2fad8a651e5ae3b330ca4559`.
+
+After 15,000,000,000 additional steps without input the console
+showed the time synchronization and name resolution services
+started and AppArmor profiles loaded. At step 50,120,000,000
+PIIX reported 83,475,422 bytes read, zero written and zero errors.
+The disk still matched the seed. All 1,500 progress samples matched
+the same interval before a host interruption. The PPM SHA-256 was
+`3b5bf5876f74f71c60c6488bbee0b9ae4b205420678f6b79450739f8e3e6d1d3`.
 
 ### QEMU seed control
 

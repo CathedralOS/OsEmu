@@ -695,3 +695,17 @@ remained at 83% but advanced to “Configuring linux-image-6.12.117+deb13-amd64
 1,113,513,984 written and zero errors. The disk held 10,735 pages.
 The PPM SHA-256 was
 `a212d403b18d9afc288936dc2880589c15cb5edb6018e3a8e70c5d89b65fcc4f`.
+
+A further 10,000,000,000 steps without input reached step
+357,360,000,000. The framebuffer was unchanged. PIIX writes rose to
+1,114,939,392 bytes with no errors and the same read and page counts.
+All 1,000 progress records at 10,000,000-step intervals matched the
+first third of an interrupted 30,000,000,000-step run. The interrupted
+run had no final checkpoint to compare.
+
+At step 377,360,000,000, 20,000,000,000 steps later, the same
+kernel configuration screen remained visible. PIIX reported
+218,100,390 bytes read, 1,150,296,064 written and zero errors.
+The disk held 11,130 pages. The remaining 2,000 progress samples
+also matched, covering the entire 30,000,000,000-step interval
+across the intermediate checkpoint.

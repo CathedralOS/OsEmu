@@ -1391,3 +1391,52 @@ As a longer correctness check the accelerated build also repeated
 the 4,500,000,000-step Enter schedule above. The 450 progress samples,
 the full log, the 326 MiB machine image and the sparse disk matched
 the baseline byte for byte at cumulative step 4,620,000,000.
+
+### Login and write on the OsEmu installation
+
+Use the [disk installed here](#ubuntu-self-installation-through-acpi-power-off)
+and the same reset executable. Leave out both the optical image and
+the installation seed. Start with the original empty variable file.
+
+```sh
+"$RUN" --ram=3072 --piix-dma --progress=10000000 --save-at=50000000000 \
+  --sparse=16,6144 --save-osad="$D/self50.osad" \
+  "$D/vars.fd" "$D/installed-here.osad" <"$DISPLAY_ROM" \
+  >"$D/self50.osfc" 2>"$D/self50.log"
+"$RUN" --ram=3072 --load --progress=10000000 --save-at=10000000000 \
+  --load-osad="$D/self50.osad" --save-osad="$D/self60.osad" \
+  --map-osfc="$D/self50.osfc" </dev/null >"$D/self60.osfc" 2>"$D/self60.log"
+```
+
+At 50 billion steps a one-step frame still showed cloud-init.
+At 60 billion it showed Ubuntu 24.04.4, the login prompt and
+cloud-init completion. PIIX DMA read 168,354,816 bytes and wrote
+36,691,968 with zero errors. The disk held 37,560 pages.
+
+Repeat the [three private keyboard groups](#verify-the-installed-ubuntu-account)
+on self60 with a single 6,700,000,000-step frame. The shell reported
+UID and GID 1000, Linux 6.8.0-100-generic and root on sda2.
+The PPM SHA-256 was
+`192806dc269bb7eef45705085927accbb5e7e0b0d6a1fb59f7c2d478de44892b`.
+
+Restore self60 again. Use the [15 billion step write procedure](#write-a-file-and-shut-down-the-installed-guest)
+with a new output selfWrite.osad. Enter this line in the guest.
+
+```sh
+echo proof-$((706*103)) > ~/osemu-install;sync;cat ~/osemu-install;systemctl poweroff
+```
+
+The guest powered off after 66,737,326,784 retired instructions.
+PIIX DMA read 217,814,016 bytes and wrote 68,747,264 with zero errors.
+The disk held 37,928 pages. SHA-256 was
+`1995a83ba2a60bde93a7a98ebe3e4e17268a5e47082c1ef8624b17f55ef48dfd`.
+Independently read the file using the Omega ext4 reader.
+
+```sh
+build/osad/osad_raw --read-ext4=/home/test/osemu-install "$D/selfWrite.osad" \
+  >"$D/marker"
+printf 'proof-72718\n' | cmp - "$D/marker"
+```
+
+This returned 0 and all 12 bytes matched. Reading the same path
+on installed-here.osad returned 2 with empty stdout.

@@ -680,6 +680,11 @@ tty1 banner. The PPM SHA-256 was
 PIIX reported 188,718,174 bytes read, zero writes and zero errors.
 The primary still matched the seed.
 
+Continue without input for another 6,000,000,000 steps. At
+291,470,000,000 the tty1 image was byte-identical. PIIX reads
+reached 191,077,470 bytes without writes or errors. The disk
+still matched the seed.
+
 ### Repeat with 1,024 TSC ticks per PIT tick
 
 With the same stock BIOS inputs in a separate disposable directory,
@@ -755,6 +760,13 @@ PPM SHA-256 was
 `0c81a669e4ca35f7e1a1788dacfd269c232b28d57bd29a560400968fdf1dc0b1`.
 PIIX reported 133,608,446 bytes read, zero writes and zero errors.
 The disk was byte-identical to the seed.
+
+Repeat with another 10,000,000,000 steps and no input. At
+111,120,000,000 the console showed the tty1 banner after the time
+and date service. The PPM SHA-256 was
+`41f7b5068f5fbbcc3bad43c54f9d853db080ec8a7f08a87e9a5e6bbea6752e60`.
+PIIX reported 143,631,358 bytes read, zero writes and zero errors.
+The primary still matched the seed.
 
 ### QEMU seed control
 

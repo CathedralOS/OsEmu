@@ -414,3 +414,29 @@ before taking the median, omitting warm-ups and transport controls.
 The loop and total must both pass. The fresh `--native` timing
 gate remains loop-only so cold compilation cost stays visible in
 the CSV without changing the existing gate.
+
+## Signed register products
+
+Use `--imul` in place of `--long`, including for the
+[paired translated benchmark](#paired-translated-arithmetic).
+The CPU loop adds the decreasing counter to RAX, multiplies RAX by
+−127, multiplies that value by −2,147,483,645 into RBX and multiplies
+RAX by RBX. DEC and JNZ complete each trip. The two constants exercise
+signed byte and dword immediates. The third product reads two registers.
+The guest checks both 64-bit results against an independent wrapping
+Omega calculation. The corrupt ROM flips bit 63 of the expected RAX.
+The normal memory workload remains the second control outside native mode.
+
+Within the private trial directory, after preparing the executables
+and templates, run the following commands. Keep the reset executable
+at `build/cpu-bench/osemu`. Record each exit code, including a
+completed timing failure (2). Check all rows before taking medians.
+
+```sh
+taskset -c 4 "$root/build/pair-tool/cpu_bench" --imul --steady --target >default.csv
+taskset -c 4 "$root/build/pair-tool/cpu_bench" --imul --steady --native >native.csv
+taskset -c 4 "$root/build/pair-tool/cpu_bench" --imul --steady --prebuilt >prebuilt.csv
+```
+
+The measurements in the [roadmap](../../docs/roadmap.md#signed-register-multiplication)
+use the same 8,388,608-trip CPU ROM in all three cases.

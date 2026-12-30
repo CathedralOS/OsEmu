@@ -626,3 +626,38 @@ public machine alias_code(
     |bytes|::store_u64_le(rom, 0x3400u64, 0x83u64);
     |bytes|::store_u32_le(rom, 0xe097u64, 0x10006000u32);
 }
+
+// ADD RAX,RCX / IMUL RAX,RAX,-127 / IMUL RBX,RAX,-2147483645
+// IMUL RAX,RBX / DEC RCX / JNZ. Both products feed the next verdict.
+public machine products(
+    rom: @mutable [u8],
+    count: u32,
+    reject: bool8
+)
+    requires rom.length == 65536u64 && count > 0u32 && count <= 8388608u32
+    reaches none
+{
+    |base|::prefix(rom, false, count);
+    paging(rom);
+    let body: [u8; 23] = [
+        0x48, 1, 0xc8, 0x48, 0x6b, 0xc0, 0x81, 0x48, 0x69, 0xd8, 3, 0, 0, 0x80, 0x48, 0x0f, 0xaf, 0xc3, 0x48, 0xff, 0xc9, 0x75, 0xe9
+    ];
+    _ = |slice|::copy_bytes_range(@body[..], rom, 0u64, 27u64, body.length);
+    verify(rom, 50u64, digest(count, 0u64, 0u64), false, reject);
+
+    machine digest(
+        left: u32,
+        a: u64,
+        b: u64
+    ) -> Digest
+        terminates by left
+        reaches none
+    {
+        let x: u64 = (a +% (left as u64)) *% (0u64 -% 127u64);
+        let y: u64 = x *% (0u64 -% 2147483645u64);
+        transition left > 0u32 {
+            true -> digest(left - 1u32, x *% y, y),
+            false -> Digest { a: a, b: b }
+        }
+    }
+}

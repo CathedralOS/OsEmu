@@ -728,3 +728,21 @@ control. Library loading can run initializers before checking identity.
 These checks detect accidental mismatches and provide no authentication.
 Start a new job after changing the compiler, libraries, templates or
 execution semantics. Never accept a job from the guest or another user.
+
+### Verify register IMUL and carry
+
+Use Silicon 7cc8826 and the host setup above in a fresh private
+directory. This direct-entry input contains three 100-trip loops.
+
+```sh
+./host/x86_dynamic --pc bb07000000b964000000486bc381480fafc169d803000080ffc975eeb9640000004c69c003000080490fafc04811c3ffc975eeb9640000006bc901ffc975f9f4
+```
+
+The first uses signed imm8, register IMUL and dword IMUL with a
+negative immediate. The second writes an extended register and
+consumes carry with ADC. The third writes ECX before decrementing it.
+Only the first qualifies for a counted prefix. All three passed
+256 seeded checkpoint comparisons each and matched single stepping
+on the live PC. The host reported 26 native calls, 281 body executions
+and 1,209 native steps out of 1,305. See the [reset ROM workload](../cpu-bench/#signed-register-products)
+for the separate TCG comparison.

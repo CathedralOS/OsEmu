@@ -2595,3 +2595,32 @@ Other guests and compression shared the CPU quota.
 Keep length-masked validation. Only later startup improved consistently
 in elapsed time and its median user CPU time changed from 4.210 to
 4.156 seconds. The host throttled heavily throughout the experiment.
+
+### Signed register multiplication
+
+Use the [IMUL reset benchmark](../tools/cpu-bench/#signed-register-products),
+release Omega 67a11e155d7 and QEMU TCG 10.0.13 on Linux x86-64 CPU 4.
+The default runner came from OsEmu 7e423f4 with Silicon da2e86d.
+The dynamic host added Silicon 7cc8826. All 30 translator, nine
+dynamic host and 20 benchmark comparisons passed. Each mode rejected
+the damaged ROM and accepted the short and steady controls.
+The steady CPU ROM SHA-256 was
+`da4594879e5692c7f5c81b13a0e61b463a2aad2ec5b35a63b36c4e29e5803a9c`.
+
+Times are medians of trials 1–5 in milliseconds. Sum startup and loop
+per trial before taking the total median. The host ran other guests
+and a build on different cores. The last row repeats the same warmed
+suite with fresh processes and the same private libraries.
+
+| Runner | TCG loop | OsEmu loop | TCG total | OsEmu total | Exit |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Default | 29.309 | 1,154.225 | 120.376 | 1,158.214 | 2 |
+| Fresh translation | 31.328 | 27.383 | 78.675 | 2,074.693 | 0 |
+| Prebuilt | 29.642 | 28.540 | 65.639 | 55.002 | 0 |
+| Prebuilt repeat | 33.431 | 27.330 | 73.973 | 55.060 | 0 |
+
+The fresh gate covers the loop only. Its median startup was
+2,047.597 ms including profiling, compilation, loading and interpreter
+checks. The warmed loops and totals beat TCG here. The regular runner
+took 39.38× TCG for the loop. This is one synthetic dependency chain.
+The host does not translate arbitrary guest startup paths.

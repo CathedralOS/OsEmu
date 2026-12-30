@@ -534,6 +534,33 @@ cloud-final.service and cloud-init.target were waiting. The end of
 The disk still matched the seed. The PPM SHA-256 was
 `1732d5e6705949b12e5c1dd0f6704caa734d3c8daf06850528a3c64335783bda`.
 
+### Watch cloud-init finish
+
+After the 147,470,000,000-step checkpoint, return to tty1 with Alt+F1
+and advance 35 billion steps. The console still showed the server
+banner. Switch back to tty2 and inspect services without printing
+the contents of any installation or credential file.
+
+```sh
+P=$(build/compact/key_plan 3500000000 400000 \
+  'cloud-init status;systemctl list-jobs --no-pager;systemctl is-active snapd snapd.seeded subiquity;ls /var/log/installer' \
+  --delay=450000000 --enter --compact)
+"$RUN" --ram=3072 --load --progress=10000000 \
+  --save-at="3500000000,0:key:17:0:1,2000000:key:6:0:1,4000000:key:6:0:0,6000000:key:17:0:0,${P#*,}" \
+  --load-osad="$D/snapwait.osad" --save-osad="$D/postseed.osad" --map-iso "$ISO" \
+  <"$D/snapwait.osfc" >"$D/postseed.osfc" 2>"$D/postseed.log"
+```
+
+At step 185,970,000,000 the first command reported `status: done`.
+Restore for another 4,500,000,000 steps without new input. At step
+190,470,000,000 only systemd-timedated and casper-md5check had jobs
+listed. Both snapd and snapd.seeded were active. The plain subiquity
+unit was inactive and the installer directory listing was empty.
+The sparse disk still matched the seed. The last two restores used
+8cb6613 and Silicon 96d8c0f. The final PPM SHA-256 was
+`d2624fc7bcf02b3a62374cea0f937346987243e63c2eeef4d7693a593c1c1f42`.
+Check the snap-specific units before inferring installer state.
+
 ### QEMU seed control
 
 On QEMU, use `sendkey ret` at the menu and `sendkey alt-f2` after
@@ -744,7 +771,31 @@ and empty variable store. Leave the ISO and installation seed detached.
   >"$D/roundtrip.osfc" 2>"$D/roundtrip.log"
 ```
 
-Check the login prompt and read `~/proof` after boot to verify persistence.
+### Verify persistence on a fresh PC
+
+The disk-only cold boot above reached `orbit login:` at 50 billion
+steps. The runner used the PC clock changes from e92700c and the
+x86 CPU implementation from Silicon dd8ce9b. There was no restored
+CPU or RAM state from the previous boot. The new checkpoint includes
+33,986 allocated disk pages. PIIX DMA recorded no errors.
+
+Restore the new `roundtrip` pair. Use the same private login procedure
+as above. Verify the password prompt with just the first input group
+at 30 million steps. From the same checkpoint repeat all three groups
+with the last one at 3.5 billion steps and capture the frame at 5.5
+billion steps. Replace the command with the following read-only check.
+
+```sh
+cat ~/proof;id;uname -r;findmnt -n -o source /
+```
+
+The first output line was `roundtrip-73192`. The guest reported UID
+1000 as `test`, kernel `6.8.0-100-generic` and root on `/dev/sda2`.
+The shell prompt returned. The login banner also reported that it
+could not reach the Ubuntu release service. The final PPM SHA-256 was
+`92fb5b0739c0922aab41d6f84fe48c2e7d4b5bd8a9414c380f01757037e7397b`.
+This verifies a write, clean shutdown, fresh boot and read on OsEmu.
+The initial installation was performed in QEMU.
 
 ## Measure descending byte transfers
 

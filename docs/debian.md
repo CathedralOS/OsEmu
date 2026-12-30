@@ -709,3 +709,10 @@ kernel configuration screen remained visible. PIIX reported
 The disk held 11,130 pages. The remaining 2,000 progress samples
 also matched, covering the entire 30,000,000,000-step interval
 across the intermediate checkpoint.
+
+Resume without input for 20,000,000,000 more steps. At step
+397,360,000,000 the PPM still matched the 83% kernel configuration
+screen. PIIX reported 218,743,462 bytes read, 1,208,188,928 written
+and zero errors. The disk allocation grew to 11,835 pages. These
+additional writes show storage activity while the screen stayed
+unchanged. Kernel configuration had yet to finish.

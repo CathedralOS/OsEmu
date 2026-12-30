@@ -609,6 +609,12 @@ records matched all available samples from an interrupted attempt.
 The PPM SHA-256 was
 `caa4e3194046673297ec6ef1293a820b085ffc0553d3f5905a91f5534d6f903c`.
 
+Continue for 9,000,000,000 steps without input. At step 250,470,000,000
+tty1 still displayed “waiting for cloud-init...” with a spinner.
+PIIX reported 174,300,158 bytes read, zero written and zero errors.
+The disk still matched the seed. The PPM SHA-256 was
+`5230c33608d2c6a457d1e738e78958f967fe9e3b98a04a26b954542e7ff883be`.
+
 ### Repeat with 1,024 TSC ticks per PIT tick
 
 With the same stock BIOS inputs in a separate disposable directory,
@@ -648,6 +654,15 @@ PIIX reported 83,475,422 bytes read, zero written and zero errors.
 The disk still matched the seed. All 1,500 progress samples matched
 the same interval before a host interruption. The PPM SHA-256 was
 `3b5bf5876f74f71c60c6488bbee0b9ae4b205420678f6b79450739f8e3e6d1d3`.
+
+Continue without input for another 15,000,000,000 steps. At step
+65,120,000,000 cloud-init had finished its local stage, systemd had
+reached the network target and the cloud-init network stage was
+starting. PIIX recorded 101,286,910 bytes read, zero written and
+zero errors. The disk matched the seed. The first 438 progress
+records matched the remaining samples of the interrupted run,
+covering all 1,938 samples across the restore. The PPM SHA-256 was
+`96e36e7161e5c5f8e5796c0d71f73dbc2d310bd973e7be57cca692afc3823b5f`.
 
 ### QEMU seed control
 

@@ -859,3 +859,37 @@ the msdos partition label. It logged warnings about removal of
 absent GRUB variants. The inspection reached 283,031,462 bytes
 read and 1,815,543,808 written without PIIX errors. PPM SHA-256
 was `88b1e7e6c4d3886dea3b2f184785181ab3da429e8c7e8a277465d42b77463f61`.
+
+At the end of that run return to inspecting tty1 with `--frame=1`.
+Use `--save-at=5000000000 569660000000` for the next two relay
+intervals. All three frames below had zero PIIX errors.
+
+| Step | GRUB installer | PIIX bytes read | PIIX bytes written | PPM SHA-256 |
+| ---: | --- | ---: | ---: | --- |
+| 559,660,000,000 | 16%, looking for other operating systems | 283,082,758 | 1,818,484,736 | `b7e3c43973664fe208cfb4638e463eca1c8472ea45baa70f6a08aa9dc95a6000` |
+| 564,660,000,000 | 16%, unpacking grub2-common | 285,832,294 | 1,822,285,824 | `46828e6efcddbe4102a9b616e7f95ba82d5567f2b06e435358f9003ad3c5471e` |
+| 569,660,000,000 | Install on primary drive, Yes highlighted | 286,959,846 | 1,840,922,624 | `66a241de1bd238da6f107cc1f4a07c53a56ca2f6b4d078e44aa19fb29ab78538` |
+
+On this disposable disk, send Enter. Inspect with
+`--frame=200000000,0:key:90:0:1,4000000:key:90:0:0`. The device
+menu highlighted manual entry with `/dev/sda` immediately below.
+PPM SHA-256 was
+`ee5aa330cdeca9ab2586b5295b71f2d7cb368c1e0e06899ff78112ba4bf0380e`.
+
+Replay from the confirmation prompt and select the guest's
+`/dev/sda` by pressing Down and Enter. The initial Enter is part
+of this schedule. Keep the new file separate until verified.
+
+```sh
+P=3000000000,0:key:90:0:1,4000000:key:90:0:0,200000000:key:114:1:1,204000000:key:114:1:0,224000000:key:90:0:1,228000000:key:90:0:0
+"$RUN" --ram=1024 --load --progress=10000000 --save-at="$P" \
+  --map-iso cd.iso <current.osfc >grub572.osfc
+"$RUN" --ram=1024 --load --frame=1 --map-iso cd.iso \
+  <grub572.osfc >grub572.ppm || test "$?" = 1
+```
+
+At 572,660,000,000 the installer was at 66% running `update-grub`.
+The PPM SHA-256 was
+`3aaca74a4b5d2e162d551eabd3e11d17ad73fcc704038b625fce67a35fcd3967`.
+PIIX reported 320,641,382 bytes read, 1,871,429,632 written and
+zero errors.

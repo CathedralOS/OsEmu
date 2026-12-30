@@ -223,7 +223,11 @@ public machine main()
     };
     mutable sampler: [u8; 9];
     let sample_option: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(sampling, @mutable sampler[..]);
-    let profiling: bool8 = sample_option in |args|::ArgumentRead::Ok && sample_option.length == 9u64 && |slice|::bytes_equal(@sampler[..], "--profile");
+    let training: bool8 = sample_option in |args|::ArgumentRead::Ok && sample_option.length == 7u64 && |slice|::bytes_equal(@sampler[..7], "--train");
+    let profiling: bool8 = training || (sample_option in |args|::ArgumentRead::Ok && sample_option.length == 9u64 && |slice|::bytes_equal(
+        @sampler[..],
+        "--profile"
+    ));
     let observation: u64 = match profiling {
         true -> sampling +% 1u64,
         false -> sampling
@@ -301,6 +305,12 @@ public machine main()
             flag[9] = flag[9] | 8u8;
         },
         _ -> {}
+    };
+    match training {
+        true -> {
+            flag[9] = flag[9] | 128u8;
+        },
+        false -> {}
     };
     match profiling {
         true -> {
@@ -934,6 +944,7 @@ machine boot_media(
     action.spcr = payload.length >= 10u64 && (payload[9] & 1u8) != 0u8;
     action.waet = payload.length >= 10u64 && (payload[9] & 64u8) != 0u8;
     action.profiling = payload.length >= 10u64 && (payload[9] & 16u8) != 0u8;
+    action.training = payload.length >= 10u64 && (payload[9] & 128u8) != 0u8;
     action.boot_tlb = payload.length >= 10u64 && (payload[9] & 32u8) != 0u8;
     action.dual = payload.length >= 9u64 && (payload[8] & 128u8) != 0u8;
     action.tablet = (payload.length >= 9u64 && (payload[8] & 64u8) != 0u8) || |snapshot|::header(image).tablet;
@@ -1312,6 +1323,7 @@ machine start_system<'s>(
                 next: action.progress,
                 elapsed: limit,
                 profiling: action.profiling,
+                samples: |histogram|::Profile { training: action.training, .. },
                 ..
             };
             // Validate and restore using the original budget first. A larger
@@ -1792,7 +1804,12 @@ machine observe<'a>(
             |histogram|::classify(@mutable samples.mix, route);
             |histogram|::sample(samples, board.processor.rip, board.processor.cr3, word);
         },
-        false -> |histogram|::sample(samples, |reset|::linear(state), state.cpu.cr3, word)
+        false -> {
+            match !samples.training {
+                true -> |histogram|::sample(samples, |reset|::linear(state), state.cpu.cr3, word),
+                false -> {}
+            };
+        }
     };
 }
 

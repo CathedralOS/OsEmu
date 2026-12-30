@@ -78,6 +78,7 @@ public machine classify(
 }
 
 public data Profile {
+    training: bool8;
     mix: Mix;
     pcs: Bank;
     pages: Bank;
@@ -356,6 +357,59 @@ machine rows(
     }
 }
 
+// Send one fixed-width record per retained PC. Zero words also stand
+// for inaccessible windows, so never offer them to the translator.
+public machine encode(
+    row: Bin,
+    output: @mutable [u8; 64]
+) -> bool8
+    reaches none
+{
+    let fields: [u64; 4] = [row.address, row.instruction, row.context, row.count];
+    write(@fields, output, "0123456789abcdef", 0u64);
+    row.instruction != 0u64 && row.count != 0u64
+
+    machine write(
+        fields: @[u64; 4],
+        output: @mutable [u8; 64],
+        digits: @[u8],
+        at: u64
+    )
+        requires at < 64u64 && digits.length == 16u64
+        terminates by 64u64 - at
+        reaches none
+    {
+        let shift: u64 = (15u64 - (at & 15u64)) * 4u64;
+        output[at] = digits[(fields[at >> 4u64] >> shift) & 15u64];
+        transition at < 63u64 {
+            true -> write(fields, output, digits, at + 1u64),
+            false -> {}
+        }
+    }
+}
+
+machine training_rows(
+    b: @Bank,
+    at: u64
+)
+    requires at < CAPACITY
+    terminates by CAPACITY - at
+    reaches |process|::StandardError
+{
+    mutable bytes: [u8; 64];
+    match at < b.length && encode(b.bins[at], @mutable bytes) {
+        true -> {
+            |stderr|::ErrorConsole::write("train ");
+            |stderr|::ErrorConsole::write_line(@bytes[..]);
+        },
+        false -> {}
+    };
+    transition at + 1u64 < b.length && at + 1u64 < CAPACITY {
+        true -> training_rows(b, at + 1u64),
+        false -> {}
+    }
+}
+
 public machine report(
     p: @Profile
 )
@@ -381,4 +435,8 @@ public machine report(
     };
     rows(@p.pages, true, CAPACITY, 12u64);
     rows(@p.pcs, false, CAPACITY, 12u64);
+    match p.training {
+        true -> training_rows(@p.pcs, 0u64),
+        false -> {}
+    };
 }

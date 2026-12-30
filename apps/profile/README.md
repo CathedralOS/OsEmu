@@ -29,6 +29,20 @@ can cover multiple instructions or only part of one. A read-only
 TLB and reads the current page tables without setting accessed or
 dirty bits. It returns zero for a short or unavailable word.
 
+For offline x86 compilation, use `--train` in place of `--profile`.
+This mode samples only long-mode boundaries and includes up to 512
+additional `train ` lines on stderr in bank order. Each line carries
+four consecutive 16-digit hexadecimal numbers giving PC, word, CR3
+and the lower bound on the sample count. Zero words are omitted.
+These logs can disclose guest code, constants and addresses. Keep
+them and any generated modules private. Sampling and training state
+are local to the host invocation.
+
+To train on the [Alpine replay](../../docs/seabios.md#replay-kernel-decompression-from-the-live-iso),
+use the reset runner with `--train` for the first restored slice.
+Extract the fixed-width records with `sed -n 's/^train //p'` and
+pipe them to [read_profile](../../tools/read-profile/) with `--train`.
+
 When a reset run samples long mode, the extra `profile long_mode=`
 row partitions those boundaries by availability of a matching decode
 of at most eight bytes. Compare the same runner and cache setup.

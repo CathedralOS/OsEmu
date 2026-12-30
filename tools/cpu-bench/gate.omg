@@ -1,0 +1,146 @@
+// Exclude trial zero and short transport controls. Keep the two verdicts
+// separate so that a faster arithmetic loop cannot hide a memory regression.
+public data Gate {
+    compare: bool8;
+    high: bool8;
+    timers: bool8;
+    invariant: bool8;
+    stream: bool8;
+    lea: bool8;
+    imul: bool8;
+    load: bool8;
+    translated: bool8;
+    prebuilt: bool8;
+    jit: bool8;
+    totals: Window;
+    total_ok: bool8;
+    alias_code: bool8;
+    copy: bool8;
+    movs: bool8;
+    phases: bool8;
+    update: bool8;
+    sustained: bool8;
+    stores: Window;
+    loops: Window;
+    cpu_ok: bool8;
+    memory_ok: bool8;
+}
+
+public data Window {
+    reference: [u64; 5];
+    candidate: [u64; 5];
+}
+
+public machine median(
+    samples: @[u64; 5]
+) -> u64
+    reaches none
+{
+    mutable sorted: [u64; 5] = $samples;
+    order(@mutable sorted, 0u64, 1u64);
+    sorted[2]
+
+    machine order(
+        data: @mutable [u64; 5],
+        i: u64,
+        j: u64
+    )
+        requires i < j && j < 5u64
+        terminates by 25u64 - (i * 5u64 + j)
+        reaches none
+    {
+        let a: u64 = data[i];
+        match a > data[j] {
+            true -> {
+                data[i] = data[j];
+                data[j] = a;
+            },
+            false -> {}
+        };
+        transition {
+            j < 4u64 -> order(data, i, j + 1u64),
+            i < 3u64 -> order(data, i + 1u64, i + 2u64),
+            _ -> {}
+        }
+    }
+}
+
+public machine record(
+    gate: @mutable Gate,
+    memory: bool8,
+    trial: u64,
+    reference: u64,
+    candidate: u64
+)
+    reaches none
+{
+    let compare: bool8 = gate.compare;
+    let passed: bool8 = match gate.phases && !memory {
+        true -> update(@mutable gate.stores, compare, trial, reference, candidate),
+        false -> update(@mutable gate.loops, compare, trial, reference, candidate)
+    };
+    match trial == 5u64 {
+        true ->
+            match memory {
+                true -> {
+                    gate.memory_ok = passed;
+                },
+                false -> {
+                    gate.cpu_ok = passed;
+                }
+            },
+        false -> {}
+    };
+}
+
+machine update(
+    window: @mutable Window,
+    compare: bool8,
+    trial: u64,
+    reference: u64,
+    candidate: u64
+) -> bool8
+    reaches none
+{
+    match trial >= 1u64 && trial <= 5u64 {
+        true -> {
+            window.reference[trial - 1u64] = reference;
+            window.candidate[trial - 1u64] = candidate;
+        },
+        false -> {}
+    };
+    let passed: bool8 = match trial == 5u64 {
+        true -> {
+            let base: u64 = median(@window.reference);
+            let elapsed: u64 = median(@window.candidate);
+            let slack: u64 = match compare {
+                true -> base / 10u64,
+                false -> base
+            };
+            base > 0u64 && elapsed > 0u64 && elapsed -| base <= slack
+        },
+        false -> false
+    };
+    passed
+}
+
+// Measure wall time per trial first. Adding the two independent
+// medians would lose the correlation between startup and execution.
+public machine total(
+    gate: @mutable Gate,
+    trial: u64,
+    reference_start: u64,
+    reference_loop: u64,
+    os_start: u64,
+    os_loop: u64
+)
+    reaches none
+{
+    let passed: bool8 = update(@mutable gate.totals, false, trial, reference_start +| reference_loop, os_start +| os_loop);
+    match trial == 5u64 {
+        true -> {
+            gate.total_ok = passed;
+        },
+        false -> {}
+    };
+}

@@ -1,0 +1,143 @@
+// One link-local peer. No routes, extension headers, autonomous traffic
+// or state outside the current Ethernet frame.
+use {omega}/language/core/collections/slice.omg;
+use {osemu_core}/internet.omg;
+
+const PEER: [u8; 16] = [254, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+const SOLICITED: [u8; 16] = [255, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 255, 0, 0, 1];
+const GROUP: [u8; 6] = [51, 51, 255, 0, 0, 1];
+const ALL: [u8; 16] = [255, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+const MULTICAST: [u8; 6] = [51, 51, 0, 0, 0, 1];
+const UNSPECIFIED: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+public machine checksum(
+    addresses: @[u8],
+    message: @[u8]
+) -> u16
+    requires addresses.length == 32u64 && message.length <= 1460u64
+    reaches none
+{
+    transport_checksum(addresses, message, 58u8)
+}
+
+machine transport_checksum(
+    addresses: @[u8],
+    message: @[u8],
+    protocol: u8
+) -> u16
+    requires addresses.length == 32u64 && message.length <= 1460u64
+    reaches none
+{
+    let sum: u32 = (|internet|::checksum(addresses) ^ 65535u16) as u32;
+    |internet|::seeded(message, sum +% (protocol as u32) +% (message.length as u32))
+}
+
+// RFC 4861. A multicast solicitation needs the sender's MAC, except
+// during duplicate address detection, when this option is forbidden.
+machine solicitation(
+    p: @[u8],
+    n: u64,
+    guest: @[u8],
+    local: bool8,
+    dad: bool8
+) -> bool8
+    requires p.length >= 62u64 && guest.length == 6u64
+    reaches none
+{
+    let multicast: bool8 = |slice|::bytes_equal(@p[..6], @GROUP[..]) && |slice|::bytes_equal(@p[38..54], @SOLICITED[..]);
+    let option: bool8 = n == 32u64 && p.length >= 86u64 && p[78] == 1u8 && p[79] == 1u8 && |slice|::bytes_equal(@p[80..86], guest);
+    p[54] == 135u8 && p[21] == 255u8 && p.length >= 86u64 && |slice|::bytes_equal(@p[62..78], @PEER[..]) && match {
+        dad -> multicast && n == 24u64,
+        local -> option || n == 24u64,
+        _ -> multicast && option
+    }
+}
+
+public machine reply(
+    p: @mutable [u8],
+    received: u64,
+    guest: @[u8],
+    peer: @[u8]
+) -> u64
+    requires received >= 62u64 && received <= p.length && guest.length == 6u64 && peer.length == 6u64
+    reaches none
+{
+    let n: u64 = ((p[18] as u64) <<% 8u64) | (p[19] as u64);
+    let end: u64 = 54u64 +% n;
+    let local: bool8 = |slice|::bytes_equal(@p[..6], peer) && |slice|::bytes_equal(@p[38..54], @PEER[..]);
+    let dad: bool8 = |slice|::bytes_equal(@p[22..38], @UNSPECIFIED[..]);
+    let link: bool8 = |slice|::bytes_equal(@p[22..30], @PEER[..8]) && !|slice|::bytes_equal(@p[22..38], @PEER[..]) && !|slice|::bytes_equal(
+        @p[30..38],
+        @UNSPECIFIED[..8]
+    );
+    let icmp: bool8 = p[20] == 58u8 && p[55] == 0u8;
+    let udp: bool8 = p[20] == 17u8 && local && link && (p[54] | p[55]) != 0u8 && p[56] == 0u8 && p[57] == 7u8 && p[58] == p[18] && p[59] == p[19]
+        && (p[60] | p[61]) != 0u8;
+    let valid: bool8 = (p[14] >> 4u8) == 6u8 && (icmp || udp) && p[21] != 0u8 && (dad || link) && |slice|::bytes_equal(@p[6..12], guest) && n >= 8u64
+        && n <= 1460u64 && end >= 62u64 && end <= p.length && end <= received && end - 54u64 <= 1460u64 && transport_checksum(@p[22..54], @p[54..end], p[20]) == 0u16;
+    let echo: bool8 = valid && link && local && (udp || p[54] == 128u8);
+    let neighbor: bool8 = valid && icmp && solicitation(@p[..], n, guest, local, dad);
+    let size: u64 = match {
+        echo -> end,
+        neighbor -> 86u64,
+        _ -> 0u64
+    };
+    match size >= 62u64 && size <= p.length && size <= 1514u64 {
+        true -> {
+            mutable source: [u8; 16];
+            _ = |slice|::copy_bytes_range(@p[22..38], @mutable source[..], 0u64, 0u64, 16u64);
+            _ = |slice|::copy_bytes_range(peer, p, 0u64, 6u64, 6u64);
+            _ = |slice|::copy_bytes_range(@PEER[..], p, 0u64, 22u64, 16u64);
+            match dad {
+                true -> {
+                    _ = |slice|::copy_bytes_range(@MULTICAST[..], p, 0u64, 0u64, 6u64);
+                    _ = |slice|::copy_bytes_range(@ALL[..], p, 0u64, 38u64, 16u64);
+                },
+                false -> {
+                    _ = |slice|::copy_bytes_range(guest, p, 0u64, 0u64, 6u64);
+                    _ = |slice|::copy_bytes_range(@source[..], p, 0u64, 38u64, 16u64);
+                }
+            };
+            |slice|::fill_bytes(@mutable p[14..18], 0u8);
+            p[14] = 0x60u8;
+            match {
+                udp -> {
+                    // Swapping address and port pairs preserves the verified UDP checksum.
+                    p[21] = 64u8;
+                    p[56] = p[54];
+                    p[57] = p[55];
+                    p[54] = 0u8;
+                    p[55] = 7u8;
+                },
+                neighbor && p.length >= 86u64 -> {
+                    p[19] = 32u8;
+                    p[54] = 136u8;
+                    p[58] = match dad {
+                        true -> 32u8,
+                        false -> 96u8
+                    };
+                    |slice|::fill_bytes(@mutable p[59..62], 0u8);
+                    p[78] = 2u8;
+                    p[79] = 1u8;
+                    _ = |slice|::copy_bytes_range(peer, p, 0u64, 80u64, 6u64);
+                },
+                _ -> {
+                    p[21] = 64u8;
+                    p[54] = 129u8;
+                }
+            };
+            match !udp {
+                true -> {
+                    p[56] = 0u8;
+                    p[57] = 0u8;
+                    let sum: u16 = checksum(@p[22..54], @p[54..size]);
+                    p[56] = (sum >> 8u16) as u8;
+                    p[57] = (sum & 255u16) as u8;
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    size
+}

@@ -1,0 +1,127 @@
+use fault64.omg;
+use alu.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+
+public trait RomTests {
+    machine run()
+        crashes? Trap;
+}
+
+// Verify the overlay on nonzero input too. No leaf may rely on the
+// earlier user-mode fixture having cleared its upper address bits.
+machine fault_overlay()
+    satisfies RomTests::run
+{
+    mutable rom: [u8; 65536];
+    rom[0x6007] = 255u8;
+    rom[0x600f] = 255u8;
+    rom[0x6017] = 255u8;
+    rom[0x900f] = 255u8;
+    rom[0xfff0] = 0xeau8;
+    |fault64|::install(@mutable rom[..]);
+    let ok: bool8 = |bytes|::load_u64_le(@rom[..], 0x9008u64) == 0x6003u64 && |bytes|::load_u64_le(@rom[..], 0x6000u64) == 0x7000u64 && |bytes|::load_u64_le(
+        @rom[..],
+        0x6008u64
+    ) == 0x7001u64 && |bytes|::load_u64_le(@rom[..], 0x6010u64) == 0x8000_0000_0000_7001u64;
+    transition ok && rom[0xfff0] == 0xeau8 && rom[0x7080] == 0x52u8 {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine user_fault_overlay()
+    satisfies RomTests::run
+{
+    mutable rom: [u8; 65536];
+    rom[0xd200] = 0x48u8;
+    rom[0xd201] = 0xcfu8;
+    |fault64|::install_user(@mutable rom[..]);
+    let ok: bool8 = |bytes|::load_u64_le(@rom[..], 0x5000u64) == 0x7003u64 && |bytes|::load_u64_le(@rom[..], 0x5008u64) == 0x7005u64 && |bytes|::load_u64_le(
+        @rom[..],
+        0x5010u64
+    ) == 0x8000_0000_0000_7005u64 && |bytes|::load_u64_le(@rom[..], 0xa810u64) == 0x0000_ee00_0008_d040u64;
+    transition ok && rom[0xd200] == 0x48u8 && rom[0xd201] == 0xcfu8 {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine rep_fault_overlay()
+    satisfies RomTests::run
+{
+    mutable rom: [u8; 65536];
+    rom[0x600f] = 0xffu8;
+    rom[0xfff0] = 0xeau8;
+    |fault64|::install_rep(@mutable rom[..]);
+    let ok: bool8 = |bytes|::load_u64_le(@rom[..], 0x9008u64) == 0x6003u64 && |bytes|::load_u64_le(@rom[..], 0x6000u64) == 0x7003u64 && |bytes|::load_u64_le(
+        @rom[..],
+        0x6008u64
+    ) == 0x7000u64;
+    let marker: u32 = |bytes|::load_u32_le(@rom[..], 0x71feu64);
+    transition ok && rom[0xfff0] == 0xeau8 && marker == 0x4443_4241u32 && rom[0xd21c] == 0xf3u8 && rom[0xd21d] == 0xa4u8 {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine alu_overlay()
+    satisfies RomTests::run
+{
+    mutable rom: [u8; 65536];
+    rom[0xfff0] = 0xeau8;
+    |alu|::install(@mutable rom[..]);
+    let start: u64 = 0xd207u64;
+    let adc: u64 = start + 2u64 * 25u64;
+    let end: u64 = start + 10u64 * 25u64;
+    transition rom[start + 11u64] == 0xd5u8 && rom[start + 36u64] == 0xc5u8 && rom[adc + 2u64] == 0xf8u8 && rom[adc + 27u64] == 0xf9u8 && rom[end - 1u64] == 0xe7u8
+            && rom[end] == 0xb0u8 && rom[0xfff0] == 0xeau8 {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine shift_overlay()
+    satisfies RomTests::run
+{
+    mutable rom: [u8; 65536];
+    rom[0xe000] = 0xfau8;
+    |alu|::shifts(@mutable rom[..]);
+    let base: u64 = 0xd205u64;
+    let sar: u64 = base + 13u64 * 45u64;
+    transition rom[base + 11u64] == 0xf8u8 && rom[base + 13u64] == 0xc0u8 && rom[sar + 11u64] == 0xf9u8 && rom[sar + 13u64] == 0xf8u8 && rom[sar + 45u64] == 0xb0u8
+            && rom[0xe000] == 0xfau8 && rom[0xd803] == 8u8 && rom[0xd805] == 0u8 && rom[0xd840] == 0xd5u8 && rom[0xd84e] == 0xc5u8 && rom[0xd850] == 0xc4u8
+            && rom[0xd890] == 0xc5u8 {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}

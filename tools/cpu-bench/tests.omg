@@ -1,0 +1,327 @@
+use gate.omg as timing;
+use long_mode.omg;
+use rom.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+public trait BenchTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine test_addresses()
+    satisfies BenchTests::run
+{
+    mutable image: [u8; 65536];
+    |long_mode|::addresses(@mutable image[..], 1u32, false);
+    check(image[27] == 0x48u8 && image[47] == 0x75u8 && image[48] == 0xeau8);
+    check(|bytes|::load_u64_le(@image[..], 51u64) == 0x180400u64 && |bytes|::load_u64_le(@image[..], 66u64) == 0x2f88u64);
+    |long_mode|::addresses(@mutable image[..], 1u32, true);
+    check(|bytes|::load_u64_le(@image[..], 51u64) == 0x8000000000180400u64);
+}
+
+machine test_reload()
+    satisfies BenchTests::run
+{
+    mutable image: [u8; 65536];
+    |long_mode|::reload(@mutable image[..], 2u32, false);
+    check(image[6] == 67u8 && image[33] == 0x89u8 && image[37] == 0x8bu8 && image[54] == 0xe9u8);
+    check(|bytes|::load_u64_le(@image[..], 57u64) == 32896u64);
+    check(|bytes|::load_u64_le(@image[..], 72u64) == 33152u64);
+    |long_mode|::reload(@mutable image[..], 2u32, true);
+    check(|bytes|::load_u64_le(@image[..], 57u64) == 0x8000000000008080u64);
+}
+
+machine test_copy_chain()
+    satisfies BenchTests::run
+{
+    mutable image: [u8; 65536];
+    |long_mode|::copy_chain(@mutable image[..], 8388608u32, false);
+    check(|bytes|::load_u32_le(@image[..], 19u64) == 4194304u32);
+    check(|bytes|::load_u32_le(@image[..], 74u64) == 0x4200001u32);
+    check(image[0xe06f] == 2u8 && image[59] == 15u8 && image[72] == 0xf2u8);
+    check(|bytes|::load_u64_le(@image[..], 34u64) == |bytes|::load_u64_le(@image[..], 87u64));
+    check(|bytes|::load_u64_le(@image[..], 47u64) == |bytes|::load_u64_le(@image[..], 102u64));
+    |long_mode|::copy_chain(@mutable image[..], 256u32, true);
+    check(|bytes|::load_u64_le(@image[..], 47u64) != |bytes|::load_u64_le(@image[..], 102u64));
+}
+
+machine test_oracle()
+    satisfies BenchTests::run
+{
+    let cpu: |rom|::Digest = |rom|::reference(false, 2u32, |rom|::Digest { .. });
+    let mem: |rom|::Digest = |rom|::reference(true, 2u32, |rom|::Digest { .. });
+    check(cpu.a == 128u32 && cpu.b == 384u32);
+    check(mem.a == 32896u32 && mem.b == 33152u32);
+}
+
+machine test_guest()
+    satisfies BenchTests::run
+{
+    mutable image: [u8; 65536];
+    |rom|::install(@mutable image[..], true, 2u32);
+    check(image[0xfff0] == 0xeau8 && image[6] == 77u8);
+    check(|bytes|::load_u32_le(@image[..], 19u64) == 2u32 && |bytes|::load_u32_le(@image[..], 38u64) == 2u32);
+    check(|bytes|::load_u32_le(@image[..], 58u64) == 32896u32 && |bytes|::load_u32_le(@image[..], 66u64) == 33152u32);
+}
+
+machine test_cpu_guest()
+    satisfies BenchTests::run
+{
+    mutable image: [u8; 65536];
+    |rom|::install(@mutable image[..], false, 2u32);
+    check(image[6] == 67u8 && |bytes|::load_u32_le(@image[..], 19u64) == 2u32);
+    // The rejection control flips the low bit at byte 40.
+    check(image[39] == 0x3du8 && |bytes|::load_u32_le(@image[..], 40u64) == 128u32);
+    check(|bytes|::load_u32_le(@image[..], 48u64) == 384u32);
+}
+
+machine test_long_bootstrap()
+    satisfies BenchTests::run
+{
+    mutable image: [u8; 65536];
+    |long_mode|::install(@mutable image[..], false, 256u32, false, false, false);
+    check(image[0xe800] == 0x1fu8 && image[0xb01e] == 0xafu8);
+    check(|bytes|::load_u64_le(@image[..], 0x3018u64) == 0x600083u64);
+    check(image[0xe096] == 0xeau8 && image[0xe098] == 0x60u8 && image[0xe09b] == 0x18u8);
+    check(|bytes|::load_u64_le(@image[..], 47u64) == 0xba1af0244c85bc15u64);
+    check(|bytes|::load_u64_le(@image[..], 62u64) == 0xa0aaa09e388814b8u64);
+    |long_mode|::install(@mutable image[..], false, 256u32, false, false, true);
+    check(|bytes|::load_u64_le(@image[..], 47u64) == 0x3a1af0244c85bc15u64);
+}
+
+machine test_long_memory()
+    satisfies BenchTests::run
+{
+    mutable image: [u8; 65536];
+    |long_mode|::install(@mutable image[..], true, 256u32, false, false, false);
+    check(image[6] == 77u8 && |bytes|::load_u32_le(@image[..], 41u64) == 256u32);
+    check(|bytes|::load_u64_le(@image[..], 67u64) == 0xfbf7efdfbf7efefdu64);
+    check(|bytes|::load_u64_le(@image[..], 82u64) == 0x427ce9b325ca1211u64);
+    |long_mode|::install(@mutable image[..], true, 256u32, false, false, true);
+    check(|bytes|::load_u64_le(@image[..], 82u64) == 0xc27ce9b325ca1211u64);
+}
+
+machine test_timing_gate()
+    satisfies BenchTests::run
+{
+    let unordered: [u64; 5] = [99, 0, 5, 1, 5];
+    check(|timing|::median(@unordered) == 5u64);
+    mutable gate: |timing|::Gate = |timing|::Gate { compare: true, .. };
+    |timing|::record(@mutable gate, false, 0u64, 1u64, 999u64);
+    check(gate.loops.reference[0] == 0u64);
+    |timing|::record(@mutable gate, false, 1u64, 100u64, 999u64);
+    |timing|::record(@mutable gate, false, 2u64, 100u64, 110u64);
+    |timing|::record(@mutable gate, false, 3u64, 200u64, 1u64);
+    |timing|::record(@mutable gate, false, 4u64, 1u64, 111u64);
+    |timing|::record(@mutable gate, false, 5u64, 100u64, 110u64);
+    check(gate.cpu_ok && !gate.memory_ok);
+    |timing|::record(@mutable gate, true, 5u64, 100u64, 111u64);
+    check(gate.cpu_ok && !gate.memory_ok);
+    gate.compare = false;
+    |timing|::record(@mutable gate, true, 5u64, 100u64, 111u64);
+    check(gate.memory_ok);
+    gate.loops.reference = [100, 100, 100, 100, 100];
+    gate.loops.candidate = [1, 2, 201, 201, 0];
+    |timing|::record(@mutable gate, true, 5u64, 100u64, 200u64);
+    check(gate.memory_ok);
+    |timing|::record(@mutable gate, true, 5u64, 100u64, 201u64);
+    check(!gate.memory_ok);
+}
+
+machine test_long_relocation()
+    satisfies BenchTests::run
+{
+    mutable image: [u8; 65536];
+    |long_mode|::install(@mutable image[..], false, 256u32, true, false, false);
+    check(image[0xe050] == 0xbfu8 && |bytes|::load_u32_le(@image[..], 0xe051u64) == 0x106000u32);
+    check(image[0xe096] == 0xeau8 && |bytes|::load_u32_le(@image[..], 0xe097u64) == 0x106000u32);
+    check(image[0xe09b] == 0x18u8);
+}
+
+machine test_sustained_map()
+    satisfies BenchTests::run
+{
+    mutable image: [u8; 65536];
+    image[0x3018] = 23u8;
+    image[0x3110] = 42u8;
+    |long_mode|::extend_map(@mutable image[..], 4u64);
+    check(image[0x3018] == 23u8 && image[0x3110] == 42u8);
+    check(|bytes|::load_u64_le(@image[..], 0x3020u64) == 0x800083u64);
+    check(|bytes|::load_u64_le(@image[..], 0x3108u64) == 0x4200083u64);
+}
+
+machine test_phase_guest()
+    satisfies BenchTests::run
+{
+    mutable image: [u8; 65536];
+    |long_mode|::install(@mutable image[..], true, 256u32, false, true, false);
+    check(image[6] == 77u8 && image[39] == 0xf3u8);
+    check(image[40] == 0xb0u8 && image[41] == 83u8 && image[42] == 0xeeu8);
+    check(image[43] == 0x31u8 && image[44] == 0xc0u8 && image[45] == 0xb9u8);
+    check(|bytes|::load_u32_le(@image[..], 46u64) == 256u32);
+    check(|bytes|::load_u64_le(@image[..], 72u64) == 0xfbf7efdfbf7efefdu64);
+    check(|bytes|::load_u64_le(@image[..], 87u64) == 0x427ce9b325ca1211u64);
+    |long_mode|::install(@mutable image[..], true, 256u32, false, true, true);
+    check(|bytes|::load_u64_le(@image[..], 87u64) == 0xc27ce9b325ca1211u64);
+}
+
+machine test_update_guest()
+    satisfies BenchTests::run
+{
+    mutable image: [u8; 65536];
+    |long_mode|::update_chain(@mutable image[..], 256u32, false);
+    check(|bytes|::load_u64_le(@image[..], 27u64) == 0x00200000cd0c2948u64);
+    check(|bytes|::load_u64_le(@image[..], 50u64) == 0x00200000cd042b48u64);
+    check(image[41] == 83u8 && image[42] == 0xeeu8);
+    check(|bytes|::load_u64_le(@image[..], 87u64) == 0x427ce9b325ca1211u64);
+    |long_mode|::update_chain(@mutable image[..], 256u32, true);
+    check(|bytes|::load_u64_le(@image[..], 87u64) == 0xc27ce9b325ca1211u64);
+}
+
+machine test_phase_gate()
+    satisfies BenchTests::run
+{
+    mutable gate: |timing|::Gate = |timing|::Gate { phases: true, .. };
+    gate.stores.reference = [100, 100, 100, 100, 100];
+    gate.stores.candidate = [200, 200, 200, 200, 200];
+    gate.loops.reference = [10, 10, 10, 10, 10];
+    gate.loops.candidate = [21, 21, 21, 21, 21];
+    |timing|::record(@mutable gate, false, 5u64, 100u64, 200u64);
+    |timing|::record(@mutable gate, true, 5u64, 10u64, 21u64);
+    check(gate.cpu_ok && !gate.memory_ok);
+}
+
+machine test_invariant_load()
+    satisfies BenchTests::run
+{
+    mutable image: [u8; 65536];
+    |long_mode|::invariant_load(@mutable image[..], 2u32, false);
+    check(image[54] == 0xedu8 && image[36] == 0x48u8 && image[37] == 0x8bu8);
+    check(|bytes|::load_u64_le(@image[..], 57u64) == 33024u64);
+    check(|bytes|::load_u64_le(@image[..], 72u64) == 33280u64);
+}
+
+machine test_timer_program()
+    satisfies BenchTests::run
+{
+    mutable image: [u8; 65536];
+    |long_mode|::timers(@mutable image[..], true, 256u32, false);
+    check(|bytes|::load_u32_le(@image[..], 0xe097u64) == 0x60c0u32);
+    check(|bytes|::load_u64_le(@image[..], 0x3200u64) == 0xfec00083u64);
+    check(|bytes|::load_u64_le(@image[..], 0x3208u64) == 0xfee00083u64);
+    check(|bytes|::load_u32_le(@image[..], 0xc3u64) == 0x08100010u32);
+    check(|bytes|::load_u32_le(@image[..], 0xceu64) == 0x08200380u32);
+    check(|bytes|::load_u32_le(@image[..], 0xd7u64) +% 0xdbu32 == 0u32);
+    check(image[6] == 77u8 && |bytes|::load_u32_le(@image[..], 19u64) == 256u32);
+}
+
+machine test_alias_code()
+    satisfies BenchTests::run
+{
+    mutable image: [u8; 65536];
+    |long_mode|::alias_code(@mutable image[..], true, 256u32, false);
+    check(|bytes|::load_u32_le(@image[..], 0xe051u64) == 0x6000u32);
+    check(|bytes|::load_u32_le(@image[..], 0xe097u64) == 0x10006000u32);
+    check(|bytes|::load_u64_le(@image[..], 0x3400u64) == 0x83u64);
+    check(|bytes|::load_u64_le(@image[..], 0x3008u64) == 0x200083u64);
+    check(image[6] == 77u8);
+}
+
+machine test_move_chain()
+    satisfies BenchTests::run
+{
+    mutable image: [u8; 65536];
+    |long_mode|::move_chain(@mutable image[..], 8388608u32, false);
+    check(|bytes|::load_u32_le(@image[..], 19u64) == 67108864u32);
+    check(|bytes|::load_u32_le(@image[..], 28u64) == 0x200ff1u32);
+    check(|bytes|::load_u32_le(@image[..], 73u64) == 0x4200ff1u32);
+    check(image[70] == 0xf3u8 && image[71] == 0xa4u8);
+    check(|bytes|::load_u64_le(@image[..], 34u64) == |bytes|::load_u64_le(@image[..], 86u64));
+    |long_mode|::move_chain(@mutable image[..], 256u32, true);
+    check(|bytes|::load_u32_le(@image[..], 28u64) == 0x2007f1u32);
+    check(|bytes|::load_u64_le(@image[..], 47u64) != |bytes|::load_u64_le(@image[..], 101u64));
+}
+
+machine test_prebuilt_total()
+    satisfies BenchTests::run
+{
+    mutable gate: |timing|::Gate = |timing|::Gate { prebuilt: true, .. };
+    |timing|::total(@mutable gate, 0u64, 1u64, 1u64, 90u64, 90u64);
+    check(gate.totals.reference[0] == 0u64);
+    |timing|::total(@mutable gate, 1u64, 20u64, 30u64, 95u64, 6u64);
+    |timing|::total(@mutable gate, 2u64, 20u64, 30u64, 6u64, 95u64);
+    |timing|::total(@mutable gate, 3u64, 20u64, 30u64, 1u64, 1u64);
+    |timing|::total(@mutable gate, 4u64, 20u64, 30u64, 1u64, 1u64);
+    |timing|::total(@mutable gate, 5u64, 20u64, 30u64, 95u64, 5u64);
+    check(gate.total_ok && !gate.cpu_ok);
+    |timing|::total(@mutable gate, 5u64, 20u64, 30u64, 96u64, 5u64);
+    check(!gate.total_ok);
+}
+
+machine test_products()
+    satisfies BenchTests::run
+{
+    mutable image: [u8; 65536];
+    |long_mode|::products(@mutable image[..], 2u32, false);
+    check(image[27] == 0x48u8 && image[48] == 0x75u8 && image[49] == 0xe9u8);
+    check(|bytes|::load_u64_le(@image[..], 52u64) == 0x24bb0824aabb1efbu64);
+    check(|bytes|::load_u64_le(@image[..], 67u64) == 0x017712337b9ac8a7u64);
+    |long_mode|::products(@mutable image[..], 2u32, true);
+    check(|bytes|::load_u64_le(@image[..], 52u64) == 0xa4bb0824aabb1efbu64);
+}
+
+machine test_read_pair()
+    satisfies BenchTests::run
+{
+    mutable image: [u8; 65536];
+    |long_mode|::read_pair(@mutable image[..]);
+    check(image[0xe096] == 0xeau8 && image[0xe098] == 0x60u8);
+    check(|bytes|::load_u32_le(@image[..], 1u64) == 0x200000u32 && |bytes|::load_u32_le(@image[..], 6u64) == 0x210000u32);
+    check(|bytes|::load_u32_le(@image[..], 53u64) == 65536u32);
+    check(image[44] == 8u8 && image[77] == 7u8);
+    check(image[49] == 0xebu8 && image[50] == 0xe5u8 && image[82] == 0xebu8 && image[83] == 0xe5u8);
+    check(image[84] == 0xebu8 && image[85] == 0xaau8);
+}
+
+machine test_read_one()
+    satisfies BenchTests::run
+{
+    mutable image: [u8; 65536];
+    |long_mode|::read_one(@mutable image[..]);
+    check(image[0xe096] == 0xeau8 && image[0xe098] == 0x60u8);
+    check(|bytes|::load_u32_le(@image[..], 6u64) == 0x200000u32 && |bytes|::load_u32_le(@image[..], 20u64) == 0x210000u32);
+    check(|bytes|::load_u32_le(@image[..], 35u64) == 0x200000u32);
+    check(image[24] == 0x74u8 && image[25] == 8u8 && image[32] == 0xebu8 && image[33] == 0xf0u8);
+    check(image[39] == 0xebu8 && image[40] == 0xe9u8);
+}
+
+machine test_stream()
+    satisfies BenchTests::run
+{
+    mutable image: [u8; 65536];
+    |long_mode|::stream(@mutable image[..], 1u32, false);
+    let seed: u64 = |bytes|::load_u64_le(@image[..], 34u64);
+    check(seed != 0u64 && |bytes|::load_u64_le(@image[..], 68u64) == seed && |bytes|::load_u64_le(@image[..], 83u64) == 0u64);
+    |long_mode|::stream(@mutable image[..], 256u32, false);
+    check(|bytes|::load_u64_le(@image[..], 68u64) == seed +% seed && |bytes|::load_u64_le(@image[..], 83u64) == 255u64 *% seed);
+    check(image[53] == 0x74u8 && image[54] == 11u8 && image[64] == 0xebu8 && image[65] == 0xf0u8);
+    |long_mode|::stream(@mutable image[..], 8388608u32, true);
+    check(|bytes|::load_u64_le(@image[..], 68u64) == ((seed +% seed) ^ 0x8000000000000000u64));
+    check(|bytes|::load_u64_le(@image[..], 83u64) == 8388607u64 *% seed);
+}

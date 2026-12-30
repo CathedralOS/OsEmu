@@ -1,0 +1,157 @@
+use {omega}/language/core/collections/slice.omg;
+
+// A serial read may split a marker or contain multiple prompts.
+// Keep only the first complete line-start prompt for comparison.
+public machine end_of_prompt(
+    bytes: @[u8],
+    start: u64
+) -> u64
+    requires start <= bytes.length && bytes.length <= 4096u64
+    terminates by bytes.length - start
+    reaches none
+{
+    let hit: bool8 = |slice|::bytes_starts_with(@bytes[start..bytes.length], "\nboot:");
+    transition {
+        hit -> start + 6u64,
+        start < bytes.length -> end_of_prompt(bytes, start + 1u64),
+        _ -> 0u64
+    }
+}
+
+// One-based position, including a missing or extra trailing byte.
+// Zero is reserved for exact agreement.
+public machine difference(
+    a: @[u8],
+    b: @[u8],
+    pos: u64
+) -> u64
+    requires pos <= a.length && pos <= b.length && a.length <= 4096u64
+    terminates by a.length - pos
+    reaches none
+{
+    transition {
+        pos < a.length && pos < b.length && a[pos] == b[pos] -> difference(a, b, pos + 1u64),
+        pos == a.length && pos == b.length -> 0u64,
+        _ -> pos + 1u64
+    }
+}
+
+// SeaBIOS can emit extra cursor positions during serial interleaving.
+// Only skip a complete ESC [ dd ; dd H in the reference. This diagnostic
+// never changes a raw difference or the baseline acceptance rule.
+public machine cursor_only(
+    reference: @[u8],
+    candidate: @[u8]
+) -> bool8
+    requires reference.length <= 4096u64 && candidate.length <= 4096u64
+    reaches none
+{
+    transition reference.length > candidate.length {
+        true -> compare(reference, candidate, 0u64, 0u64),
+        false -> false
+    }
+
+    machine compare(
+        a: @[u8],
+        b: @[u8],
+        i: u64,
+        j: u64
+    ) -> bool8
+        requires i <= a.length && j <= b.length && a.length <= 4096u64
+        terminates by a.length - i
+        reaches none
+    {
+        let cursor: bool8 = i + 8u64 <= a.length && position(@a[i..i + 8u64]);
+        transition {
+            cursor && a.length - i >= 8u64 -> compare(a, b, i + 8u64, j),
+            i < a.length && j < b.length && a[i] == b[j] -> compare(a, b, i + 1u64, j + 1u64),
+            _ -> i == a.length && j == b.length
+        }
+    }
+
+    machine position(
+        x: @[u8]
+    ) -> bool8
+        reaches none
+    {
+        x.length == 8u64 && x[0] == 27u8 && x[1] == 91u8 && digit(x[2]) && digit(x[3]) && x[4] == 59u8 && digit(x[5]) && digit(x[6]) && x[7] == 72u8
+    }
+
+    machine digit(
+        value: u8
+    ) -> bool8
+        reaches none
+    {
+        value >= 48u8 && value <= 57u8
+    }
+}
+
+// Each stage waits for guest output, never the command echo. A mismatch may restart
+// at the first byte of the next marker.
+public machine marker(
+    stage: u64
+) -> @[u8]
+    reaches none
+{
+    transition stage {
+        0u64 -> "\nboot:",
+        1u64 -> "localhost login:",
+        2u64 -> ":~# ",
+        3u64 -> "\nx86_64\r",
+        4u64 -> "\n3.22.2\r",
+        5u64 -> "\nBIOS-42",
+        6u64 -> ":~# ",
+        7u64 -> "\n3018728591 1048576\r",
+        _ -> "\nRUN-72"
+    }
+}
+
+public machine finished(
+    stage: u64,
+    file: bool8
+) -> bool8
+    reaches none
+{
+    (file && stage == 14u64) || (!file && stage == 8u64)
+}
+
+public machine shell_marker(
+    stage: u64,
+    file: bool8
+) -> @[u8]
+    reaches none
+{
+    transition {
+        file && stage == 7u64 -> "\nFILE-72\r",
+        file && stage >= 8u64 && stage <= 13u64 -> "\n2739676990 6469696 /tmp/bench\r",
+        _ -> marker(stage)
+    }
+}
+
+public machine advance(
+    expected: @[u8],
+    pos: u64,
+    byte: u8
+) -> u64
+    reaches none
+{
+    transition {
+        pos < expected.length && expected[pos] == byte -> pos + 1u64,
+        expected.length > 0u64 && expected[0] == byte -> 1u64,
+        _ -> 0u64
+    }
+}
+
+public machine live_marker(
+    stage: u64,
+    file: bool8,
+    devices: bool8
+) -> @[u8]
+    reaches none
+{
+    transition {
+        devices && stage == 7u64 -> "\nHID-42\r",
+        devices && stage == 8u64 -> "\nAUDIO-0\r",
+        _ -> shell_marker(stage, file)
+    }
+}

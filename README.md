@@ -30,6 +30,9 @@ through OVMF and GRUB, starts OpenRC and accepts a serial login.
 The [legacy BIOS path](docs/seabios.md) boots the same stock ISO
 through SeaBIOS and ISOLINUX. With a serial SYSLINUX configuration
 it reaches an Alpine root shell and resumes from a checkpoint.
+An [X11 session on the live system](docs/alpine-x11.md) ran twm
+and xterm from an additional disc. Restoring during typing and a
+window drag reproduced the complete checkpoints and screen pixels.
 The same PC also runs [IA32 OVMF](docs/ia32.md) through the UEFI
 shell using 32-bit PAE paging. A restored shell accepts serial commands.
 The optional [`--boot-tlb`](docs/ia32.md#cache-32-bit-translations)
@@ -60,13 +63,14 @@ initramfs shell and [Ubuntu Base on disk](docs/arm64.md#ubuntu-base-on-arm64)
 runs dash as PID 1. [Ubuntu Minimal 24.04.5 LTS](firmware/arm64/#ubuntu-minimal-with-systemd)
 starts systemd and reaches the serial login prompt across four checkpoints.
 The [isolated network lab](docs/net.md) runs an x86 Linux guest against
-an in-memory DHCPv4, DNS, ARP and ICMP peer. Cold PCs can use VirtIO
+an in-memory peer with DHCPv4, DNS, ARP, IPv4 echo and link-local
+IPv6 discovery and echo. Cold PCs can use VirtIO
 (`--net`) or the [Intel 82540EM](devices/e1000/) (`--e1000`).
 
 ## Develop
 
 Keep [Silicon](https://github.com/CathedralOS/Silicon) and OsEmu as sibling
-directories. Use Silicon `e8a6093` or newer for the processors and checkpoints.
+directories. Use Silicon `856b6f8` or newer for the processors and checkpoints.
 Run from this checkout with the Omega compiler and matching standard library.
 
 ```
@@ -196,6 +200,11 @@ writes 0x10 to isa-debug-exit. Guest validation failure writes 0x11 (status 35).
 The [ROM generator](tools/smoke-rom/main.omg) adds a reset-to-long-mode
 bootstrap. The headless command starts at the kernel's first IRETQ.
 The reset runner executes the entire ROM, including that bootstrap.
+The [boot benchmark](tools/boot-bench/) checks three reset ROMs against
+QEMU TCG and times two OsEmu builds through the first ISOLINUX prompt.
+The [CPU benchmark](tools/cpu-bench/) measures sustained arithmetic and
+RAM access in protected and long mode. See the [roadmap](docs/roadmap.md)
+for results, guest coverage and the next compatibility checks.
 
 The PC integration suite also runs a guest that remaps the PICs, programs
 the PIT with Cathedral's divisor, halts, and services eight interrupts.
@@ -228,6 +237,12 @@ It defaults to 256 MiB of guest RAM. Use `--ram=MIB` as the first
 argument for 64 to 16384 MiB. Up to 3072 MiB sits below the PCI
 window. More RAM starts at 4 GiB. The installed size determines
 both CMOS and the [firmware memory map](devices/fw_cfg/#high-memory).
+On Linux, the image loaders request transparent huge pages for
+[guest RAM](apps/images/guest_ram.omg). This can speed up the first
+access to large regions and increase resident memory for sparse
+workloads. Allocation stays demand-paged. Guests see the same
+memory map and checkpoint format if the host declines the hint.
+
 For an installer that checks release dates, supply a reproducible
 [`--rtc=YYYY-MM-DD`](devices/rtc/#choose-a-boot-date) after the optional
 clock ratio and before the step limit. The default remains 2000-01-01.
@@ -350,6 +365,8 @@ arguments. The runner reads the entire disc into private memory. Supply
 whole 2048-byte blocks up to 8 GiB. Allow enough host RAM for the image
 and guest. For a stable ISO up to 16 GiB use
 [`--map-iso IMAGE.iso`](docs/installer-menu.md#map-the-installer-iso).
+On restore, [`--map-osfc=IMAGE`](docs/installer-menu.md#map-a-checkpoint)
+can also read a stable checkpoint directly from a file.
 A PC test exercises packet reads through PCI setup, IRQ15 and
 guest INSD. With a private serial GRUB configuration, Alpine 3.22.2
 reached [OpenRC and a root login](docs/reset-frame.md). The

@@ -1,0 +1,598 @@
+use {silicon_x86_translate}/catalog.omg;
+use {silicon_x86_translate}/emit.omg;
+use {silicon_x86_translate}/loop.omg as hot;
+use {system}/time/time.omg;
+use {system}/time/time_host.omg;
+use live.omg;
+use {osemu_pc}/pc.omg;
+use oracle.omg;
+use {silicon_x86}/checkpoint.omg as save;
+use {silicon_x86}/cpu.omg;
+use {omega}/language/core/collections/slice.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/memory/c_layout.omg;
+use {omega}/language/core/memory/layout.omg;
+use {omega}/language/core/types/reflect.omg;
+use {omega}/language/core/memory/unsafe.omg;
+use {omega}/language/core/authority/native_execution_authority.omg as native;
+use {system}/calling/calling.omg as abi;
+use {system}/calling/platforms/linux/x86_64/calling.omg as amd;
+// dlsym returns a single address in the native return register. Keep
+// provenance on that word and keep the library live through the final call.
+public data Entry {
+    target: address;
+}
+public data Symbol = |c_layout|::CLayout<Entry>;
+public domain Entry::Loaded access |layout|::IssuedBy<|reflect|::callable(Loader::lookup)>;
+public boundary trait Loader {
+    machine load(
+        name: @u8,
+        flags: i32
+    ) -> u64
+        reaches |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad;
+
+    machine lookup(
+        handle: u64,
+        name: @u8
+    ) -> Symbol in Entry::Loaded
+        reaches |unsafe|::ForeignCodeExecution;
+
+    machine unload(
+        handle: u64
+    ) -> i32
+        reaches |unsafe|::ForeignCodeExecution;
+}
+
+// The last formal chooses the callee; the preceding formals use the ordinary C ABI.
+machine plan_dispatch_last_parameter<const BasePolicy: |abi|::CallingPolicy>(
+    signature: |abi|::BoundarySignature
+) -> |abi|::BoundaryPlanResult {
+    let outcome: |abi|::BoundaryPlanResult = match signature.parameter_count == 4 && signature.native_parameter_count == signature.parameter_count {
+        true -> {
+            let dispatch_ordinal: u64 = signature.parameter_count - 1;
+            mutable forwarded_signature: |abi|::BoundarySignature = signature;
+            forwarded_signature.parameter_count = dispatch_ordinal;
+            forwarded_signature.native_parameter_count = dispatch_ordinal;
+            let native_plan: |abi|::BoundaryPlanResult = BasePolicy::plan(forwarded_signature);
+            match native_plan {
+                |abi|::BoundaryPlanResult::Accepted { plan } -> {
+                    mutable adjusted_plan: |abi|::BoundaryEntryPlan = plan;
+                    adjusted_plan.table_arguments = |abi|::TableArguments::DispatchOnly {
+                        parameter: signature.native_parameters[dispatch_ordinal].identity
+                    };
+                    |abi|::BoundaryPlanResult::Accepted { plan: adjusted_plan }
+                },
+                |abi|::BoundaryPlanResult::Rejected { reason } -> |abi|::BoundaryPlanResult::Rejected { reason: reason }
+            }
+        },
+        false ->
+            |abi|::BoundaryPlanResult::Rejected {
+                reason: |abi|::CallingPolicyRejection {
+                    reason: "expected three arguments and a symbol" as + |abi|::Utf8
+                }
+            }
+    };
+    outcome
+}
+
+public X64Calling satisfies |abi|::CallingPolicy {
+    machine plan(
+        signature: |abi|::BoundarySignature
+    ) -> |abi|::BoundaryPlanResult {
+        plan_dispatch_last_parameter::<|amd|::LinuxX86_64CCalling>(signature)
+    }
+}
+
+boundary trait Kernel: |abi|::Calling<X64Calling> {
+    machine run(
+        request: u64,
+        gpr: @mutable [u64; 16],
+        flags: @mutable [u64; 2],
+        table: @Symbol in Entry::Loaded
+    ) -> u64
+        reaches |unsafe|::ForeignCodeExecution;
+
+    machine invoke(
+        request: u64,
+        image: @mutable [u8; 2048],
+        bytes: @[u8; 64],
+        table: @Symbol in Entry::Loaded
+    ) -> u64
+        reaches |unsafe|::ForeignCodeExecution;
+}
+
+machine exercise(
+    entry: @Symbol in Entry::Loaded,
+    slot: u64,
+    board: @mutable |oracle|::Board,
+    length: u64,
+    count: u64,
+    remaining: u64
+) -> bool8
+    requires count > 0u64 && count <= 16u64 && length > 0u64 && length <= 64u64
+    terminates by remaining
+    reaches |unsafe|::ForeignCodeExecution
+{
+    mutable expected: |cpu|::Cpu = |cpu|::create(0u64);
+    let seed: u64 = remaining *% 0x9E3779B97F4A7C15u64;
+    |oracle|::seed(@mutable expected, 0u64, seed);
+    expected.rflags = 2u64 | (seed & 0x10ed5u64);
+    expected.retired = 0xffffffffffffffffu64 -% remaining;
+    mutable actual: [u8; 2048];
+    mutable reference: [u8; 2048];
+    let saved: bool8 = |save|::save(@expected, @mutable actual[..]) == |save|::Status::Ok;
+    let request: u64 = (slot <<% 16u64) | (count <<% 8u64) | length;
+    let ran: bool8 = saved && Kernel::invoke (request, @mutable actual, @board.bytes, entry) == 0u64;
+    let ok: bool8 = ran && |oracle|::interpret(@mutable expected, board, count, length) && |save|::save(@expected, @mutable reference[..]) == |save|::Status::Ok
+        && |slice|::bytes_equal(@reference[..], @actual[..]);
+    transition {
+        !ok -> false,
+        remaining == 0u64 -> true,
+        _ -> exercise(entry, slot, board, length, count, remaining - 1u64)
+    }
+}
+
+machine rejects(
+    entry: @Symbol in Entry::Loaded,
+    slot: u64,
+    code: @[u8; 64],
+    length: u64,
+    count: u64
+) -> bool8
+    requires count > 0u64 && count <= 16u64 && length > 0u64 && length <= 64u64
+    reaches |unsafe|::ForeignCodeExecution
+{
+    mutable image: [u8; 2048];
+    let state: |cpu|::Cpu = |cpu|::create(0u64);
+    let saved: bool8 = |save|::save(@state, @mutable image[..]) == |save|::Status::Ok;
+    let original: [u8; 2048] = image;
+    mutable changed: [u8; 64] = $code;
+    changed[length - 1u64] = changed[length - 1u64] ^ 1u8;
+    let request: u64 = (slot <<% 16u64) | (count <<% 8u64) | length;
+    let stale: u64 = Kernel::invoke (request, @mutable image, @changed, entry);
+    let short: u64 = Kernel::invoke (request -% 256u64, @mutable image, code, entry);
+    let oversized: u64 = Kernel::invoke (255u64, @mutable image, code, entry);
+    let unknown: u64 = Kernel::invoke (request | 0x1000000u64, @mutable image, code, entry);
+    let unchanged: bool8 = |slice|::bytes_equal(@original[..], @image[..]);
+    image[0] = image[0] ^ 1u8;
+    let corrupt: u64 = Kernel::invoke (request, @mutable image, code, entry);
+    saved && unknown == 1u64 && stale == 1u64 && short == 1u64 && oversized == 2u64 && unchanged && corrupt == 2u64
+}
+
+public machine matches(
+    row: @|catalog|::Block,
+    handle: u64
+) -> bool8
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let name: [u8; 20] = "translated_match_v1\0";
+    let entry: Symbol in Entry::Loaded = Loader::lookup(handle, @name[0]);
+    let key: u64 = |emit|::identity_key(row);
+    mutable scratch: [u8; 2048];
+    key != 0u64 && entry.target != (0 as address) && Kernel::invoke (key, @mutable scratch, @row.bytes, @entry) == 1u64
+}
+
+public machine compare(
+    program: @mutable |live|::Program,
+    handle: u64
+) -> i32
+    reaches |time_host|::TimeHost + |unsafe|::ForeignCodeExecution
+{
+    let stale: [u8; 14] = "translated_v1\0";
+    let missing: Symbol in Entry::Loaded = Loader::lookup(handle, @stale[0]);
+    let name: [u8; 14] = "translated_v2\0";
+    let entry: Symbol in Entry::Loaded = Loader::lookup(handle, @name[0]);
+    let run_name: [u8; 18] = "translated_run_v5\0";
+    let fast: Symbol in Entry::Loaded = Loader::lookup(handle, @run_name[0]);
+    let status: i32 = match {
+        missing.target != (0 as address) || entry.target == (0 as address) || fast.target == (0 as address) -> 6i32,
+        _ -> verify_rows(@entry, @fast, @program.table, 0u64)
+    };
+    let result: i32 = match {
+        status != 0i32 -> status,
+        program.enabled -> replay(@fast, program),
+        _ -> 0i32
+    };
+    result
+}
+
+public machine verify(
+    program: @mutable |live|::Program
+) -> i32
+    reaches |time_host|::TimeHost + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad
+{
+    let path: [u8; 29] = "./job/image/libtranslated.so\0";
+    let handle: u64 = Loader::load(@path[0], 2i32);
+    let status: i32 = match handle != 0u64 {
+        true -> {
+            let comparison: i32 = compare(program, handle);
+            let code: i32 = Loader::unload(handle);
+            match code == 0 {
+                true -> comparison,
+                false -> 9i32
+            }
+        },
+        false -> 5i32
+    };
+    status
+}
+
+machine reference(
+    expected: @mutable |live|::Machine,
+    remaining: u64
+) -> bool8
+    terminates by remaining
+    reaches none
+{
+    let ok: bool8 = remaining == 0u64 || |live|::step(expected) in |pc|::Event::Continue;
+    transition {
+        remaining == 0u64 -> true,
+        ok -> reference(expected, remaining - 1u64),
+        _ -> false
+    }
+}
+
+machine replay(
+    entry: @Symbol in Entry::Loaded,
+    program: @mutable |live|::Program
+) -> i32
+    reaches |time_host|::TimeHost + |unsafe|::ForeignCodeExecution
+{
+    mutable actual: |live|::Machine = |live|::start(@$program);
+    mutable expected: |live|::Machine = |live|::start(@$program);
+    let rc: i32 = dispatch(entry, program, @mutable actual, @mutable expected, 0u64);
+    let result: i32 = match {
+        rc != 0i32 || !program.timed -> rc,
+        measure(entry, program, 65u64) -> 0i32,
+        _ -> 14i32
+    };
+    result
+
+    machine dispatch(
+        entry: @Symbol in Entry::Loaded,
+        program: @mutable |live|::Program,
+        actual: @mutable |live|::Machine,
+        expected: @mutable |live|::Machine,
+        done: u64
+    ) -> i32
+        requires done < |live|::LIMIT
+        terminates by |live|::LIMIT - done
+        reaches |unsafe|::ForeignCodeExecution
+    {
+        let slot: u64 = |catalog|::find(@program.table, actual.pc.processor.rip);
+        let issued: u64 = attempt(entry, @$program, slot, actual, done);
+        let bit: u64 = 1u64 <<% slot;
+        let first: bool8 = (program.executed & bit) == 0u64;
+        let chosen: bool8 = issued != 1u64;
+        let next: u64 = done +% issued;
+        let status: i32 = match chosen {
+            true -> {
+                match issued > 0u64 && issued <= |live|::LIMIT - done && reference(expected, issued) && |live|::same(actual, expected, next) && (!first
+                        || (|live|::reload(actual, next) && |live|::same(actual, expected, next))) {
+                    true -> 0i32,
+                    false -> 11i32
+                }
+            },
+            false -> {
+                let a: |pc|::Event = |live|::step(actual);
+                let b: |pc|::Event = |live|::step(expected);
+                match {
+                    a in |pc|::Event::Continue && b in |pc|::Event::Continue -> 0i32,
+                    a in |pc|::Event::Stop && a.reason in |cpu|::Exit::Halted && b in |pc|::Event::Stop && b.reason in |cpu|::Exit::Halted && program.hits > 0u64 && |live|::same(actual, expected, next) ->
+                        -1i32,
+                    _ -> 12i32
+                }
+            }
+        };
+        program.steps = next;
+        match chosen && status == 0i32 && slot < |catalog|::CAPACITY && program.table.rows[slot].count <= 16u64 {
+            true -> {
+                let count: u64 = program.table.rows[slot].count;
+                match first {
+                    true -> {
+                        program.distinct = program.distinct +% 1u64;
+                        program.executed = program.executed | bit;
+                    },
+                    false -> {}
+                };
+                program.hits = program.hits +% 1u64;
+                program.native_steps = program.native_steps +% issued;
+                // A straight-line call retires count. Every complete trip includes one more instruction for the branch.
+                let trips: u64 = match issued == count {
+                    true -> 1u64,
+                    false -> issued / (count + 1u64)
+                };
+                program.iterations = program.iterations +% trips;
+            },
+            false -> {}
+        };
+        transition {
+            status == -1i32 -> 0i32,
+            status != 0i32 -> status,
+            next > done && next < |live|::LIMIT -> dispatch(entry, program, actual, expected, next),
+            _ -> 13i32
+        }
+    }
+}
+
+// The admission check has validated the current register body. A branch
+// extends it only when both bytes are live in the same executable page.
+public machine native_step(
+    entry: @Symbol in Entry::Loaded,
+    board: @mutable |pc|::Pc,
+    slot: u64,
+    length: u64,
+    count: u64,
+    branch: u8,
+    grant: u64,
+    loaded: u64,
+    destination: @mutable [u8]
+) -> u64
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let width: u64 = |hot|::cost(count, branch);
+    let request: u64 = (slot <<% 24u64) | (grant <<% 8u64) | (branch as u64);
+    mutable flags: [u64; 2];
+    flags[0] = board.processor.rflags;
+    flags[1] = loaded;
+    mutable gpr: [u64; 16] = board.processor.gpr;
+    let steps: u64 = Kernel::run(request, @mutable gpr, @mutable flags, entry);
+    let ok: bool8 = steps > 0u64 && steps <= grant && steps <= 16384u64 && width > 0u64 && steps % width == 0u64 && (destination.length == 0u64
+        || destination.length == 4u64 || destination.length == 8u64);
+    match ok && steps <= 16384u64 {
+        true -> {
+            // No guest or host RAM address crosses the foreign boundary.
+            match {
+                destination.length == 4u64 -> |bytes|::store_u32_le(destination, 0u64, (flags[1] & 0xffffffffu64) as u32),
+                destination.length == 8u64 -> |bytes|::store_u64_le(destination, 0u64, flags[1]),
+                _ -> {}
+            };
+            board.processor.gpr = gpr;
+            board.processor.rflags = flags[0];
+            board.processor.rip = |hot|::next(board.processor.rip, length, branch, board.processor.rflags);
+            board.processor.retired = board.processor.retired +% steps;
+        },
+        false -> {}
+    };
+    transition ok {
+        true -> steps,
+        false -> 0u64
+    }
+}
+
+// Zero means an invalid native return, one requests an interpreter step.
+// Every admitted body contains at least two instructions.
+machine attempt(
+    entry: @Symbol in Entry::Loaded,
+    program: @|live|::Program,
+    slot: u64,
+    actual: @mutable |live|::Machine,
+    done: u64
+) -> u64
+    requires done < |live|::LIMIT
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let issued: u64 = match slot < program.table.size && slot < |catalog|::CAPACITY {
+        true -> {
+            let n: u64 = program.table.rows[slot].length;
+            let count: u64 = program.table.rows[slot].count;
+            let chosen: bool8 = done >= program.table.rows[slot].step && actual.pc.processor.rip == program.table.rows[slot].ip && n > 0u64 && n <= 64u64
+                && |live|::quiet(@$actual, @program.table.rows[slot].bytes[..n], count, |live|::LIMIT - done);
+            let grant: u64 = |live|::room(actual.pc.phase, |live|::LIMIT - done);
+            let branch: u8 = match chosen && count < grant {
+                true -> |live|::back_edge(@$actual, n),
+                false -> 0u8
+            };
+            match chosen {
+                true -> {
+                    mutable empty: [u8; 1];
+                    let used: u64 = native_step(entry, @mutable actual.pc, slot, n, count, branch, grant, 0u64, @mutable empty[..0]);
+                    match used > 0u64 && used <= 63u64 {
+                        true -> {
+                            actual.pc.phase = actual.pc.phase +% (used as u8);
+                        },
+                        false -> {}
+                    };
+                    used
+                },
+                false -> 1u64
+            }
+        },
+        false -> 1u64
+    };
+    issued
+}
+
+machine run_guest(
+    entry: @Symbol in Entry::Loaded,
+    program: @|live|::Program,
+    actual: @mutable |live|::Machine,
+    translated: bool8,
+    done: u64
+) -> bool8
+    requires done < |live|::LIMIT
+    terminates by |live|::LIMIT - done
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let issued: u64 = match translated {
+        true -> attempt(entry, program, |catalog|::find(@program.table, actual.pc.processor.rip), actual, done),
+        false -> 1u64
+    };
+    let advance: |pc|::Advance = match {
+        !translated -> |live|::ordinary(actual, |live|::LIMIT - done),
+        issued == 1u64 -> |pc|::Advance { event: |live|::step(actual), steps: 1u64 },
+        _ -> |pc|::Advance { event: |pc|::Event::Continue, steps: issued }
+    };
+    let next: u64 = done +% advance.steps;
+    let event: |pc|::Event = advance.event;
+    transition {
+        next <= done || next >|live|::LIMIT -> false,
+        event in |pc|::Event::Stop && event.reason in |cpu|::Exit::Halted -> next == program.steps,
+        event in |pc|::Event::Continue && next < |live|::LIMIT -> run_guest(entry, program, actual, translated, next),
+        _ -> false
+    }
+}
+
+machine measure(
+    entry: @Symbol in Entry::Loaded,
+    program: @mutable |live|::Program,
+    remaining: u64
+) -> bool8
+    requires remaining > 0u64
+    terminates by remaining
+    reaches |time_host|::TimeHost + |unsafe|::ForeignCodeExecution
+{
+    mutable a: |live|::Machine = |live|::start(@$program);
+    mutable b: |live|::Machine = |live|::start(@$program);
+    let native: bool8 = remaining % 2u64 == 0u64;
+    let start: |time|::Instant = |time|::instant_now();
+    let first: bool8 = run_guest(entry, @$program, @mutable a, native, 0u64);
+    let middle: |time|::Instant = |time|::instant_now();
+    let second: bool8 = run_guest(entry, @$program, @mutable b, !native, 0u64);
+    let end: |time|::Instant = |time|::instant_now();
+    let before: u64 = ns(|time|::instant_duration_since(@middle, start));
+    let after: u64 = ns(|time|::instant_duration_since(@end, middle));
+    match remaining < 65u64 {
+        true -> {
+            program.reference_ns = program.reference_ns +% match native {
+                true -> after,
+                false -> before
+            };
+            program.translated_ns = program.translated_ns +% match native {
+                true -> before,
+                false -> after
+            };
+        },
+        false -> {}
+    };
+    let ok: bool8 = first && second && |live|::same(@mutable a, @mutable b, program.steps);
+    transition {
+        !ok -> false,
+        remaining > 1u64 -> measure(entry, program, remaining - 1u64),
+        _ -> true
+    }
+
+    machine ns(
+        duration: |time|::Duration
+    ) -> u64
+        reaches none
+    {
+        duration.seconds *% 1000000000u64 +% (duration.subsecond_nanoseconds as u64)
+    }
+}
+
+// The checkpoint-only entry has no RAM input. Exercise the same
+// projection as firmware and compare the full resulting CPU image.
+machine exercise_load(
+    fast: @Symbol in Entry::Loaded,
+    slot: u64,
+    row: @|catalog|::Block,
+    board: @mutable |oracle|::Board,
+    remaining: u64
+) -> bool8
+    terminates by remaining
+    reaches |unsafe|::ForeignCodeExecution
+{
+    mutable expected: |cpu|::Cpu = |cpu|::create(0u64);
+    let seed: u64 = remaining *% 0x9E3779B97F4A7C15u64;
+    |oracle|::seed(@mutable expected, 0u64, seed);
+    expected.rflags = 2u64 | (seed & 0x10ed5u64);
+    expected.retired = 0xffffffffffffffffu64 -% remaining;
+    expected.gpr[(row.load_base & 15u8) as u64] = 4096u64 -% row.load_offset;
+    board.width = row.load_width;
+    board.store = row.store;
+    board.written = false;
+    board.value = match row.load_width == 4u8 {
+        true -> seed & 0xffffffffu64,
+        false -> seed
+    };
+    mutable pc: |pc|::Pc = |pc|::power_on_with_ram(64u64);
+    pc.processor = expected;
+    let count: u64 = row.count;
+    // Check every short Jcc against the interpreter in addition to the
+    // straight-line cases. Vary the unused tail below one whole trip.
+    let n: u64 = row.length;
+    let branch: u8 = match remaining >= 256u64 && row.load_invariant && n > 0u64 && n <= 62u64 {
+        true -> {
+            let opcode: u8 = 0x70u8 | ((remaining & 15u64) as u8);
+            board.bytes[n] = opcode;
+            board.bytes[n + 1u64] = 0u8 -% ((n + 2u64) as u8);
+            opcode
+        },
+        false -> 0u8
+    };
+    let cost: u64 = |hot|::cost(count, branch);
+    let grant: u64 = match branch != 0u8 && cost > 0u64 {
+        true -> (2u64 +% ((remaining >> 4u64) & 7u64)) *% cost +% (remaining % cost),
+        false -> count
+    };
+    mutable target: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0];
+    let width: u64 = match row.store {
+        true -> row.load_width as u64,
+        false -> 0u64
+    };
+    let used: u64 = match width <= 8u64 {
+        true -> native_step(fast, @mutable pc, slot, n, count, branch, grant, board.value, @mutable target [..width]),
+        false -> 0u64
+    };
+    let reference_steps: u64 = match {
+        branch != 0u8 && cost > 0u64 && cost <= grant -> |oracle|::read_trips(@mutable expected, board, row.load_width, cost, n +% 2u64, grant, 0u64),
+        branch == 0u8 && count > 0u64 && |oracle|::interpret(@mutable expected, board, count, n) -> count,
+        _ -> 0u64
+    };
+    mutable actual: [u8; 2048];
+    mutable reference: [u8; 2048];
+    let memory: bool8 = !row.store || (board.written && |bytes|::load_u64_le(@target [..], 0u64) == board.value);
+    let ok: bool8 = used > 0u64 && used == reference_steps && memory && board.width == 0u8 && |save|::save(@expected, @mutable reference[..]) == |save|::Status::Ok
+        && |save|::save(@pc.processor, @mutable actual[..]) == |save|::Status::Ok && |slice|::bytes_equal(@reference[..], @actual[..]);
+    transition {
+        !ok -> false,
+        remaining == 0u64 -> true,
+        _ -> exercise_load(fast, slot, row, board, remaining - 1u64)
+    }
+}
+
+machine verify_rows(
+    entry: @Symbol in Entry::Loaded,
+    fast: @Symbol in Entry::Loaded,
+    table: @|catalog|::Table,
+    slot: u64
+) -> i32
+    requires slot <= |catalog|::CAPACITY
+    terminates by |catalog|::CAPACITY - slot
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let status: i32 = match slot < table.size && slot < |catalog|::CAPACITY {
+        true -> {
+            let n: u64 = table.rows[slot].length;
+            let count: u64 = table.rows[slot].count;
+            mutable board: |oracle|::Board = |oracle|::Board { bytes: table.rows[slot].bytes, .. };
+            match {
+                n == 0u64 || n > 64u64 || count == 0u64 || count > 16u64 -> 7i32,
+                !rejects(entry, slot, @board.bytes, n, count) -> 7i32,
+                table.rows[slot].load_width != 0u8 ->
+                    match exercise_load(
+                            fast,
+                            slot,
+                            @table.rows[slot],
+                            @mutable board,
+                            match table.rows[slot].load_invariant && n <= 62u64 {
+                                true -> 511u64,
+                                false -> 255u64
+                            }
+                        ) {
+                        true -> 0i32,
+                        false -> 8i32
+                    },
+                !exercise(entry, slot, @mutable board, n, count, 255u64) -> 8i32,
+                _ -> 0i32
+            }
+        },
+        false -> 7i32
+    };
+    transition {
+        status != 0i32 -> status,
+        slot < |catalog|::CAPACITY && slot +% 1u64 < table.size -> verify_rows(entry, fast, table, slot + 1u64),
+        _ -> 0i32
+    }
+}

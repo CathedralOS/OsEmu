@@ -3,7 +3,8 @@
 use {silicon_core}/bus.omg;
 use {silicon_core}/fault.omg;
 use {silicon_x86}/cpu.omg;
-use {silicon_x86}/code_cache.omg;
+use {silicon_x86}/memory/code_cache.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
 use {osemu_devices}/ports.omg;
 use {osemu_fw_cfg}/fw_cfg.omg;
 use {osemu_lapic}/lapic.omg;
@@ -119,8 +120,20 @@ machine ordinary<'m>(
         || ((system.video.framebuffer == 0u64 || end <= system.video.framebuffer) && (system.video.mmio == 0u64 || end <= system.video.mmio)))
 }
 
-// Reset execution may also fetch from conventional RAM or the immutable
-// top ROM. Exclude ISA and VARS and check live VGA BARs before peeking.
+// Conventional RAM below the ISA aperture cannot overlap flash, the
+// A20 discontinuity or PCI devices other than the movable VGA BARs.
+// Reserve a full word so even a partial overlap takes the bus path.
+machine conventional<'m>(
+    system: @System<'m>,
+    address: u64
+) -> bool8
+    reaches none
+{
+    address <= 0xA0000u64 - 8u64 && system.memory.ram.base == 0u64 && !|vga|::claims(@system.video, address, 8u8)
+}
+
+// Read the current bytes on every hit, including after PAM or VGA changes.
+// Unshadowed ISA and VARS still require the normal bus decoder.
 public machine bootstrap_word<'m>(
     system: @System<'m>,
     address: u64,
@@ -128,7 +141,7 @@ public machine bootstrap_word<'m>(
 ) -> bool8
     reaches none
 {
-    let low: bool8 = address <= 0xA0000u64 - 8u64 && !|vga|::claims(@system.video, address, 8u8);
+    let low: bool8 = conventional(system, address) || (|physical|::shadow_word(@system.memory, address) && !|vga|::claims(@system.video, address, 8u8));
     let safe: bool8 = system.memory.ram.base == 0u64 && (low || ordinary(system, address));
     let offset: u64 = address -% (TOP -% system.memory.rom.code.length);
     let flash_code: bool8 = address >= TOP - |flash|::MAX_SIZE && address < TOP && address >= code_base(system);
@@ -308,7 +321,7 @@ public machine read<'m>(
     let size: u8 = width_bytes(access.width);
     let address: u64 = access.address;
     let result: |bus|::BusReadResult64 = match {
-        ordinary(system, address) -> |mem|::read(@system.memory.ram, access),
+        ordinary(system, address) || conventional(system, address) -> |mem|::read(@system.memory.ram, access),
         high(system, address) -> |mem|::read(@system.memory.ram, high_access(access)),
         address >= TOP - |flash|::MAX_SIZE && address < TOP && address >= code_base(system) -> |flash|::read(@system.memory.rom, access),
         tpm_probe(access, size) -> {
@@ -349,7 +362,9 @@ public machine read<'m>(
         touches(|hpet|::BASE, address, size) -> {
             settle(system);
             let offset: u64 = address -% |hpet|::BASE;
-            match access.privilege == |bus|::BusPrivilege::Supervisor && access.kind == |bus|::BusAccessKind::DataRead && |hpet|::access(offset, size) {
+            // Guest paging controls read access to the HPET page. A kernel
+            // can map it read-only for a userspace timecounter.
+            match access.kind == |bus|::BusAccessKind::DataRead && |hpet|::access(offset, size) {
                 true -> |bus|::ok_read64(|hpet|::read(@system.timer, offset, size), 0u32),
                 false -> |bus|::fault_read64(|fault|::HardwareFaultKind::MmuPermissionViolation, 0u64, 0u32)
             }
@@ -415,7 +430,7 @@ public machine write<'m>(
     let size: u8 = width_bytes(access.width);
     let address: u64 = access.address;
     let result: |bus|::BusWriteResult = match {
-        ordinary(system, address) -> |mem|::write(@mutable system.memory.ram, access, value),
+        ordinary(system, address) || conventional(system, address) -> |mem|::write(@mutable system.memory.ram, access, value),
         high(system, address) -> |mem|::write(@mutable system.memory.ram, high_access(access), value),
         touches(|ioapic|::BASE, address, size) -> {
             settle(system);
@@ -568,9 +583,173 @@ machine settle<'m>(
     };
 }
 
+// issue() already clipped the interval to the timer and input deadlines.
+// A controller access cancels the grant by settling the deferred clocks.
+machine clock_room<'m>(
+    board: @System<'m>,
+    priority: u8,
+    clocks: u64
+) -> bool8
+    reaches none
+{
+    board.deferred != 0u64 && (board.local.tpr >> 4u8) == priority && clocks > 0u64 && clocks <= 4096u64 -| board.deferred
+}
+
+// The first attempt is charged. Both complete spans must stay in
+// ordinary low RAM with no physical overlap or bus observers.
+machine copy_ordinary<'m>(
+    board: @mutable System<'m>,
+    priority: u8,
+    source: u64,
+    destination: u64,
+    clocks: u64,
+    count: u64
+) -> bool8
+    reaches none
+{
+    let size: u64 = board.memory.ram.data_bytes.length;
+    let copied: bool8 = match clocks >= 8u64 && count >= 8u64 && count <= 4096u64 && clock_room(@$board, priority, clocks - 1u64) && board.memory.ram.base == 0u64
+            && source <= size && destination <= size && count <= size - source && count <= size - destination && (source -| destination >= count
+            || destination -| source >= count) && ordinary(@$board, source +% count -% 8u64) && ordinary(@$board, destination +% count -% 8u64)
+            && source >= 0x100000u64 && destination >= 0x100000u64 {
+        true -> {
+            transfer(board.memory.ram.data_bytes, source, destination, count);
+            board.deferred = board.deferred +% (clocks -% 1u64);
+            true
+        },
+        false -> false
+    };
+    copied
+
+    machine transfer(
+        bytes: @mutable [u8],
+        source: u64,
+        destination: u64,
+        left: u64
+    )
+        terminates by left
+        reaches none
+    {
+        // The spans are disjoint. Overlap the last two qwords
+        // within each span to cover a non-multiple of eight.
+        let offset: u64 = left -| 8u64;
+        let from: u64 = source +% offset;
+        let to: u64 = destination +% offset;
+        match bytes.length >= 8u64 && from <= bytes.length - 8u64 && to <= bytes.length - 8u64 {
+            true -> {
+                let word: u64 = |bytes|::load_u64_le(@bytes[..], from);
+                |bytes|::store_u64_le(bytes, to, word);
+            },
+            false -> {}
+        };
+        transition left > 8u64 {
+            true -> transfer(bytes, source, destination, left - 8u64),
+            false -> {}
+        }
+    }
+}
+
+// Only the high linear PCI aperture has plain byte storage. Keep the
+// legacy bank, MMIO registers, APICs and any partial overlap on the bus.
+machine copy_framebuffer<'m>(
+    board: @mutable System<'m>,
+    priority: u8,
+    source: u64,
+    destination: u64,
+    count: u64
+) -> bool8
+    reaches none
+{
+    let size: u64 = count <<% 2u64;
+    let base: u64 = board.video.framebuffer;
+    let at: u64 = destination -% base;
+    let cap: u64 = board.video.capacity;
+    let mmio: u64 = board.video.mmio;
+    let allowed: bool8 = count >= 8u64 && count <= 1024u64 && clock_room(@$board, priority, count - 1u64) && board.memory.ram.base == 0u64 && source >= 0x100000u64
+        && source < |physical|::LOW_END && ordinary(@$board, source +% size -% 8u64) && (board.video.command & 2u32) != 0u32 && base >= |physical|::LOW_END
+        && destination >= base && destination <= |ioapic|::BASE -% size && cap <= board.vram.length && at <= cap && size <= cap - at && (mmio == 0u64
+        || destination +% size <= mmio || destination -| mmio >= |vga|::MMIO_BYTES);
+    let copied: bool8 = allowed && transfer(board.memory.ram.data_bytes, board.vram, source, at, size);
+    match copied {
+        true -> {
+            board.deferred = board.deferred +% (count -% 1u64);
+        },
+        false -> {}
+    };
+    copied
+
+    machine transfer(
+        ram: @mutable [u8],
+        vram: @mutable [u8],
+        offset: u64,
+        target: u64,
+        length: u64
+    ) -> bool8
+        reaches none
+    {
+        |slice|::copy_bytes_range(@ram[..], vram, offset, target, length)
+    }
+}
+
 // A subclock decrements a timer at most once. Hand a possible expiry,
 // a queued vector or a priority change back to normal arbitration.
 Clock<'m> satisfies |cpu|::WindowClock<System<'m>> {
+    machine vector_run(
+        board: @mutable System<'m>,
+        priority: u8,
+        clocks: u64,
+        source: u64,
+        destination: u64,
+        count: u64
+    ) -> |cpu|::VectorResult
+        reaches none
+    {
+        let bytes: u64 = count *% 16u64;
+        let allowed: bool8 = count >= 2u64 && count <= 256u64 && clock_room(@$board, priority, clocks) && board.memory.ram.base == 0u64 && ordinary(
+            @$board,
+            source
+        ) && ordinary(@$board, destination) && ordinary(@$board, source +% bytes -% 8u64) && ordinary(@$board, destination +% bytes -% 8u64);
+        let result: |cpu|::VectorResult = match allowed {
+            true -> |cpu|::vector_transfer(board.memory.ram.data_bytes, source, destination, count),
+            false -> |cpu|::VectorResult { .. }
+        };
+        match result.issued {
+            true -> {
+                board.deferred = board.deferred +% clocks;
+            },
+            false -> {}
+        };
+        result
+    }
+
+    machine repeat_copy(
+        board: @mutable System<'m>,
+        priority: u8,
+        source: u64,
+        destination: u64,
+        count: u64
+    ) -> bool8
+        reaches none
+    {
+        copy_ordinary(board, priority, source, destination, count, count)
+    }
+
+    machine repeat_dwords(
+        board: @mutable System<'m>,
+        priority: u8,
+        source: u64,
+        destination: u64,
+        count: u64
+    ) -> bool8
+        reaches none
+    {
+        transition {
+            count > 1024u64 -> false,
+            destination >= |physical|::LOW_END -> copy_framebuffer(board, priority, source, destination, count),
+            _ -> copy_ordinary(board, priority, source, destination, count, count <<% 2u64)
+        }
+    }
+
     // issue() has bounded the full clock window and prepared deferred
     // only when both timers and interrupts can wait. Restrict the
     // whole store span to the contiguous low bank below live BARs.
@@ -599,6 +778,97 @@ Clock<'m> satisfies |cpu|::WindowClock<System<'m>> {
         allowed
     }
 
+    // The first branch is already charged. Silicon requests only complete
+    // register-only iterations inside the deadline granted by issue().
+    machine register_block(
+        board: @mutable System<'m>,
+        priority: u8,
+        clocks: u64
+    ) -> bool8
+        reaches none
+    {
+        let allowed: bool8 = clock_room(@$board, priority, clocks);
+        match allowed {
+            true -> {
+                board.deferred = board.deferred +% clocks;
+            },
+            false -> {}
+        };
+        allowed
+    }
+
+    // A run is contiguous within one page. Keep it below the first
+    // enabled BAR in the identity bank. Both endpoints must be safe.
+    machine update_block(
+        board: @mutable System<'m>,
+        priority: u8,
+        clocks: u64,
+        run: |cpu|::StoreRun,
+        subtract: bool8,
+        forward: bool8
+    ) -> |cpu|::UpdateResult
+        reaches none
+    {
+        let last: u64 = run.address +% (run.count -% 1u64) *% 8u64;
+        let result: |cpu|::UpdateResult = match clock_room(@$board, priority, clocks) && board.memory.ram.base == 0u64 && ordinary(@$board, run.address)
+                && ordinary(@$board, last) {
+            true -> |cpu|::update_run(board.memory.ram.data_bytes, run, subtract, forward),
+            false -> |cpu|::UpdateResult { .. }
+        };
+        match result.issued {
+            true -> {
+                board.deferred = board.deferred +% clocks;
+            },
+            false -> {}
+        };
+        result
+    }
+
+    machine store_run(
+        board: @mutable System<'m>,
+        priority: u8,
+        clocks: u64,
+        run: |cpu|::StoreRun
+    ) -> bool8
+        reaches none
+    {
+        let last: u64 = run.address +% (run.count -% 1u64) *% (run.width as u64);
+        let stored: bool8 = clock_room(@$board, priority, clocks) && board.memory.ram.base == 0u64 && ordinary(@$board, run.address) && ordinary(@$board, last)
+            && |cpu|::write_run(board.memory.ram.data_bytes, run);
+        match stored {
+            true -> {
+                board.deferred = board.deferred +% clocks;
+            },
+            false -> {}
+        };
+        stored
+    }
+
+    // Silicon checked the writable translation and excluded the physical
+    // code page. Only admit the identity bank so no alias can invalidate
+    // the running block. A refused store must consume no time or bytes.
+    machine store_block(
+        board: @mutable System<'m>,
+        priority: u8,
+        clocks: u64,
+        address: u64,
+        width: u8,
+        value: u64
+    ) -> bool8
+        reaches none
+    {
+        let valid: bool8 = clock_room(@$board, priority, clocks) && board.memory.ram.base == 0u64 && !board.memory.mask_a20 && (address & 4095u64) <= 4088u64
+            && (width == 8u8 || width == 4u8 || width == 2u8 || width == 1u8) && (ordinary(@$board, address) || conventional(@$board, address));
+        let stored: bool8 = valid && |pc|::store_word(board.memory.ram.data_bytes, address, width, value);
+        match stored {
+            true -> {
+                board.deferred = board.deferred +% clocks;
+            },
+            false -> {}
+        };
+        stored
+    }
+
     machine advance(
         board: @mutable System<'m>,
         priority: u8
@@ -617,11 +887,52 @@ Clock<'m> satisfies |cpu|::WindowClock<System<'m>> {
 }
 
 // The range can include both banks only when no enabled VGA aperture
-// intersects low RAM. Reject the entire PCI hole here, even if a TLB
-// entry translates to a page inside the enclosing window. advance()
+// intersects low RAM. Reject the ISA aperture and PCI hole here, even if
+// a TLB entry translates inside the enclosing window. advance()
 // disables this range for masked A20 and nonzero RAM bases. PCI and
 // A20 writes end the active slice before another transfer can occur.
 BankedRam<'m> satisfies |cpu|::CodeMemory<System<'m>> {
+    machine view<'a>(
+        board: @'a System<'m>,
+        address: u64,
+        size: u64
+    ) -> @'a [u8]
+        reaches none
+    {
+        let end: u64 = address +% size;
+        let valid: bool8 = board.memory.ram.base == 0u64 && size >= 8u64 && size <= 4096u64 && address >= 0x100000u64 && ordinary(board, end -% 8u64);
+        transition valid && address < end && end <= board.memory.ram.data_bytes.length {
+            true -> @board.memory.ram.data_bytes[address..end],
+            false -> ""
+        }
+    }
+
+    // Validate both halves against the same bank before modifying RAM.
+    machine poke_pair(
+        board: @mutable System<'m>,
+        address: u64,
+        lo: u64,
+        hi: u64
+    ) -> bool8
+        reaches none
+    {
+        let offset: u64 = match address >= TOP {
+            true -> address -% (TOP - |physical|::LOW_END),
+            false -> address
+        };
+        let length: u64 = board.memory.ram.data_bytes.length;
+        let bank: bool8 = address <= 0xa0000u64 - 16u64 || (address >= 0x100000u64 && address <= |physical|::LOW_END - 16u64) || address >= TOP;
+        let stored: bool8 = match bank && offset < length && length - offset >= 16u64 {
+            true -> {
+                |bytes|::store_u64_le(board.memory.ram.data_bytes, offset, lo);
+                |bytes|::store_u64_le(board.memory.ram.data_bytes, offset + 8u64, hi);
+                true
+            },
+            false -> false
+        };
+        stored
+    }
+
     machine peek(
         board: @System<'m>,
         address: u64,
@@ -630,7 +941,8 @@ BankedRam<'m> satisfies |cpu|::CodeMemory<System<'m>> {
         reaches none
     {
         transition {
-            address <= |physical|::LOW_END - 8u64 -> |pc|::fetch_word(@board.memory.ram.data_bytes[..], address, value),
+            address <= 0xA0000u64 - 8u64 || (address >= 0x100000u64 && address <= |physical|::LOW_END - 8u64) ->
+                |pc|::fetch_word(@board.memory.ram.data_bytes[..], address, value),
             address >= TOP -> |pc|::fetch_word(@board.memory.ram.data_bytes[..], address -% (TOP - |physical|::LOW_END), value),
             _ -> false
         }
@@ -645,7 +957,8 @@ BankedRam<'m> satisfies |cpu|::CodeMemory<System<'m>> {
         reaches none
     {
         transition {
-            address <= |physical|::LOW_END - 8u64 -> |pc|::store_word(board.memory.ram.data_bytes, address, width, value),
+            address <= 0xA0000u64 - 8u64 || (address >= 0x100000u64 && address <= |physical|::LOW_END - 8u64) ->
+                |pc|::store_word(board.memory.ram.data_bytes, address, width, value),
             address >= TOP -> |pc|::store_word(board.memory.ram.data_bytes, address -% (TOP - |physical|::LOW_END), width, value),
             _ -> false
         }
@@ -670,9 +983,10 @@ HighCode<'m> satisfies |cpu|::CodeMemory<System<'m>> {
     }
 }
 
-// The flash fetch window never establishes a data range. Only the
-// ordinary low RAM bank can service these accesses and every transfer
-// checks the live A20 and VGA routing before using the RAM backing.
+// Only the high CODE window calls FlashData. Its entry guard has
+// checked the flash layout and excluded both VGA BARs. Within that
+// window CODE is also readable as data. VARS still takes the bus and
+// direct writes are restricted to independently checked low RAM.
 FlashData<'m> satisfies |cpu|::CodeMemory<System<'m>> {
     machine peek(
         board: @System<'m>,
@@ -681,10 +995,12 @@ FlashData<'m> satisfies |cpu|::CodeMemory<System<'m>> {
     ) -> bool8
         reaches none
     {
+        let base: u64 = TOP -% board.memory.rom.code.length;
         let allowed: bool8 = board.memory.ram.base == 0u64 && ordinary(board, address);
-        transition allowed {
-            true -> |pc|::fetch_word(@board.memory.ram.data_bytes[..], address, value),
-            false -> false
+        transition {
+            allowed -> |pc|::fetch_word(@board.memory.ram.data_bytes[..], address, value),
+            address >= base && address < TOP && !board.memory.mask_a20 -> |pc|::fetch_word(board.memory.rom.code, address -% base, value),
+            _ -> false
         }
     }
 
@@ -715,7 +1031,8 @@ public Code<'m> satisfies |cpu|::CodeMemory<System<'m>> {
         let ram: u64 = address -% board.memory.ram.base;
         let offset: u64 = address -% (TOP -% board.memory.rom.code.length);
         let result: bool8 = match {
-            ordinary(board, address) && address >= board.memory.ram.base -> |pc|::fetch_word(@board.memory.ram.data_bytes[..], ram, value),
+            (ordinary(board, address) && address >= board.memory.ram.base) || conventional(board, address) ->
+                |pc|::fetch_word(@board.memory.ram.data_bytes[..], ram, value),
             high(board, address) -> |pc|::fetch_word(@board.memory.ram.data_bytes[..], address -% (TOP - |physical|::LOW_END), value),
             address >= TOP - |flash|::MAX_SIZE && address < TOP && address >= code_base(board) -> |pc|::fetch_word(board.memory.rom.code, offset, value),
             _ -> false
@@ -1199,7 +1516,7 @@ public machine advance<'m>(
             board.processor.code_cache.ram_end = TOP;
         },
         false -> {
-            board.processor.code_cache.ram_start = 0x100000u64;
+            board.processor.code_cache.ram_start = 0u64;
             board.processor.code_cache.ram_end = match system.memory.ram.base == 0u64 && !system.memory.mask_a20 {
                 true -> ram_window(@system.video, system.memory.ram.data_bytes.length),
                 false -> 0u64
@@ -1393,9 +1710,172 @@ public machine active_cached<'m>(
         false -> 1u64
     };
     let pic: bool8 = system.cores.active == 0u8 && |ports|::interrupt(@board.devices);
-    transition window < limit {
-        true -> issue(board, system, pic, window, 0u64, extra),
-        false -> issue(board, system, pic, limit, 0u64, extra)
+    let grant: |cpu|::IndexedWindow = match limit >= 128u64 && limit > window && extra.length != 0u64 && !pic && (|cpu|::register_candidate(@board.processor)
+            || board.processor.rep_progress || |cpu|::read_candidate(@board.processor) || |cpu|::indexed_candidate(@board.processor, @extra[..])) {
+        true -> quiet_slice(board, system, limit, extra),
+        false -> |cpu|::IndexedWindow { .. }
+    };
+    // A normal short window fills the TLB on the new page. Try to
+    // leave RIP at the loop head for the next grant. The hint can
+    // only shorten this window and never skips normal dispatch.
+    let aligned: u64 = match grant.trip > 0u64 && grant.trip <= window {
+        true -> window -% (window % grant.trip),
+        false -> window
+    };
+    transition {
+        grant.steps != 0u64 -> |pc|::Advance { event: |pc|::Event::Continue, steps: grant.steps },
+        aligned > 0u64 && aligned < limit -> issue(board, system, pic, aligned, 0u64, extra),
+        _ -> issue(board, system, pic, limit, 0u64, extra)
+    }
+}
+
+// The normal scheduler handles the clock that could signal either
+// controller. The LAPIC decrements at most once per processor clock.
+public machine quiet_timers<'m>(
+    system: @System<'m>,
+    clocks: u64
+) -> bool8
+    reaches none
+{
+    (system.local.current == 0u32 || (system.local.current as u64) > clocks) && |hpet|::quiet(@system.timer, clocks, system.pit_shift)
+}
+
+// Caller must synchronize interrupt sources and clip to external events.
+// Only register work or validated ordinary RAM can use this interval.
+// Count additional processor clocks, excluding any already charged.
+public machine quiet_clocks<'m>(
+    board: @|pc|::Pc,
+    system: @System<'m>,
+    clocks: u64
+) -> bool8
+    reaches none
+{
+    let elapsed_pit: u64 = (elapsed(board, system) +% clocks) / period(system);
+    clocks <= 16384u64 && elapsed_pit > 0u64 && !system.cores.dual && quiet_timers(system, clocks) && !system.local.nmi_pending && system.local.requested == 0u8
+        && system.io.ready == 0u32 && !system.sata_dirty && !system.audio_dirty && !system.network.resample && (system.ac97.pcm.control & 1u32) == 0u32
+        && (system.audio.gctl & 1u32) == 0u32 && (system.usb.host.command & 1u16) == 0u16 && board.devices.com1.count == 0u64 && board.processor.code_cache.ram_start == 0u64
+        && later(|pit|::until_irq0(@board.devices.pit), elapsed_pit) && later(|ports|::rtc_deadline(@board.devices), elapsed_pit) && later(
+        |pc|::sci_deadline(board),
+        elapsed_pit
+    )
+
+    machine later(
+        deadline: u64,
+        ticks: u64
+    ) -> bool8
+        reaches none
+    {
+        deadline == 0u64 || deadline > ticks
+    }
+}
+
+// Settle only the clocks actually used from a quiet interval. A shorter
+// run may finish before the first tick or on the final loop branch.
+public machine settle_clocks<'m>(
+    board: @mutable |pc|::Pc,
+    system: @mutable System<'m>,
+    clocks: u64
+)
+    reaches none
+{
+    let ratio: u64 = period(@$system);
+    let total: u64 = elapsed(@$board, @$system) +% clocks;
+    let ticks: u64 = total / ratio;
+    |lapic|::tick(@mutable system.local, clocks);
+    |hpet|::advance(@mutable system.timer, clocks, system.pit_shift);
+    match ticks > 0u64 {
+        true -> tick(board, system, ticks),
+        false -> {}
+    };
+    set_elapsed(board, system, total & (ratio -% 1u64));
+}
+
+machine quiet_slice<'m>(
+    board: @mutable |pc|::Pc,
+    system: @mutable System<'m>,
+    limit: u64,
+    extra: @mutable [|code_cache|::Entry]
+) -> |cpu|::IndexedWindow
+    reaches none
+{
+    let cap: u64 = match limit > 4096u64 {
+        true -> 4096u64,
+        false -> limit
+    };
+    let clocks: u64 = match {
+        cap >= 128u64 && quiet_clocks(@$board, @$system, cap - 1u64) -> cap,
+        cap > 1024u64 && quiet_clocks(@$board, @$system, 1023u64) -> 1024u64,
+        _ -> 0u64
+    };
+    let quiet: bool8 = clocks > 0u64;
+    let grant: |cpu|::IndexedWindow = match quiet {
+        true -> {
+            board.processor.cr8 = system.local.tpr >> 4u8;
+            system.deferred = 1u64;
+            let success: |cpu|::IndexedWindow = match {
+                board.processor.rep_progress ->
+                    |cpu|::IndexedWindow {
+                        steps: |cpu|::try_repeat_window::<System<'m>, BankedRam::<'m>, Clock::<'m>>(@mutable board.processor, system, clocks),
+                        ..
+                    },
+                |cpu|::try_register_window::<System<'m>, BankedRam::<'m>, Clock::<'m>>(@mutable board.processor, system, clocks) ->
+                    |cpu|::IndexedWindow { steps: clocks, .. },
+                clocks > 0u64 && |cpu|::read_candidate(@board.processor) ->
+                    |cpu|::IndexedWindow {
+                        steps: |cpu|::try_read_window::<System<'m>, SystemBus::<'m>, BankedRam::<'m>, Clock::<'m>>(
+                            @mutable board.processor,
+                            system,
+                            clocks,
+                            extra
+                        ),
+                        ..
+                    },
+                _ -> |cpu|::try_indexed_window::<System<'m>,
+                BankedRam::<'m>, Clock::<'m>>(@mutable board.processor, system, @extra[..], clocks)
+            };
+            system.deferred = 0u64;
+            success
+        },
+        false -> |cpu|::IndexedWindow { .. }
+    };
+    let issued: u64 = grant.steps;
+    match issued > 0u64 {
+        true -> settle_clocks(board, system, issued - 1u64),
+        false -> {}
+    };
+    grant
+}
+
+// Called after advance and synchronize, before the active CPU executes
+// unpaged code. No PIC request may be pending, even if IF is clear
+// (a guest STI could expose it). Stop before the low phase wraps.
+// The timers are stopped, so deferred stays at one until MMIO cancels
+// the window via settle. Each port exit returns to normal dispatch.
+public machine bootstrap_budget<'m>(
+    board: @|pc|::Pc,
+    system: @mutable System<'m>,
+    limit: u64
+) -> u64
+    requires limit > 0u64
+    ensures result > 0u64 && result <= limit && result <= 64u64
+    reaches none
+{
+    // In SMP the caller already caps limit at the remaining quantum.
+    // Neither LAPIC may change state before returning to the scheduler.
+    let peer: bool8 = !system.cores.dual || (system.cores.peer.current == 0u32 && system.cores.peer.requested == 0u8 && !system.cores.peer.nmi_pending
+        && system.cores.signal in |cluster|::Signal::None);
+    let quiet: bool8 = limit > 1u64 && peer && board.phase < 63u8 && !system.timer.enabled && system.local.current == 0u32 && !system.local.nmi_pending
+        && system.local.requested == 0u8 && system.io.ready == 0u32 && !|ports|::interrupt(@board.devices);
+    let room: u64 = 64u64 -% (board.phase as u64);
+    system.deferred = match quiet {
+        true -> 1u64,
+        false -> 0u64
+    };
+    transition {
+        !quiet -> 1u64,
+        room > 0u64 && room <= 64u64 && room < limit -> room,
+        limit <= 64u64 -> limit,
+        _ -> 1u64
     }
 }
 
@@ -1436,6 +1916,46 @@ public machine idle_slice<'m>(
     clocks
 }
 
+// Retain an existing quiet grant across short RAM windows. Silicon
+// rechecks the fetch context and the live instruction bytes at each
+// window entry. Any controller observation settles the grant. Leave
+// the last single attempt and all pending events to issue().
+machine ram_windows<'m>(
+    board: @mutable |pc|::Pc,
+    system: @mutable System<'m>,
+    extra: @mutable [|code_cache|::Entry],
+    limit: u64,
+    used: u64
+) -> |cpu|::Window
+    requires used < limit
+    ensures result.steps > 0u64 && result.steps <= limit
+    terminates by limit - used
+    reaches none
+{
+    let before: u64 = board.processor.cr8_writes;
+    let window: |cpu|::Window = |cpu|::run_clocked_cached::<System<'m>, SystemBus::<'m>, BankedRam::<'m>, Clock::<'m>>(
+        @mutable board.processor,
+        system,
+        limit - used,
+        true,
+        extra
+    );
+    let total: u64 = used + window.steps;
+    let more: bool8 = limit - total > 1u64 && window.reason in |cpu|::Exit::Budget && system.deferred == total && system.local.requested == 0u8
+        && !system.local.nmi_pending && system.io.ready == 0u32 && system.cores.signal in |cluster|::Signal::None && !system.sata_dirty && !system.audio_dirty
+        && !system.network.resample && board.processor.cr8_writes == before && (system.local.tpr >> 4u8) == board.processor.cr8;
+    match more {
+        true -> {
+            system.deferred = total +% 1u64;
+        },
+        false -> {}
+    };
+    transition {
+        more && total > used && total < limit -> ram_windows(board, system, extra, limit, total),
+        _ -> |cpu|::Window { reason: window.reason, steps: total }
+    }
+}
+
 machine issue<'m>(
     board: @mutable |pc|::Pc,
     system: @mutable System<'m>,
@@ -1470,11 +1990,7 @@ machine issue<'m>(
     // per further attempt. A pending vector requires normal arbitration.
     let limit: u64 = budget - done;
     system.deferred = match limit >= 2u64 && !pic && !system.local.nmi_pending && !system.sata_dirty && system.local.requested == 0u8 && system.io.ready == 0u32
-            && (system.local.current == 0u32 || (system.local.current as u64) >= limit) && (!system.timer.enabled || |hpet|::quiet(
-            @system.timer,
-            limit -% 1u64,
-            system.pit_shift
-        )) {
+            && quiet_timers(@$system, limit - 1u64) {
         true -> 1u64,
         false -> 0u64
     };
@@ -1498,8 +2014,8 @@ machine issue<'m>(
             |cpu|::Window { reason: exit, steps: 1u64 }
         },
         // Only the RAM window shares a code/data view.
-        board.processor.code_cache.ram_start == 0x100000u64 -> |cpu|::run_clocked_cached::<System<'m>,
-        SystemBus::<'m>, BankedRam::<'m>, Clock::<'m>>(@mutable board.processor, system, budget - done, true, extra), _ -> |cpu|::run_clocked_split::<System<'m>,
+        board.processor.code_cache.ram_start == 0u64 -> ram_windows(board, system, extra, budget - done, 0u64),
+        _ -> |cpu|::run_clocked_split::<System<'m>,
         SystemBus::<'m>, HighCode::<'m>, FlashData::<'m>, Clock::<'m>>(@mutable board.processor, system, budget - done, extra)
     };
     let reason: |cpu|::Exit = window.reason;
@@ -1668,4 +2184,99 @@ public machine wake<'m>(
         }
     };
     elapsed
+}
+
+// Only the plain IDE profile has exclusive port ownership here.
+// Require the IRQ pins to be quiet and leave the word ending DRQ to
+// the ordinary bus. The CPU guarantees a single-page destination,
+// disjoint from its instruction, in the current bootstrap grant.
+public machine input_words<'m>(
+    board: @|pc|::Pc,
+    system: @mutable System<'m>,
+    port: u16,
+    address: u64,
+    size: u64
+) -> bool8
+    reaches none
+{
+    let last: u64 = address +% size -% 8u64;
+    let plain: bool8 = system.deferred != 0u64 && system.memory.ram.base == 0u64 && !system.cores.dual && !system.audio.present && !system.ac97.present
+        && !system.sata.present && !system.optical.present && !system.express.present && !system.network.wired.present && system.network.device.bar == 0u32
+        && system.virtio.bar == 0u32 && system.usb.bar == 0u32;
+    plain && size >= 8u64 && size <= 64u64 && (address & 4095u64) +% size <= 4096u64 && ((conventional(@$system, address) && conventional(@$system, last))
+        || (ordinary(@$system, address) && ordinary(@$system, last))) && (|pic|::asserted(@board.devices.pic) & 0xc000u32) == 0u32 && !|ide|::interrupt(@system.disk)
+        && !|ide|::secondary_interrupt(@system.disk) && |ide|::read_words(@mutable system.disk, port, system.memory.ram.data_bytes, address, size)
+}
+
+// The CPU proved that a descending transfer can read all eight bytes
+// before the first write. Reject every non-RAM mapping on either side.
+public machine bootstrap_copy<'m>(
+    system: @mutable System<'m>,
+    source: u64,
+    destination: u64,
+    last: @mutable u8
+) -> bool8
+    reaches none
+{
+    let size: u64 = system.memory.ram.data_bytes.length;
+    let safe: bool8 = system.deferred != 0u64 && system.memory.ram.base == 0u64 && !system.memory.mask_a20 && !system.cores.dual && (ordinary(@$system, source)
+        || conventional(@$system, source)) && (ordinary(@$system, destination) || conventional(@$system, destination));
+    let moved: bool8 = match safe && source <= size && size - source >= 8u64 && destination <= size && size - destination >= 8u64 {
+        true -> {
+            let value: u64 = |bytes|::load_u64_le(@system.memory.ram.data_bytes[..], source);
+            |bytes|::store_u64_le(system.memory.ram.data_bytes, destination, value);
+            $last = (value & 255u64) as u8;
+            true
+        },
+        false -> false
+    };
+    moved
+}
+
+// The entire frame must be contiguous low RAM below both movable VGA BARs.
+public machine bootstrap_page<'m>(
+    system: @System<'m>,
+    frame: u64
+) -> bool8
+    reaches none
+{
+    (frame & 4095u64) == 0u64 && frame >= 0x100000u64 && frame <= 0xffff_f000u64 && system.memory.ram.base == 0u64 && !system.cores.dual && ordinary(
+        system,
+        frame +% 4088u64
+    )
+}
+
+// Called only inside a reserved, side-effect-free clock interval.
+// One page stays inside a single PAM region. A movable video BAR may
+// invalidate either end of a conventional or shadow-RAM span.
+public machine bootstrap_fill<'m>(
+    system: @mutable System<'m>,
+    address: u64,
+    count: u64,
+    value: u8
+) -> bool8
+    reaches none
+{
+    let end: u64 = address +% count;
+    let safe: bool8 = count >= 8u64 && count <= 4096u64 && (address ^ (end -% 1u64)) < 4096u64 && system.memory.ram.base == 0u64 && !system.memory.mask_a20
+        && !system.cores.dual && writable(@$system, address) && writable(@$system, end -% 8u64);
+    let ok: bool8 = safe && address < end && end <= system.memory.ram.data_bytes.length;
+    match ok && address < end && end <= system.memory.ram.data_bytes.length {
+        true -> |slice|::fill_bytes(@mutable system.memory.ram.data_bytes[address..end], value),
+        false -> {}
+    };
+    ok
+
+    machine writable(
+        system: @System<'m>,
+        address: u64
+    ) -> bool8
+        reaches none
+    {
+        ordinary(system, address) || conventional(system, address) || (|physical|::writable_shadow_word(@system.memory, address) && !|vga|::claims(
+            @system.video,
+            address,
+            8u8
+        ))
+    }
 }

@@ -1,0 +1,709 @@
+use jit_host.omg;
+use native_read.omg as reads;
+use oracle.omg;
+use {silicon_x86_translate}/catalog.omg;
+use {silicon_x86_translate}/jit.omg;
+use {silicon_x86}/cpu.omg;
+use {osemu_devices}/ports.omg;
+use {osemu_timeline}/schedule.omg;
+use compile.omg;
+use imports.omg;
+use live.omg;
+use paged.omg;
+use {osemu_pc}/pc.omg;
+use {osemu_pc}/platform.omg as cold;
+use {osemu_pc}/assembly.omg;
+use {osemu_pc_host}/boot.omg;
+use {osemu_pc_host}/checkpoint.omg;
+use {silicon_x86}/memory/code_cache.omg;
+use {silicon_x86_reset}/reset.omg;
+use {omega}/language/core/collections/slice.omg;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/time/time_host.omg;
+use {system}/time/time.omg;
+use {system}/virtual_memory/pages.omg;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {omega}/language/core/authority/process_authority.omg as proc;
+use {omega}/language/core/authority/filesystem_authority.omg as access;
+use {omega}/language/core/process/program_launch.omg as launch;
+use {omega}/language/core/authority/native_execution_authority.omg as native;
+use {omega}/language/core/memory/unsafe.omg;
+use {silicon_execution}/source_writer.omg as writer;
+use {osemu_vga}/vga.omg;
+
+public machine field(
+    name: @[u8],
+    value: u64
+)
+    reaches |proc|::StandardError
+{
+    mutable digits: [u8; 20];
+    let count: u64 = |writer|::append_dec_u64(@mutable digits[..], 0u64, value);
+    |stderr|::ErrorConsole::write(name);
+    |stderr|::ErrorConsole::write_line(@digits[..count]);
+}
+
+public data Timeline {
+    read_dialog: bool8;
+    direct: bool8;
+    prebuilt: bool8;
+    profile: bool8;
+    interactive: bool8;
+    replied: bool8;
+    exit_code: i32;
+    plan: |schedule|::Plan;
+    recent: u64;
+    visits: [u64; 256];
+    seen: [bool8; 256];
+}
+
+// Keep the same last five COM1 bytes as the normal OSFC runner.
+public machine observe(
+    line: @mutable Timeline,
+    event: |pc|::Event
+) -> bool8
+    reaches |proc|::StandardError
+{
+    match event {
+        |pc|::Event::Transmit { byte } -> {
+            line.recent = ((line.recent <<% 8u64) | (byte as u64)) & 0xffffffffffu64;
+            |stderr|::ErrorConsole::write_byte(byte as i32);
+        },
+        |pc|::Event::Debug { debug_byte } -> |stderr|::ErrorConsole::write_byte(debug_byte as i32),
+        _ -> {}
+    };
+    event in |pc|::Event::Continue || event in |pc|::Event::Transmit || event in |pc|::Event::Debug
+}
+
+// Deliver at the same attempted-step boundary as the reset runner.
+// A failed input cancels the run instead of silently skipping the event.
+machine allowance(
+    plan: @mutable |schedule|::Plan,
+    board: @mutable |pc|::Pc,
+    left: u64
+) -> u64
+    reaches none
+{
+    let ok: bool8 = left != plan.remaining || |schedule|::deliver(plan, board);
+    transition ok && left > plan.remaining {
+        true -> left - plan.remaining,
+        false -> 0u64
+    }
+}
+
+// Execute firmware in place, using the normal reset-to-long-mode handoff.
+// Stop immediately before executing the first recurring eligible block.
+machine discover<'m>(
+    state: @mutable |reset|::State,
+    board: @mutable |pc|::Pc,
+    system: @mutable |cold|::System<'m>,
+    program: @mutable |live|::Program,
+    line: @mutable Timeline,
+    left: u64
+) -> bool8
+    requires left > 0u64
+    terminates by left
+    reaches |proc|::StandardError
+{
+    let room: u64 = allowance(@mutable line.plan, board, left);
+    let ip: u64 = board.processor.rip;
+    let key: u64 = ip & 255u64;
+    let repeated: bool8 = state.long_mode && line.seen[key] && line.visits[key] == ip;
+    let found: bool8 = repeated && |paged|::promote(@$board, @$system, program, room);
+    match state.long_mode {
+        true -> {
+            line.visits[key] = ip;
+            line.seen[key] = true;
+        },
+        false -> {}
+    };
+    let budget: u64 = match state.long_mode {
+        true -> 1u64,
+        false -> room
+    };
+    mutable empty: [|code_cache|::Entry; 1];
+    let used: u64 = match {
+        found || room == 0u64 -> 0u64,
+        _ -> {
+            let ran: |pc|::Advance = |boot|::issue(state, board, system, budget, @mutable empty[..0]);
+            match observe(line, ran.event) {
+                true -> ran.steps,
+                false -> 0u64
+            }
+        }
+    };
+    program.steps = program.steps +% used;
+    transition {
+        found -> true,
+        used > 0u64 && used < left -> discover(state, board, system, program, line, left - used),
+        _ -> false
+    }
+}
+
+// Match the benchmark's port width and require a real guest exit.
+public machine verdict(
+    event: |pc|::Event
+) -> i32
+    reaches none
+{
+    let result: i32 = match event {
+        |pc|::Event::Stop { reason } ->
+            match reason {
+                |cpu|::Exit::Out { port, width, value } ->
+                    match {
+                        port == 244u16 && width == 1u8 && value == 16u32 -> 33i32,
+                        port == 244u16 && width == 1u8 && value == 17u32 -> 35i32,
+                        _ -> 0i32
+                    },
+                _ -> 0i32
+            },
+        _ -> 0i32
+    };
+    result
+}
+
+machine exchange(
+    line: @mutable Timeline,
+    board: @mutable |pc|::Pc,
+    event: |pc|::Event
+) -> bool8
+    blocks?
+    terminates?
+    reaches |proc|::StandardInput + |proc|::StandardOutput + |proc|::StandardError
+{
+    mutable answer: [u8; 1];
+    let ok: bool8 = match event {
+        |pc|::Event::Transmit { byte } -> {
+            |console|::Console::write_byte(byte as i32);
+            let sent: bool8 = match line.replied {
+                true -> true,
+                false ->
+                    match blocks? |console|::Console::read_stdin_bytes(@mutable answer[..]) {
+                        |fs|::IoResult::Ok { count } -> count == 1u64 && |ports|::receive(@mutable board.devices, answer[0]),
+                        _ -> false
+                    }
+            };
+            line.replied = sent;
+            sent
+        },
+        _ -> {
+            let keep: bool8 = event in |pc|::Event::Continue || event in |pc|::Event::Debug;
+            line.exit_code = verdict(event);
+            keep
+        }
+    };
+    ok
+}
+
+// Both translators share the same interpreter fallback, including
+// all device interaction. Stop before committing any native effects.
+machine seek<'m>(
+    state: @mutable |reset|::State,
+    board: @mutable |pc|::Pc,
+    system: @mutable |cold|::System<'m>,
+    program: @mutable |live|::Program,
+    line: @mutable Timeline,
+    left: u64
+) -> |paged|::Ticket
+    requires left > 0u64
+    blocks?
+    terminates?
+    reaches |proc|::StandardOutput + |proc|::StandardInput + |proc|::StandardError
+{
+    let room: u64 = allowance(@mutable line.plan, board, left);
+    let ticket: |paged|::Ticket = match state.long_mode && board.processor.rip == program.table.rows[0].ip && room > 0u64 {
+        true -> |paged|::authorize(@$board, @$system, @program.table.rows[0], room),
+        false -> |paged|::Ticket { .. }
+    };
+    let used: u64 = match room > 0u64 && ticket.budget == 0u64 {
+        true -> {
+            mutable empty: [|code_cache|::Entry; 1];
+            let ran: |pc|::Advance = |boot|::issue(state, board, system, 1u64, @mutable empty[..0]);
+            let ok: bool8 = match line.interactive {
+                true -> blocks? exchange(line, board, ran.event),
+                false -> observe(line, ran.event)
+            };
+            match ok {
+                true -> ran.steps,
+                false -> 0u64
+            }
+        },
+        false -> 0u64
+    };
+    program.steps = program.steps +% used;
+    transition used > 0u64 && used < left {
+        true -> blocks? seek(state, board, system, program, line, left - used),
+        false -> ticket
+    }
+}
+
+machine settle<'m>(
+    board: @mutable |pc|::Pc,
+    system: @mutable |cold|::System<'m>,
+    program: @mutable |live|::Program,
+    n: u64
+)
+    reaches none
+{
+    |cold|::settle_clocks(board, system, n);
+    program.hits = program.hits +% 1u64;
+    program.native_steps = program.native_steps +% n;
+    program.steps = program.steps +% n;
+}
+
+machine run_jit<'m>(
+    state: @mutable |reset|::State,
+    entry: @|jit_host|::Symbol in |jit_host|::Entry::Mapped,
+    counter: u64,
+    board: @mutable |pc|::Pc,
+    system: @mutable |cold|::System<'m>,
+    program: @mutable |live|::Program,
+    line: @mutable Timeline,
+    limit: u64
+) -> bool8
+    blocks?
+    terminates?
+    reaches |proc|::StandardOutput + |proc|::StandardInput + |unsafe|::ForeignCodeExecution + |proc|::StandardError
+{
+    let ticket: |paged|::Ticket = match program.steps < limit {
+        true -> blocks? seek(state, board, system, program, line, limit - program.steps),
+        false -> |paged|::Ticket { .. }
+    };
+    let n: u64 = match ticket.budget > 0u64 && ticket.width == 0u64 {
+        true ->
+            |jit_host|::issue(entry, @mutable board.processor, counter, program.table.rows[0].length, program.table.rows[0].count, ticket.branch, ticket.budget),
+        false -> 0u64
+    };
+    match n > 0u64 {
+        true -> settle(board, system, program, n),
+        false -> {}
+    };
+    transition n > 0u64 && program.steps < limit {
+        true -> blocks? run_jit(state, entry, counter, board, system, program, line, limit),
+        false -> program.steps == limit && program.native_steps > 0u64
+    }
+}
+
+machine dispatch_jit<'m>(
+    state: @mutable |reset|::State,
+    board: @mutable |pc|::Pc,
+    system: @mutable |cold|::System<'m>,
+    program: @mutable |live|::Program,
+    line: @mutable Timeline,
+    limit: u64
+) -> i32
+    blocks?
+    terminates?
+    reaches |proc|::StandardOutput + |proc|::StandardInput + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad + |time_host|::TimeHost + |proc|::StandardError + |vm|::OsPageMemory
+{
+    let start: |time|::Instant = |time|::instant_now();
+    let row: @|catalog|::Block = @program.table.rows[0];
+    let length: u64 = row.length;
+    let valid: bool8 = program.table.size == 1u64 && row.load_width == 0u8 && !row.store && row.count >= 2u64 && length > 0u64 && length <= 64u64;
+    let status: i32 = match valid && length <= 64u64 {
+        true -> {
+            mutable check: |oracle|::Board = |oracle|::Board { bytes: row.bytes, .. };
+            let counter: u64 = |jit|::counter(@check.bytes[..length]);
+            mutable timing: |jit_host|::Timing = |jit_host|::Timing { .. };
+            let entry: |jit_host|::Symbol in |jit_host|::Entry::Mapped = |jit_host|::Pages::allocate(0u64, 4096u64, 3i32, 34i32, -1i32, 0u64);
+            let base: u64 = entry.target as u64;
+            match base == 0xffffffffffffffffu64 {
+                true -> 16i32,
+                false -> {
+                    let ready: i32 = |jit_host|::publish(@entry, @mutable check, length, row.count, @mutable timing, start);
+                    field("translation and mapping ns ", timing.publish);
+                    field("verification ns ", timing.checks);
+                    let result: i32 = match ready == 0i32 {
+                        true -> {
+                            let at_limit: bool8 = blocks? run_jit(state, @entry, counter, board, system, program, line, limit);
+                            match {
+                                line.interactive && line.replied && line.exit_code != 0i32 && program.native_steps > 0u64 -> line.exit_code,
+                                !line.interactive && at_limit -> 0i32,
+                                _ -> 15i32
+                            }
+                        },
+                        false -> ready
+                    };
+                    match |jit_host|::Pages::release(base, 4096u64) == 0i32 {
+                        true -> result,
+                        false -> 9i32
+                    }
+                }
+            }
+        },
+        false -> 2i32
+    };
+    status
+}
+
+machine continue_run<'m>(
+    state: @mutable |reset|::State,
+    entry: @|imports|::Symbol in |imports|::Entry::Loaded,
+    board: @mutable |pc|::Pc,
+    system: @mutable |cold|::System<'m>,
+    program: @mutable |live|::Program,
+    line: @mutable Timeline,
+    left: u64
+) -> bool8
+    requires left > 0u64
+    blocks?
+    terminates?
+    reaches |proc|::StandardOutput + |proc|::StandardInput + |unsafe|::ForeignCodeExecution + |proc|::StandardError
+{
+    let limit: u64 = program.steps +% left;
+    let ticket: |paged|::Ticket = blocks? seek(state, board, system, program, line, left);
+    let start: u64 = ticket.destination;
+    let end: u64 = start +% ticket.width;
+    let used: u64 = match {
+        end < start || end > system.memory.ram.data_bytes.length -> 0u64,
+        ticket.budget > 0u64 && start <= end && end <= system.memory.ram.data_bytes.length -> {
+            let n: u64 = |imports|::native_step(
+                entry,
+                board,
+                0u64,
+                program.table.rows[0].length,
+                program.table.rows[0].count,
+                ticket.branch,
+                ticket.budget,
+                ticket.loaded,
+                @mutable system.memory.ram.data_bytes[start..end]
+            );
+            settle(board, system, program, n);
+            n
+        },
+        _ -> 0u64
+    };
+    transition {
+        program.steps == limit -> program.native_steps > 0u64,
+        used > 0u64 && program.steps < limit -> blocks? continue_run(state, entry, board, system, program, line, limit - program.steps),
+        _ -> false
+    }
+}
+
+machine dispatch<'m>(
+    state: @mutable |reset|::State,
+    board: @mutable |pc|::Pc,
+    system: @mutable |cold|::System<'m>,
+    program: @mutable |live|::Program,
+    line: @mutable Timeline,
+    limit: u64
+) -> i32
+    blocks?
+    terminates?
+    reaches |proc|::StandardOutput + |proc|::StandardInput + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad + |time_host|::TimeHost + |proc|::StandardError
+{
+    let path: [u8; 29] = "./job/image/libtranslated.so\0";
+    let handle: u64 = |imports|::Loader::load(@path[0], 2i32);
+    let status: i32 = match handle != 0u64 {
+        true -> {
+            // Cold mode leaves direct-entry replay disabled. The normal
+            // seeded CPU comparisons still gate the projected entry.
+            let check: i32 = match program.table.size == 1u64 && |imports|::matches(@program.table.rows[0], handle) {
+                true -> |imports|::compare(program, handle),
+                false -> 18i32
+            };
+            let name: [u8; 18] = "translated_run_v5\0";
+            let fast: |imports|::Symbol in |imports|::Entry::Loaded = |imports|::Loader::lookup(handle, @name[0]);
+            let left: u64 = limit -% program.steps;
+            let start: |time|::Instant = |time|::instant_now();
+            let result: i32 = match {
+                check != 0i32 -> check,
+                fast.target == (0 as address) -> 6i32,
+                left > 0u64 -> {
+                    let at_limit: bool8 = blocks? continue_run(state, @fast, board, system, program, line, left);
+                    match {
+                        line.interactive && line.replied && line.exit_code != 0i32 && program.native_steps > 0u64 -> line.exit_code,
+                        !line.interactive && at_limit -> 0i32,
+                        _ -> 15i32
+                    }
+                },
+                _ -> 15i32
+            };
+            let end: |time|::Instant = |time|::instant_now();
+            let elapsed: |time|::Duration = |time|::instant_duration_since(@end, start);
+            field("execution ns ", elapsed.seconds *% 1000000000u64 +% (elapsed.subsecond_nanoseconds as u64));
+            let closed: i32 = |imports|::Loader::unload(handle);
+            match closed == 0i32 {
+                true -> result,
+                false -> 9i32
+            }
+        },
+        false -> 5i32
+    };
+    status
+}
+
+machine machine_run(
+    rom: @[u8],
+    ram: @mutable [u8],
+    vram: @mutable [u8],
+    line: @mutable Timeline,
+    program: @mutable |live|::Program
+) -> i32
+    blocks?
+    terminates?
+    reaches |proc|::StandardInput + |proc|::StandardError + |proc|::StandardOutput + |vm|::OsPageMemory + |time_host|::TimeHost + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |access|::FilesystemMetadataQuery + |launch|::ProgramLaunch + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad
+{
+    mutable vars: [u8; 4096];
+    |slice|::fill_bytes(@mutable vars[..], 0xffu8);
+    mutable media: [u8; 1];
+    mutable secondary: [u8; 1];
+    mutable system: |cold|::System = |assembly|::bind(
+        |assembly|::Profile { .. },
+        rom,
+        @mutable vars[..],
+        ram,
+        vram,
+        @mutable media[..0],
+        "",
+        @mutable secondary[..0]
+    );
+    mutable board: |pc|::Pc = match line.profile || line.interactive {
+        true -> |pc|::power_on_with_ram(128u64),
+        false -> |pc|::power_on_with_ram(64u64)
+    };
+    mutable state: |reset|::State = |reset|::create();
+    let limit: u64 = line.plan.limit;
+    let configured: bool8 = |boot|::configure(@mutable state, @mutable board, system.memory.ram.data_bytes.length, false, false, 0u64, false);
+    let found: bool8 = configured && !line.interactive && limit > 0u64 && discover(@mutable state, @mutable board, @mutable system, program, line, limit);
+    let built: i32 = match {
+        configured && line.interactive -> 0i32,
+        found -> {
+            field("promotion step ", program.steps);
+            field("linear RIP ", board.processor.rip);
+            field("physical fetch ", |paged|::fetch(@board, @system));
+            match line.direct {
+                true -> 0i32,
+                false -> blocks? |compile|::translate(@program.table, line.prebuilt)
+            }
+        },
+        _ -> 10i32
+    };
+    let status: i32 = match built == 0i32 && !line.profile {
+        true ->
+            match {
+                line.read_dialog -> blocks? dispatch_reads(@mutable state, @mutable board, @mutable system, program, line, limit),
+                line.direct -> blocks? dispatch_jit(@mutable state, @mutable board, @mutable system, program, line, limit),
+                _ -> blocks? dispatch(@mutable state, @mutable board, @mutable system, program, line, limit)
+            },
+        false -> built
+    };
+    field("native calls ", program.hits);
+    field("native steps ", program.native_steps);
+    field("total steps ", program.steps);
+    let result: i32 = match {
+        line.profile || status != 0i32 -> status,
+        program.steps != limit -> 15i32,
+        _ -> |checkpoint|::emit(@board, @system, limit, line.recent)
+    };
+    result
+}
+
+machine ingest(
+    prefix: @mutable [u8],
+    framed: bool8,
+    at: u64
+) -> u64
+    requires at < prefix.length
+    blocks?
+    terminates?
+    reaches |proc|::StandardInput
+{
+    let n: u64 = match blocks? |console|::Console::read_stdin_bytes(@mutable prefix[at..]) {
+        |fs|::IoResult::Ok { count } -> count,
+        _ -> 0xffffffffffffffffu64
+    };
+    transition {
+        n == 0u64 && !framed -> at,
+        n == 0u64 -> 0u64,
+        framed && n == prefix.length - at -> prefix.length,
+        n >= prefix.length - at -> 0u64,
+        _ -> blocks? ingest(prefix, framed, at + n)
+    }
+}
+
+public machine run(
+    text: @[u8],
+    paired: bool8,
+    prebuilt: bool8,
+    direct: bool8
+) -> i32
+    blocks?
+    terminates?
+    reaches |proc|::StandardInput + |proc|::StandardError + |proc|::StandardOutput + |vm|::OsPageMemory + |time_host|::TimeHost + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |access|::FilesystemMetadataQuery + |launch|::ProgramLaunch + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad
+{
+    mutable line: Timeline = Timeline { direct: direct, profile: paired, prebuilt: prebuilt, .. };
+    mutable program: |live|::Program = |live|::Program { .. };
+    let valid: bool8 = |schedule|::parse(text, @mutable line.plan);
+    let result: i32 = match |pages|::allocate_bytes(8388608u64) {
+        |pages|::ZeroedAllocation::<u8>::Failed -> 16i32,
+        |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
+            mutable code: |pages|::PageBuffer<u8> = move storage;
+            let bytes: @mutable [u8] = |pages|::as_mut_slice::<u8>(@mutable code);
+            let n: u64 = match valid && bytes.length > 0u64 {
+                true ->
+                    match paired && bytes.length >= 65536u64 {
+                        true -> blocks? ingest(@mutable bytes[..65536], true, 0u64),
+                        false -> blocks? ingest(bytes, paired, 0u64)
+                    },
+                false -> 0u64
+            };
+            let rc: i32 = match n > 0u64 && n <= bytes.length && n <= 8384512u64 && (n & 4095u64) == 0u64 {
+                true -> {
+                    let first: i32 = blocks? allocate(@bytes[..n], @mutable line, @mutable program);
+                    match paired && first == 0i32 {
+                        true -> {
+                            // Retain only the compiled catalog across boots.
+                            program.steps = 0u64;
+                            mutable fresh: Timeline = Timeline { direct: direct, interactive: true, .. };
+                            fresh.plan.limit = line.plan.limit;
+                            blocks? allocate(@bytes[..n], @mutable fresh, @mutable program)
+                        },
+                        false -> first
+                    }
+                },
+                false -> 1i32
+            };
+            |pages|::release_plain::<u8>(move code);
+            rc
+        }
+    };
+    result
+}
+
+machine allocate(
+    code: @[u8],
+    line: @mutable Timeline,
+    program: @mutable |live|::Program
+) -> i32
+    blocks?
+    terminates?
+    reaches |proc|::StandardInput + |proc|::StandardError + |proc|::StandardOutput + |vm|::OsPageMemory + |time_host|::TimeHost + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |access|::FilesystemMetadataQuery + |launch|::ProgramLaunch + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad
+{
+    let size: u64 = match line.profile || line.interactive {
+        true -> 134217728u64,
+        false -> 67108864u64
+    };
+    let status: i32 = match |pages|::allocate_bytes(size) {
+        |pages|::ZeroedAllocation::<u8>::Failed -> 16i32,
+        |pages|::ZeroedAllocation::<u8>::Ready { storage } -> {
+            mutable ram: |pages|::PageBuffer<u8> = move storage;
+            let result: i32 = match |pages|::allocate_bytes(|vga|::DEFAULT_BYTES) {
+                |pages|::ZeroedAllocation::<u8>::Failed -> 16i32,
+                |pages|::ZeroedAllocation::<u8>::Ready { storage as screen } -> {
+                    mutable video: |pages|::PageBuffer<u8> = move screen;
+                    let rc: i32 = blocks? machine_run(
+                        code,
+                        |pages|::as_mut_slice::<u8>(@mutable ram),
+                        |pages|::as_mut_slice::<u8>(@mutable video),
+                        line,
+                        program
+                    );
+                    |pages|::release_plain::<u8>(move video);
+                    rc
+                }
+            };
+            |pages|::release_plain::<u8>(move ram);
+            result
+        }
+    };
+    status
+}
+
+// One cold boot with no discovery pass. The caller sends exactly one
+// ROM, then answers the first COM1 marker while the guest is running.
+public machine read_dialog(
+) -> i32
+    blocks?
+    terminates?
+    reaches |proc|::StandardInput + |proc|::StandardError + |proc|::StandardOutput + |vm|::OsPageMemory + |time_host|::TimeHost + |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |access|::FilesystemMetadataQuery + |launch|::ProgramLaunch + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad
+{
+    mutable rom: [u8; 65536];
+    mutable line: Timeline = Timeline { interactive: true, read_dialog: true, .. };
+    mutable program: |live|::Program = |live|::Program { .. };
+    line.plan.limit = 80000000u64;
+    let n: u64 = blocks? ingest(@mutable rom[..], true, 0u64);
+    transition n == rom.length {
+        true -> blocks? allocate(@rom[..], @mutable line, @mutable program),
+        false -> 1i32
+    }
+}
+
+machine dispatch_reads<'m>(
+    state: @mutable |reset|::State,
+    board: @mutable |pc|::Pc,
+    system: @mutable |cold|::System<'m>,
+    program: @mutable |live|::Program,
+    line: @mutable Timeline,
+    limit: u64
+) -> i32
+    blocks?
+    terminates?
+    reaches |proc|::StandardInput + |proc|::StandardOutput + |proc|::StandardError + |vm|::OsPageMemory + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad
+{
+    let status: i32 = match |pages|::allocate_zeroed::<|code_cache|::Entry>(|code_cache|::EXTRA) {
+        |pages|::ZeroedAllocation::<|code_cache|::Entry>::Failed -> 16i32,
+        |pages|::ZeroedAllocation::<|code_cache|::Entry>::Ready { storage } -> {
+            mutable buffer: |pages|::PageBuffer<|code_cache|::Entry> = move storage;
+            mutable profile: |reads|::Profile = |reads|::Profile { .. };
+            let entry: |jit_host|::Symbol in |jit_host|::Entry::Mapped = |jit_host|::Pages::allocate(0u64, 4096u64, 3i32, 34i32, -1i32, 0u64);
+            let base: u64 = entry.target as u64;
+            let result: i32 = match base != 0xffffffffffffffffu64 {
+                true -> {
+                    blocks? loop (
+                        state,
+                        board,
+                        system,
+                        program,
+                        line,
+                        @entry,
+                        @mutable profile,
+                        |pages|::as_mut_slice::<|code_cache|::Entry>(@mutable buffer),
+                        limit
+                    );
+                    program.hits = profile.hits;
+                    program.native_steps = profile.native_steps;
+                    field("read checked steps ", profile.checked);
+                    match {
+                        |jit_host|::Pages::release(base, 4096u64) != 0i32 -> 9i32,
+                        profile.mapping_failed -> 17i32,
+                        profile.bad -> 8i32,
+                        line.replied && line.exit_code != 0i32 && profile.native_steps > 0u64 -> line.exit_code,
+                        _ -> 15i32
+                    }
+                },
+                false -> 16i32
+            };
+            |pages|::release_plain::<|code_cache|::Entry>(move buffer);
+            result
+        }
+    };
+    status
+
+    machine loop < 'a >(
+        state: @mutable |reset|::State,
+        board: @mutable |pc|::Pc,
+        system: @mutable |cold|::System<'a>,
+        program: @mutable |live|::Program,
+        line: @mutable Timeline,
+        entry: @|jit_host|::Symbol in |jit_host|::Entry::Mapped,
+        profile: @mutable |reads|::Profile,
+        extra: @mutable [|code_cache|::Entry],
+        left: u64
+    )
+        blocks?
+        terminates?
+        reaches |proc|::StandardInput + |proc|::StandardOutput + |proc|::StandardError + |vm|::OsPageMemory + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad
+    {
+        let progress: |pc|::Advance = |reads|::issue(entry, profile, state, board, system, extra, left);
+        let n: u64 = progress.steps;
+        program.steps = program.steps +% n;
+        let keep: bool8 = n > 0u64 && (blocks? exchange(line, board, progress.event));
+        transition keep && n < left {
+            true -> blocks? loop (state, board, system, program, line, entry, profile, extra, left - n),
+            false -> {}
+        }
+    }
+}

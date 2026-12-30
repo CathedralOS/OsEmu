@@ -1,8 +1,9 @@
 use image.omg;
+use envelope_hash.omg;
 use partner.omg;
 use {silicon_x86}/cpu.omg;
 use {silicon_x86}/checkpoint.omg as processor;
-use {silicon_x86}/tlb.omg;
+use {silicon_x86}/memory/tlb.omg;
 use {omega}/language/core/collections/byte_observation.omg as b;
 use {osemu_core}/memory.omg as mem;
 use {osemu_pc}/pc.omg;
@@ -1063,4 +1064,105 @@ machine test_resume()
     expect(system.timer.enabled && system.timer.counter == 18u64 && system.timer.phase == 1020u64);
     expect(system.memory.ram.data_bytes[0] == 0u8 && system.memory.ram.data_bytes[8191] == 52u8);
     expect(system.vram[9] == 42u8 && system.memory.rom.vars[42] == 55u8);
+}
+
+machine test_envelope_hash()
+    satisfies ColdTests::run
+{
+    mutable data: [u8; 65];
+    |b|::store_u64_le(@mutable data[..], 9u64, 0xFFEEDDCCBBAA9988u64);
+    data[33] = 1u8;
+    data[48] = 128u8;
+    |b|::store_u64_le(@mutable data[..], 57u64, 0x0123456789ABCDEFu64);
+    _ = prefixes(@data[1..], 64u64);
+
+    machine prefixes(
+        bytes: @[u8],
+        length: u64
+    ) -> bool8
+        requires length <= bytes.length
+        crashes? Trap
+        terminates by length
+    {
+        expect(|envelope_hash|::digest(@bytes[..length]) == |codec|::fnv1a_hash_bytes(@bytes[..length]));
+        transition length > 0u64 {
+            true -> prefixes(bytes, length - 1u64),
+            false -> true
+        }
+    }
+}
+
+machine test_dual_startup_resume()
+    satisfies ColdTests::run
+{
+    mutable ram: [u8; 32768];
+    mutable video: [u8; 262144];
+    mutable vars: [u8; 4096];
+    mutable code: [u8; 4096];
+    mutable media: [u8; 1];
+    mutable secondary: [u8; 1];
+    mutable bytes: [u8; 16776];
+    mutable board: |pc|::Pc = |pc|::power_on();
+    mutable s: |cold|::System = |assembly|::bind(
+        |assembly|::Profile { .. },
+        @code[..],
+        @mutable vars[..],
+        @mutable ram[..],
+        @mutable video[..],
+        @mutable media[..0],
+        "",
+        @mutable secondary[..0]
+    );
+    s.cores = |cluster|::create();
+    board.config.dual = true;
+    expect(|cpu|::set_dual(@mutable board.processor, 0u8));
+    board.processor.tsc_offset = 151u64;
+    mutable bsp: |cpu|::Cpu = board.processor;
+    bsp.cs = 0xf000u16;
+    bsp.rip = 0xfff0u64;
+    bsp.cr0 = 0x6000_0010u64;
+    bsp.cr4 = 0u64;
+    bsp.nxe = false;
+    bsp.write_protect = false;
+    mutable ap: |cpu|::Cpu = bsp;
+    expect(|cpu|::set_dual(@mutable ap, 1u8));
+    |cpu|::set_tlb(@mutable bsp, true);
+    ap.code_cache.enabled = true;
+    let boot: |processor|::Bootstrap = |processor|::Bootstrap {
+        active: true,
+        cs_base: 0xffff_0000u64,
+        cs_limit: 0xffffu64,
+        ..
+    };
+    let running: |processor|::Bootstrap = |processor|::Bootstrap { .. };
+    mutable waiting: |processor|::Bootstrap = boot;
+    waiting.wait_for_sipi = true;
+    mutable part: |partner|::Schedule = |partner|::Schedule { remaining: 77u64, .. };
+    mutable first: |processor|::Bootstrap = running;
+    mutable second: |processor|::Bootstrap = running;
+    expect(|image|::save_processors(@board, @s, @bsp, @ap, part, 151u64, 0u64, false, boot, waiting, @mutable bytes[..]) in |image|::Status::Ok);
+    expect(|image|::inspect(@bytes[..]) in |image|::Status::Ok);
+    expect(|image|::restore_scheduled(@mutable board, @mutable s, @mutable ap, @mutable part, @bytes[..], false) in |image|::Status::Cpu);
+    expect(|image|::restore_processors(@mutable board, @mutable s, @mutable ap, @mutable part, @bytes[..], false, true, @mutable first, @mutable second) in |image|::Status::Ok);
+    expect(first.active && !first.wait_for_sipi && second.active && second.wait_for_sipi && part.remaining == 77u64);
+    expect(board.processor.cache.enabled && !ap.cache.enabled && ap.code_cache.enabled && !ap.halted);
+    // Long-mode BSP and real-mode AP halted after its first SIPI.
+    board = |pc|::power_on();
+    board.config.dual = true;
+    expect(|cpu|::set_dual(@mutable board.processor, 0u8));
+    board.processor.tsc_offset = 151u64;
+    ap.halted = true;
+    ap.rip = 1u64;
+    expect(|image|::save_processors(@board, @s, @board.processor, @ap, part, 151u64, 0u64, false, running, boot, @mutable bytes[..]) in |image|::Status::Ok);
+    expect(|image|::restore_scheduled(@mutable board, @mutable s, @mutable ap, @mutable part, @bytes[..], false) in |image|::Status::Cpu);
+    expect(|image|::restore_processors(@mutable board, @mutable s, @mutable ap, @mutable part, @bytes[..], false, true, @mutable first, @mutable second) in |image|::Status::Ok);
+    expect(!first.active && second.active && !second.wait_for_sipi && ap.halted && ap.rip == 1u64);
+    // Reverse the roles. AP1 inherits the long-mode profile before the
+    // BSP's independent reset cache policy is installed.
+    ap = board.processor;
+    expect(|cpu|::set_dual(@mutable ap, 1u8));
+    ap.rip = 0x6000u64;
+    expect(|image|::save_processors(@board, @s, @bsp, @ap, part, 151u64, 0u64, false, boot, running, @mutable bytes[..]) in |image|::Status::Ok);
+    expect(|image|::restore_processors(@mutable board, @mutable s, @mutable ap, @mutable part, @bytes[..], false, true, @mutable first, @mutable second) in |image|::Status::Ok);
+    expect(first.active && !second.active && ap.rip == 0x6000u64 && board.processor.rip == 0xfff0u64);
 }

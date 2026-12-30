@@ -25,7 +25,7 @@ banks. The mapping survives a transport reset.
 | Interrupt | INTA, `IRQ = 10` |
 | Hardware address | `02:00:00:00:00:01` |
 | Link | Up |
-| Features | MAC and STATUS |
+| Features | CSUM, MAC, STATUS and EVENT_IDX |
 
 Route configuration cycles by function to `config_read` and
 `config_write`. Pass the byte offset within the function and access
@@ -39,7 +39,8 @@ After any access or external event, synchronize the board interrupt
 line to `interrupt(@device)`. The PCI command interrupt-disable bit
 masks the line without discarding pending ISR bits. Reading the ISR at
 BAR0+19 acknowledges both queue and configuration events. The available
-ring's NO_INTERRUPT bit suppresses queue interrupts. A transition through
+ring's NO_INTERRUPT bit suppresses queue interrupts unless the guest
+negotiates EVENT_IDX. A transition through
 `set_link(@mutable device, up)` signals a configuration interrupt when
 the driver has negotiated STATUS and is ready.
 
@@ -71,6 +72,27 @@ ring at +2048 and the used ring at +4096. Sequence indices wrap at
 16 bits. Each frame uses a single chain and a ten-byte legacy header.
 The header and payload may occupy separate descriptors.
 
+With `VIRTIO_F_EVENT_IDX` (bit 29), each queue reads the little-endian
+`used_event` at queue offset 2308. Each completion publishes one entry,
+so it requests an interrupt exactly when the **old** 16-bit used index
+equals that threshold. Requests remain pending until acknowledged.
+For example, a threshold of zero skips the transition from 65535 to
+zero and selects the following completion. The device writes the new
+index to `avail_event` at offset 5124 to request the next kick. TX
+backpressure still resumes on FIFO drain. Both words live in guest
+RAM. A checkpoint retains the negotiated bit and queue counters in the
+network record. Without bit 29 the adapter leaves both words untouched.
+
+Negotiating `VIRTIO_NET_F_CSUM` enables transmit checksum completion.
+Set `VIRTIO_NET_HDR_F_NEEDS_CSUM` in header byte 0 and leave byte 1
+zero. The little-endian fields at offsets 6 and 8 specify the start
+relative to the Ethernet frame and the checksum position relative to
+that start. The device sums from the start through the last byte,
+including the partial checksum supplied by the guest. It writes
+the result in network order to the FIFO copy, encoding zero as
+`0xffff`. Guest buffers retain their original contents. A plain TX
+header ignores the offsets. RX still delivers complete frames.
+
 An out-of-range PFN, overlapping rings, overrun, cyclic chain, invalid
 direction, queue metadata alias or unsupported TX offload stops the
 device with NEEDS_RESET and raises the configuration ISR bit. The device
@@ -80,7 +102,7 @@ segment is limited to 64 KiB. A short RX chain is a driver error.
 Completed requests remain visible. Reset the device to resume service.
 
 The profile omits modern PCI capabilities, MSI-X, indirect descriptors,
-packed rings, event indices, merged RX buffers, checksum and segmentation
+packed rings, event indices, merged RX buffers, guest RX checksum and segmentation
 offload, control queues and MAC filtering.
 
 ## Verification
@@ -117,3 +139,23 @@ errors and eight IRQ10 interrupts. No packets left the emulator.
 The [cold PC test](../../docs/net.md#cold-boot-with-a-disk-and-network)
 drives the network and disk over separate high-memory queues,
 restores live network state twice and checks the final disk bytes.
+
+## Receive credit and wraparound
+
+Run `omega build --compare-tests devices/virtio_net/build.omg`.
+The `receive_exhaustion` test publishes 128 distinct RX buffers at
+sequence 65408. It checks each payload, used ID and length through
+the 16-bit wrap, with interrupts suppressed. A subsequent packet
+must return `NoBuffer` without advancing the ring or breaking it.
+Reposting only descriptor 7 with interrupts enabled permits exactly
+one delivery, writes used slot zero and raises an interrupt that the
+guest can acknowledge. Compare the [two-CPU FreeBSD burst](../../docs/freebsd-disk.md#burst-traffic-and-guest-delivery)
+for a guest workload where the device never ran out of credit.
+
+The PC suite's `arp_interrupt` test also saves the network state after
+a second ARP request has completed TX with no receive credit and the
+interrupt pending. It restores onto a fresh adapter with the same RAM
+and PIC state. Acknowledging the interrupt and reposting a buffer must
+deliver the next reply on both paths. The complete RAM and serialized
+network state must agree after the refill. Run from OsEmu with
+`omega build --compare-tests machines/pc/build.omg`.

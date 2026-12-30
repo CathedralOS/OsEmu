@@ -1,3 +1,4 @@
+use {omega}/language/core/collections/slice.omg;
 use schedule.omg;
 use {osemu_replay}/wire.omg;
 use {osemu_uhci}/uhci.omg;
@@ -53,6 +54,48 @@ machine test_limits_and_order()
     check(!|schedule|::parse("100,99:key:28:0:1,0:key:28:0:0", @mutable plan));
     check(|schedule|::parse("100,0:key:28:0:1,99:key:28:0:0", @mutable plan));
     check(plan.count == 2u64 && plan.remaining == 100u64);
+}
+
+machine cold_key_groups()
+    satisfies TimelineTests::run
+{
+    mutable plan: |schedule|::Plan;
+    check(|schedule|::cold("100,5:keys:3:+018+028-028-018,15:key:90:0:1", @mutable plan));
+    check(plan.count == 5u64 && plan.remaining == 95u64);
+    check(plan.items[0].step == 5u64 && plan.items[0].detail == 1u32 && plan.items[0].tag == 18u8);
+    check(plan.items[2].step == 11u64 && plan.items[2].detail == 0u32 && plan.items[2].tag == 28u8);
+    check(plan.items[4].step == 15u64 && plan.items[4].tag == 90u8);
+    check(!|schedule|::parse("100,1:keys:1:+028", @mutable plan));
+    check(!|schedule|::cold("100,1:keys:0:+028", @mutable plan));
+    check(!|schedule|::cold("100,1:keys:2:", @mutable plan));
+    check(!|schedule|::cold("100,1:keys:2:+028-28", @mutable plan));
+    check(!|schedule|::cold("100,1:keys:2:0028", @mutable plan));
+    check(!|schedule|::cold("100,1:keys:2:+000", @mutable plan));
+    check(!|schedule|::cold("100,1:keys:2:+128", @mutable plan));
+    check(!|schedule|::cold("100,1:keys:2:+256", @mutable plan));
+    check(!|schedule|::cold("100,98:keys:2:+028-028", @mutable plan));
+    check(!|schedule|::cold("100,1:keys:2:+028-028,3:power", @mutable plan));
+    check(!|schedule|::cold("100,3:power,3:keys:1:+028", @mutable plan));
+    mutable text: [u8; 2065];
+    _ = |slice|::copy_bytes_range("600,0:keys:1:", @mutable text[..], 0u64, 0u64, 13u64);
+    fill(@mutable text, 13u64);
+    check(|schedule|::cold(@text[..2061], @mutable plan) && plan.count == 512u64 && plan.items[511].step == 511u64);
+    check(!|schedule|::cold(@text[..], @mutable plan));
+
+    machine fill(
+        buf: @mutable [u8; 2065],
+        i: u64
+    )
+        requires i <= 2065u64
+        terminates by 2065u64 - i
+        reaches none
+    {
+        _ = |slice|::copy_bytes_range("+028", @mutable buf[..], 0u64, i, 4u64);
+        transition i <= 2057u64 {
+            true -> fill(buf, i + 4u64),
+            false -> {}
+        }
+    }
 }
 
 machine cold_power_button()

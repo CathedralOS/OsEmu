@@ -1,0 +1,258 @@
+use {silicon_x86_translate}/catalog.omg;
+use {silicon_x86_translate}/loop.omg as hot;
+// The direct-entry machine maps a single flat page. The corresponding
+// RAM profile is checkpointable without external assets or devices.
+use {osemu_pc}/pc.omg;
+use {osemu_devices}/ports.omg;
+use {osemu_core}/memory.omg as mem;
+use {osemu_checkpoint}/checkpoint.omg as image;
+use {silicon_x86}/decode.omg;
+use {silicon_x86_translate}/admit.omg;
+use {silicon_x86_translate}/guard.omg;
+use {omega}/language/core/collections/slice.omg;
+
+public const LIMIT: u64 = 4096u64;
+
+public data Program {
+    table: |catalog|::Table;
+    executed: u64;
+    distinct: u64;
+    page: [u8; 4096];
+    enabled: bool8;
+    promoted: u64;
+    hits: u64;
+    native_steps: u64;
+    iterations: u64;
+    timed: bool8;
+    reference_ns: u64;
+    translated_ns: u64;
+    steps: u64;
+    entry: u64;
+}
+
+public data Machine {
+    page: [u8; 4096];
+    pc: |pc|::Pc;
+}
+
+public machine start(
+    program: @Program
+) -> Machine
+    reaches none
+{
+    Machine { page: program.page, pc: |pc|::start(0u64) }
+}
+
+public machine step(
+    m: @mutable Machine
+) -> |pc|::Event
+    reaches none
+{
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable m.page[..] };
+    let result: |pc|::Advance = |pc|::active_slice(@mutable m.pc, @mutable ram, 1u64);
+    result.event
+}
+
+// Grant an interval strictly before the next PIT phase wrap. PIC changes
+// and all port events are handled one instruction at a time.
+public machine quiet(
+    m: @Machine,
+    code: @[u8],
+    count: u64,
+    remaining: u64
+) -> bool8
+    reaches none
+{
+    let ip: u64 = m.pc.processor.rip;
+    let end: u64 = ip +% code.length;
+    count >= 2u64 && count < 64u64 -% (m.pc.phase as u64) && ip < end && end <= 4096u64 && !|ports|::interrupt(@m.pc.devices) && |guard|::ready(
+        @m.pc.processor,
+        @m.page[ip..end],
+        code,
+        remaining,
+        count
+    )
+}
+
+// A second visit to an instruction boundary triggers an admission attempt.
+// Scan only bytes currently in RAM. Stop before the first refused opcode.
+machine prefix(
+    m: @Machine,
+    remaining: u64,
+    out: @mutable [u8; 64]
+) -> u64
+    reaches none
+{
+    let ip: u64 = m.pc.processor.rip;
+    let length: u64 = match ip <= 4032u64 {
+        true -> 64u64,
+        false -> 4096u64 -% ip
+    };
+    let end: u64 = ip +% length;
+    mutable ops: [|decode|::Instruction; 16];
+    let count: u64 = match ip < end && end <= 4096u64 && length <= 64u64 {
+        true -> {
+            let scan: |admit|::Report = |admit|::scan(@m.page[ip..end], @mutable ops);
+            let n: u64 = scan.offset;
+            match n > 0u64 && n <= length && n <= 64u64 && |slice|::copy_bytes_range(@m.page[..], @mutable out[..], ip, 0u64, n) && quiet(
+                    m,
+                    @out[..n],
+                    scan.count,
+                    remaining
+                ) {
+                true -> n,
+                false -> 0u64
+            }
+        },
+        false -> 0u64
+    };
+    count
+}
+
+data Visits {
+    page: [u8; 4096];
+}
+
+public machine discover(
+    program: @mutable Program,
+    out: @mutable [u8; 64]
+) -> u64
+    reaches none
+{
+    mutable m: Machine = start(@$program);
+    mutable seen: Visits = Visits { .. };
+    visit(program, @mutable m, @mutable seen.page, out, LIMIT)
+
+    machine visit(
+        program: @mutable Program,
+        m: @mutable Machine,
+        seen: @mutable [u8; 4096],
+        out: @mutable [u8; 64],
+        remaining: u64
+    ) -> u64
+        requires remaining > 0u64 && remaining <= LIMIT
+        terminates by remaining
+        reaches none
+    {
+        let ip: u64 = m.pc.processor.rip;
+        mutable bytes: [u8; 64];
+        let length: u64 = match ip < 4096u64 && !m.pc.processor.paged && !m.pc.processor.compat32 {
+            true -> {
+                let again: bool8 = seen[ip] != 0u8;
+                seen[ip] = 1u8;
+                match again && !|catalog|::covered(@program.table, ip) {
+                    true -> prefix(@$m, remaining, @mutable bytes),
+                    false -> 0u64
+                }
+            },
+            false -> 0u64
+        };
+        let inserted: bool8 = length > 0u64 && length <= 64u64 && |catalog|::insert(@mutable program.table, ip, LIMIT - remaining, @bytes[..length]);
+        match inserted && program.table.size == 1u64 {
+            true -> {
+                program.entry = ip;
+                program.promoted = LIMIT - remaining;
+                $out = bytes;
+            },
+            false -> {}
+        };
+        let advance: bool8 = program.table.size < |catalog|::CAPACITY && remaining > 1u64 && step(m) in |pc|::Event::Continue;
+        transition {
+            remaining > 1u64 && advance -> visit(program, m, seen, out, remaining - 1u64),
+            program.table.size > 0u64 -> program.table.rows[0].length,
+            _ -> 0u64
+        }
+    }
+}
+
+machine snapshot(
+    m: @mutable Machine,
+    done: u64,
+    out: @mutable [u8; 8192]
+) -> u64
+    reaches none
+{
+    let ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable m.page[..] };
+    let n: u64 = |image|::measure(@ram);
+    let ok: bool8 = n > 0u64 && n <= 8192u64 && |image|::save(@m.pc, @ram, done, @mutable out[..n]) == |image|::Status::Ok;
+    transition ok {
+        true -> n,
+        false -> 0u64
+    }
+}
+
+public machine same(
+    actual: @mutable Machine,
+    expected: @mutable Machine,
+    done: u64
+) -> bool8
+    reaches none
+{
+    mutable left: [u8; 8192];
+    mutable right: [u8; 8192];
+    let n: u64 = snapshot(actual, done, @mutable left);
+    let k: u64 = snapshot(expected, done, @mutable right);
+    n > 0u64 && n == k && n <= 8192u64 && |slice|::bytes_equal(@left[..n], @right[..n])
+}
+
+// Use the current edge bytes every time. Declining a branch leaves it
+// to the normal PC interpreter after the register body.
+public machine back_edge(
+    m: @Machine,
+    length: u64
+) -> u8
+    reaches none
+{
+    let ip: u64 = m.pc.processor.rip;
+    let edge: u64 = ip +% length;
+    transition ip <= edge && edge <= 4094u64 {
+        true -> |hot|::edge(length, m.page[edge], m.page[edge + 1u64]),
+        false -> 0u8
+    }
+}
+
+public machine room(
+    phase: u8,
+    remaining: u64
+) -> u64
+    reaches none
+{
+    let ticks: u64 = 63u64 -| (phase as u64);
+    transition ticks < remaining {
+        true -> ticks,
+        false -> remaining
+    }
+}
+
+public machine ordinary(
+    m: @mutable Machine,
+    remaining: u64
+) -> |pc|::Advance
+    requires remaining > 0u64
+    reaches none
+{
+    mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable m.page[..] };
+    |pc|::active_slice(@mutable m.pc, @mutable ram, remaining)
+}
+
+// At a promotion boundary replace the accelerated board with a fresh
+// machine. Only canonical OSCP data may survive this boundary.
+public machine reload(
+    actual: @mutable Machine,
+    done: u64
+) -> bool8
+    reaches none
+{
+    mutable image: [u8; 8192];
+    let size: u64 = snapshot(actual, done, @mutable image);
+    let ok: bool8 = match size > 0u64 && size <= 8192u64 {
+        true -> {
+            $actual = Machine { pc: |pc|::start(0u64), .. };
+            mutable ram: |mem|::Ram = |mem|::Ram { base: 0u64, data_bytes: @mutable actual.page[..] };
+            let restored: |image|::Result = |image|::restore(@mutable actual.pc, @mutable ram, @image[..size]);
+            restored.status == |image|::Status::Ok && restored.step == done
+        },
+        false -> false
+    };
+    ok
+}

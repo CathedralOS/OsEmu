@@ -1,0 +1,775 @@
+// Enter long mode using the same CR and MSR sequence as tools/smoke-rom.
+// The protected-mode prefix already copied 256 bytes of workload to 6000h.
+use rom.omg as base;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+
+public data Digest [copy] {
+    a: u64;
+    b: u64;
+}
+
+public machine reference(
+    memory: bool8,
+    remaining: u32,
+    state: Digest
+) -> Digest
+    terminates by remaining
+    reaches none
+{
+    let added: u64 = state.a +% (remaining as u64);
+    let mixed: u64 = match memory {
+        true -> added,
+        false -> added ^ state.b
+    };
+    let a: u64 = (mixed <<% 7u64) | (mixed >> 57u64);
+    transition remaining > 0u32 {
+        true -> reference(memory, remaining - 1u32, Digest { a: a, b: state.b +% a }),
+        false -> state
+    }
+}
+
+machine paging(
+    rom: @mutable [u8]
+)
+    requires rom.length == 65536u64
+    reaches none
+{
+    // Append a 64-bit code selector. Identity map [0, 8 MiB) with 2 MiB pages.
+    rom[0xe800] = 0x1f;
+    |bytes|::store_u64_le(rom, 0xb018u64, 0x00af9b000000ffffu64);
+    |bytes|::store_u64_le(rom, 0x1000u64, 0x2003u64);
+    |bytes|::store_u64_le(rom, 0x2000u64, 0x3003u64);
+    |bytes|::store_u64_le(rom, 0x3000u64, 0x83u64);
+    |bytes|::store_u64_le(rom, 0x3008u64, 0x200083u64);
+    |bytes|::store_u64_le(rom, 0x3010u64, 0x400083u64);
+    |bytes|::store_u64_le(rom, 0x3018u64, 0x600083u64);
+    // Replace the protected-mode jump just after REP MOVSD at E05C.
+    let copy: [u8; 17] = [
+        0xbe, 0, 0x10, 0xf, 0, 0xbf, 0, 0x10, 0, 0, 0xb9, 0, 12, 0, 0, 0xf3, 0xa5
+    ];
+    _ = |slice|::copy_bytes_range(@copy[..], rom, 0u64, 0xe05cu64, copy.length);
+    let enter: [u8; 48] = [
+        // CR4.PAE, CR3 = 0x1000
+        0xb8,
+        32,
+        0,
+        0,
+        0,
+        0x0f,
+        0x22,
+        0xe0,
+        0xb8,
+        0,
+        0x10,
+        0,
+        0,
+        0x0f,
+        0x22,
+        0xd8,
+        // Set EFER.LME and NXE
+        0xb9,
+        0x80,
+        0,
+        0,
+        0xc0,
+        0x0f,
+        0x32,
+        0x0d,
+        0,
+        9,
+        0,
+        0,
+        0x0f,
+        0x30,
+        // Set CR0.PG and WP, far jump to 18:6000
+        0x0f,
+        0x20,
+        0xc0,
+        0x0d,
+        0,
+        0,
+        1,
+        0x80,
+        0x0f,
+        0x22,
+        0xc0,
+        0xea,
+        0,
+        0x60,
+        0,
+        0,
+        0x18,
+        0
+    ];
+    _ = |slice|::copy_bytes_range(@enter[..], rom, 0u64, 0xe06du64, enter.length);
+}
+
+public machine install(
+    rom: @mutable [u8],
+    memory: bool8,
+    count: u32,
+    high: bool8,
+    phases: bool8,
+    reject: bool8
+)
+    requires rom.length == 65536u64 && count > 0u32 && count <= 8388608u32
+    reaches none
+{
+    |base|::prefix(rom, memory, count);
+    paging(rom);
+    match memory && count > 524288u32 {
+        true -> extend_map(rom, 4u64),
+        false -> {}
+    };
+    // Relocate the REP MOVSD destination and far jump together. Stay
+    // within the first large page and below the data at 2 MiB.
+    match high {
+        true -> {
+            |bytes|::store_u32_le(rom, 0xe051u64, 0x106000u32);
+            |bytes|::store_u32_le(rom, 0xe097u64, 0x106000u32);
+        },
+        false -> {}
+    };
+    // REX.W ADD RAX,RCX / XOR RAX,RBX / ROL RAX,7 / ADD RBX,RAX / DEC RCX / JNZ
+    let cpu: [u8; 18] = [
+        0x48, 1, 0xc8, 0x48, 0x31, 0xd8, 0x48, 0xc1, 0xc0, 7, 0x48, 1, 0xc3, 0x48, 0xff, 0xc9, 0x75, 0xee
+    ];
+    let ram: [u8; 38] = [
+        // Descending qword stores at 2 MiB + RCX * 8
+        0x48,
+        0x89,
+        0x0c,
+        0xcd,
+        0,
+        0,
+        0x20,
+        0,
+        0x48,
+        0xff,
+        0xc9,
+        0x75,
+        0xf3,
+        0xb9,
+        0,
+        0,
+        0,
+        0,
+        // ADD RAX,[RCX*8+2 MiB] and mix into both accumulators
+        0x48,
+        3,
+        4,
+        0xcd,
+        0,
+        0,
+        0x20,
+        0,
+        0x48,
+        0xc1,
+        0xc0,
+        7,
+        0x48,
+        1,
+        0xc3,
+        0x48,
+        0xff,
+        0xc9,
+        0x75,
+        0xec
+    ];
+    let end: u64 = match memory {
+        true -> {
+            _ = |slice|::copy_bytes_range(@ram[..], rom, 0u64, 27u64, 13u64);
+            let reload: u64 = match phases {
+                true -> {
+                    // COM1 remains in DX. Emit S, then restore the zero accumulator.
+                    let split: [u8; 5] = [0xb0, 83, 0xee, 0x31, 0xc0];
+                    _ = |slice|::copy_bytes_range(@split[..], rom, 0u64, 40u64, split.length);
+                    45u64
+                },
+                false -> 40u64
+            };
+            _ = |slice|::copy_bytes_range(@ram[..], rom, 13u64, reload, 25u64);
+            |bytes|::store_u32_le(rom, reload + 1u64, count);
+            reload + 25u64
+        },
+        false -> {
+            _ = |slice|::copy_bytes_range(@cpu[..], rom, 0u64, 27u64, cpu.length);
+            45u64
+        }
+    };
+    verify(rom, end, reference(memory, count, Digest { .. }), memory, reject);
+}
+
+// Start both timer counters before COM1 signals readiness. Keep the
+// workload and its addresses identical to the ordinary long-mode ROM.
+public machine timers(
+    rom: @mutable [u8],
+    memory: bool8,
+    count: u32,
+    reject: bool8
+)
+    requires rom.length == 65536u64 && count > 0u32 && count <= 8388608u32
+    reaches none
+{
+    install(rom, memory, count, false, false, reject);
+    |bytes|::store_u64_le(rom, 0x3200u64, 0xfec00083u64);
+    |bytes|::store_u64_le(rom, 0x3208u64, 0xfee00083u64);
+    |bytes|::store_u32_le(rom, 0xe097u64, 0x60c0u32);
+    let start: [u8; 27] = [
+        // MOV dword [08100010h],1 (HPET configuration)
+        0xc7,
+        4,
+        0x25,
+        0x10,
+        0,
+        0x10,
+        8,
+        1,
+        0,
+        0,
+        0,
+        // MOV dword [08200380h],10000000h (masked LAPIC timer)
+        0xc7,
+        4,
+        0x25,
+        0x80,
+        3,
+        0x20,
+        8,
+        0,
+        0,
+        0,
+        0x10,
+        // JMP 6000h from 60dbh
+        0xe9,
+        0x25,
+        0xff,
+        0xff,
+        0xff
+    ];
+    _ = |slice|::copy_bytes_range(@start[..], rom, 0u64, 0xc0u64, start.length);
+}
+
+// Store the initial count once, then start each trip at the load.
+public machine invariant_load(
+    rom: @mutable [u8],
+    count: u32,
+    reject: bool8
+)
+    requires rom.length == 65536u64 && count > 0u32 && count <= 8388608u32
+    reaches none
+{
+    load_body(rom, count);
+    rom[54] = 0xedu8;
+    verify(rom, 55u64, accumulate(count as u64, count, Digest { .. }), false, reject);
+
+    machine accumulate(
+        value: u64,
+        left: u32,
+        state: Digest
+    ) -> Digest
+        terminates by left
+        reaches none
+    {
+        let sum: u64 = state.a +% value;
+        let rotated: u64 = (sum <<% 7u64) | (sum >> 57u64);
+        transition left > 0u32 {
+            true -> accumulate(value, left - 1u32, Digest { a: rotated, b: state.b +% rotated }),
+            false -> state
+        }
+    }
+}
+
+// Each iteration replaces the same RAM operand. The reference uses
+// the counter directly so a stale read changes the guest's verdict.
+public machine reload(
+    rom: @mutable [u8],
+    count: u32,
+    reject: bool8
+)
+    requires rom.length == 65536u64 && count > 0u32 && count <= 8388608u32
+    reaches none
+{
+    load_body(rom, count);
+    verify(rom, 55u64, reference(true, count, Digest { .. }), false, reject);
+}
+
+machine load_body(
+    rom: @mutable [u8],
+    count: u32
+)
+    requires rom.length == 65536u64 && count > 0u32 && count <= 8388608u32
+    reaches none
+{
+    |base|::prefix(rom, false, count);
+    paging(rom);
+    let code: [u8; 28] = [
+        // MOV ESI,2 MiB / MOV [RSI+8],RCX / MOV RDI,[RSI+8]
+        0xbe,
+        0,
+        0,
+        0x20,
+        0,
+        0x48,
+        0x89,
+        0x4e,
+        8,
+        0x48,
+        0x8b,
+        0x7e,
+        8,
+        // ADD RAX,RDI / ROL RAX,7 / ADD RBX,RAX / DEC RCX / JNZ
+        0x48,
+        1,
+        0xf8,
+        0x48,
+        0xc1,
+        0xc0,
+        7,
+        0x48,
+        1,
+        0xc3,
+        0x48,
+        0xff,
+        0xc9,
+        0x75,
+        0xe9
+    ];
+    _ = |slice|::copy_bytes_range(@code[..], rom, 0u64, 27u64, code.length);
+}
+
+// Both destinations alias address inputs. The second calculation
+// consumes the first result before ROL changes it for the next trip.
+public machine addresses(
+    rom: @mutable [u8],
+    count: u32,
+    reject: bool8
+)
+    requires rom.length == 65536u64 && count > 0u32 && count <= 8388608u32
+    reaches none
+{
+    |base|::prefix(rom, false, count);
+    paging(rom);
+    // LEA RAX,[RAX+RCX*8+3000h] / LEA RBX,[RAX+RBX*2-128]
+    // ROL RAX,7 / DEC RCX / JNZ
+    let body: [u8; 22] = [
+        0x48, 0x8d, 0x84, 0xc8, 0, 0x30, 0, 0, 0x48, 0x8d, 0x5c, 0x58, 0x80, 0x48, 0xc1, 0xc0, 7, 0x48, 0xff, 0xc9, 0x75, 0xea
+    ];
+    _ = |slice|::copy_bytes_range(@body[..], rom, 0u64, 27u64, body.length);
+    verify(rom, 49u64, digest(count, 0u64, 0u64), false, reject);
+
+    machine digest(
+        left: u32,
+        a: u64,
+        b: u64
+    ) -> Digest
+        terminates by left
+        reaches none
+    {
+        let sum: u64 = a +% (left as u64 *% 8u64) +% 12288u64;
+        transition left > 0u32 {
+            true -> digest(left - 1u32, (sum <<% 7u64) | (sum >> 57u64), sum +% b +% b -% 128u64),
+            false -> Digest { a: a, b: b }
+        }
+    }
+}
+
+// Subtract RCX from each zeroed qword, then subtract each
+// negative value from RAX. Both phases use the same reference
+// digest and serial boundaries as the ordinary store/load pair.
+public machine update_chain(
+    rom: @mutable [u8],
+    count: u32,
+    reject: bool8
+)
+    requires rom.length == 65536u64 && count > 0u32 && count <= 8388608u32
+    reaches none
+{
+    install(rom, true, count, false, true, reject);
+    rom[28] = 0x29u8; // SUB [RCX*8+2 MiB],RCX
+    rom[51] = 0x2bu8; // SUB RAX,[RCX*8+2 MiB]
+}
+
+// Count qwords for parity with the integer memory workload. Each
+// unaligned 16-byte copy reads the preceding store, including across
+// page boundaries. Read back a fixed address independent of RSI.
+public machine copy_chain(
+    rom: @mutable [u8],
+    count: u32,
+    reject: bool8
+)
+    requires rom.length == 65536u64 && count >= 2u32 && count <= 8388608u32 && count % 2u32 == 0u32
+    reaches none
+{
+    |base|::prefix(rom, true, count / 2u32);
+    paging(rom);
+    extend_map(rom, 4u64);
+    rom[0xe06f] = 2u8; // CR4.OSFXSR
+    let seed: Digest = Digest { a: 0x0102030405060708u64, b: 0xfefdfcfbfaf9f8f7u64 };
+    let code: [u8; 58] = [
+        // MOV ESI,200001h / seed both halves using MOVABS
+        0xbe,
+        1,
+        0,
+        0x20,
+        0,
+        0x48,
+        0xb8,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0x48,
+        0x89,
+        6,
+        0x48,
+        0xbb,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0x48,
+        0x89,
+        0x5e,
+        8,
+        // MOVUPS XMM0,[RSI] / MOVUPS [RSI+16],XMM0 / ADD ESI,16 / DEC ECX / JNZ
+        15,
+        0x10,
+        6,
+        15,
+        0x11,
+        0x46,
+        16,
+        0x83,
+        0xc6,
+        16,
+        0xff,
+        0xc9,
+        0x75,
+        0xf2,
+        0xbe,
+        0,
+        0,
+        0,
+        0,
+        0x48,
+        0x8b,
+        6,
+        0x48,
+        0x8b,
+        0x5e,
+        8
+    ];
+    _ = |slice|::copy_bytes_range(@code[..], rom, 0u64, 27u64, code.length);
+    |bytes|::store_u64_le(rom, 34u64, seed.a);
+    |bytes|::store_u64_le(rom, 47u64, seed.b);
+    |bytes|::store_u32_le(rom, 74u64, 0x200001u32 + count * 8u32);
+    verify(rom, 85u64, seed, true, reject);
+}
+
+// REP MOVSB from 2 MiB + 1 to one page higher. Each successive
+// page consumes the previous page's output. Plant the two markers
+// in the first page so they land in the last 16 destination bytes.
+public machine move_chain(
+    rom: @mutable [u8],
+    count: u32,
+    reject: bool8
+)
+    requires rom.length == 65536u64 && count >= 2u32 && count <= 8388608u32 && count % 2u32 == 0u32
+    reaches none
+{
+    |base|::prefix(rom, true, count);
+    |bytes|::store_u32_le(rom, 19u64, count * 8u32);
+    paging(rom);
+    extend_map(rom, 4u64);
+    let seed: Digest = Digest { a: 0x0102030405060708u64, b: 0xfefdfcfbfaf9f8f7u64 };
+    let code: [u8; 57] = [
+        // MOV ESI,seed / MOVABS RAX / MOV [RSI],RAX / MOVABS RBX / MOV [RSI+8],RBX
+        0xbe,
+        0,
+        0,
+        0,
+        0,
+        0x48,
+        0xb8,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0x48,
+        0x89,
+        6,
+        0x48,
+        0xbb,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0x48,
+        0x89,
+        0x5e,
+        8,
+        // Reload ESI and EDI, CLD / REP MOVSB. Read back from a fixed address.
+        0xbe,
+        1,
+        0,
+        0x20,
+        0,
+        0xbf,
+        1,
+        0x10,
+        0x20,
+        0,
+        0xfc,
+        0xf3,
+        0xa4,
+        0xbe,
+        0,
+        0,
+        0,
+        0,
+        0x48,
+        0x8b,
+        6,
+        0x48,
+        0x8b,
+        0x5e,
+        8
+    ];
+    _ = |slice|::copy_bytes_range(@code[..], rom, 0u64, 27u64, code.length);
+    let end: u32 = count * 8u32 - 16u32;
+    |bytes|::store_u32_le(rom, 28u64, 0x200001u32 + end % 4096u32);
+    |bytes|::store_u64_le(rom, 34u64, seed.a);
+    |bytes|::store_u64_le(rom, 47u64, seed.b);
+    |bytes|::store_u32_le(rom, 73u64, 0x201001u32 + end);
+    verify(rom, 84u64, seed, true, reject);
+}
+
+machine verify(
+    rom: @mutable [u8],
+    end: u64,
+    expected: Digest,
+    memory: bool8,
+    reject: bool8
+)
+    requires rom.length == 65536u64 && end <= 128u64
+    reaches none
+{
+    // Compare each full register with a MOVABS immediate, then signal the verdict.
+    let finish: [u8; 46] = [
+        0x48, 0xbf, 0, 0, 0, 0, 0, 0, 0, 0, 0x48, 0x39, 0xf8, 0x75, 23, 0x48, 0xbf, 0, 0, 0, 0, 0, 0, 0, 0, 0x48, 0x39, 0xfb, 0x75, 8, 0xb0, 43, 0xee, 0xb0,
+        0x10, 0xe6, 0xf4, 0xf4, 0xb0, 33, 0xee, 0xb0, 0x11, 0xe6, 0xf4, 0xf4
+    ];
+    _ = |slice|::copy_bytes_range(@finish[..], rom, 0u64, end, finish.length);
+    |bytes|::store_u64_le(rom, end + 2u64, expected.a);
+    |bytes|::store_u64_le(rom, end + 17u64, expected.b);
+    // Check the high halves independently. Leave both low halves correct.
+    match reject {
+        true -> {
+            let index: u64 = match memory {
+                true -> end + 24u64,
+                false -> end + 9u64
+            };
+            rom[index] = rom[index] ^ 0x80u8;
+        },
+        false -> {}
+    };
+}
+
+// The last qword starts at 2 MiB + 8 * 8388608, the first byte
+// of page 33. Keep the original short and standard ROMs unchanged.
+public machine extend_map(
+    rom: @mutable [u8],
+    page: u64
+)
+    requires rom.length == 65536u64 && page >= 4u64 && page <= 33u64
+    terminates by 33u64 - page
+    reaches none
+{
+    |bytes|::store_u64_le(rom, 0x3000u64 + page * 8u64, page * 0x200000u64 + 0x83u64);
+    transition page < 33u64 {
+        true -> extend_map(rom, page + 1u64),
+        false -> {}
+    }
+}
+
+// Keep the code copy and all data addresses unchanged. The far jump
+// uses an extra 2 MiB mapping beyond the benchmark's installed RAM.
+// A host that fetches by linear RIP will not find the loop there.
+public machine alias_code(
+    rom: @mutable [u8],
+    memory: bool8,
+    count: u32,
+    reject: bool8
+)
+    requires rom.length == 65536u64 && count > 0u32 && count <= 8388608u32
+    reaches none
+{
+    install(rom, memory, count, false, false, reject);
+    |bytes|::store_u64_le(rom, 0x3400u64, 0x83u64);
+    |bytes|::store_u32_le(rom, 0xe097u64, 0x10006000u32);
+}
+
+// ADD RAX,RCX / IMUL RAX,RAX,-127 / IMUL RBX,RAX,-2147483645
+// IMUL RAX,RBX / DEC RCX / JNZ. Both products feed the next verdict.
+public machine products(
+    rom: @mutable [u8],
+    count: u32,
+    reject: bool8
+)
+    requires rom.length == 65536u64 && count > 0u32 && count <= 8388608u32
+    reaches none
+{
+    |base|::prefix(rom, false, count);
+    paging(rom);
+    let body: [u8; 23] = [
+        0x48, 1, 0xc8, 0x48, 0x6b, 0xc0, 0x81, 0x48, 0x69, 0xd8, 3, 0, 0, 0x80, 0x48, 0x0f, 0xaf, 0xc3, 0x48, 0xff, 0xc9, 0x75, 0xe9
+    ];
+    _ = |slice|::copy_bytes_range(@body[..], rom, 0u64, 27u64, body.length);
+    verify(rom, 50u64, digest(count, 0u64, 0u64), false, reject);
+
+    machine digest(
+        left: u32,
+        a: u64,
+        b: u64
+    ) -> Digest
+        terminates by left
+        reaches none
+    {
+        let x: u64 = (a +% (left as u64)) *% (0u64 -% 127u64);
+        let y: u64 = x *% (0u64 -% 2147483645u64);
+        transition left > 0u32 {
+            true -> digest(left - 1u32, x *% y, y),
+            false -> Digest { a: a, b: b }
+        }
+    }
+}
+
+// Alternate two compare-and-read loops over adjacent 64 KiB intervals.
+// Both use the first load to index a table. A different shift in the
+// second body makes dispatching the wrong translation observable.
+public machine read_pair(
+    rom: @mutable [u8]
+)
+    requires rom.length == 65536u64
+    reaches none
+{
+    |base|::prefix(rom, false, 1u32);
+    paging(rom);
+    let init: [u8; 24] = [
+        0xbe, 0, 0, 0x20, 0, 0xba, 0, 0, 0x21, 0, 0xb9, 0, 0, 0x40, 0, 0xb8, 0x45, 0x23, 0x67, 0x89, 0x89, 6, 0x89, 1
+    ];
+    let body: [u8; 27] = [
+        0x48, 0x39, 0xd6, 0x74, 0x16, 0x89, 0xc7, 0xc1, 0xe8, 0x18, 0x32, 6, 0x48, 0xff, 0xc6, 0x0f, 0xb6, 0xc0, 0xc1, 0xe7, 8, 0x33, 0x3c, 0x81, 0x97, 0xeb,
+        0xe5
+    ];
+    let extend: [u8; 6] = [0x81, 0xc2, 0, 0, 1, 0];
+    _ = |slice|::copy_bytes_range(@init[..], rom, 0u64, 0u64, init.length);
+    _ = |slice|::copy_bytes_range(@body[..], rom, 0u64, 24u64, body.length);
+    _ = |slice|::copy_bytes_range(@extend[..], rom, 0u64, 51u64, extend.length);
+    _ = |slice|::copy_bytes_range(@body[..], rom, 0u64, 57u64, body.length);
+    rom[77] = 7u8;
+    rom[84] = 0xebu8;
+    rom[85] = 0xaau8;
+}
+
+// Sum a 64 KiB range one dword at a time. Seed both ends and carry
+// the accumulator into the next traversal so page exits are observable.
+public machine read_one(
+    rom: @mutable [u8]
+)
+    requires rom.length == 65536u64
+    reaches none
+{
+    |base|::prefix(rom, false, 1u32);
+    paging(rom);
+    let code: [u8; 41] = [
+        0xb8, 0x45, 0x23, 0x67, 0x89, 0xbe, 0, 0, 0x20, 0, 0x89, 6, 0x89, 0x86, 0xfc, 0xff, 0, 0, 0x81, 0xfe, 0, 0, 0x21, 0, 0x74, 8, 0x83, 0xc6, 4, 3, 0x46,
+        0xfc, 0xeb, 0xf0, 0xbe, 0, 0, 0x20, 0, 0xeb, 0xe9
+    ];
+    _ = |slice|::copy_bytes_range(@code[..], rom, 0u64, 0u64, code.length);
+}
+
+// Traverse count qwords backwards. Only the two ends are nonzero.
+// RBX accumulates the partial sum before each read, so the high sentinel
+// contributes count-1 times and the low sentinel contributes only to RAX.
+public machine stream(
+    rom: @mutable [u8],
+    count: u32,
+    reject: bool8
+)
+    requires rom.length == 65536u64 && count > 0u32 && count <= 8388608u32
+    reaches none
+{
+    |base|::prefix(rom, false, count);
+    paging(rom);
+    extend_map(rom, 4u64);
+    let code: [u8; 39] = [
+        // MOV ESI,2 MiB / MOVABS RDI,seed / MOV [RSI],RDI / MOV [RSI+RCX*8-8],RDI
+        0xbe,
+        0,
+        0,
+        0x20,
+        0,
+        0x48,
+        0xbf,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0x48,
+        0x89,
+        0x3e,
+        0x48,
+        0x89,
+        0x7c,
+        0xce,
+        0xf8,
+        // CMP ECX,0 / JE done / ADD RBX,RAX / DEC ECX / ADD RAX,[RSI+RCX*8] / JMP back
+        0x83,
+        0xf9,
+        0,
+        0x74,
+        11,
+        0x48,
+        1,
+        0xc3,
+        0xff,
+        0xc9,
+        0x48,
+        3,
+        4,
+        0xce,
+        0xeb,
+        0xf0
+    ];
+    let seed: u64 = 0x8fb14ae291c53765u64;
+    _ = |slice|::copy_bytes_range(@code[..], rom, 0u64, 27u64, code.length);
+    |bytes|::store_u64_le(rom, 34u64, seed);
+    let sum: u64 = match count == 1u32 {
+        true -> seed,
+        false -> seed +% seed
+    };
+    verify(rom, 66u64, Digest { a: sum, b: seed *% ((count as u64) - 1u64) }, false, reject);
+}

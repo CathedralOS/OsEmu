@@ -105,6 +105,39 @@ also reached `localhost login:` on ttyS0 with that kernel and Alpine
 release. The serial streams matched through byte 245. QEMU switched
 to the kernel console partway through the last ISOLINUX status line.
 
+## Replay a checksum from the stock live shell
+
+Use Bash and the [stock boot benchmark](../tools/boot-bench/#boot-the-stock-alpine-iso-to-a-shell)
+media links. This run enters the serial console options at the boot
+prompt on the original ISO. Capture the initial state once and use it
+for every runner. Keep these files private as they contain guest RAM.
+
+```bash
+set -e
+umask 077
+D=build/alpine-stock
+mkdir -p "$D"
+R=build/reset/osemu_reset
+"$R" --ram=512 --rtc=2026-12-28 --progress=100000000 --steps=14000000000 \
+  $'--save-dialog=boot:\nvirt console=ttyS0,115200 nokaslr\nlocalhost login:\nroot\n# \nuname -m; cat /etc/alpine-release; echo BIOS-$((6*7))\nBIOS-42' \
+  --map-iso build/bench/alpine.iso <build/bench/bios.bin >"$D/login.osfc" 2>"$D/login.log"
+for run in baseline candidate; do
+  build/bench/"$run" --ram=512 --load --profile --progress=1000000 --steps=300000000 \
+    $'--save-dialog=:~# \ndd if=/dev/zero bs=4096 count=256 2>/dev/null | cksum; echo RUN-$((9*8))\nRUN-72' \
+    --map-iso build/bench/alpine.iso <"$D/login.osfc" >"$D/$run.osfc" 2>"$D/$run.log"
+  grep -F '3018728591 1048576' "$D/$run.log"
+done
+cmp "$D"/{baseline,candidate}.log
+cmp "$D"/{baseline,candidate}.osfc
+```
+
+For timings omit `--profile --progress=1000000` and replace
+`--save-dialog` with `--dialog`. Redirect stdout to a serial log
+instead of an OSFC file. Check the checksum there. For 8 MiB use
+`bs=65536 count=128`, raise the step limit to 800000000 and expect
+`2532515601 8388608`. Include restore time in both measurements.
+Use the cold benchmark for the separate live command interval.
+
 ## Bus-master IDE
 
 For SeaBIOS with a disk or optical drive, use [`--piix-dma`](../devices/ide/#bus-master-ide)
@@ -261,5 +294,50 @@ early FPU probe at offset `0xa73` of the disc's `boot/vmlinuz-virt`.
 The [OVMF route](reset-frame.md#exercise-the-live-system) uses GRUB.
 The [non-PAE paging test](../tools/smoke-rom/#resume-with-32-bit-paging)
 also exercises the reset core. Privilege-changing protected gates and
-SMM remain outside this profile. The two-core PC requires both CPUs in long mode
-to save.
+SMM remain outside this profile. See the [two-core checkpoint test](smp.md#resume-during-startup)
+for a save during firmware startup.
+
+## Replay kernel decompression from the live ISO
+
+Use the same unmodified Alpine ISO and BIOS links as in the
+[checksum test](#replay-a-checksum-from-the-stock-live-shell).
+Stop during early long-mode execution. Skip any further input.
+This checkpoint has a pending wait for the login prompt.
+
+```bash
+set -eu
+umask 077
+D=$(mktemp -d build/inflate.XXXXXX)
+R=build/reset/osemu_reset
+ISO=build/bench/alpine.iso
+"$R" --ram=512 --rtc=2026-12-28 --profile --progress=10000000 \
+  --steps=120000000 --save-on-budget \
+  $'--save-dialog=boot:\nvirt console=ttyS0,115200 nokaslr\nlocalhost login:' \
+  --map-iso "$ISO" <build/bench/bios.bin >"$D/start.osfc" 2>"$D/start.log"
+for run in baseline candidate; do
+    tool=build/bench/$run
+    "$tool" --ram=512 --load --profile --progress=1000000 --save-at=50000007 \
+      --map-iso "$ISO" <"$D/start.osfc" >"$D/$run.mid" 2>"$D/$run.midlog"
+    "$tool" --ram=512 --load --progress=1000000 --save-at=1000003 \
+      --map-iso "$ISO" <"$D/$run.mid" >"$D/$run.cut" 2>"$D/$run.cutlog"
+done
+for file in mid cut cutlog; do
+    cmp "$D/baseline.$file" "$D/candidate.$file"
+done
+# Only the optional compiled-span counters may differ.
+diff -u <(sed '/^profile compiled spans=/d' "$D/baseline.midlog") \
+        <(sed '/^profile compiled spans=/d' "$D/candidate.midlog")
+```
+
+For timing, alternate the two executables and omit profiling, progress
+and checkpoint output. Use `--ram=512 --load --steps=50000007 --map-iso`
+with the ISO and the same initial checkpoint. Expect exit 1, budget
+exhaustion at RIP `0x359c9ce`, matching diagnostics and empty serial
+output. The reference checkpoints produced with release Omega
+67a11e155d7 have the following SHA-256 values.
+
+| Step | SHA-256 |
+| ---: | --- |
+| 120,000,000 | `960a8a8166a8131ebe767a592c6dd2ad98b9887ed839d78a94a9a4b42a27151a` |
+| 170,000,007 | `150625884fd64999a96c09ff0516f6a0fe8867bcff599b842a45e664398f76ac` |
+| 171,000,010 | `eb4dc23399fd4b47ca37d2489a5f2c24bc0f806139818e2c168208fb889abd7d` |

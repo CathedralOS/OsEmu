@@ -62,13 +62,23 @@ machine setup(
 )
     crashes? Trap
 {
+    negotiate(dev, ram, 0x10021u32)
+}
+
+machine negotiate(
+    dev: @mutable |net|::Device,
+    ram: @mutable [u8],
+    requested: u32
+)
+    crashes? Trap
+{
     check(|net|::config_write(dev, 4u8, 2u8, 5u32));
     put(dev, ram, 18u16, 1u8, 0u32);
     put(dev, ram, 18u16, 1u8, 1u32);
     put(dev, ram, 18u16, 1u8, 3u32);
-    check(get(dev, 0u16, 4u8) == 0x10020u32);
-    put(dev, ram, 4u16, 4u8, 0xFFFF_FFFFu32);
-    check(get(dev, 4u16, 4u8) == 0x10020u32);
+    check(get(dev, 0u16, 4u8) == 0x20010021u32);
+    put(dev, ram, 4u16, 4u8, requested);
+    check(get(dev, 4u16, 4u8) == (requested & 0x20010021u32));
     put(dev, ram, 14u16, 2u8, 0u32);
     check(get(dev, 12u16, 2u8) == 128u32);
     put(dev, ram, 8u16, 4u8, 1u32);
@@ -142,6 +152,12 @@ machine packet_roundtrip()
     ram[0x510C] = 0x88u8;
     ram[0x510D] = 0xb5u8;
     ram[0x513B] = 0xabu8;
+    // Legacy drivers own the trailing words. Nonzero thresholds
+    // must neither suppress interrupts nor cause device writes.
+    ram[0x1904] = 4u8;
+    ram[0x3904] = 5u8;
+    ram[0x2404] = 6u8;
+    ram[0x4404] = 7u8;
     ram[0x3802] = 1u8;
     put(@mutable dev, @mutable ram[..], 16u16, 2u8, 0u32);
     check(!|net|::interrupt(@dev));
@@ -167,6 +183,7 @@ machine packet_roundtrip()
     check(ram[0x6000] == 0u8 && ram[0x600A] == 2u8 && ram[0x600F] == 1u8);
     check(ram[0x6200] == 2u8 && ram[0x6206] == 0x88u8 && ram[0x6235] == 0xabu8 && ram[0x6236] == 0xbbu8);
     check(ram[0x2002] == 1u8 && ram[0x2004] == 2u8 && ram[0x2008] == 70u8);
+    check(ram[0x1904] == 4u8 && ram[0x3904] == 5u8 && ram[0x2404] == 6u8 && ram[0x4404] == 7u8);
     check(get(@mutable dev, 19u16, 1u8) == 1u32 && !|net|::interrupt(@dev));
 }
 
@@ -251,8 +268,8 @@ machine malformed_transmit()
     tx_failure(@mutable dev, @mutable ram[..], 0x2000u64, 70u32, 0u32);
     tx_failure(@mutable dev, @mutable ram[..], 0x3800u64, 70u32, 0u32);
     tx_failure(@mutable dev, @mutable ram[..], 0xFFFF_FFFF_FFFF_FFF0u64, 70u32, 0u32);
-    // No offload or segmentation negotiation.
-    ram[0x6000] = 1u8;
+    // DATA_VALID and GSO are not supported on TX.
+    ram[0x6000] = 2u8;
     tx_failure(@mutable dev, @mutable ram[..], 0x6000u64, 70u32, 0u32);
     ram[0x6000] = 0u8;
     ram[0x6001] = 1u8;
@@ -424,4 +441,170 @@ machine duplicate_available()
     put(@mutable dev, @mutable ram[..], 16u16, 2u8, 1u32);
     check(dev.pair.count == 1u64 && ram[0x4002] == 1u8 && dev.pair.broken);
     check(get(@mutable dev, 19u16, 1u8) == 3u32 && !|net|::interrupt(@dev));
+}
+
+// Publish the entire RX ring at once, ending exactly at the u16 wrap.
+// No descriptor may be reused until the guest posts new credit.
+machine receive_exhaustion()
+    satisfies VirtioNetTests::run
+{
+    mutable dev: |net|::Device = |net|::attach();
+    mutable ram: [u8; 32768];
+    mutable packet: [u8; 60];
+    setup(@mutable dev, @mutable ram[..]);
+    dev.pair.rx.seq = 65408u16;
+    ram[0x2002] = 0x80u8;
+    ram[0x2003] = 0xffu8;
+    ram[0x1800] = 1u8;
+    prepare(@mutable ram[..], 128u64);
+    deliver(@mutable dev, @mutable ram[..], 128u64);
+    check(dev.pair.rx.seq == 0u16 && ram[0x2002] == 0u8 && ram[0x2003] == 0u8 && !|net|::interrupt(@dev));
+    packet[0] = 0xfeu8;
+    check(|net|::inject(@mutable dev, @mutable ram[..], @packet[..]) in |queues|::Delivery::NoBuffer);
+    check(ram[0x500a] == 0u8 && dev.pair.rx.seq == 0u16 && !dev.pair.broken && !|net|::interrupt(@dev));
+    // Repost only descriptor 7. The next used entry must be slot zero.
+    ram[0x1800] = 0u8;
+    ram[0x1804] = 7u8;
+    ram[0x1802] = 1u8;
+    check(|net|::inject(@mutable dev, @mutable ram[..], @packet[..]) in |queues|::Delivery::Delivered);
+    check(ram[0x500a] == 0u8 && ram[0x523a] == 0xfeu8 && ram[0x2004] == 7u8 && ram[0x2002] == 1u8);
+    check(dev.pair.rx.seq == 1u16 && |net|::interrupt(@dev) && get(@mutable dev, 19u16, 1u8) == 1u32);
+    check(!|net|::interrupt(@dev) && |net|::inject(@mutable dev, @mutable ram[..], @packet[..]) in |queues|::Delivery::NoBuffer);
+
+    machine prepare(
+        ram: @mutable [u8],
+        left: u64
+    )
+        requires ram.length == 32768u64 && left > 0u64 && left <= 128u64
+        terminates by left
+        reaches none
+    {
+        let i: u64 = left - 1u64;
+        descriptor(ram, 0x1000u64 + i * 16u64, 0x5000u64 + i * 80u64, 70u32, 2u32);
+        ram[0x1804u64 + i * 2u64] = i as u8;
+        transition left > 1u64 {
+            true -> prepare(ram, left - 1u64),
+            false -> {}
+        }
+    }
+
+    machine deliver(
+        dev: @mutable |net|::Device,
+        ram: @mutable [u8],
+        left: u64
+    )
+        requires ram.length == 32768u64 && left > 0u64 && left <= 128u64
+        terminates by left
+        crashes? Trap
+    {
+        let i: u64 = 128u64 - left;
+        mutable frame: [u8; 60];
+        frame[0] = i as u8;
+        check(|net|::inject(dev, ram, @frame[..]) in |queues|::Delivery::Delivered);
+        check(ram[0x500au64 + i * 80u64] == i as u8);
+        check(|b|::load_u32_le(@ram[..], 0x2004u64 + i * 8u64) == i as u32 && |b|::load_u32_le(@ram[..], 0x2008u64 + i * 8u64) == 70u32);
+        transition left > 1u64 {
+            true -> deliver(dev, ram, left - 1u64),
+            false -> {}
+        }
+    }
+}
+
+machine transmit_checksum()
+    satisfies VirtioNetTests::run
+{
+    mutable dev: |net|::Device = |net|::attach();
+    mutable ram: [u8; 32768];
+    mutable out: [u8; 43];
+    setup(@mutable dev, @mutable ram[..]);
+    // The last byte of the first buffer and first byte of the second
+    // hold the two halves of the pseudo-header seed.
+    descriptor(@mutable ram[..], 0x3000u64, 0x5000u64, 51u32, 0x10001u32);
+    descriptor(@mutable ram[..], 0x3010u64, 0x5100u64, 2u32, 0u32);
+    ram[0x5000] = 1u8;
+    ram[0x5006] = 34u8;
+    ram[0x5008] = 6u8;
+    ram[0x502b] = 0xffu8;
+    ram[0x502c] = 0x12u8;
+    ram[0x502d] = 0x34u8;
+    ram[0x502f] = 7u8;
+    ram[0x5031] = 9u8;
+    ram[0x5032] = 0xfdu8;
+    ram[0x5100] = 0x1eu8;
+    ram[0x5101] = 0xa5u8;
+    ram[0x3802] = 1u8;
+    put(@mutable dev, @mutable ram[..], 16u16, 2u8, 1u32);
+    check(!dev.pair.broken && dev.pair.count == 1u64 && ram[0x4002] == 1u8);
+    check(|net|::drain(@mutable dev, @mutable ram[..], @mutable out[..]) in |queues|::Result::Packet);
+    check(out[40] == 0x4bu8 && out[41] == 0x9cu8 && out[42] == 0xa5u8);
+    check(ram[0x5032] == 0xfdu8 && ram[0x5100] == 0x1eu8);
+}
+
+machine checksum_limits()
+    satisfies VirtioNetTests::run
+{
+    mutable dev: |net|::Device = |net|::attach();
+    mutable ram: [u8; 32768];
+    mutable out: [u8; 60];
+    ram[0x3802] = 1u8;
+    ram[0x6000] = 1u8;
+    ram[0x6006] = 34u8;
+    ram[0x6008] = 24u8;
+    ram[0x602c] = 255u8;
+    ram[0x602d] = 255u8;
+    descriptor(@mutable ram[..], 0x3000u64, 0x6000u64, 70u32, 0u32);
+    setup(@mutable dev, @mutable ram[..]);
+    put(@mutable dev, @mutable ram[..], 4u16, 4u8, 0x10020u32);
+    put(@mutable dev, @mutable ram[..], 16u16, 2u8, 1u32);
+    check(dev.pair.broken && dev.pair.count == 0u64 && ram[0x4002] == 0u8);
+    setup(@mutable dev, @mutable ram[..]);
+    ram[0x6008] = 25u8;
+    put(@mutable dev, @mutable ram[..], 16u16, 2u8, 1u32);
+    check(dev.pair.broken && dev.pair.count == 0u64 && ram[0x4002] == 0u8);
+    setup(@mutable dev, @mutable ram[..]);
+    ram[0x6008] = 24u8;
+    put(@mutable dev, @mutable ram[..], 16u16, 2u8, 1u32);
+    check(|net|::drain(@mutable dev, @mutable ram[..], @mutable out[..]) in |queues|::Result::Packet);
+    check(out[58] == 255u8 && out[59] == 255u8 && ram[0x6044] == 0u8 && ram[0x6045] == 0u8);
+}
+
+machine event_indices()
+    satisfies VirtioNetTests::run
+{
+    mutable dev: |net|::Device = |net|::attach();
+    mutable ram: [u8; 32768];
+    mutable packet: [u8; 60];
+    negotiate(@mutable dev, @mutable ram[..], 0xffff_ffffu32);
+    descriptor(@mutable ram[..], 0x1000u64, 0x5000u64, 70u32, 2u32);
+    descriptor(@mutable ram[..], 0x3000u64, 0x6000u64, 70u32, 0u32);
+    // Request RX slot zero after wrap. Completing 65535 must only
+    // update avail_event. Neither queue follows NO_INTERRUPT here.
+    dev.pair.rx.seq = 65535u16;
+    ram[0x2002] = 255u8;
+    ram[0x2003] = 255u8;
+    ram[0x2404] = 255u8;
+    ram[0x2405] = 255u8;
+    check(|net|::inject(@mutable dev, @mutable ram[..], @packet[..]) in |queues|::Delivery::Delivered);
+    check(!|net|::interrupt(@dev) && ram[0x2404] == 0u8 && ram[0x2405] == 0u8);
+    ram[0x1800] = 1u8;
+    ram[0x1802] = 1u8;
+    check(|net|::inject(@mutable dev, @mutable ram[..], @packet[..]) in |queues|::Delivery::Delivered);
+    check(get(@mutable dev, 19u16, 1u8) == 1u32 && ram[0x2404] == 1u8 && ram[0x1904] == 0u8);
+    // TX requests completion of entry one. The first completion must
+    // rearm kicks even when the guest wants no interrupt yet.
+    ram[0x3904] = 1u8;
+    ram[0x3802] = 1u8;
+    put(@mutable dev, @mutable ram[..], 16u16, 2u8, 1u32);
+    check(!|net|::interrupt(@dev) && ram[0x4404] == 1u8 && dev.pair.count == 1u64);
+    ram[0x3800] = 1u8;
+    ram[0x3802] = 2u8;
+    put(@mutable dev, @mutable ram[..], 16u16, 2u8, 1u32);
+    check(get(@mutable dev, 19u16, 1u8) == 1u32 && ram[0x4404] == 2u8 && dev.pair.count == 2u64);
+    check(ram[0x3904] == 1u8 && ram[0x2404] == 1u8 && !dev.pair.broken);
+    // A threshold one full byte ahead must not match by low byte.
+    ram[0x3904] = 2u8;
+    ram[0x3905] = 1u8;
+    ram[0x3802] = 3u8;
+    put(@mutable dev, @mutable ram[..], 16u16, 2u8, 1u32);
+    check(!|net|::interrupt(@dev) && ram[0x4404] == 3u8 && dev.pair.count == 3u64);
 }

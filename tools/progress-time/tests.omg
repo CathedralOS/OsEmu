@@ -1,0 +1,55 @@
+use main.omg as app;
+
+public trait ProgressTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition !ok {
+        true -> {
+            crash Trap;
+        },
+        false -> {}
+    }
+}
+
+machine feed(
+    state: @mutable |app|::Line,
+    text: @[u8],
+    pos: u64,
+    count: u64
+) -> u64
+    requires pos <= text.length
+    terminates by text.length - pos
+    reaches none
+{
+    let ready: bool8 = pos < text.length && |app|::push(state, text[pos]);
+    transition pos < text.length {
+        true -> feed(state, text, pos + 1u64, count +% (ready as u64)),
+        false -> count
+    }
+}
+
+machine split_record()
+    satisfies ProgressTests::run
+{
+    mutable state: |app|::Line = |app|::Line { .. };
+    check(feed(@mutable state, "other\nprogress step=0x00000000258d0987 rip=0xffff", 0u64, 0u64) == 0u64);
+    check(feed(@mutable state, "ffff81b65b46 cr3=0x0000000002f12000 ticks=0x0000000023972290 retired=0x1234", 0u64, 0u64) == 0u64);
+    check(|app|::push(@mutable state, 10u8) && state.used == 0u64);
+    check(state.bytes[16] == 48u8 && state.bytes[39] == 102u8 && state.bytes[77] == 48u8);
+}
+
+machine ignore_diagnostics()
+    satisfies ProgressTests::run
+{
+    mutable state: |app|::Line = |app|::Line { .. };
+    check(feed(@mutable state, "progress step=0x00000000258d0987 rip=0xffff,fff81b65b46 cr3=0x0000000002f12000 ticks=1\n", 0u64, 0u64) == 0u64);
+    check(feed(@mutable state, "progress step=0x00000000258d0987 rip=0xffffffff81b65b46 cr3=0x0000000002f12000\n", 0u64, 0u64) == 0u64);
+    check(feed(@mutable state, "progress step=0x00000000258d0987 rip=0xffffffff81b65b46 cr3=0x0000000002f12000 ticks=1\nAP1 steps=0xabc\n", 0u64, 0u64) == 1u64);
+}

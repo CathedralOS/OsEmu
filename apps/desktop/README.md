@@ -7,8 +7,8 @@ inputs from the same state. Each session has its own RAM, firmware variable
 store and writable disks. Keep checkpoints private.
 
 Use `--boot --smp=2` to start a [two-core PC](../../docs/smp.md).
-On resume the checkpoint supplies the topology. The two-core profile
-requires both processors in long mode to save. Both profiles can follow guest resets
+On resume the checkpoint supplies the topology and startup state of
+each processor. Both profiles can follow guest resets
 with `--reboot`, including [across replay](../../tools/smoke-rom/#repeat-the-ipi-exchange-across-a-warm-reset).
 
 Use `--boot --hda` to expose [Intel HD Audio](../../devices/hda/) or

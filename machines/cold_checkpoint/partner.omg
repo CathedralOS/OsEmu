@@ -49,6 +49,26 @@ machine read(
     }
 }
 
+// Inspect a partner record after validating the containing image.
+public machine matches(
+    src: @[u8],
+    steps: u64,
+    rip: u64,
+    retired: u64
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match src.length == SIZE {
+        true -> {
+            let summary: |processor|::Summary = |processor|::summary(@src[16..END]);
+            let schedule: Schedule = read(src);
+            summary.valid && summary.dual_core && summary.apic_id == 1u8 && schedule.steps == steps && summary.rip == rip && summary.retired == retired
+        },
+        false -> false
+    };
+    ok
+}
+
 public machine inspect(
     src: @[u8],
     step: u64,
@@ -77,6 +97,7 @@ public machine inspect(
 
 public machine save(
     ap: @|cpu|::Cpu,
+    boot: |processor|::Bootstrap,
     cores: @|cluster|::Pair,
     s: Schedule,
     step: u64,
@@ -88,11 +109,12 @@ public machine save(
         && |cpu|::timestamp(ap) == step;
     transition ok && out.length == SIZE {
         false -> false,
-        true -> encode(ap, cores, s, out)
+        true -> encode(ap, boot, cores, s, out)
     }
 
     machine encode(
         ap: @|cpu|::Cpu,
+        boot: |processor|::Bootstrap,
         cores: @|cluster|::Pair,
         s: Schedule,
         out: @mutable [u8]
@@ -107,7 +129,7 @@ public machine save(
         |b|::store_u64_le(out, 8u64, s.remaining <<% 16u64);
         out[8] = s.turn;
         out[9] = cores.active;
-        |processor|::save(@next, @mutable out[16..END]) in |processor|::Status::Ok && |apic|::save_local(@cores.peer, @mutable out[END..])
+        |processor|::save_mode(@next, boot, @mutable out[16..END]) in |processor|::Status::Ok && |apic|::save_local(@cores.peer, @mutable out[END..])
     }
 }
 
@@ -116,6 +138,8 @@ public machine save(
 public machine restore(
     bsp: @|cpu|::Cpu,
     ap: @mutable |cpu|::Cpu,
+    boot: @mutable |processor|::Bootstrap,
+    allow_boot: bool8,
     cores: @mutable |cluster|::Pair,
     s: @mutable Schedule,
     step: u64,
@@ -125,12 +149,14 @@ public machine restore(
 {
     transition src.length == SIZE {
         false -> false,
-        true -> decode(bsp, ap, cores, s, step, src)
+        true -> decode(bsp, ap, boot, allow_boot, cores, s, step, src)
     }
 
     machine decode(
         bsp: @|cpu|::Cpu,
         ap: @mutable |cpu|::Cpu,
+        boot: @mutable |processor|::Bootstrap,
+        allow_boot: bool8,
         cores: @mutable |cluster|::Pair,
         s: @mutable Schedule,
         step: u64,
@@ -140,12 +166,21 @@ public machine restore(
         reaches none
     {
         $ap = $bsp;
+        let profile: |processor|::Summary = |processor|::summary(@src[16..END]);
+        boot.active = allow_boot && profile.bootstrap;
+        match boot.active {
+            true -> {
+                ap.cache.enabled = profile.tlb_enabled;
+                ap.code_cache.enabled = profile.code_cache_enabled;
+            },
+            false -> {}
+        };
         ap.code_cache.ram_start = 0u64;
         ap.code_cache.ram_end = 0u64;
         $cores = |cluster|::create();
         cores.active = src[9];
         $s = read(src);
-        cores.active < 2u8 && valid($s, step) && |cpu|::set_dual(ap, 1u8) && |processor|::restore(ap, @src[16..END]) in |processor|::Status::Ok
+        cores.active < 2u8 && valid($s, step) && |cpu|::set_dual(ap, 1u8) && |processor|::restore_mode(ap, @src[16..END], boot) in |processor|::Status::Ok
             && |cpu|::timestamp(@$ap) == step && |apic|::restore_local(@mutable cores.peer, @src[END..])
     }
 }

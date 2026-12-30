@@ -851,3 +851,43 @@ machine sparse_preflight()
     issue(@mutable drive, 1u32, 127u32, 0x20u32);
     sector_words(@mutable drive, false, 55u32, 256u64);
 }
+
+machine single_sector_multiple_blocks()
+    satisfies AtaTests::run
+{
+    mutable media: [u8; 2048];
+    mutable words: [u32; 256];
+    mutable drive: |ata|::Drive = |ata|::attach(@mutable media[..]);
+    issue(@mutable drive, 1u32, 0u32, 0xc4u32);
+    check(get(@mutable drive, 0x177u16) == 0x51u32 && drive.controller.error == 4u8);
+    issue(@mutable drive, 2u32, 0u32, 0xc6u32);
+    check(get(@mutable drive, 0x177u16) == 0x51u32 && !drive.controller.multiple);
+    issue(@mutable drive, 1u32, 0u32, 0xc6u32);
+    check(|ata|::interrupt(@drive) && get(@mutable drive, 0x177u16) == 0x50u32);
+    issue(@mutable drive, 1u32, 0u32, 0xecu32);
+    read_identify(@mutable drive, @mutable words, 256u64);
+    check(words[47] == 0x8001u32 && words[59] == 0x101u32);
+    issue(@mutable drive, 2u32, 1u32, 0xc5u32);
+    check(!|ata|::interrupt(@drive));
+    sector_words(@mutable drive, true, 17u32, 256u64);
+    check(|ata|::interrupt(@drive) && get(@mutable drive, 0x177u16) == 0x58u32 && drive.controller.count == 1u8);
+    sector_words(@mutable drive, true, 29u32, 256u64);
+    check(|ata|::interrupt(@drive) && get(@mutable drive, 0x177u16) == 0x50u32);
+    issue(@mutable drive, 2u32, 1u32, 0xc4u32);
+    check(get(@mutable drive, 0x177u16) == 0x58u32);
+    sector_words(@mutable drive, false, 17u32, 256u64);
+    check(|ata|::interrupt(@drive) && get(@mutable drive, 0x177u16) == 0x58u32);
+    sector_words(@mutable drive, false, 29u32, 256u64);
+    issue_ext(@mutable drive, 1u32, 0u64, 0x39u32);
+    sector_words(@mutable drive, true, 71u32, 256u64);
+    issue_ext(@mutable drive, 1u32, 0u64, 0x29u32);
+    sector_words(@mutable drive, false, 71u32, 256u64);
+    issue(@mutable drive, 0u32, 0u32, 0xc6u32);
+    check(get(@mutable drive, 0x177u16) == 0x50u32 && !drive.controller.multiple);
+    issue(@mutable drive, 1u32, 0u32, 0xc5u32);
+    check(get(@mutable drive, 0x177u16) == 0x51u32);
+    issue(@mutable drive, 1u32, 0u32, 0xc6u32);
+    put(@mutable drive, 0x376u16, 4u32);
+    put(@mutable drive, 0x376u16, 0u32);
+    check(!drive.controller.multiple);
+}

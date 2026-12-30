@@ -12,7 +12,8 @@ uses the current resolution, stride, pan offsets, color depth and DAC
 state. There is no assumption about where the firmware assigned the PCI
 framebuffer BAR. This capture path supports 8, 15, 16, 24 and 32 bits per
 pixel. With DISPI off, [legacy VGA text](seabios.md#capture-the-legacy-screen)
-uses the CRTC geometry and guest font. Planar graphics are unsupported.
+uses the CRTC geometry and guest font. The [planar renderer](../devices/vga/#planar-scanout)
+also supports standard four-plane 16-color graphics including mode 12h.
 
 | Status | What to check |
 | --- | --- |
@@ -122,7 +123,8 @@ The existing `key` form continues to use PS/2.
 
 The limit counts runner steps from reset, including firmware execution
 and interrupt handling. Set a limit of 1 to 1,000,000,000,000 and append
-up to 64 comma-separated events. The step indices start at zero, must
+up to 64 comma-separated entries, with at most 512 events after
+expanding keyboard groups. The step indices start at zero, must
 increase strictly and must be smaller than the limit. The runner
 offers each event to the emulated controller before that step. If the
 controller refuses an event the log identifies the step.
@@ -134,6 +136,14 @@ controller refuses an event the log identifies the step.
   UART between events. A full receiver or internal loopback refuses input.
 - `STEP:key:SCAN:EXTENDED:PRESSED` uses decimal set 2 scan codes and
   two flags of 0 or 1.
+- `STEP:keys:GAP:EDGES` expands a group of non-extended PS/2 keys.
+  Use `+` for press and `-` for release, each followed by exactly
+  three decimal scan-code digits. For example, `5:keys:3:+028-028`
+  presses A at step 5 and releases it at step 8. The gap must be
+  positive. Each edge has the same timing and controller checks as
+  a single key. The next entry must follow the final edge. The cold
+  runner accepts this form with `--frame` and `--save-at`. The total
+  option must still fit within 4,096 bytes.
 - `STEP:mouse:DX:DY:BUTTONS` accepts relative movements from -255
   through 255, positive Y up. The button mask has three bits by default.
   Explorer mode also accepts bits 3 and 4 for the side buttons.

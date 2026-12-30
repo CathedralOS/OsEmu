@@ -1,0 +1,84 @@
+use cost.omg;
+
+public trait CostTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition !ok {
+        true -> {
+            crash Trap;
+        },
+        false -> {}
+    }
+}
+
+machine header(
+    t: @mutable |cost|::Table
+)
+    crashes? Trap
+{
+    check(|cost|::line(t, "omega-symbols-v1"));
+    check(|cost|::line(t, "symbol\tmachine_id\ttext_offset\tbyte_count\tlabel\tdeclaration"));
+    check(|cost|::line(t, "main\t1\t0\t4\tmain\tx"));
+    check(|cost|::line(t, "another\t3\t8\t2\tf\ty"));
+}
+
+machine begin(
+    t: @mutable |cost|::Table
+)
+    crashes? Trap
+{
+    header(t);
+    check(|cost|::line(t, "# callgrind format"));
+    check(|cost|::line(t, "positions: instr line"));
+    check(|cost|::line(t, "events: Ir"));
+    check(|cost|::line(t, "summary: 12"));
+}
+
+machine exclusive()
+    satisfies CostTests::run
+{
+    mutable t: |cost|::Table;
+    begin(@mutable t);
+    check(|cost|::line(@mutable t, "0x401000 0 1"));
+    check(|cost|::line(@mutable t, "0x401003 0 2"));
+    check(|cost|::line(@mutable t, "calls=3 0x401008 0 "));
+    check(|cost|::line(@mutable t, "0x401003 0 999"));
+    check(|cost|::line(@mutable t, "0x401004 0 3"));
+    check(|cost|::line(@mutable t, "0x401009 0 4"));
+    check(|cost|::line(@mutable t, "0x40100a 0 2"));
+    check(!|cost|::complete(@t));
+    check(|cost|::line(@mutable t, "totals: 12"));
+    check(|cost|::complete(@t) && t.rows[0].self_ir == 3u64 && t.rows[1].self_ir == 4u64 && t.unknown == 5u64);
+}
+
+machine reject()
+    satisfies CostTests::run
+{
+    mutable t: |cost|::Table;
+    header(@mutable t);
+    check(!|cost|::line(@mutable t, "overlap\t2\t9\t4\tbad\tz"));
+    check(!|cost|::line(@mutable t, "overflow\t2\t18446744073709551616\t4\tbad\tz"));
+    check(|cost|::line(@mutable t, "# callgrind format"));
+    check(!|cost|::line(@mutable t, "positions: line"));
+}
+
+machine bad_totals()
+    satisfies CostTests::run
+{
+    mutable t: |cost|::Table;
+    begin(@mutable t);
+    check(!|cost|::line(@mutable t, "0xzz 0 1"));
+    check(!|cost|::line(@mutable t, "+1 0 1"));
+    check(|cost|::line(@mutable t, "0x401000 0 11"));
+    check(!|cost|::line(@mutable t, "totals: 11"));
+    check(!|cost|::line(@mutable t, "totals: 12"));
+    check(|cost|::line(@mutable t, "calls=1 0x401000 0"));
+    check(!|cost|::line(@mutable t, "totals: 11"));
+}

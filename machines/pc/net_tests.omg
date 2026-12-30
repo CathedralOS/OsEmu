@@ -1,5 +1,8 @@
+use ipv6.omg;
 use net_peer.omg as peer;
 use net.omg;
+use net_state.omg;
+use virtio.omg;
 use {osemu_core}/memory.omg as mem;
 use {osemu_devices}/pic.omg;
 use {silicon_x86}/cpu.omg;
@@ -382,6 +385,7 @@ machine arp_interrupt()
     mutable ram: [u8; 32768];
     mutable board: |pc|::Pc = |pc|::direct_linux(0u64, 1024u64);
     mutable link: |net|::Link = |net|::isolated();
+    link.device.pair.banks = |virtio|::banks();
     board.pci.address = 0x8000_2004u32;
     put(@mutable board, @mutable ram[..], @mutable link, 0xcfcu16, 2u8, 5u32);
     put(@mutable board, @mutable ram[..], @mutable link, 0xc048u16, 4u8, 1u32);
@@ -410,11 +414,46 @@ machine arp_interrupt()
     ram[0x600f] = 0xccu8;
     put(@mutable board, @mutable ram[..], @mutable link, 0xc050u16, 2u8, 1u32);
     check(link.tx == 2u64 && link.rx == 1u64 && link.missed == 1u64 && ram[0x600f] == 0xccu8);
+    // Take the network snapshot with RX exhausted and TX IRQ pending.
+    // Replay against the same guest descriptors and PIC state.
+    mutable saved: [u8; 56];
+    check(|net_state|::save(@link, 32768u64, @mutable saved[..]));
+    mutable replay: |net|::Link = |net|::cold(true);
+    check(|net_state|::restore(@mutable replay, 32768u64, @saved[..]));
+    check(replay.tx == 2u64 && replay.rx == 1u64 && replay.missed == 1u64 && replay.device.pair.isr == 1u8);
+    mutable shadow: |pc|::Pc = |pc|::direct_linux(0u64, 1024u64);
+    shadow.devices.pic = board.devices.pic;
+    mutable other: [u8; 32768] = ram;
+    refill(@mutable board, @mutable ram[..], @mutable link, input);
+    refill(@mutable shadow, @mutable other[..], @mutable replay, input);
+    check(|slice|::bytes_equal(@ram[..], @other[..]));
+    mutable after: [u8; 56];
+    check(|net_state|::save(@link, 32768u64, @mutable saved[..]));
+    check(|net_state|::save(@replay, 32768u64, @mutable after[..]));
+    check(|slice|::bytes_equal(@saved[..], @after[..]));
     // Ignore a request for an unrelated address without routing it.
-    ram[0x3802] = 3u8;
+    ram[0x3802] = 4u8;
     ram[0x5033] = 9u8;
     put(@mutable board, @mutable ram[..], @mutable link, 0xc050u16, 2u8, 1u32);
-    check(link.tx == 3u64 && link.rx == 1u64 && link.missed == 1u64);
+    check(link.tx == 4u64 && link.rx == 2u64 && link.missed == 1u64);
+
+    machine refill(
+        board: @mutable |pc|::Pc,
+        ram: @mutable [u8],
+        link: @mutable |net|::Link,
+        input: |cpu|::Exit
+    )
+        requires ram.length == 32768u64
+        crashes? Trap
+    {
+        check(|net|::dispatch(board, ram, link, input) in |pc|::Event::Continue);
+        check((board.processor.gpr[0] & 255u64) == 1u64 && (|pic|::asserted(@board.devices.pic) & 0x400u32) == 0u32);
+        ram[0x1802] = 2u8;
+        ram[0x3802] = 3u8;
+        put(board, ram, link, 0xc050u16, 2u8, 1u32);
+        check(link.tx == 3u64 && link.rx == 2u64 && link.missed == 1u64 && ram[0x600f] == 1u8);
+        check(ram[0x2002] == 2u8 && ram[0x4002] == 3u8 && (|pic|::asserted(@board.devices.pic) & 0x400u32) != 0u32);
+    }
 
     machine arp(
         p: @mutable [u8]
@@ -446,4 +485,285 @@ machine arp_interrupt()
         p[40] = 2u8;
         p[41] = 1u8;
     }
+}
+
+machine udp_echo()
+    satisfies NetTests::run
+{
+    mutable p: [u8; 600];
+    question(@mutable p, 75u8);
+    p[37] = 7u8;
+    let data: [u8; 600] = p;
+    let udp: u16 = |peer|::udp_checksum(@p[14..34], @p[34..75]);
+    p[40] = (udp >> 8u16) as u8;
+    p[41] = (udp & 255u16) as u8;
+    p[74] = p[74] ^ 1u8;
+    check(|peer|::reply(@mutable p[..], 75u64) == 0u64);
+    p[74] = p[74] ^ 1u8;
+    check(|peer|::reply(@mutable p[..], 74u64) == 0u64);
+    check(|peer|::reply(@mutable p[..], 75u64) == 75u64);
+    check(p[34] == 0u8 && p[35] == 7u8 && p[36] == 249u8 && p[37] == 100u8);
+    check(p[29] == 1u8 && p[33] == 2u8 && p[5] == 1u8 && p[11] == 2u8);
+    check(|slice|::bytes_equal(@data[42..75], @p[42..75]));
+    check(|peer|::checksum(@p[14..34]) == 0u16 && |peer|::udp_checksum(@p[14..34], @p[34..75]) == 0u16);
+
+    question(@mutable p, 75u8);
+    p[37] = 7u8;
+    p[17] = 28u8;
+    p[39] = 8u8;
+    p[24] = 0u8;
+    p[25] = 0u8;
+    let ip: u16 = |peer|::checksum(@p[14..34]);
+    p[24] = (ip >> 8u16) as u8;
+    p[25] = (ip & 255u16) as u8;
+    p[34] = 0u8;
+    p[35] = 0u8;
+    check(|peer|::reply(@mutable p[..], 60u64) == 0u64);
+    p[35] = 1u8;
+    p[37] = 8u8;
+    check(|peer|::reply(@mutable p[..], 60u64) == 0u64);
+    p[37] = 7u8;
+    |slice|::fill_bytes(@mutable p[..6], 255u8);
+    check(|peer|::reply(@mutable p[..], 60u64) == 0u64);
+    _ = |slice|::copy_bytes_range(@data[..6], @mutable p[..], 0u64, 0u64, 6u64);
+    check(|peer|::reply(@mutable p[..], 60u64) == 60u64);
+    check(p[17] == 28u8 && p[39] == 8u8 && p[42] == 0u8 && p[59] == 0u8);
+    check(|peer|::udp_checksum(@p[14..34], @p[34..42]) == 0u16);
+}
+
+machine udp_echo_mtu()
+    satisfies NetTests::run
+{
+    mutable request: [u8; 600];
+    question(@mutable request, 75u8);
+    mutable p: [u8; 1514];
+    _ = |slice|::copy_bytes_range(@request[..], @mutable p[..], 0u64, 0u64, 42u64);
+    p[16] = 5u8;
+    p[17] = 220u8;
+    p[24] = 0u8;
+    p[25] = 0u8;
+    let ip: u16 = |peer|::checksum(@p[14..34]);
+    p[24] = (ip >> 8u16) as u8;
+    p[25] = (ip & 255u16) as u8;
+    p[37] = 7u8;
+    p[38] = 5u8;
+    p[39] = 200u8;
+    |slice|::fill_bytes(@mutable p[42..], 90u8);
+    check(|peer|::reply(@mutable p[..], 1514u64) == 1514u64);
+    check(p[42] == 90u8 && p[1513] == 90u8 && p[35] == 7u8);
+    check(|peer|::udp_checksum(@p[14..34], @p[34..1514]) == 0u16);
+}
+
+machine link_header(
+    p: @mutable [u8]
+)
+    requires p.length >= 62u64
+    reaches none
+{
+    |slice|::fill_bytes(p, 0u8);
+    p[0] = 2u8;
+    p[5] = 2u8;
+    p[6] = 2u8;
+    p[11] = 1u8;
+    p[12] = 0x86u8;
+    p[13] = 0xddu8;
+    p[14] = 0x60u8;
+    p[20] = 58u8;
+    p[21] = 255u8;
+    p[22] = 254u8;
+    p[23] = 128u8;
+    p[37] = 2u8;
+    p[38] = 254u8;
+    p[39] = 128u8;
+    p[53] = 1u8;
+}
+
+machine echo6_odd_and_full()
+    satisfies NetTests::run
+{
+    mutable p: [u8; 1514];
+    link_header(@mutable p[..]);
+    p[19] = 9u8;
+    let request: [u8; 9] = [128, 0, 0x75, 0x0a, 0x12, 0x34, 0x56, 0x78, 0xa5];
+    _ = |slice|::copy_bytes_range(@request[..], @mutable p[..], 0u64, 54u64, 9u64);
+    check(|peer|::reply(@mutable p[..], 62u64) == 0u64);
+    p[62] = 0xa4u8;
+    check(|peer|::reply(@mutable p[..], 63u64) == 0u64 && p[54] == 128u8);
+    p[62] = 0xa5u8;
+    check(|peer|::reply(@mutable p[..], 63u64) == 63u64);
+    check(p[54] == 129u8 && p[56] == 0x74u8 && p[57] == 10u8 && p[21] == 64u8 && p[37] == 1u8 && p[53] == 2u8);
+    check(|slice|::bytes_equal(@p[58..63], @request[4..]));
+    link_header(@mutable p[..]);
+    p[18] = 5u8;
+    p[19] = 180u8;
+    p[54] = 128u8;
+    p[1513] = 42u8;
+    seal6(@mutable p[..]);
+    p[20] = 44u8;
+    check(|peer|::reply(@mutable p[..], 1514u64) == 0u64);
+    p[20] = 58u8;
+    check(|peer|::reply(@mutable p[..], 1514u64) == 1514u64 && p[1513] == 42u8 && |ipv6|::checksum(@p[22..54], @p[54..]) == 0u16);
+}
+
+machine seal6(
+    p: @mutable [u8]
+)
+    requires p.length >= 62u64 && p.length <= 1514u64
+    reaches none
+{
+    p[56] = 0u8;
+    p[57] = 0u8;
+    let sum: u16 = |ipv6|::checksum(@p[22..54], @p[54..]);
+    p[56] = (sum >> 8u16) as u8;
+    p[57] = (sum & 255u16) as u8;
+}
+
+machine neighbor_discovery()
+    satisfies NetTests::run
+{
+    mutable p: [u8; 86];
+    link_header(@mutable p[..]);
+    p[0] = 51u8;
+    p[1] = 51u8;
+    p[2] = 255u8;
+    p[5] = 1u8;
+    p[19] = 32u8;
+    p[38] = 255u8;
+    p[39] = 2u8;
+    p[49] = 1u8;
+    p[50] = 255u8;
+    p[54] = 135u8;
+    p[62] = 254u8;
+    p[63] = 128u8;
+    p[77] = 1u8;
+    p[78] = 1u8;
+    p[79] = 1u8;
+    p[80] = 2u8;
+    p[85] = 1u8;
+    seal6(@mutable p[..]);
+    p[21] = 254u8;
+    check(|peer|::reply(@mutable p[..], 86u64) == 0u64);
+    p[21] = 255u8;
+    p[79] = 0u8;
+    seal6(@mutable p[..]);
+    let invalid: [u8; 86] = p;
+    check(|peer|::reply(@mutable p[..], 86u64) == 0u64 && |slice|::bytes_equal(@p[..], @invalid[..]));
+    p[79] = 1u8;
+    seal6(@mutable p[..]);
+    mutable dad: [u8; 86] = p;
+    check(|peer|::reply(@mutable p[..], 86u64) == 86u64);
+    check(p[5] == 1u8 && p[11] == 2u8 && p[54] == 136u8 && p[58] == 96u8 && p[78] == 2u8 && p[85] == 2u8);
+    check(|ipv6|::checksum(@p[22..54], @p[54..]) == 0u16);
+    |slice|::fill_bytes(@mutable dad[22..38], 0u8);
+    seal6(@mutable dad[..]);
+    check(|peer|::reply(@mutable dad[..], 86u64) == 0u64);
+    dad[19] = 24u8;
+    seal6(@mutable dad[..78]);
+    check(|peer|::reply(@mutable dad[..78], 78u64) == 0u64);
+    check(|peer|::reply(@mutable dad[..], 78u64) == 86u64);
+    check(dad[0] == 51u8 && dad[2] == 0u8 && dad[5] == 1u8 && dad[38] == 255u8 && dad[50] == 0u8 && dad[53] == 1u8 && dad[58] == 32u8);
+    check(|ipv6|::checksum(@dad[22..54], @dad[54..]) == 0u16);
+}
+
+machine udp6_echo()
+    satisfies NetTests::run
+{
+    mutable p: [u8; 1514];
+    link_header(@mutable p[..]);
+    p[20] = 17u8;
+    p[19] = 9u8;
+    let request: [u8; 9] = [0x12, 0x34, 0, 7, 0, 9, 0x4b, 0x9c, 0xa5];
+    _ = |slice|::copy_bytes_range(@request[..], @mutable p[..], 0u64, 54u64, 9u64);
+    check(|peer|::reply(@mutable p[..], 62u64) == 0u64);
+    p[62] = 0xa4u8;
+    check(|peer|::reply(@mutable p[..], 63u64) == 0u64);
+    p[62] = 0xa5u8;
+    p[54] = 0u8;
+    p[55] = 0u8;
+    p[60] = 0x5du8;
+    p[61] = 0xd0u8;
+    check(|peer|::reply(@mutable p[..], 63u64) == 0u64);
+    p[54] = 0x12u8;
+    p[55] = 0x34u8;
+    p[57] = 8u8;
+    p[60] = 0x4bu8;
+    p[61] = 0x9bu8;
+    check(|peer|::reply(@mutable p[..], 63u64) == 0u64);
+    p[57] = 7u8;
+    p[59] = 8u8;
+    p[61] = 0x9du8;
+    check(|peer|::reply(@mutable p[..], 63u64) == 0u64);
+    p[59] = 9u8;
+    p[61] = 0x9cu8;
+    check(|peer|::reply(@mutable p[..], 70u64) == 63u64);
+    check(p[21] == 64u8 && p[37] == 1u8 && p[53] == 2u8 && p[54] == 0u8 && p[55] == 7u8 && p[56] == 0x12u8 && p[57] == 0x34u8);
+    check(|slice|::bytes_equal(@p[58..63], @request[4..]));
+}
+
+machine udp6_boundaries()
+    satisfies NetTests::run
+{
+    mutable p: [u8; 1514];
+    link_header(@mutable p[..]);
+    p[20] = 17u8;
+    p[19] = 8u8;
+    let request: [u8; 8] = [2, 0xd3, 0, 7, 0, 8, 0, 0];
+    _ = |slice|::copy_bytes_range(@request[..], @mutable p[..], 0u64, 54u64, 8u64);
+    check(|peer|::reply(@mutable p[..], 62u64) == 0u64);
+    p[60] = 255u8;
+    p[61] = 255u8;
+    check(|peer|::reply(@mutable p[..], 62u64) == 62u64);
+    link_header(@mutable p[..]);
+    p[20] = 17u8;
+    p[18] = 5u8;
+    p[19] = 180u8;
+    let full: [u8; 8] = [0x12, 0x34, 0, 7, 5, 180, 0xe5, 0x1c];
+    _ = |slice|::copy_bytes_range(@full[..], @mutable p[..], 0u64, 54u64, 8u64);
+    p[1513] = 42u8;
+    check(|peer|::reply(@mutable p[..], 1514u64) == 1514u64 && p[1513] == 42u8);
+    check(|slice|::bytes_equal(@p[58..62], @full[4..]));
+}
+
+machine restored_tx_checksum()
+    satisfies NetTests::run
+{
+    mutable ram: [u8; 32768];
+    mutable board: |pc|::Pc = |pc|::direct_linux(0u64, 1024u64);
+    mutable link: |net|::Link = |net|::isolated();
+    link.device.pair.banks = |virtio|::banks();
+    board.pci.address = 0x8000_2004u32;
+    put(@mutable board, @mutable ram[..], @mutable link, 0xcfcu16, 2u8, 5u32);
+    put(@mutable board, @mutable ram[..], @mutable link, 0xc044u16, 4u8, 0x20010021u32);
+    put(@mutable board, @mutable ram[..], @mutable link, 0xc048u16, 4u8, 1u32);
+    put(@mutable board, @mutable ram[..], @mutable link, 0xc04eu16, 2u8, 1u32);
+    put(@mutable board, @mutable ram[..], @mutable link, 0xc048u16, 4u8, 3u32);
+    put(@mutable board, @mutable ram[..], @mutable link, 0xc052u16, 1u8, 7u32);
+    |b|::store_u64_le(@mutable ram[..], 0x1000u64, 0x6000u64);
+    |b|::store_u32_le(@mutable ram[..], 0x1008u64, 2048u32);
+    ram[0x100c] = 2u8;
+    ram[0x1802] = 1u8;
+    |b|::store_u64_le(@mutable ram[..], 0x3000u64, 0x5000u64);
+    |b|::store_u32_le(@mutable ram[..], 0x3008u64, 73u32);
+    ram[0x3802] = 1u8;
+    // Suppress the first completion on each queue across restore.
+    ram[0x1904] = 1u8;
+    ram[0x3904] = 1u8;
+    ram[0x5000] = 1u8;
+    ram[0x5006] = 54u8;
+    ram[0x5008] = 6u8;
+    link_header(@mutable ram[0x500a..0x5049]);
+    ram[0x501d] = 9u8;
+    ram[0x501e] = 17u8;
+    let datagram: [u8; 9] = [0x12, 0x34, 0, 7, 0, 9, 0xfd, 0x1e, 0xa5];
+    _ = |slice|::copy_bytes_range(@datagram[..], @mutable ram[..], 0u64, 0x5040u64, 9u64);
+    mutable saved: [u8; 56];
+    check(|net_state|::save(@link, 32768u64, @mutable saved[..]));
+    mutable replay: |net|::Link = |net|::cold(true);
+    check(|net_state|::restore(@mutable replay, 32768u64, @saved[..]));
+    check(replay.device.features == 0x20010021u32);
+    put(@mutable board, @mutable ram[..], @mutable replay, 0xc050u16, 2u8, 1u32);
+    check(replay.tx == 1u64 && replay.rx == 1u64 && replay.missed == 0u64);
+    check(replay.device.pair.isr == 0u8 && ram[0x2404] == 1u8 && ram[0x4404] == 1u8);
+    check(ram[0x2008] == 73u8 && ram[0x6046] == 0x4bu8 && ram[0x6047] == 0x9cu8 && ram[0x6048] == 0xa5u8);
+    check(|slice|::bytes_equal(@ram[0x5040..0x5049], @datagram[..]));
 }

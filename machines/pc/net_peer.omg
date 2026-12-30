@@ -4,6 +4,8 @@
 use {omega}/language/core/collections/slice.omg;
 use dhcp.omg;
 use dns.omg;
+use {osemu_core}/internet.omg;
+use ipv6.omg;
 
 const GUEST_MAC: [u8; 6] = [2, 0, 0, 0, 0, 1];
 const PEER_MAC: [u8; 6] = [2, 0, 0, 0, 0, 2];
@@ -17,41 +19,7 @@ public machine checksum(
 ) -> u16
     reaches none
 {
-    seeded(data, 0u32)
-}
-
-machine seeded(
-    data: @[u8],
-    seed: u32
-) -> u16
-    reaches none
-{
-    fold(data, 0u64, seed)
-
-    machine fold(
-        data: @[u8],
-        offset: u64,
-        sum: u32
-    ) -> u16
-        requires offset <= data.length
-        terminates by data.length - offset
-        reaches none
-    {
-        let byte: u32 = match offset < data.length {
-            true -> data[offset] as u32,
-            false -> 0u32
-        };
-        let word: u32 = match (offset & 1u64) == 0u64 {
-            true -> byte <<% 8u32,
-            false -> byte
-        };
-        let part: u32 = sum +% word;
-        let updated: u32 = (part & 65535u32) +% (part >> 16u32);
-        transition {
-            offset == data.length -> ((updated ^ 65535u32) & 65535u32) as u16,
-            _ -> fold(data, offset + 1u64, updated)
-        }
-    }
+    |internet|::checksum(data)
 }
 
 // Add the IPv4 pseudo-header without copying the payload.
@@ -64,7 +32,7 @@ public machine udp_checksum(
     reaches none
 {
     let addresses: u32 = (checksum(@ip[12..20]) ^ 65535u16) as u32;
-    seeded(udp, addresses +% 17u32 +% (udp.length & 65535u64) as u32)
+    |internet|::seeded(udp, addresses +% 17u32 +% (udp.length & 65535u64) as u32)
 }
 
 machine datagram(
@@ -84,19 +52,24 @@ machine datagram(
         true -> renewing && |slice|::bytes_equal(@p[30..34], @PEER_IP[..]),
         false -> |slice|::bytes_equal(@p[30..34], @BROADCAST[..4]) && (renewing || |slice|::bytes_equal(@p[26..30], @any[..]))
     };
-    let query: bool8 = local && p[37] == 53u8 && (p[34] | p[35]) != 0u8;
+    let unicast: bool8 = local && (p[34] | p[35]) != 0u8;
+    let query: bool8 = unicast && p[37] == 53u8;
+    let reflect: bool8 = unicast && p[37] == 7u8;
     let lease: bool8 = p[37] == 67u8 && p[34] == 0u8 && p[35] == 68u8 && total >= 269u64;
-    let ok: bool8 = address && p[36] == 0u8 && (query || lease) && p[14] == 0x45u8 && total <= 1500u64 && total >= 28u64 && udp +% 20u64 == total
+    let ok: bool8 = address && p[36] == 0u8 && (query || lease || reflect) && p[14] == 0x45u8 && total <= 1500u64 && total >= 28u64 && udp +% 20u64 == total
         && end <= received && end <= p.length && end >= 42u64 && end <= 1514u64 && (p[20] & 0xbfu8) == 0u8 && p[21] == 0u8 && p[22] != 0u8 && p[23] == 17u8
         && checksum(@p[14..34]) == 0u16 && ((p[40] | p[41]) == 0u8 || udp_checksum(@p[14..34], @p[34..end]) == 0u16);
     let broadcast: bool8 = lease && !renewing && (p[52] & 128u8) != 0u8;
     let n: u64 = match {
         !ok -> 0u64,
+        // RFC 862 echoes the exact UDP payload without Ethernet padding.
+        reflect -> end -% 42u64,
         query -> |dns|::answer(@mutable p[42..], end -% 42u64, @PEER_IP[..], @GUEST_IP[..]),
         _ -> |dhcp|::answer(@mutable p[42..], end -% 42u64, renewing, @GUEST_MAC[..])
     };
     let size: u64 = n +% 42u64;
-    let result: u64 = match n > 0u64 && size >= 42u64 && size <= p.length && size <= 1514u64 {
+    // A zero-length echo is valid. For DNS and DHCP zero means refusal.
+    let result: u64 = match ok && (reflect || n > 0u64) && size >= 42u64 && size <= p.length && size <= 1514u64 {
         true -> {
             let length: u64 = size - 14u64;
             let segment: u64 = size - 34u64;
@@ -203,7 +176,7 @@ machine echo(
 
 // Transform a drained frame in place, returning the number of reply
 // bytes. Unknown or malformed frames are ignored without mutation.
-public machine reply(
+machine ipv4_reply(
     packet: @mutable [u8],
     received: u64
 ) -> u64
@@ -243,4 +216,16 @@ public machine reply(
         false -> 0u64
     };
     padded
+}
+
+public machine reply(
+    packet: @mutable [u8],
+    received: u64
+) -> u64
+    reaches none
+{
+    transition received >= 62u64 && received <= packet.length && packet[12] == 0x86u8 && packet[13] == 0xddu8 {
+        true -> |ipv6|::reply(packet, received, @GUEST_MAC[..], @PEER_MAC[..]),
+        false -> ipv4_reply(packet, received)
+    }
 }

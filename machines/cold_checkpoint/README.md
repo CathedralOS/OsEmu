@@ -1,6 +1,6 @@
 # Checkpoint an x86 firmware boot
 
-The Omega reset and desktop runners can save a single CPU from the
+The Omega reset and desktop runners can save one or two CPUs from the
 first step of firmware through the running OS. OSFC v1 supports 64 through
 16384 MiB of RAM, the reset runner's 16 MiB VGA card, PIIX and AHCI
 including MSI, raw disks and sparse primary storage. Legacy VirtIO
@@ -31,7 +31,10 @@ Setting bit 1 adds a 2,224-byte record after the optional input payload and befo
 RAM. It contains the AP step count, next turn, current APIC owner,
 remaining quantum, AP CPU record and inactive local APIC. The primary
 interrupt record contains the active local APIC and shared I/O APIC.
-Both processors must be in long mode with matching board clocks.
+Both processor clocks must match the board clock. Each processor uses
+its own version 1 or 2 record. An AP waiting for SIPI uses version 2,
+with bit 2 of word 134 set. HLT is a separate CPU flag. A pending
+INIT or SIPI must be delivered before saving.
 Restore the pair together on a fresh board. Single-CPU loaders reject
 this extension. Host input and presentation state remain external.
 

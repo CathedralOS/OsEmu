@@ -16,7 +16,7 @@ use {osemu_diagnostics}/stop.omg as diag;
 use {osemu_pc_host}/checkpoint.omg;
 use {osemu_pc_host}/duo.omg;
 use {silicon_x86}/cpu.omg;
-use {silicon_x86}/code_cache.omg;
+use {silicon_x86}/memory/code_cache.omg;
 use events.omg;
 use console_input.omg;
 use {osemu_terminal}/grid.omg;
@@ -336,7 +336,7 @@ public machine start<'m>(
         run.boot ->
             |firmware|::configure(@mutable state.boot, board, system.memory.ram.data_bytes.length, run.v2, run.v2, run.days, lba) && (!run.dual
                 || |duo|::start(@mutable state.pair, @mutable state.boot, board, system)),
-        run.dual -> |checkpoint|::resume_pair(board, system, @mutable state.pair, src),
+        run.dual -> |checkpoint|::resume_pair(@mutable state.boot, board, system, @mutable state.pair, src),
         _ -> |checkpoint|::resume_single(@mutable state.boot, board, system, src)
     };
     state.reboot = run.reboot;
@@ -389,7 +389,6 @@ public machine start<'m>(
         log.failed || !complete -> rejected("incomplete input journal"),
         !run.save && !log.plan.valid -> status,
         state.done -> rejected("guest exited before desktop save"),
-        state.dual && !state.boot.long_mode -> rejected("dual CPU save requires long mode"),
         blocked -> rejected("cannot save with pending host input"),
         _ -> {
             mutable check: |checkpoint|::Verification = |checkpoint|::Verification {
@@ -400,7 +399,7 @@ public machine start<'m>(
                 ..
             };
             let rc: i32 = match state.dual {
-                true -> |checkpoint|::finish_pair(@$board, @$system, @state.pair, state.step, state.recent, @mutable check),
+                true -> |checkpoint|::finish_pair(@state.boot, @$board, @$system, @state.pair, state.step, state.recent, @mutable check),
                 false -> |checkpoint|::finish_single(@state.boot, @$board, @$system, state.step, state.recent, @mutable check)
             };
             match rc == 0i32 && log.plan.valid {

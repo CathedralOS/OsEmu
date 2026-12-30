@@ -1,0 +1,526 @@
+// Three aliases of one physical page. The bootstrap already
+// enables CR0.WP and EFER.NXE and points IDT[14] at 0xd100.
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+
+public machine install(
+    rom: @mutable [u8]
+)
+    requires rom.length == 65536u64
+    reaches none
+{
+    |bytes|::store_u64_le(rom, 0x9008u64, 0x6003u64);
+    |bytes|::store_u64_le(rom, 0x6000u64, 0x7000u64);
+    |bytes|::store_u64_le(rom, 0x6008u64, 0x7001u64);
+    |bytes|::store_u64_le(rom, 0x6010u64, 0x8000_0000_0000_7001u64);
+
+    // RDI is the target, RSI the PTE, RBX the expected error code,
+    // RBP the saved RIP and DX the serial port. After each retry print
+    // the result byte and PTE bits 6:5 as one digit.
+    let code: [u8; 101] = [
+        0xba,
+        0xf8,
+        3,
+        0,
+        0,
+        // Read a non-present page. LEA selects the next instruction.
+        0xbf,
+        0x80,
+        0,
+        0x20,
+        0,
+        0xbe,
+        0,
+        0x60,
+        0,
+        0,
+        0x31,
+        0xdb,
+        0x48,
+        0x8d,
+        0x2d,
+        0,
+        0,
+        0,
+        0,
+        0x8a,
+        7,
+        0xee,
+        0x8a,
+        6,
+        0xc0,
+        0xe8,
+        5,
+        4,
+        0x30,
+        0xee,
+        // Warm the second alias with a read, then store through it.
+        0x81,
+        0xc7,
+        0,
+        0x10,
+        0,
+        0,
+        0x83,
+        0xc6,
+        8,
+        0x8a,
+        7,
+        0xb3,
+        3,
+        0x48,
+        0x8d,
+        0x2d,
+        0,
+        0,
+        0,
+        0,
+        0xc6,
+        7,
+        0x57,
+        // Read back through the first alias.
+        0x8a,
+        0x87,
+        0,
+        0xf0,
+        0xff,
+        0xff,
+        0xee,
+        0x8a,
+        6,
+        0xc0,
+        0xe8,
+        5,
+        4,
+        0x30,
+        0xee,
+        // CALL an NX page. The saved RIP must be the target itself.
+        0xbf,
+        0,
+        0x20,
+        0x20,
+        0,
+        0x83,
+        0xc6,
+        8,
+        0xb3,
+        0x11,
+        0x89,
+        0xfd,
+        0xff,
+        0xd7,
+        0xee,
+        0x8a,
+        6,
+        0xc0,
+        0xe8,
+        5,
+        4,
+        0x30,
+        0xee,
+        0xb0,
+        0x10,
+        0xe6,
+        0xf4,
+        0xf4
+    ];
+    _ = |slice|::copy_bytes_range(@code[..], rom, 0u64, 0xd200u64, code.length);
+    repair(rom, 3u8)
+}
+
+machine repair(
+    rom: @mutable [u8],
+    permissions: u8
+)
+    requires rom.length == 65536u64
+    reaches none
+{
+    // MOV AL, X and RET. The operand for the data probes is at +128.
+    |bytes|::store_u32_le(rom, 0x7000u64, 0x00c3_58b0u32);
+    rom[0x7080] = 0x52u8;
+    let handler: [u8; 50] = [
+        // Match the full error word, CR2 and the interrupted RIP.
+        0x48,
+        0x39,
+        0x1c,
+        0x24,
+        0x75,
+        36,
+        0x0f,
+        0x20,
+        0xd0,
+        0x48,
+        0x39,
+        0xf8,
+        0x75,
+        28,
+        0x48,
+        0x39,
+        0x6c,
+        0x24,
+        8,
+        0x75,
+        21,
+        // Report the code plus '0'. Repair the leaf and INVLPG [RDI].
+        0x89,
+        0xd8,
+        4,
+        0x30,
+        0xee,
+        0x48,
+        0xc7,
+        6,
+        permissions,
+        0x70,
+        0,
+        0,
+        0x0f,
+        1,
+        0x3f,
+        // Drop the error word, then IRETQ to retry.
+        0x48,
+        0x83,
+        0xc4,
+        8,
+        0x48,
+        0xcf,
+        // Wrong fault. Print '!' and use a distinct debug exit.
+        0xb0,
+        0x21,
+        0xee,
+        0xb0,
+        0x11,
+        0xe6,
+        0xf4,
+        0xf4
+    ];
+    _ = |slice|::copy_bytes_range(@handler[..], rom, 0u64, 0xd100u64, handler.length);
+}
+
+// Keep smoke.prepare's IRETQ and DPL3 code, data and stack descriptors.
+// The ring 3 program can neither read the leaf entries nor write COM1.
+// Report after each retry through an interrupt gate on the TSS stack.
+public machine install_user(
+    rom: @mutable [u8]
+)
+    requires rom.length == 65536u64
+    reaches none
+{
+    // The same data page also backs the top of the user stack. The
+    // probes stay near its bottom, away from CALL's return address.
+    |bytes|::store_u64_le(rom, 0x5000u64, 0x7003u64);
+    |bytes|::store_u64_le(rom, 0x5008u64, 0x7005u64);
+    |bytes|::store_u64_le(rom, 0x5010u64, 0x8000_0000_0000_7005u64);
+    |bytes|::store_u64_le(rom, 0xa810u64, 0x0000_ee00_0008_d040u64);
+    let user: [u8; 91] = [
+        0xba,
+        0xf8,
+        3,
+        0,
+        0,
+        // Read a present supervisor leaf at 0x8000200080.
+        0x48,
+        0xbf,
+        0x80,
+        0,
+        0x20,
+        0,
+        0x80,
+        0,
+        0,
+        0,
+        0xbe,
+        0,
+        0x50,
+        0,
+        0,
+        0xbb,
+        5,
+        0,
+        0,
+        0,
+        0x48,
+        0x8d,
+        0x2d,
+        0,
+        0,
+        0,
+        0,
+        0x8a,
+        7,
+        0xcd,
+        0x80,
+        // Read the user alias, write it and observe through the first.
+        0x48,
+        0x81,
+        0xc7,
+        0,
+        0x10,
+        0,
+        0,
+        0x83,
+        0xc6,
+        8,
+        0x8a,
+        7,
+        0xb3,
+        7,
+        0x48,
+        0x8d,
+        0x2d,
+        0,
+        0,
+        0,
+        0,
+        0xc6,
+        7,
+        0x57,
+        0x8a,
+        0x87,
+        0,
+        0xf0,
+        0xff,
+        0xff,
+        0xcd,
+        0x80,
+        // Fetch from 0x8000202000. Preserve all the high address bits.
+        0x48,
+        0x81,
+        0xc7,
+        0x80,
+        0x0f,
+        0,
+        0,
+        0x83,
+        0xc6,
+        8,
+        0xb3,
+        0x15,
+        0x48,
+        0x89,
+        0xfd,
+        0xff,
+        0xd7,
+        0xcd,
+        0x80,
+        0xcd,
+        0x81,
+        0x0f,
+        0x0b
+    ];
+    let report: [u8; 27] = [
+        // The caller must be back in user CS after the repair.
+        0x48,
+        0x83,
+        0x7c,
+        0x24,
+        8,
+        0x2b,
+        0x75,
+        11,
+        0xee,
+        0x8a,
+        6,
+        0xc0,
+        0xe8,
+        5,
+        4,
+        0x30,
+        0xee,
+        0x48,
+        0xcf,
+        0xb0,
+        0x21,
+        0xee,
+        0xb0,
+        0x11,
+        0xe6,
+        0xf4,
+        0xf4
+    ];
+    let success: [u8; 5] = [0xb0, 0x10, 0xe6, 0xf4, 0xf4];
+    _ = |slice|::copy_bytes_range(@user[..], rom, 0u64, 0x6000u64, user.length);
+    _ = |slice|::copy_bytes_range(@report[..], rom, 0u64, 0xd000u64, report.length);
+    _ = |slice|::copy_bytes_range(@success[..], rom, 0u64, 0xd040u64, success.length);
+    repair(rom, 7u8)
+}
+
+// Fault after the first 256 of 258 forward bytes. The destination
+// spans two aliases of physical page 7. Only the first starts present.
+public machine install_rep(
+    rom: @mutable [u8]
+)
+    requires rom.length == 65536u64
+    reaches none
+{
+    |bytes|::store_u64_le(rom, 0x9008u64, 0x6003u64);
+    |bytes|::store_u64_le(rom, 0x6000u64, 0x7003u64);
+    |bytes|::store_u64_le(rom, 0x6008u64, 0x7000u64);
+    |bytes|::store_u32_le(rom, 0x71feu64, 0x4443_4241u32);
+    let code: [u8; 56] = [
+        // COM1, CLD, ESI=7100, EDI=200f00, ECX=258.
+        0xba,
+        0xf8,
+        3,
+        0,
+        0,
+        0xfc,
+        0xbe,
+        0,
+        0x71,
+        0,
+        0,
+        0xbf,
+        0,
+        0x0f,
+        0x20,
+        0,
+        0xb9,
+        2,
+        1,
+        0,
+        0,
+        // Save the expected restart RIP in RBP.
+        0x48,
+        0x8d,
+        0x2d,
+        0,
+        0,
+        0,
+        0,
+        0xf3,
+        0xa4,
+        // Print the four bytes around the boundary and final count.
+        0x8a,
+        0x47,
+        0xfc,
+        0xee,
+        0x8a,
+        0x47,
+        0xfd,
+        0xee,
+        0x8a,
+        0x47,
+        0xfe,
+        0xee,
+        0x8a,
+        0x47,
+        0xff,
+        0xee,
+        0x89,
+        0xc8,
+        4,
+        0x30,
+        0xee,
+        0xb0,
+        0x10,
+        0xe6,
+        0xf4,
+        0xf4
+    ];
+    _ = |slice|::copy_bytes_range(@code[..], rom, 0u64, 0xd200u64, code.length);
+    let handler: [u8; 96] = [
+        // Skip the failure exit. All JNEs branch back to offset 2.
+        0xeb,
+        8,
+        0xb0,
+        0x21,
+        0xee,
+        0xb0,
+        0x11,
+        0xe6,
+        0xf4,
+        0xf4,
+        // Check the fault word, RIP, CR2, RDI, RSI and RCX.
+        0x48,
+        0x83,
+        0x3c,
+        0x24,
+        2,
+        0x75,
+        0xf1,
+        0x48,
+        0x39,
+        0x6c,
+        0x24,
+        8,
+        0x75,
+        0xea,
+        0x0f,
+        0x20,
+        0xd0,
+        0x48,
+        0x39,
+        0xf8,
+        0x75,
+        0xe2,
+        0x48,
+        0x81,
+        0xff,
+        0,
+        0x10,
+        0x20,
+        0,
+        0x75,
+        0xd9,
+        0x48,
+        0x81,
+        0xfe,
+        0,
+        0x72,
+        0,
+        0,
+        0x75,
+        0xd0,
+        0x48,
+        0x83,
+        0xf9,
+        2,
+        0x75,
+        0xca,
+        // Report the committed prefix and remaining count. Poison
+        // the old source so replaying the prefix changes the verdict.
+        0x8a,
+        0x47,
+        0xfe,
+        0xee,
+        0x8a,
+        0x47,
+        0xff,
+        0xee,
+        0x89,
+        0xc8,
+        4,
+        0x30,
+        0xee,
+        0x66,
+        0xc7,
+        0x46,
+        0xfe,
+        0x21,
+        0x21,
+        // Set the missing leaf, invalidate and retry.
+        0x48,
+        0xc7,
+        4,
+        0x25,
+        8,
+        0x60,
+        0,
+        0,
+        3,
+        0x70,
+        0,
+        0,
+        0x0f,
+        1,
+        0x3f,
+        0x48,
+        0x83,
+        0xc4,
+        8,
+        0x48,
+        0xcf
+    ];
+    _ = |slice|::copy_bytes_range(@handler[..], rom, 0u64, 0xd100u64, handler.length);
+}

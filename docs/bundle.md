@@ -544,3 +544,211 @@ At the step limit the guest had retired `0x205af262d` instructions.
 All seven pixel checks above passed. The frame matched the reopened
 Colors reference and all 53 Cathedral lines matched the synthetic run
 after sorting. The saved disk came from the earlier export.
+
+## Linux x86-64 desktop replay
+
+Build the [archived Linux guest](cathedral.md#linux-x86-64-kernel-replay-and-cold-timing)
+with Cathedral d01215f6 and guest Omega 1b54846801d. Use the
+[stock harness](#stock-desktop) with `linux_x86_64` in place of
+`macos_arm64`. The harness prepared 20 guest programs and verified
+1,486 records. Its BOOTX64.EFI matched the archived Linux smoke EFI.
+
+Use the [cold desktop recipe](#cold-boot-the-desktop) with these
+artifacts, the Linux EFI and the 4 MiB OVMF pair. Use a fresh copy
+of VARS for QEMU 10.0.13 and `-machine pc,smm=off`. Keep both
+disk overlays disposable. The OsEmu run used a22bba2, Silicon
+8a5e1ff and Omega 67a11e155d7.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| BOOTX64.EFI | `02a497edc1823ca8aaf9a35444b6eee16f10fed7b5db7ebdc77bf773c05ea9ac` |
+| BUNDLE.BIN | `97ac110f8cb3183a393f9f967d36fc577bfe220861036c34e166054dc3206322` |
+| guest.raw | `2b8a9778689c6c755c7a8a1f5f709b7c6f4e9d6507f631806e02194c1919f19e` |
+| desktop.raw | `ea339cf155abbb0ed6fbd7a46fe368f868a47e110bea339b021b40dda5bb5119` |
+| Both picker frames | `1e75c03920e88b805f8992e05aea713b51780419c6798070529e44bf5e736370` |
+
+At 6,000,000,000 steps OsEmu exited 1 at the frame budget with
+0x16015c0a4 instructions retired. Both 2,359,312-byte PPMs passed
+the NEW USER text check and matched exactly. All 27 Cathedral
+lines matched after sorting. The last two readiness lines arrived
+in opposite order.
+
+On the shared Linux host with the default TCG clock, clicking NEW
+USER created the USER 1 tile. Clicking USER 1 showed CANNOT OPEN.
+The log reported `storage lost 0 ffffffffffffff92`, launch refusal,
+then storage replacement. A second click after recovery produced
+the same storage loss. Both input disks kept their original hashes.
+
+### Resume through account creation and save
+
+Use the same OsEmu build and inputs. Set RUN to osemu_reset and
+start in a new output directory containing the Linux desktop.raw.
+
+```sh
+"$RUN" --progress=100000000 --save-at=6000000000 --secondary "$STOCK/guest.raw" \
+  "$VARS" "$OUT/desktop.raw" <"$CODE" >"$OUT/picker.osfc" 2>"$OUT/picker.log"
+"$RUN" --ram=256 --load --frame=1 <"$OUT/picker.osfc" >"$OUT/picker.ppm" || test "$?" = 1
+```
+
+Use each output as the next input. Each plan starts counting at
+zero on restore. Require exit 0 from every save and 1 at each frame
+budget. Keep the original disks detached during the restores.
+
+```sh
+"$RUN" --ram=256 --load --save-at="$PLAN" <"$OUT/$INPUT.osfc" \
+  >"$OUT/$NAME.osfc" 2>"$OUT/$NAME.log"
+"$RUN" --ram=256 --load --frame=1 <"$OUT/$NAME.osfc" >"$OUT/$NAME.ppm" || test "$?" = 1
+```
+
+| Input | Name | Plan |
+| --- | --- | --- |
+| picker | user | `700000000,0:mouse:118:-86:0,20000000:mouse:118:-86:0,40000000:mouse:118:-86:0,60000000:mouse:118:-86:0,100000000:mouse:0:0:1,120000000:mouse:0:0:0` |
+| user | launcher | `1100000000,0:mouse:-76:0:0,40000000:mouse:0:0:1,60000000:mouse:0:0:0` |
+| launcher | blue | `900000000,0:mouse:-46:-112:0,20000000:mouse:0:-112:0,40000000:mouse:0:-112:0,100000000:mouse:0:0:1,120000000:mouse:0:0:0` |
+| blue | orange | `850000000,0:mouse:-58:100:0,20000000:mouse:-58:100:0,40000000:mouse:-58:100:0,60000000:mouse:-58:100:0,80000000:mouse:0:112:0,150000000:mouse:0:0:1,170000000:mouse:0:0:0,300000000:key:90:0:1,320000000:key:90:0:0` |
+
+For a second QEMU control, restore a fresh VARS and fresh overlays.
+Add `-icount shift=0,sleep=off -rtc clock=vm` and use the
+[monitor input sequence](#sign-in-and-run-colors). Wait for each
+surface before advancing. With this clock QEMU opened USER 1 and
+launched Colors successfully. Compare complete PPM files with
+`cmp`. All five images matched. The seven orange pixel checks passed.
+Both logs reported two object heap commits. Concatenate the five
+OsEmu logs in order. All 57 lines beginning with Cathedral matched
+the QEMU serial capture after sorting.
+
+| PPM | SHA-256 |
+| --- | --- |
+| user | `60e22ffd29601c109e7af4453162ff6257b54b227d1a75afa2e98b33b10b514a` |
+| launcher | `bd46d578f5bd15ea0a8dcb6ac9cd9a398616d0bd0b89b5eceda29109caaf3ed8` |
+| blue | `994bf92b2d12d4e227411e25d5cce42bdc2c743be6e8474bf249c7a2fad20b84` |
+| orange | `ae6de72155245aaa9f2a4db86d4e3a941867babd94806b8b01b10e88b3f8932e` |
+
+Repeat the 23 input events without the three intermediate saves.
+Starting at picker.osfc, add 700,000,000 to the second plan's
+event offsets, 1,800,000,000 to the third and 2,700,000,000 to the
+fourth. Use 3,550,000,000 steps total.
+
+```sh
+PLAN=3550000000,\
+0:mouse:118:-86:0,\
+20000000:mouse:118:-86:0,\
+40000000:mouse:118:-86:0,\
+60000000:mouse:118:-86:0,\
+100000000:mouse:0:0:1,\
+120000000:mouse:0:0:0,\
+700000000:mouse:-76:0:0,\
+740000000:mouse:0:0:1,\
+760000000:mouse:0:0:0,\
+1800000000:mouse:-46:-112:0,\
+1820000000:mouse:0:-112:0,\
+1840000000:mouse:0:-112:0,\
+1900000000:mouse:0:0:1,\
+1920000000:mouse:0:0:0,\
+2700000000:mouse:-58:100:0,\
+2720000000:mouse:-58:100:0,\
+2740000000:mouse:-58:100:0,\
+2760000000:mouse:-58:100:0,\
+2780000000:mouse:0:112:0,\
+2850000000:mouse:0:0:1,\
+2870000000:mouse:0:0:0,\
+3000000000:key:90:0:1,3020000000:key:90:0:0
+"$RUN" --ram=256 --load --save-at="$PLAN" <"$OUT/picker.osfc" \
+  >"$OUT/continuous.osfc" 2>"$OUT/continuous.log"
+cmp "$OUT/continuous.osfc" "$OUT/orange.osfc"
+```
+
+The complete machine images matched at step 9,550,000,000.
+SHA-256 for both was
+`2fbd5e027d755f0e9e148cf61b2d1b06af122ed44bfabe585c9ad27bd06c3bde`.
+
+Extract the two [secondary disks](../tools/osfc/) separately.
+
+```sh
+build/osfc/osfc --secondary "$OUT/picker.osfc" >"$OUT/picker.raw"
+cmp "$OUT/picker.raw" "$STOCK/guest.raw"
+build/osfc/osfc --secondary "$OUT/orange.osfc" >"$OUT/orange.raw"
+```
+
+The picker disk matched the unmodified guest.raw. The saved orange
+disk SHA-256 was
+`aabc177ef84e612d5f1a21fbe91e5f0908f9ca93b4f89a8f8751dab54abdbbdc`.
+
+### Reboot the exported Linux desktop disk
+
+Start both machines with fresh firmware variables and orange.raw
+as the secondary disk. Leave the checkpoints detached. Use the
+same instruction-counted QEMU clock as for the save. Click USER 1
+and then Colors. Do not select a color or press Return.
+
+```sh
+PLAN=8800000000,\
+6500000000:mouse:99:-86:0,\
+6520000000:mouse:99:-86:0,\
+6540000000:mouse:99:-86:0,\
+6560000000:mouse:99:-86:0,\
+6600000000:mouse:0:0:1,\
+6620000000:mouse:0:0:0,\
+7800000000:mouse:-46:-112:0,\
+7820000000:mouse:0:-112:0,\
+7840000000:mouse:0:-112:0,\
+7900000000:mouse:0:0:1,\
+7920000000:mouse:0:0:0
+"$RUN" --frame="$PLAN" --secondary "$OUT/orange.raw" "$VARS" \
+  "$OUT/desktop.raw" <"$CODE" >"$OUT/reopened.ppm" 2>"$OUT/reopened.log" || test "$?" = 1
+```
+
+In the QEMU monitor send four `mouse_move 99 86` events before
+the first click. After the launcher appears, send `mouse_move -46 112`
+and two `mouse_move 0 112` events before the second click. Each
+click uses `mouse_button 1` followed by `mouse_button 0`. Wait for
+the launcher to finish painting even after the orange surface appears.
+
+At 8,800,000,000 steps OsEmu retired 0x206a5c700 instructions
+and reached the frame budget. All seven orange pixel checks passed.
+The settled 1024 × 768 frame matched QEMU byte for byte with SHA-256
+`25ff68ccc7f9145e65716675f8fd960c4cb9bd1a66a2c110cc5a2291b17ba938`.
+Neither guest logged an object heap commit during this reboot.
+Of 53 sorted Cathedral lines, 52 matched. One matrix budget was
+`0009 001b 0011` in OsEmu and `0009 001c 0011` in QEMU.
+This verifies persistence across a cold firmware reboot for the
+archived guest. It does not establish identical scheduling.
+
+### Reader pages on desktop reopen
+
+Repeat the archived reboot with OsEmu 2dd5a3f and Silicon c6cee4f.
+Replace the frame action with `--progress=100000000 --save-at=6500000000`.
+Redirect stdout to pre.osfc. The checkpoint SHA-256 was
+`7b8cbc51867b9afc9d3a780b726ddf06363d416a3a2b3f759aff79bcaad0db5a`.
+Restore with `--ram=256 --load --frame="$PLAN" --map-osfc=pre.osfc`.
+Use the same 11 mouse events with 6,500,000,000 subtracted from each
+time and a limit of 2,300,000,000. Repeat twice with all events
+delayed by 50,000,000 and 100,000,000 respectively, keeping that limit.
+Concatenate the checkpoint log and each continuation separately.
+Compare lines beginning with Cathedral after sorting.
+
+All three frames matched the original orange PPM and both new QEMU
+captures byte for byte. The original schedule reproduced the cold
+retired count. The delayed runs retired 0x206a5bfab and 0x206a53a22.
+All three sets of 53 guest lines matched the original OsEmu log.
+
+The archived guest's
+[reporter](https://github.com/CathedralOS/Cathedral/blob/d01215f64b54ce8514bf9e3b31e00ef7e2f64879/source/distribution/matrix/process/shared/probes/report.omg#L237)
+prints private pages, reader pages and channels in hexadecimal.
+Read the middle field of the budget after launch 4, before clicking
+Colors. Also check reader pages on the earlier reclaimed line
+following the picker exit. Use the same two disks and fresh variables
+for each TCG reboot. Send the first movement at the user prompt
+or after a delay, then wait for the launcher before selecting Colors.
+Monitor input was paced by the host, so QEMU event steps are unknown.
+
+| Run | After picker exit | After launch 4 | Following budget |
+| --- | ---: | ---: | ---: |
+| OsEmu, all three schedules | 0007 | 001b | 0009 |
+| TCG 10.0.13, prompt | 0007 | 001c | 0009 |
+| TCG 10.0.13, delayed | 0008 | 001c | 0009 |
+
+The earlier count varied within QEMU. The launch 4 difference
+persisted in every comparison. The common following budget and
+matching pixels do not explain its cause. Trace reader grants and
+releases by process before attributing it to a CPU or timer defect.

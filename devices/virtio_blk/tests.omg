@@ -74,12 +74,27 @@ machine setup<'disk_val>(
 )
     crashes? Trap
 {
+    negotiate(disk_val, ram, false)
+}
+
+machine negotiate<'disk_val>(
+    disk_val: @mutable |blk|::Drive<'disk_val>,
+    ram: @mutable [u8],
+    events: bool8
+)
+    crashes? Trap
+{
     check(|blk|::config_write(disk_val, 4u8, 2u8, 5u32));
     put(disk_val, ram, 18u16, 1u8, 0u32);
     put(disk_val, ram, 18u16, 1u8, 1u32);
     put(disk_val, ram, 18u16, 1u8, 3u32);
     let features: u32 = get(disk_val, 0u16, 4u8);
-    put(disk_val, ram, 4u16, 4u8, features);
+    check((features & 0x20000000u32) != 0u32);
+    let selected: u32 = match events {
+        true -> features,
+        false -> features & 0xdfffffffu32
+    };
+    put(disk_val, ram, 4u16, 4u8, selected);
     put(disk_val, ram, 14u16, 2u8, 0u32);
     check(get(disk_val, 12u16, 2u8) == 128u32 && get(disk_val, 8u16, 4u8) == 0u32);
     put(disk_val, ram, 8u16, 4u8, 1u32);
@@ -190,7 +205,8 @@ machine raw_ranges()
     mutable disk_val: |blk|::Drive = |blk|::attach(@mutable disk[..], false);
     setup(@mutable disk_val, @mutable ram[..]);
     ranges(@mutable disk_val, @mutable ram[..], 13u32, 1u64, 1u32, 0u32, 0u8);
-    check(disk_val.image.storage.length == 1536u64 && disk_val.image.storage[511] == 0xcau8 && disk_val.image.storage[512] == 0u8 && disk_val.image.storage[1023] == 0u8 && disk_val.image.storage[1024] == 0xcau8);
+    check(disk_val.image.storage.length == 1536u64 && disk_val.image.storage[511] == 0xcau8 && disk_val.image.storage[512] == 0u8 && disk_val.image.storage[1023] == 0u8
+        && disk_val.image.storage[1024] == 0xcau8);
     ranges(@mutable disk_val, @mutable ram[..], 11u32, 2u64, 1u32, 0u32, 0u8);
     check(disk_val.image.storage.length == 1536u64 && disk_val.image.storage[511] == 0xcau8 && disk_val.image.storage[1535] == 0u8);
 }
@@ -236,7 +252,12 @@ machine sparse_ranges()
     check(|sparse|::write(disk_val.image.storage, @mutable disk_val.layout, 127u64, @data[..]));
     ranges(@mutable disk_val, @mutable ram[..], 11u32, 0u64, 32769u32, 0u32, 1u8);
     ranges(@mutable disk_val, @mutable ram[..], 13u32, 127u64, 2u32, 0u32, 1u8);
-    check(disk_val.layout.exhausted && disk_val.layout.allocated == 1u64 && |sparse|::read(@disk_val.image.storage[..], disk_val.layout, 127u64, @mutable data[..]) && data[500] == 0xddu8);
+    check(disk_val.layout.exhausted && disk_val.layout.allocated == 1u64 && |sparse|::read(
+        @disk_val.image.storage[..],
+        disk_val.layout,
+        127u64,
+        @mutable data[..]
+    ) && data[500] == 0xddu8);
     ranges(@mutable disk_val, @mutable ram[..], 11u32, 127u64, 1u32, 0u32, 0u8);
     check(disk_val.layout.allocated == 1u64 && |sparse|::read(@disk_val.image.storage[..], disk_val.layout, 127u64, @mutable data[..]) && data[500] == 0u8);
     ranges(@mutable disk_val, @mutable ram[..], 13u32, 0u64, 128u32, 1u32, 0u8);
@@ -411,7 +432,7 @@ machine pci_probe_and_feature_negotiation()
     check(|blk|::config_write(@mutable disk_val, 16u8, 4u8, 0xD03Fu32));
     check(|blk|::config_write(@mutable disk_val, 4u8, 1u8, 1u32));
     check(!|blk|::claims(@disk_val, 0xC000u16, 4u8));
-    check(|blk|::read(@mutable disk_val, 0xD000u16, 4u8).value == 0x266u32);
+    check(|blk|::read(@mutable disk_val, 0xD000u16, 4u8).value == 0x20000266u32);
     check(!|blk|::claims(@disk_val, 0xD001u16, 2u8) && !|blk|::claims(@disk_val, 0xD040u16, 1u8));
     check(|blk|::config_write(@mutable disk_val, 16u8, 4u8, 0xC001u32));
     setup(@mutable disk_val, @mutable ram[..]);
@@ -440,7 +461,7 @@ machine scatter_write_and_read_back()
     mutable ram: [u8; 32768];
     mutable disk_val: |blk|::Drive = |blk|::attach(@mutable storage[..], false);
     setup(@mutable disk_val, @mutable ram[..]);
-    check(get(@mutable disk_val, 0u16, 4u8) == 0x6246u32);
+    check(get(@mutable disk_val, 0u16, 4u8) == 0x20006246u32);
     request(@mutable ram[..], 1u32, 1u64, 300u32, 0u32);
     desc(@mutable ram[..], 1u64, 0x4000u64, 300u32, 1u32, 3u32);
     desc(@mutable ram[..], 3u64, 0x5200u64, 724u32, 1u32, 2u32);
@@ -829,4 +850,36 @@ machine arm_bad_dma()
     check(|mmio|::write(@mutable ctrl_val, @mutable disk_val, 0x70u64, 4u64, 7u32, @mutable ram[..], BANK));
     check(|mmio|::write(@mutable ctrl_val, @mutable disk_val, 0x50u64, 4u64, 0u32, @mutable ram[..], BANK));
     check(ctrl_val.ring.broken && ram[0x3100] == 255u8 && ram[0x2002] == 0u8);
+}
+
+machine event_indices()
+    satisfies VirtioBlkTests::run
+{
+    mutable disk: [u8; 512];
+    mutable ram: [u8; 32768];
+    mutable disk_val: |blk|::Drive = |blk|::attach(@mutable disk[..], false);
+    negotiate(@mutable disk_val, @mutable ram[..], true);
+    check(get(@mutable disk_val, 4u16, 4u8) == 0x20006246u32);
+    request(@mutable ram[..], 0u32, 0u64, 512u32, 2u32);
+    disk_val.controller.ring.sequence = 65535u16;
+    ram[0x1802] = 0u8;
+    ram[0x2002] = 255u8;
+    ram[0x2003] = 255u8;
+    ram[0x2404] = 255u8;
+    ram[0x2405] = 255u8;
+    put(@mutable disk_val, @mutable ram[..], 16u16, 2u8, 0u32);
+    check(!|blk|::interrupt(@disk_val) && disk_val.controller.ring.sequence == 0u16 && ram[0x2404] == 0u8 && ram[0x2405] == 0u8);
+    // Request an interrupt on the second entry in one two-request batch.
+    request(@mutable ram[..], 0u32, 0u64, 512u32, 2u32);
+    desc(@mutable ram[..], 4u64, 0x3200u64, 16u32, 1u32, 5u32);
+    desc(@mutable ram[..], 5u64, 0x3300u64, 1u32, 2u32, 0u32);
+    ram[0x3200] = 4u8;
+    ram[0x3300] = 255u8;
+    ram[0x1800] = 1u8;
+    ram[0x1802] = 2u8;
+    ram[0x1806] = 4u8;
+    ram[0x1904] = 1u8;
+    put(@mutable disk_val, @mutable ram[..], 16u16, 2u8, 0u32);
+    check(get(@mutable disk_val, 19u16, 1u8) == 1u32 && ram[0x2404] == 2u8 && ram[0x1904] == 1u8);
+    check(ram[0x3100] == 0u8 && ram[0x3300] == 0u8 && disk_val.controller.ring.sequence == 2u16);
 }

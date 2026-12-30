@@ -1,0 +1,121 @@
+// Native execution tests must run in a real Linux process. Exercise
+// both operand widths in the low and extended register banks.
+use jit_host.omg;
+use oracle.omg;
+use hex.omg;
+use {omega}/language/core/memory/unsafe.omg;
+use {omega}/language/core/authority/native_execution_authority.omg as native;
+use {system}/virtual_memory/virtual_memory.omg as vm;
+use {system}/time/time_host.omg;
+
+machine vector(
+    board: @mutable |oracle|::Board,
+    index: u64
+) -> u64
+    requires index < 260u64
+    reaches none
+{
+    let bank: u64 = index / 65u64;
+    let offset: u64 = match bank == 0u64 {
+        true -> 0u64,
+        false -> 1u64
+    };
+    board.bytes[0] = match bank {
+        1u64 -> 0x48u8,
+        2u64 -> 0x45u8,
+        _ -> 0x4du8
+    };
+    let op: u64 = index % 65u64;
+    let length: u64 = match {
+        op < 15u64 -> {
+            let codes: [u8; 15] = [
+                0x01, 0x03, 0x09, 0x0b, 0x21, 0x23, 0x29, 0x2b, 0x31, 0x33, 0x39, 0x3b, 0x85, 0x89, 0x8b
+            ];
+            board.bytes[offset] = codes[op];
+            board.bytes[offset + 1u64] = 0xc1u8;
+            2u64
+        },
+        op >= 15u64 && op < 21u64 -> {
+            let groups: [u8; 6] = [0xc1, 0xc9, 0xe1, 0xe9, 0xf1, 0xf9];
+            let values: [u8; 6] = [0xff, 0x80, 0x7f, 1, 0, 0];
+            board.bytes[offset] = 0x83u8;
+            board.bytes[offset + 1u64] = groups[op - 15u64];
+            board.bytes[offset + 2u64] = values[op - 15u64];
+            3u64
+        },
+        op >= 21u64 && op < 25u64 -> {
+            let groups: [u8; 4] = [0xc1, 0xc9, 0xd1, 0xd9];
+            board.bytes[offset] = match op < 23u64 {
+                true -> 0xffu8,
+                false -> 0xf7u8
+            };
+            board.bytes[offset + 1u64] = groups[op - 21u64];
+            2u64
+        },
+        _ -> {
+            let groups: [u8; 5] = [0xc1, 0xc9, 0xe1, 0xe9, 0xf9];
+            let counts: [u8; 8] = [0, 1, 2, 31, 32, 63, 64, 255];
+            board.bytes[offset] = 0xc1u8;
+            board.bytes[offset + 1u64] = groups[(op - 25u64) / 8u64];
+            board.bytes[offset + 2u64] = counts[(op - 25u64) % 8u64];
+            3u64
+        }
+    };
+    offset +% length
+}
+
+public const CASES: u64 = 281u64;
+
+public machine run(
+    index: u64
+) -> u64
+    requires index < CASES
+    terminates by CASES - index
+    reaches |time_host|::TimeHost + |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad + |vm|::OsPageMemory
+{
+    mutable board: |oracle|::Board = |oracle|::Board { .. };
+    mutable timing: |jit_host|::Timing = |jit_host|::Timing { .. };
+    let length: u64 = match {
+        index < 260u64 -> vector(@mutable board, index),
+        _ -> {
+            let cases: [@[u8]; 21] = [
+                "4801c84831d848c1c0074801c348ffc9",
+                "01c831d8c1c00701c3ffc9",
+                "4d01d84d89c149ffc9",
+                "4883e80148c1c803",
+                "48ffc9",
+                "4c89fc",
+                "48f7d048f7d848ffc048ffc8",
+                "4489f84183c0ff4183e80741c1f807",
+                "85c9c1c820",
+                "4883e80148c1e003",
+                "4801c8486bc0814869d803000080480fafc348ffc9",
+                "440fb6c44d0fb7d1",
+                "0fafc8ffc9",
+                "6bc18169d0030000800fafd0",
+                "0fb6c4",
+                "11c1",
+                "c1d003",
+                "89c889da89ec",
+                "89c8ebfc",
+                "8b01",
+                "4883c0"
+            ];
+            let input: @[u8] = cases[index - 260u64];
+            match input.length <= 128u64 && |hex|::parse(input, @mutable board.bytes, 0u64) {
+                true -> input.length >> 1u64,
+                false -> 0u64
+            }
+        }
+    };
+    let expected: i32 = match index < 274u64 {
+        true -> 0i32,
+        false -> 2i32
+    };
+    let status: i32 = |jit_host|::verify(@mutable board, length, @mutable timing);
+    transition {
+        status != expected -> index,
+        index + 1u64 < CASES -> run(index + 1u64),
+        _ -> CASES
+    }
+}

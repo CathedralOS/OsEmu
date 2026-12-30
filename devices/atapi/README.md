@@ -46,6 +46,15 @@ reset or DEVICE RESET discards partial transfers. See the
 [QEMU ATAPI transfer implementation](https://github.com/qemu/qemu/blob/master/hw/ide/atapi.c)
 for the reference byte-count behavior.
 
+`read_words` accepts a contiguous RAM destination for consecutive
+16-bit PIO reads within a single disc data phase. It checks the whole
+range before copying and refuses a request that would finish the
+phase. On refusal neither the drive nor RAM changes. On success only
+the destination bytes, transfer cursor and remaining count change.
+Read the last word through the normal data port so the controller
+can advance the phase and signal IRQ15. Use the IDE wrapper for port
+ownership and PCI enable checks.
+
 With [PIIX bus mastering](../ide/#bus-master-ide), IDENTIFY also
 reports MWDMA0–2 and UDMA0–2. SET FEATURES selects a mode. Set
 features bit 0 for PACKET DMA. The guest sends the same six PIO

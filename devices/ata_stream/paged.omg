@@ -24,25 +24,6 @@ public machine padding(
     |stream|::padded(count) -% (|stream|::HEADER +% count *% |stream|::RECORD)
 }
 
-machine append(
-    src: @[u8],
-    at: u64,
-    hash: u64
-) -> u64
-    requires at <= src.length
-    terminates by src.length - at
-    reaches none
-{
-    let next: u64 = match at < src.length {
-        true -> |codec|::fnv1a_step_byte(hash, src[at]),
-        false -> hash
-    };
-    transition at < src.length {
-        true -> append(src, at + 1u64, next),
-        false -> hash
-    }
-}
-
 // The requested slot limit can expand an existing file. The caller must
 // explicitly authorize every larger allocation via the supplied limit.
 public machine begin(
@@ -112,7 +93,7 @@ public machine digest(
 ) -> u64
     reaches none
 {
-    append(bytes, 0u64, hash)
+    |codec|::fnv1a_extend(hash, bytes)
 }
 
 machine record_step(
@@ -154,7 +135,7 @@ machine record_step(
             slot > c.layout.capacity || (store && (!|slice|::copy_bytes_range(record, backing, 8u64, at, |sparse|::PAGE) || !|slice|::copy_bytes_range(@entry[..], backing, 0u64, page *% 4u64, 4u64))) ->
                 |stream|::Status::Capacity,
             _ -> {
-                c.hash = append(record, 0u64, c.hash);
+                c.hash = |codec|::fnv1a_extend(c.hash, record);
                 c.loaded = slot;
                 c.minimum = page +% 1u64;
                 |stream|::Status::Ok
@@ -174,7 +155,7 @@ public machine finish(
         !(c.status in |stream|::Status::Ok) -> c.status,
         c.loaded != c.records || tail.length != padding(c.records) -> |stream|::Status::Size,
         !|stream|::zeros(tail, 0u64) -> |stream|::Status::Padding,
-        append(tail, 0u64, c.hash) != c.expected -> |stream|::Status::Checksum,
+        |codec|::fnv1a_extend(c.hash, tail) != c.expected -> |stream|::Status::Checksum,
         _ -> {
             c.layout.allocated = c.records;
             |stream|::Status::Ok
@@ -252,7 +233,7 @@ public machine seal(
             match valid && size < 512u64 {
                 true -> {
                     |slice|::fill_bytes(@mutable tail[..], 0u8);
-                    let final: u64 = append(@tail[..size], 0u64, hash);
+                    let final: u64 = |codec|::fnv1a_extend(hash, @tail[..size]);
                     |b|::store_u64_le(header, 0u64, final);
                     |stream|::Status::Ok
                 },
@@ -287,7 +268,7 @@ machine verify(
         true -> {
             bits[pos] = bits[pos] | bit;
             let h: u64 = |codec|::fnv1a_hash_u64($hash, r.page);
-            $hash = append(@src[r.start..r.end], 0u64, h);
+            $hash = |codec|::fnv1a_extend(h, @src[r.start..r.end]);
             true
         },
         false -> false

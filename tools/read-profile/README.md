@@ -1,0 +1,154 @@
+# Profile-guided compilation for x86 read loops and spans
+
+Use this experimental host tool to build a PC runner specialized for
+hot code observed in a guest profile. Loop mode takes one hex argument,
+beginning at a CMP or TEST and ending with the complete backward JMP.
+The output is an Omega module for an isolated Silicon build. No guest
+text becomes source code. The decoder and emitter use fixed templates
+and numeric values derived from a bounded plan.
+
+## Reproduce the Alpine checksum experiment
+
+Use sibling OsEmu and Silicon checkouts. Start in OsEmu after committing
+the changes you intend to test. Keep the generated module out of the
+normal build. These commands use private snapshots of both HEADs.
+
+```sh
+set -eu
+umask 077
+mkdir -p build
+D=$(mktemp -d "$PWD/build/read.XXXXXX")
+mkdir "$D/OsEmu" "$D/Silicon"
+git archive HEAD | tar -x -C "$D/OsEmu"
+git -C ../Silicon archive HEAD | tar -x -C "$D/Silicon"
+(
+    cd "$D/OsEmu"
+    omega build --compare-tests --build-dir build/tool tools/read-profile/build.omg
+    omega build --compare-tests --build-dir build/base apps/reset/build.omg
+    build/tool/read_profile 4839d6741689c7c1e818320648ffc60fb6c0c1e708333c8197ebe5 >../profile.omg
+    mv ../profile.omg ../Silicon/processors/x86/read_profile.omg
+    omega build --compare-tests --build-dir build/check ../Silicon/processors/x86/build.omg
+    omega build --compare-tests --build-dir build/hot apps/reset/build.omg
+)
+```
+
+Use both reset executables with the [same restored workload](../../docs/roadmap.md#multiple-loads-in-a-short-x86-loop).
+The example is the two-load loop sampled during the file checksum.
+Check the entire checkpoint and diagnostic log on both sides of a
+restore inside the loop. Compare the final serial output and time the
+same command with profiling disabled. Report build time separately.
+
+## Selection and fallback
+
+Only short long-mode loops of up to 16 instructions qualify. Each
+instruction must fit the eight-byte decode window. The second instruction
+must be JZ or JNZ out of the body. The emitter handles shifts, copies,
+increments, decrements, swaps, register and immediate ALU operations
+and binary reads supported by the common lowering. Unsupported or
+malformed input exits 2 without emitting a module. A write failure exits 1.
+
+The PC still checks live code bytes, mappings and timer boundaries.
+The generated code compares the header and lowered operations at
+each dispatch. A mismatch uses the ordinary plan interpreter. Each
+memory operand requires a current translation and a complete authorized
+RAM word. A failed read abandons speculative work. The normal trace
+walker produces exact flags and partial-trip state before the window
+ends. No profile state is serialized. Rebuilding with another profile
+or restoring on the default runner requires no checkpoint conversion.
+
+## Compile straight-line spans
+
+Use `read_profile --spans HEX [HEX ...]` for one to eight complete
+instruction sequences. Each argument covers 8–96 bytes and 2–24
+instructions. Use a final ALU operation that sets all arithmetic flags.
+An optional short or near conditional jump can follow that operation
+if the row has at least two instructions before the jump. The jump
+counts toward the 24-instruction limit.
+The generator accepts simple RAM reads and register operations with
+no carry input. With Silicon da2e86d this includes register IMUL,
+INC, DEC, NOT and NEG before the final flag write. Silicon 4d89812
+adds 32- and 64-bit register ROL and ROR with an immediate, CL or
+implicit count. RCL and RCR still require the interpreter.
+Interior branches, unconditional jumps, stores and incomplete instructions fail the
+whole invocation with status 2. A write failure exits 1.
+
+To replay the Alpine decompression experiment, follow the private
+build above through the base runner build. In the same subshell,
+replace the loop generation and subsequent commands with the following.
+The first six rows come from the sampled decompression page. The last
+row exercises the x86 suite's deadline and budget test.
+
+```sh
+build/tool/read_profile --spans \
+  0fb653018d4e080fb63b4883c30248d3e289f183c61048d3e74801fa4801d0488b5424104821c2498d14910fb64a010fb63a440fb7420248d3e829ce400fb6cf450fb7f085c9 \
+  488b5424104821c2498d14910fb64a010fb63a440fb7420248d3e829ce400fb6cf450fb7f085c9 \
+  4489d2d3e2448d42ff4c89c24821c24e8d04324b8d14810fb64a010fb63a440fb7720248d3e829ce400fb6cf85c9 \
+  21c1498d4c8d00440fb601440fb771020fb6490148d3e829ce \
+  4189ff41d3e74489f983e9014821c14c01f1498d4c8d00440fb601440fb771020fb6490148d3e829ce \
+  440fb60389f14883c30183c60849d3e04c01c0 \
+  0fb64e010fb63e440fb7460248d3e885c9 >../profile.omg
+mv ../profile.omg ../Silicon/processors/x86/span_profile.omg
+omega build --compare-tests --build-dir build/check ../Silicon/processors/x86/build.omg
+omega build --compare-tests --build-dir build/hot apps/reset/build.omg
+```
+
+Use the [decompression replay](../../docs/seabios.md#replay-kernel-decompression-from-the-live-iso)
+with these base and hot runners. The two checkpoints must match
+exactly. Compare the sampled logs after checking and removing the
+candidate's extra `profile compiled spans=` line. Time unprofiled
+runs separately. Compilation is offline and can cost more than a
+single boot.
+
+## Learn straight-line spans from samples
+
+Run the reset application with `--train` in the position of `--profile`.
+Keep the log and generated module private. They can expose guest code,
+immediates and addresses. Collect one representative interval and use the
+same isolated build as above. Replace the manual `--spans` command with
+
+```sh
+sed -n 's/^train //p' "$LOG" | build/tool/read_profile --train >../profile.omg
+```
+
+Each input line contains four consecutive 16-digit lowercase hex fields
+and one LF. The fields are PC, instruction word (the first byte is the
+least significant), CR3 and the sample count lower bound. Supply one
+to 512 records with nonzero words and counts. Bad records, extra arguments,
+excess input or no eligible span return status 2 without output.
+
+For each sampled PC the trainer assembles up to 96 bytes from the same
+4 KiB page and CR3. It stops at the first missing or disputed byte. Silicon
+chooses the longest admitted prefix. The score sums the counts for sampled
+PCs inside the prefix and saturates on overflow. Up to eight spans are
+emitted by decreasing score, then decreasing length, then input order.
+Exact byte suffixes of a selected span are skipped. This heuristic can
+miss other entry points. Samples may combine different versions of the
+same code. The compiled runner still checks live bytes, mappings,
+memory accesses and execution budgets. Compare full checkpoints with
+the default build and time runs with sampling off before adopting a profile.
+
+## Learn a read loop from samples
+
+Use Silicon ab235db or later. For the [Alpine file interval](../../docs/roadmap.md#host-instruction-counts-for-three-alpine-intervals),
+start at the file preparation marker and collect 50,000,007 steps with
+`--train --progress=1000000 --save-at=50000007`. Use the command
+below in the isolated source tree, then build and test as in the
+checksum experiment above.
+
+```sh
+sed -n 's/^train //p' "$LOG" | build/tool/read_profile --train-loop >../profile.omg
+mv ../profile.omg ../Silicon/processors/x86/read_profile.omg
+```
+
+This mode selects one loop using the same 96-byte reconstruction
+limit and ranking as span training. Admission requires a complete
+guard, supported body and exact back edge. Bytes after the jump
+are ignored during discovery. Hand-entered hex still requires an
+exact fit. This module can coexist with a separately trained
+`span_profile.omg`.
+
+The 159 retained records from the file interval produced exactly
+the module used in the manual checksum experiment. Its SHA-256 was
+`277447fdb2a63e27a6049829f933ed15c8653cc82f2405228efd98d309885868`.
+The training checkpoint matched the default run. The 144 records
+from early decompression produced status 2 with no module in loop mode.

@@ -121,6 +121,46 @@ bytes from the packed and external forms. The runner refused an
 existing destination, mismatched geometry and a simultaneous
 checkpoint and disk-only export.
 
+### Keep the disk when an installer powers off
+
+Use `--save-until=STEPS` with `--save-osad=NEW.osad` when the
+guest may shut down during a checkpoint interval. It accepts the
+same scheduled inputs as `--save-at`. Use fresh output names and
+check the exit status before using either file.
+
+* On success with a nonempty OSFC, resume from that OSFC and its
+  matching OSAD. Execution reached the requested step budget.
+* On success with empty stdout, the guest powered off through ACPI
+  at or before the boundary. Only the primary disk was exported.
+  Boot it from reset. Check the installed guest separately, since
+  a power-off event by itself cannot confirm installation success.
+* For a strict checkpoint, keep using `--save-at`. Early power-off
+  fails that request and does not publish a detached disk.
+
+Exercise the boundary with the [persistence ROM](../../apps/desktop/#check-persistence-across-two-firmware-boots).
+
+```sh
+omega run tools/smoke-rom/build.omg -- --persist > build/persist.rom
+R=build/reset/osemu_reset
+"$R" --ram=64 --sparse=1,4 --disk-out=build/direct.osad \
+  < build/persist.rom > build/direct.serial
+"$R" --ram=64 --save-until=15974 --sparse=1,4 --save-osad=build/cut.osad \
+  < build/persist.rom > build/cut.osfc
+test -s build/cut.osfc
+"$R" --ram=64 --load --save-until=1 --load-osad=build/cut.osad \
+  --save-osad=build/end.osad --map-osfc=build/cut.osfc > build/end.osfc
+test ! -s build/end.osfc
+cmp build/direct.osad build/end.osad
+```
+
+The Linux x86-64 runner matched the direct disk at limits 15,975
+and 25,000 and after a one-step restore through stdin or mapping.
+The cut at 15,974 matched `--save-at` byte for byte on both outputs,
+as did `10000,5000:serial:71`. All four power-offs reported 1,640
+retired instructions. A refused input, an early strict stop, a missing
+or existing destination, `--disk-out`, a malformed count, a late event
+and a conflicting `--steps` each returned 2 with no new disk or OSFC.
+
 ## Increase the write budget of a saved disk
 
 When loading a packed OSFC, use `--sparse=GIB,MIB` after the run

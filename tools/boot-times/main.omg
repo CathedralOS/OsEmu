@@ -1,0 +1,162 @@
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {omega}/language/core/collections/slice.omg;
+use {system}/arguments/arguments.omg as args;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use times.omg;
+
+machine number(
+    value: u64
+)
+    reaches |process|::StandardOutput
+{
+    mutable out: [u8; 20];
+    digits(@mutable out, value, 19u64)
+
+    machine digits(
+        out: @mutable [u8; 20],
+        value: u64,
+        pos: u64
+    )
+        requires pos < 20u64
+        terminates by pos
+        reaches |process|::StandardOutput
+    {
+        out[pos] = 48u8 + ((value % 10u64) as u8);
+        transition value >= 10u64 && pos > 0u64 {
+            true -> digits(out, value / 10u64, pos - 1u64),
+            false -> |console|::Console::write(@out[pos..20u64])
+        }
+    }
+}
+
+machine error(
+    message: @[u8]
+) -> i32
+    reaches |process|::StandardError
+{
+    |stderr|::ErrorConsole::write_line(message);
+    2i32
+}
+
+machine write(
+    phase: @[u8],
+    baseline: u64,
+    value: u64
+) -> bool8
+    reaches |process|::StandardOutput
+{
+    let ok: bool8 = |times|::within(baseline, value);
+    |console|::Console::write(phase);
+    |console|::Console::write(",");
+    number(baseline);
+    |console|::Console::write(",");
+    number(value);
+    |console|::Console::write(",");
+    number(
+        match baseline > 0u64 {
+            true -> (value *% 1000u64 +% baseline / 2u64) / baseline,
+            false -> 0u64
+        }
+    );
+    |console|::Console::write_line(
+        match ok {
+            true -> ",pass",
+            false -> ",miss"
+        }
+    );
+    ok
+}
+
+machine report(
+    stages: u64,
+    csv: @[u8]
+) -> i32
+    reaches |process|::StandardOutput + |process|::StandardError
+{
+    let samples: |times|::Comparison = |times|::parse(csv, stages);
+    let count: u64 = samples.reference.count;
+    let code: i32 = match count == 0u64 {
+        true -> error("Expected 1, 3 or 5 complete reference/candidate CSV pairs with ordered stages and increasing timestamps"),
+        false -> {
+            let name: @[u8] = match stages {
+                9u64 -> "pipe",
+                10u64 -> "audio",
+                _ -> "warm_file"
+            };
+            |console|::Console::write_line("phase,reference_us,candidate_us,ratio_thousandths,target_2x");
+            let boot: bool8 = write("shell", |times|::median(@samples.reference.boot, count), |times|::median(@samples.candidate.boot, count));
+            let work: bool8 = write(name, |times|::median(@samples.reference.workload, count), |times|::median(@samples.candidate.workload, count));
+            match boot && work {
+                true -> 0i32,
+                false -> 1i32
+            }
+        }
+    };
+    code
+}
+
+machine ingest(
+    stages: u64,
+    csv: @mutable [u8],
+    pos: u64
+) -> i32
+    requires pos < csv.length
+    blocks?
+    terminates?
+    reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError
+{
+    let io: |fs|::IoResult = blocks? |console|::Console::read_stdin_bytes(@mutable csv[pos..csv.length]);
+    transition io {
+        |fs|::IoResult::Error { kind as _ } -> error("Cannot read timing data from stdin"),
+        |fs|::IoResult::Ok { count } -> blocks? advance(stages, csv, pos, count)
+    }
+
+    machine advance(
+        stages: u64,
+        csv: @mutable [u8],
+        pos: u64,
+        count: u64
+    ) -> i32
+        requires pos < csv.length
+        blocks?
+        terminates?
+        reaches |process|::StandardInput + |process|::StandardOutput + |process|::StandardError
+    {
+        transition {
+            count == 0u64 -> report(stages, @csv[0u64..pos]),
+            count >= csv.length - pos -> error("Timing input exceeds 8192 bytes"),
+            _ -> blocks? ingest(stages, csv, pos + count)
+        }
+    }
+}
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |process|::ProcessArguments + |process|::StandardInput + |process|::StandardOutput + |process|::StandardError + |exit|::ProcessExit
+{
+    mutable mode: [u8; 16];
+    mutable csv: [u8; 8193];
+    let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable mode[..]);
+    let more: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2u64, @mutable csv[..]);
+    let stages: u64 = match arg in |args|::ArgumentRead::Ok && arg.length <= mode.length && more in |args|::ArgumentRead::End {
+        true -> {
+            let flag: @[u8] = @mode[..arg.length];
+            match {
+                |slice|::bytes_equal(flag, "--shell") -> 9u64,
+                |slice|::bytes_equal(flag, "--devices") -> 10u64,
+                |slice|::bytes_equal(flag, "--file") -> 15u64,
+                _ -> 0u64
+            }
+        },
+        false -> 0u64
+    };
+    let code: i32 = match stages == 0u64 {
+        true -> error("usage: boot_times --shell | --devices | --file < pairs.csv"),
+        false -> blocks? ingest(stages, @mutable csv[..], 0u64)
+    };
+    |exit|::ProcessExit::exit_process(code);
+}

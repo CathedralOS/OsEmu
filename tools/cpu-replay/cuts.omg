@@ -1,0 +1,216 @@
+// Check instruction boundaries against fixed ROM expectations.
+use {osemu_cold_checkpoint}/partner.omg;
+use {osemu_cold_checkpoint}/image.omg;
+use {silicon_x86}/checkpoint.omg as processor;
+
+public const COUNT: u64 = 10u64;
+
+public data Scenario [copy] {
+    case Supervisor;
+    case User;
+    case Timer;
+}
+
+public data Cut [copy] {
+    step: u64;
+    rip: u64;
+    retired: u64;
+    recent: u64;
+}
+
+machine supervisor(
+    i: u64
+) -> Cut
+    requires i < COUNT
+    reaches none
+{
+    // Before each fault, at IDT[14] entry and immediately after
+    // IRETQ. A fault consumes one clock without retiring an instruction.
+    transition i {
+        0u64 -> Cut { step: 14378, rip: 0xd218, retired: 43, recent: 0 },
+        1u64 -> Cut { step: 14379, rip: 0xd100, retired: 43, recent: 0 },
+        2u64 -> Cut { step: 14393, rip: 0xd218, retired: 57, recent: 0x30 },
+        3u64 -> Cut { step: 14404, rip: 0xd237, retired: 68, recent: 0x305231 },
+        4u64 -> Cut { step: 14405, rip: 0xd100, retired: 68, recent: 0x305231 },
+        5u64 -> Cut { step: 14419, rip: 0xd237, retired: 82, recent: 0x30523133 },
+        6u64 -> Cut {
+                step: 14431,
+                rip: 0x202000,
+                retired: 94,
+                recent: 0x5231335733
+            },
+        7u64 -> Cut { step: 14432, rip: 0xd100, retired: 94, recent: 0x5231335733 },
+        8u64 -> Cut {
+                step: 14446,
+                rip: 0x202000,
+                retired: 108,
+                recent: 0x3133573341
+            },
+        _ -> Cut { step: 14453, rip: 0xd260, retired: 115, recent: 0x5733415831 }
+    }
+}
+
+public machine plan(
+    steps: u64
+) -> @[u8]
+    reaches none
+{
+    transition steps {
+        14447 -> "--save-at=14447",
+        14493 -> "--save-at=14493",
+        14494 -> "--save-at=14494",
+        14514 -> "--save-at=14514",
+        30000 -> "--save-at=30000",
+        47280 -> "--save-at=47280",
+        47281 -> "--save-at=47281",
+        47298 -> "--save-at=47298",
+        47299 -> "--save-at=47299",
+        47316 -> "--save-at=47316",
+        46 -> "--save-at=46",
+        20 -> "--save-at=20",
+        15486 -> "--save-at=15486",
+        17280 -> "--save-at=17280",
+        17 -> "--save-at=17",
+        14380 -> "--save-at=14380",
+        14394 -> "--save-at=14394",
+        14409 -> "--save-at=14409",
+        14410 -> "--save-at=14410",
+        14424 -> "--save-at=14424",
+        14440 -> "--save-at=14440",
+        14441 -> "--save-at=14441",
+        14455 -> "--save-at=14455",
+        14466 -> "--save-at=14466",
+        15 -> "--save-at=15",
+        16 -> "--save-at=16",
+        14378 -> "--save-at=14378",
+        14379 -> "--save-at=14379",
+        14393 -> "--save-at=14393",
+        14404 -> "--save-at=14404",
+        14405 -> "--save-at=14405",
+        14419 -> "--save-at=14419",
+        14431 -> "--save-at=14431",
+        14432 -> "--save-at=14432",
+        14446 -> "--save-at=14446",
+        14453 -> "--save-at=14453",
+        1 -> "--save-at=1",
+        14 -> "--save-at=14",
+        11 -> "--save-at=11",
+        12 -> "--save-at=12",
+        7 -> "--save-at=7",
+        _ -> ""
+    }
+}
+
+public machine matches(
+    data: @[u8],
+    cut: Cut,
+    scenario: Scenario
+) -> bool8
+    reaches none
+{
+    let state: |processor|::Summary = |image|::processor_summary(data);
+    state.valid && state.rip == cut.rip && state.retired == cut.retired && match scenario {
+        Scenario::Timer -> timer_partner(data, cut.step),
+        _ -> !state.dual_core
+    }
+}
+
+machine timer_partner(
+    data: @[u8],
+    step: u64
+) -> bool8
+    reaches none
+{
+    let h: |image|::Header = |image|::header(data);
+    transition h.valid && h.dual && h.partner_start <= h.ram_start && h.ram_start <= data.length {
+        true -> expected(@data[h.partner_start..h.ram_start], step),
+        false -> false
+    }
+
+    machine expected(
+        record: @[u8],
+        step: u64
+    ) -> bool8
+        reaches none
+    {
+        transition {
+            step == 14447u64 -> |partner|::matches(record, 0u64, 0u64, 0u64),
+            step == 14493u64 -> |partner|::matches(record, 40u64, 24904u64, 40u64),
+            step == 14494u64 -> |partner|::matches(record, 41u64, 0x6300u64, 40u64),
+            step == 14514u64 || step == 30000u64 || step == 47280u64 -> |partner|::matches(record, 61u64, 24956u64, 60u64),
+            step == 47281u64 -> |partner|::matches(record, 62u64, 0x6380u64, 60u64),
+            step == 47298u64 || step == 47299u64 || step == 47316u64 -> |partner|::matches(record, 79u64, 24992u64, 77u64),
+            _ -> false
+        }
+    }
+}
+
+machine timer(
+    i: u64
+) -> Cut
+    requires i < COUNT
+    reaches none
+{
+    transition i {
+        0 -> Cut { step: 14447, rip: 53883, retired: 112, recent: 0x30 },
+        1 -> Cut { step: 14493, rip: 53916, retired: 118, recent: 0x30 },
+        2 -> Cut { step: 14494, rip: 53916, retired: 118, recent: 0x30 },
+        3 -> Cut { step: 14514, rip: 53916, retired: 118, recent: 0x3041 },
+        4 -> Cut { step: 30000, rip: 53916, retired: 118, recent: 0x3041 },
+        5 -> Cut { step: 47280, rip: 53916, retired: 118, recent: 0x3041 },
+        6 -> Cut { step: 47281, rip: 53916, retired: 118, recent: 0x3041 },
+        7 -> Cut { step: 47298, rip: 53916, retired: 118, recent: 0x304154 },
+        8 -> Cut { step: 47299, rip: 0x6340, retired: 118, recent: 0x304154 },
+        _ -> Cut { step: 47316, rip: 53944, retired: 135, recent: 0x30415442 }
+    }
+}
+
+public machine point(
+    i: u64,
+    scenario: Scenario
+) -> Cut
+    requires i < COUNT
+    reaches none
+{
+    // Ring 3 reports the retry result via INT 80h. Include the
+    // high bits of user RIP at all six fault and retry boundaries.
+    transition {
+        scenario in Scenario::Timer -> timer(i),
+        scenario in Scenario::Supervisor -> supervisor(i),
+        i == 0u64 -> Cut { step: 14379, rip: 0x8000000020, retired: 44, recent: 0 },
+        i == 1u64 -> Cut { step: 14380, rip: 0xd100, retired: 44, recent: 0 },
+        i == 2u64 -> Cut { step: 14394, rip: 0x8000000020, retired: 58, recent: 0x35 },
+        i == 3u64 -> Cut {
+                step: 14409,
+                rip: 0x8000000039,
+                retired: 73,
+                recent: 0x355231
+            },
+        i == 4u64 -> Cut { step: 14410, rip: 0xd100, retired: 73, recent: 0x355231 },
+        i == 5u64 -> Cut {
+                step: 14424,
+                rip: 0x8000000039,
+                retired: 87,
+                recent: 0x35523137
+            },
+        i == 6u64 -> Cut {
+                step: 14440,
+                rip: 0x8000202000,
+                retired: 103,
+                recent: 0x5231375733
+            },
+        i == 7u64 -> Cut { step: 14441, rip: 0xd100, retired: 103, recent: 0x5231375733 },
+        i == 8u64 -> Cut {
+                step: 14455,
+                rip: 0x8000202000,
+                retired: 117,
+                recent: 0x3137573345
+            },
+        _ -> Cut {
+                step: 14466,
+                rip: 0x8000000057,
+                retired: 128,
+                recent: 0x5733455831
+            }
+    }
+}

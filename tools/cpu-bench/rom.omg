@@ -1,0 +1,206 @@
+// The host computes the two expected words before launching either
+// emulator. The guest independently evaluates and checks both results.
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+
+public data Digest [copy] {
+    a: u32;
+    b: u32;
+}
+
+public machine reference(
+    memory: bool8,
+    remaining: u32,
+    state: Digest
+) -> Digest
+    terminates by remaining
+    reaches none
+{
+    let added: u32 = state.a +% remaining;
+    let mix: u32 = match memory {
+        true -> added,
+        false -> added ^ state.b
+    };
+    let a: u32 = (mix <<% 7u32) | (mix >> 25u32);
+    transition remaining > 0u32 {
+        true -> reference(memory, remaining - 1u32, Digest { a: a, b: state.b +% a }),
+        false -> state
+    }
+}
+
+// Reset to F000:E000, mask IRQs and enter flat 32-bit protected mode.
+// Keep the measured code in RAM so the normal instruction cache applies.
+machine bootstrap(
+    rom: @mutable [u8]
+)
+    requires rom.length == 65536u64
+    reaches none
+{
+    let reset: [u8; 5] = [0xea, 0, 0xe0, 0, 0xf0];
+    _ = |slice|::copy_bytes_range(@reset[..], rom, 0u64, 0xfff0u64, reset.length);
+    |bytes|::store_u64_le(rom, 0xb008u64, 0x00cf9b000000ffffu64);
+    |bytes|::store_u64_le(rom, 0xb010u64, 0x00cf93000000ffffu64);
+    |bytes|::store_u64_le(rom, 0xe800u64, 0x000fb0000017u64);
+    let real: [u8; 30] = [
+        0xfa, 0xb0, 0xff, 0xe6, 0x21, 0xe6, 0xa1, 0x2e, 0x0f, 1, 0x16, 0, 0xe8, 0x0f, 0x20, 0xc0, 0x83, 0xc8, 1, 0x0f, 0x22, 0xc0, 0x66, 0xea, 0x40, 0xe0, 0x0f,
+        0, 8, 0
+    ];
+    _ = |slice|::copy_bytes_range(@real[..], rom, 0u64, 0xe000u64, real.length);
+    let flat: [u8; 35] = [
+        // DS, ES and SS select the data descriptor.
+        0x66,
+        0xb8,
+        0x10,
+        0,
+        0x8e,
+        0xd8,
+        0x8e,
+        0xc0,
+        0x8e,
+        0xd0,
+        0xfc,
+        // Copy 64 dwords from physical F0000 to 6000 and jump there.
+        0xbe,
+        0,
+        0,
+        15,
+        0,
+        0xbf,
+        0,
+        0x60,
+        0,
+        0,
+        0xb9,
+        64,
+        0,
+        0,
+        0,
+        0xf3,
+        0xa5,
+        0xb8,
+        0,
+        0x60,
+        0,
+        0,
+        0xff,
+        0xe0
+    ];
+    _ = |slice|::copy_bytes_range(@flat[..], rom, 0u64, 0xe040u64, flat.length);
+}
+
+public machine prefix(
+    rom: @mutable [u8],
+    memory: bool8,
+    count: u32
+)
+    requires rom.length == 65536u64 && count > 0u32 && count <= 8388608u32
+    reaches none
+{
+    bootstrap(rom);
+    // Signal readiness on COM1. Poll LSR.DR, then consume the start byte.
+    // This prevents QEMU finishing a short loop before the host starts timing.
+    let start: [u8; 27] = [
+        0xba,
+        0xf8,
+        3,
+        0,
+        0,
+        0xb0,
+        0,
+        0xee,
+        0xb2,
+        0xfd,
+        0xec,
+        0xa8,
+        1,
+        0x74,
+        0xfb,
+        0xb2,
+        0xf8,
+        0xec,
+        // ECX = count, EAX = EBX = 0.
+        0xb9,
+        0,
+        0,
+        0,
+        0,
+        0x31,
+        0xc0,
+        0x31,
+        0xdb
+    ];
+    _ = |slice|::copy_bytes_range(@start[..], rom, 0u64, 0u64, start.length);
+    rom[6] = match memory {
+        true -> 77u8,
+        false -> 67u8
+    };
+    |bytes|::store_u32_le(rom, 19u64, count);
+}
+
+public machine install(
+    rom: @mutable [u8],
+    memory: bool8,
+    count: u32
+)
+    requires rom.length == 65536u64 && count > 0u32 && count <= 524288u32
+    reaches none
+{
+    prefix(rom, memory, count);
+    // ADD EAX,ECX / XOR EAX,EBX / ROL EAX,7 / ADD EBX,EAX / DEC ECX / JNZ
+    let cpu: [u8; 12] = [1, 0xc8, 0x31, 0xd8, 0xc1, 0xc0, 7, 1, 0xc3, 0x49, 0x75, 0xf4];
+    let ram: [u8; 30] = [
+        // Fill a descending dword array at 2 MiB + ECX * 4.
+        0x89,
+        0x0c,
+        0x8d,
+        0,
+        0,
+        0x20,
+        0,
+        0x49,
+        0x75,
+        0xf6,
+        0xb9,
+        0,
+        0,
+        0,
+        0,
+        // Read the same array back, mixing every word into both registers.
+        3,
+        4,
+        0x8d,
+        0,
+        0,
+        0x20,
+        0,
+        0xc1,
+        0xc0,
+        7,
+        1,
+        0xc3,
+        0x49,
+        0x75,
+        0xf1
+    ];
+    let end: u64 = match memory {
+        true -> {
+            _ = |slice|::copy_bytes_range(@ram[..], rom, 0u64, 27u64, ram.length);
+            |bytes|::store_u32_le(rom, 38u64, count);
+            57u64
+        },
+        false -> {
+            _ = |slice|::copy_bytes_range(@cpu[..], rom, 0u64, 27u64, cpu.length);
+            39u64
+        }
+    };
+    // CMP EAX and EBX, branch to the failure marker on either mismatch.
+    // OsEmu stops the positive dialog at '+'. QEMU also checks the
+    // debug port. Both runners must reject the corrupt control image.
+    let finish: [u8; 31] = [
+        0x3d, 0, 0, 0, 0, 0x75, 16, 0x81, 0xfb, 0, 0, 0, 0, 0x75, 8, 0xb0, 43, 0xee, 0xb0, 0x10, 0xe6, 0xf4, 0xf4, 0xb0, 33, 0xee, 0xb0, 0x11, 0xe6, 0xf4, 0xf4
+    ];
+    _ = |slice|::copy_bytes_range(@finish[..], rom, 0u64, end, finish.length);
+    let expected: Digest = reference(memory, count, Digest { .. });
+    |bytes|::store_u32_le(rom, end + 1u64, expected.a);
+    |bytes|::store_u32_le(rom, end + 9u64, expected.b);
+}

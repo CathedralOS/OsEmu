@@ -1,0 +1,117 @@
+use live.omg;
+use prompt.omg;
+use {omega}/language/core/collections/slice.omg;
+public trait PromptTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine test_prompt()
+    satisfies PromptTests::run
+{
+    check(|prompt|::end_of_prompt("reboot:\nboo", 0u64) == 0u64);
+    check(|prompt|::end_of_prompt("X\r\nboot:boot:", 0u64) == 8u64);
+    check(|prompt|::end_of_prompt("X\r\nboot:", 2u64) == 8u64);
+    check(|prompt|::end_of_prompt("\nboot:", 0u64) == 6u64);
+}
+
+machine test_difference()
+    satisfies PromptTests::run
+{
+    check(|prompt|::difference("SP", "SP", 0u64) == 0u64);
+    check(|prompt|::difference("SP", "SX", 0u64) == 2u64);
+    check(|prompt|::difference("SP", "SPX", 0u64) == 3u64);
+    check(|prompt|::difference("SP", "", 0u64) == 1u64);
+}
+
+machine cursor_diagnostic()
+    satisfies PromptTests::run
+{
+    let full: [u8; 18] = [
+        65, 27, 91, 48, 52, 59, 52, 48, 72, 27, 91, 48, 52, 59, 52, 49, 72, 66
+    ];
+    check(|prompt|::cursor_only(@full[..], "AB"));
+    check(!|prompt|::cursor_only(@full[..], "AC"));
+    check(!|prompt|::cursor_only("AB", "AB"));
+    check(!|prompt|::cursor_only(@full[..8], "A"));
+    check(!|prompt|::cursor_only("AB", @full[..]));
+    let malformed: [u8; 8] = [27, 91, 48, 52, 59, 52, 97, 72];
+    check(!|prompt|::cursor_only(@malformed[..], ""));
+}
+
+machine file_output()
+    satisfies PromptTests::run
+{
+    check(|slice|::bytes_equal(|prompt|::shell_marker(7u64, true), "\nFILE-72\r"));
+    check(|slice|::bytes_equal(|prompt|::shell_marker(8u64, true), "\n2739676990 6469696 /tmp/bench\r"));
+    check(|slice|::bytes_equal(|prompt|::shell_marker(13u64, true), |prompt|::shell_marker(8u64, true)));
+    check(|slice|::bytes_equal(|prompt|::shell_marker(14u64, true), |prompt|::shell_marker(8u64, false)));
+    check(!|prompt|::finished(8u64, true) && !|prompt|::finished(13u64, true) && |prompt|::finished(14u64, true));
+    check(!|prompt|::finished(7u64, false) && |prompt|::finished(8u64, false));
+}
+
+machine shell_output()
+    satisfies PromptTests::run
+{
+    let prompt: @[u8] = |prompt|::marker(2u64);
+    check(|prompt|::advance(prompt, 0u64, 58u8) == 1u64);
+    check(|prompt|::advance(prompt, 1u64, 126u8) == 2u64);
+    check(|prompt|::advance(prompt, 2u64, 58u8) == 1u64);
+    check(|prompt|::advance(prompt, 2u64, 35u8) == 3u64);
+    check(|prompt|::advance(prompt, 3u64, 32u8) == prompt.length);
+    check(|prompt|::advance(|prompt|::marker(7u64), 1u64, 50u8) == 0u64);
+    check(|prompt|::advance(|prompt|::marker(8u64), 5u64, 36u8) == 0u64);
+}
+
+machine live_options()
+    satisfies PromptTests::run
+{
+    let pio: |live|::Options = |live|::parse("--shell");
+    let dma: |live|::Options = |live|::parse("--shell-dma");
+    let tcg: |live|::Options = |live|::parse("--shell-tcg");
+    check(pio.active && !pio.file && !pio.reference && !pio.dma);
+    check(dma.active && !dma.file && !dma.reference && dma.dma);
+    check(tcg.active && !tcg.file && tcg.reference && !tcg.dma);
+    let file: |live|::Options = |live|::parse("--file");
+    let disk: |live|::Options = |live|::parse("--file-dma");
+    let other: |live|::Options = |live|::parse("--file-tcg");
+    check(file.active && file.file && !file.reference && !file.dma);
+    check(disk.active && disk.file && !disk.reference && disk.dma);
+    check(other.active && other.file && other.reference && !other.dma);
+    check(!|live|::parse("").active && !|live|::parse("--file-").active && !|live|::parse("--shellx").active);
+    check(!|live|::parse("--file-dmaX").active && !|live|::parse("--shell-tcg-dma").active);
+}
+
+machine device_output()
+    satisfies PromptTests::run
+{
+    let guest: |live|::Options = |live|::parse("--devices");
+    let tcg: |live|::Options = |live|::parse("--devices-tcg");
+    check(guest.active && guest.devices && guest.dma && !guest.reference && !guest.file);
+    check(tcg.active && tcg.devices && tcg.reference && !tcg.dma && !tcg.file);
+    check(!|live|::parse("--devices-dma").active && !|live|::parse("--devices-tcgX").active);
+    let command: @[u8] = |live|::device_command();
+    check(|slice|::bytes_starts_with(command, "modprobe uhci-hcd;"));
+    check(command.length > 1u64 && command[command.length - 1u64] == 13u8);
+    check(|slice|::find_byte(command, 10u8, 0u64) == command.length);
+    check(|slice|::bytes_equal(|prompt|::live_marker(7u64, false, true), "\nHID-42\r"));
+    check(|slice|::bytes_equal(|prompt|::live_marker(8u64, false, true), "\nAUDIO-0\r"));
+    check(|slice|::bytes_equal(|prompt|::live_marker(9u64, false, true), "\nRUN-72"));
+}

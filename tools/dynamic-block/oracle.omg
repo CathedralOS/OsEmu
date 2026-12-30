@@ -1,0 +1,119 @@
+use {silicon_core}/bus.omg;
+use {silicon_core}/fault.omg;
+use {silicon_x86}/cpu.omg;
+
+// The optional operand permits exactly one read per trip at the seeded address.
+public data Board {
+    bytes: [u8; 64];
+    width: u8;
+    value: u64;
+    store: bool8;
+    written: bool8;
+}
+Fetch satisfies |bus|::HardwareBus64<Board> {
+    machine read64(
+        board: @mutable Board,
+        access: |bus|::BusAccess64
+    ) -> |bus|::BusReadResult64
+        reaches none
+    {
+        let p: u64 = access.address;
+        let operand: bool8 = (!board.store || board.written) && access.kind == |bus|::BusAccessKind::DataRead && p == 4096u64 && ((board.width == 4u8
+            && access.width == |bus|::BusWidth::Word32) || (board.width == 8u8 && access.width == |bus|::BusWidth::Doubleword64));
+        match operand {
+            true -> {
+                board.width = 0u8;
+            },
+            false -> {}
+        };
+        transition {
+            operand -> |bus|::ok_read64(board.value, 0u32),
+            access.kind != |bus|::BusAccessKind::InstructionFetch -> |bus|::fault_read64(|fault|::HardwareFaultKind::UnmappedRead, 0u64, 0u32),
+            p < 64u64 && access.width == |bus|::BusWidth::Byte8 -> |bus|::ok_read64(board.bytes[p] as u64, 0u32),
+            _ -> |bus|::fault_read64(|fault|::HardwareFaultKind::UnmappedInstructionFetch, 0u64, 0u32)
+        }
+    }
+
+    machine write64(
+        board: @mutable Board,
+        access: |bus|::BusAccess64,
+        value: u64
+    ) -> |bus|::BusWriteResult
+        reaches none
+    {
+        let valid: bool8 = board.store && !board.written && access.kind == |bus|::BusAccessKind::DataWrite && access.address == 4096u64 && ((board.width == 4u8
+            && access.width == |bus|::BusWidth::Word32) || (board.width == 8u8 && access.width == |bus|::BusWidth::Doubleword64));
+        match valid {
+            true -> {
+                board.value = match board.width == 4u8 {
+                    true -> value & 0xffffffffu64,
+                    false -> value
+                };
+                board.written = true;
+            },
+            false -> {}
+        };
+        transition valid {
+            true -> |bus|::ok_write(0u32),
+            false -> |bus|::fault_write(|fault|::HardwareFaultKind::UnmappedWrite, 0u32)
+        }
+    }
+}
+
+public machine seed(
+    s: @mutable |cpu|::Cpu,
+    index: u64,
+    value: u64
+)
+    requires index < 16u64
+    terminates by 16u64 - index
+    reaches none
+{
+    s.gpr[index] = value;
+    s.xmm_lo[index] = value ^ 0xa5a5u64;
+    s.xmm_hi[index] = value ^ 0x5a5au64;
+    transition index < 15u64 {
+        true -> seed(s, index + 1u64, value *% 6364136223846793005u64 +% 1442695040888963407u64),
+        false -> {}
+    }
+}
+
+public machine interpret(
+    state: @mutable |cpu|::Cpu,
+    board: @mutable Board,
+    count: u64,
+    length: u64
+) -> bool8
+    requires count > 0u64
+    reaches none
+{
+    let result: |cpu|::Exit = |cpu|::run::<Board, Fetch>(state, board, count);
+    result in |cpu|::Exit::Budget && state.rip == length
+}
+
+// Run the actual conditional instruction after every body. Supply a
+// fresh read on every trip and stop at fallthrough or a short budget.
+public machine read_trips(
+    state: @mutable |cpu|::Cpu,
+    board: @mutable Board,
+    width: u8,
+    cost: u64,
+    end: u64,
+    left: u64,
+    done: u64
+) -> u64
+    requires cost > 0u64 && cost <= left
+    terminates by left
+    reaches none
+{
+    board.width = width;
+    board.written = false;
+    let result: |cpu|::Exit = |cpu|::run::<Board, Fetch>(state, board, cost);
+    transition {
+        !(result in |cpu|::Exit::Budget) || board.width != 0u8 -> 0u64,
+        state.rip == end -> done +% cost,
+        state.rip == 0u64 && left - cost >= cost -> read_trips(state, board, width, cost, end, left - cost, done +% cost),
+        state.rip == 0u64 -> done +% cost,
+        _ -> 0u64
+    }
+}

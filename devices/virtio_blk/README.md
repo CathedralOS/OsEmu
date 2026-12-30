@@ -91,8 +91,8 @@ IN and OUT transfer whole sectors across scatter/gather buffers. GET_ID
 returns a fixed 20-byte serial. FLUSH acknowledges synchronous writes to
 the supplied image. Persistence beyond the image belongs to the caller.
 Each completion publishes its used length, including the status byte,
-before advancing the 16-bit used index. Available flag NO_INTERRUPT
-suppresses a normal completion interrupt.
+before advancing the 16-bit used index. Without EVENT_IDX the available flag
+NO_INTERRUPT suppresses a normal completion interrupt.
 
 Range and direction errors return IOERR. Unknown operations return
 UNSUPP. A structural error such as an invalid guest address, queue
@@ -101,6 +101,63 @@ stops queue processing, sets NEEDS_RESET and raises the configuration
 interrupt. The malformed request does not transfer data or publish a
 completion. Earlier completions remain visible. Reset status to zero
 before reinitializing the device.
+
+### PCI event indices and disk replay
+
+PCI also offers EVENT_IDX (bit 29). The [shared ring helper](ring.omg)
+checks the guest's 16-bit `used_event` after each completion in a batch.
+The requested entry completes when the old used index matches that
+threshold. A request stays pending until acknowledged. The controller
+writes the next available index to `avail_event` for the next kick.
+Without negotiation, only NO_INTERRUPT affects normal interrupts.
+The event words stay in guest RAM and the selected bit stays in the
+existing controller record. MMIO retains its previous feature set.
+
+Use the [Alpine ISO kernel and initramfs](../../docs/net.md#compare-virtio-ring-events-on-alpine)
+in a fresh directory `D`. Use a disposable 2 MiB image. The commands
+below **overwrite the first MiB of the guest disk**. Keep the test disk
+private to the runner and use snapshot mode on QEMU.
+
+```sh
+omega build --build-dir "$D/linux" apps/linux/build.omg
+L=$D/linux/osemu_linux
+dd if="$D/vmlinuz-virt" of="$D/test.raw" bs=1M count=2
+setup='b=/bin/busybox; $b mkdir -p /usr/bin /usr/sbin; $b --install -s; mount -t proc proc /proc; mount -t sysfs sysfs /sys; mount -t devtmpfs devtmpfs /dev; modprobe virtio_blk; cat /sys/block/vda/device/features; dd if=/dev/vda bs=4096 count=256 | sha256sum; dd if=/dev/zero of=/dev/vda bs=4096 count=256; sync; echo 3 >/proc/sys/vm/drop_caches; cat /sys/block/vda/stat'
+readback='cat /sys/block/vda/device/features; dd if=/dev/vda bs=4096 count=256 | sha256sum; dd if=/dev/vda bs=4096 skip=256 count=256 | sha256sum; cat /sys/block/vda/stat; cat /proc/interrupts'
+"$L" "--save-virtio-shell=$setup" "$D/initramfs-virt" "$D/test.raw" \
+  <"$D/vmlinuz-virt" >"$D/disk.osvb" 2>"$D/save.log"
+for n in 1 2; do
+  "$L" "--load-virtio-shell=$readback" <"$D/disk.osvb" \
+    >"$D/$n.out" 2>"$D/$n.log"
+done
+cmp "$D/1.out" "$D/2.out"
+cmp "$D/1.log" "$D/2.log"
+printf '%s\n' "$setup" "$readback"
+"$QEMU" -machine pc,accel=tcg,smm=off -cpu max -m 512M -nodefaults \
+  -monitor none -display none -serial stdio -no-reboot \
+  -kernel "$D/vmlinuz-virt" -initrd "$D/initramfs-virt" \
+  -append 'console=ttyS0 earlyprintk=serial,ttyS0,115200 nokaslr noapic nosmp rdinit=/bin/sh' \
+  -drive if=none,id=d,format=raw,snapshot=on,file="$D/test.raw" \
+  -device virtio-blk-pci,drive=d,disable-modern=on,event_idx=on,vectors=0,queue-size=128,indirect_desc=off
+```
+
+At QEMU's prompt paste each printed line, waiting for the prompt in
+between. Finish with `poweroff -f`. Both Linux runs negotiated bit
+29 (character 30 in sysfs). The OsEmu direct entry logged the absence
+of an ACPI RSDP and continued on the legacy PIC. IRQ counts were 40
+on OsEmu and 39 on TCG. QEMU offers other block features too. Compare
+the following guest SHA-256 results after sync and dropping caches.
+
+| Region | OsEmu and QEMU TCG 10.0.13 |
+| --- | --- |
+| First MiB before | `01b9268ff00069af0a41cfb549cc34e77a0d03b778a7029e6583144d31158eeb` |
+| First MiB after | `30e14955ebf1352266dc2ff8067e68104607e750abb9d3b36582b8af909fcb58` |
+| Second MiB after | `706157bbd0a62d7d5322bc8fb20e566d05c1c306c2880fb39c48e4900ae391c0` |
+
+With Silicon 9ceb192 and Omega 67a11e155d7, the two restores matched
+byte for byte. Repeat the save with OsEmu 39c4f23. The old and new
+runners produced identical output and logs on restoring that checkpoint.
+The restored driver retained its earlier feature word without bit 29.
 
 ### Discard and write zeroes
 
@@ -215,8 +272,8 @@ Use `mmio::attach` for the original flat image and serial number.
 ## Scope and checks
 
 This profile omits modern PCI capabilities, MSI-X, indirect or packed
-descriptors, EVENT_IDX, multiple queues and IOMMU translation.
-The MMIO profile omits DISCARD and WRITE_ZEROES. Both transports
+descriptors, multiple queues and IOMMU translation.
+The MMIO profile omits EVENT_IDX, DISCARD and WRITE_ZEROES. Both transports
 perform all disk work synchronously.
 
 Run `omega build --compare-tests devices/virtio_blk/build.omg` from

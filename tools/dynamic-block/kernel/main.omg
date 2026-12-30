@@ -1,0 +1,66 @@
+use {silicon_x86_translate}/loop.omg as hot;
+use generated.omg;
+use {silicon_x86}/cpu.omg;
+use {silicon_x86}/checkpoint.omg;
+
+// Use the checkpoint calling convention to identify a trusted image.
+public machine translated_match_v1(
+    request: u64,
+    scratch: @mutable [u8; 2048],
+    bytes: @[u8; 64]
+) -> u64
+    reaches none
+{
+    |generated|::matches(request, bytes) as u64
+}
+
+// Fixed-size buffers keep the ABI independent of the compiler's Cpu layout.
+// Checkpoint ABI: length in 0..7, budget in 8..15 and row in 16..63.
+public machine translated_v2(
+    request: u64,
+    image: @mutable [u8; 2048],
+    bytes: @[u8; 64]
+) -> u64
+    reaches none
+{
+    let length: u64 = request & 255u64;
+    mutable state: |cpu|::Cpu = |cpu|::create(0u64);
+    let valid: bool8 = |checkpoint|::restore(@mutable state, @image[..]) == |checkpoint|::Status::Ok;
+    let status: u64 = match {
+        !valid || length > 64u64 -> 2u64,
+        !|generated|::execute(request >> 16u64, @mutable state, @bytes[..length], (request >> 8u64) & 255u64) -> 1u64,
+        |checkpoint|::save(@state, @mutable image[..]) == |checkpoint|::Status::Ok -> 0u64,
+        _ -> 3u64
+    };
+    status
+}
+
+// The trusted host validates live bytes, RIP, CPU context and clocks.
+// The compiled body has no RAM pointer. The host owns any final store.
+// Run ABI: branch in 0..7, budget in 8..23 and row in 24..63.
+// Word 0 carries flags both ways. Word 1 supplies a guarded RAM value
+// or receives the last value written by a store and reload loop.
+public machine translated_run_v5(
+    request: u64,
+    gpr: @mutable [u64; 16],
+    flags: @mutable [u64; 2]
+) -> u64
+    reaches none
+{
+    let budget: u64 = (request >> 8u64) & 65535u64;
+    let branch: u8 = (request & 255u64) as u8;
+    mutable s: |hot|::Registers = |hot|::Registers { gpr: $gpr, rflags: flags[0], loaded: flags[1] };
+    let steps: u64 = match budget <= 16384u64 {
+        true -> |generated|::run(request >> 24u64, @mutable s, branch, budget),
+        false -> 0u64
+    };
+    match steps != 0u64 {
+        true -> {
+            $gpr = s.gpr;
+            flags[0] = s.rflags;
+            flags[1] = s.loaded;
+        },
+        false -> {}
+    };
+    steps
+}

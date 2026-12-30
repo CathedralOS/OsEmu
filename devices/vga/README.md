@@ -29,6 +29,13 @@ chain four, both read modes and all four write modes. Reading input
 status 1 resets the attribute flip-flop. The DAC tracks RGB components,
 the palette mask and six-bit or eight-bit precision.
 
+With VGA memory enabled and DISPI off, accesses fully inside
+A0000h–BFFFFh but outside the selected graphics map read as all ones
+and discard writes. They leave the VGA latch and underlying RAM alone.
+An access crossing a map boundary still fails. With the mode 12h
+probe below, QEMU monitor commands `xp /8bx 0xb0000` and
+`xp /8bx 0xb8000` each returned eight FF bytes.
+
 DISPI accepts 8, 15, 16, 24 and 32 bits per pixel. Access it through
 16-bit ports 1CEh and 1CFh (also 1D0h), or the flat registers at
 `BAR2 + 500h`. `BAR2 + 400h` mirrors VGA ports 3C0h through 3DFh. The active
@@ -44,7 +51,7 @@ supports 8, 9 and doubled 8-dot cells including the ninth column of
 line-drawing glyphs. Four-bit colors select attribute entries before
 the DAC lookup. Six-bit DAC values use [QEMU's expansion](https://github.com/qemu/qemu/blob/master/hw/display/vga_int.h).
 The text cursor and blinking characters use their visible phase.
-Split-screen addressing, fine scrolling, planar graphics scanout and
+Text split-screen addressing, text fine scrolling and
 cycle-accurate raster timing are outside this profile. The VGA tests
 exercise a reduced-resolution OVMF-style setup sequence and independent
 guest port and memory operations.
@@ -84,3 +91,38 @@ and QEMU returned 33. Each card supplies its own manufacturer ID and
 timing descriptors. The previous all-zero aperture triggered exit 11h.
 A separate cold boot through OVMF still reached Cathedral's Ring-3
 fault check.
+
+## Planar scanout
+
+With DISPI disabled, [planar.omg](planar.omg) reads four interleaved
+planes for 16-color graphics. It uses CRTC start and pitch, repeated
+scan lines, line compare, horizontal panning, dot doubling and the
+attribute plane mask. It supports standard unchained byte addressing.
+CGA interleaving, chain four and 256-color shift modes remain unsupported
+for scanout. CPU plane reads and writes are independent of display reads.
+
+The [probe](probe/) emits a boot sector that selects BIOS mode 12h
+and writes sixteen bands with distinct sequencer plane masks. Use the
+[FreeBSD firmware setup](../../docs/freebsd.md#firmware) to define
+`ROM`, `RUN` and `D` and create `$D/display.rom`. No ISO is needed.
+Run from the repository root with a fresh output directory.
+
+```sh
+omega build --build-dir build/planar devices/vga/probe/build.omg
+P=build/planar
+"$P/planar_probe" >"$P/pattern.raw"
+truncate -s 1M "$P/pattern.raw"
+truncate -s 64K "$P/vars.fd"
+"$RUN" --ram=128 --frame=50000000 "$P/vars.fd" "$P/pattern.raw" \
+  <"$D/display.rom" >"$P/pattern.ppm" 2>"$P/pattern.log"
+(sleep 4; echo "screendump $P/qemu.ppm"; sleep 1; echo quit) | \
+  qemu-system-x86_64 -machine pc,accel=tcg,smm=off -m 128 -nic none \
+  -vga std -display none -boot order=c -bios "$ROM" -monitor stdio \
+  -drive file="$P/pattern.raw",if=ide,format=raw,snapshot=on
+cmp "$P/pattern.ppm" "$P/qemu.ppm"
+```
+
+With SeaBIOS 1.16.3 and QEMU 10.0.13 TCG the 640 × 480 PPM files
+matched byte for byte. Their SHA-256 was
+`2b0e05f4715fcbf8b0caba5fb98fbee56cf2332c0803357415d531552ca601e6`.
+OsEmu halted at linear IP `0x7c26` and returned 0.

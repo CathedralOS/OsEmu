@@ -1,0 +1,147 @@
+use oracle.omg;
+use {omega}/language/core/memory/c_layout.omg;
+use {omega}/language/core/memory/layout.omg;
+use {omega}/language/core/types/reflect.omg;
+use {omega}/language/core/memory/unsafe.omg;
+use {omega}/language/core/authority/native_execution_authority.omg as native;
+use {system}/calling/calling.omg as abi;
+use {system}/calling/platforms/linux/x86_64/calling.omg as amd;
+// dlsym returns a single address in the native return register. Keep
+// provenance on that word and keep the library live through the final call.
+public data Entry {
+    target: address;
+}
+public data Symbol = |c_layout|::CLayout<Entry>;
+public domain Entry::Loaded access |layout|::IssuedBy<|reflect|::callable(Loader::lookup)>;
+boundary trait Loader {
+    machine load(
+        name: @u8,
+        flags: i32
+    ) -> u64
+        reaches |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad;
+
+    machine lookup(
+        handle: u64,
+        name: @u8
+    ) -> Symbol in Entry::Loaded
+        reaches |unsafe|::ForeignCodeExecution;
+
+    machine unload(
+        handle: u64
+    ) -> i32
+        reaches |unsafe|::ForeignCodeExecution;
+}
+
+// The last formal chooses the callee; the preceding formals use the ordinary C ABI.
+machine plan_dispatch_last_parameter<const BasePolicy: |abi|::CallingPolicy>(
+    signature: |abi|::BoundarySignature
+) -> |abi|::BoundaryPlanResult {
+    let outcome: |abi|::BoundaryPlanResult = match signature.parameter_count == 4 && signature.native_parameter_count == signature.parameter_count {
+        true -> {
+            let dispatch_ordinal: u64 = signature.parameter_count - 1;
+            mutable forwarded_signature: |abi|::BoundarySignature = signature;
+            forwarded_signature.parameter_count = dispatch_ordinal;
+            forwarded_signature.native_parameter_count = dispatch_ordinal;
+            let native_plan: |abi|::BoundaryPlanResult = BasePolicy::plan(forwarded_signature);
+            match native_plan {
+                |abi|::BoundaryPlanResult::Accepted { plan } -> {
+                    mutable adjusted_plan: |abi|::BoundaryEntryPlan = plan;
+                    adjusted_plan.table_arguments = |abi|::TableArguments::DispatchOnly {
+                        parameter: signature.native_parameters[dispatch_ordinal].identity
+                    };
+                    |abi|::BoundaryPlanResult::Accepted { plan: adjusted_plan }
+                },
+                |abi|::BoundaryPlanResult::Rejected { reason } -> |abi|::BoundaryPlanResult::Rejected { reason: reason }
+            }
+        },
+        false ->
+            |abi|::BoundaryPlanResult::Rejected {
+                reason: |abi|::CallingPolicyRejection {
+                    reason: "expected three arguments and a symbol" as + |abi|::Utf8
+                }
+            }
+    };
+    outcome
+}
+
+X64Calling satisfies |abi|::CallingPolicy {
+    machine plan(
+        signature: |abi|::BoundarySignature
+    ) -> |abi|::BoundaryPlanResult {
+        plan_dispatch_last_parameter::<|amd|::LinuxX86_64CCalling>(signature)
+    }
+}
+
+boundary trait Kernel: |abi|::Calling<X64Calling> {
+    machine invoke(
+        eax: u32,
+        ebx: u32,
+        ecx: u32,
+        table: @Symbol in Entry::Loaded
+    ) -> u64
+        reaches |unsafe|::ForeignCodeExecution;
+}
+
+machine exercise(
+    entry: @Symbol in Entry::Loaded,
+    state: |oracle|::Registers,
+    remaining: u32
+) -> bool8
+    requires remaining > 0u32
+    terminates by remaining
+    reaches |unsafe|::ForeignCodeExecution
+{
+    let result: u64 = Kernel::invoke (state.eax, state.ebx, state.ecx, entry);
+    let expected: |oracle|::Registers = |oracle|::interpret(state);
+    let correct: bool8 = |oracle|::agrees(expected, result);
+    let next: |oracle|::Registers = |oracle|::Registers { eax: expected.eax, ebx: expected.ebx, ecx: state.ecx -% 1u32 };
+    transition {
+        !correct -> false,
+        remaining > 1u32 -> exercise(entry, next, remaining - 1u32),
+        _ -> true
+    }
+}
+
+machine compare(
+    handle: u64
+) -> i32
+    reaches |unsafe|::ForeignCodeExecution
+{
+    // Reject a missing ABI version without invoking it.
+    let stale: [u8; 15] = "guest_block_v0\0";
+    let missing: Symbol in Entry::Loaded = Loader::lookup(handle, @stale[0]);
+    let name: [u8; 15] = "guest_block_v1\0";
+    let entry: Symbol in Entry::Loaded = Loader::lookup(handle, @name[0]);
+    let status: i32 = match missing.target == (0 as address) && entry.target != (0 as address) {
+        true -> {
+            let edge: |oracle|::Registers = |oracle|::Registers { eax: 0xffffffffu32, ebx: 0xffffffffu32, ecx: 1u32 };
+            let start: |oracle|::Registers = |oracle|::Registers { eax: 0u32, ebx: 0u32, ecx: 4096u32 };
+            match exercise(@entry, edge, 3u32) && exercise(@entry, start, 4096u32) {
+                true -> 0i32,
+                false -> 3i32
+            }
+        },
+        false -> 2i32
+    };
+    status
+}
+
+public machine verify(
+) -> i32
+    reaches |unsafe|::ForeignCodeExecution + |native|::NativeImageLoad
+{
+    let path: [u8; 29] = "$ORIGIN/../libguest_block.so\0";
+    let handle: u64 = Loader::load(@path[0], 2i32);
+    let status: i32 = match handle != 0u64 {
+        true -> {
+            let comparison: i32 = compare(handle);
+            let code: i32 = Loader::unload(handle);
+            match code == 0 {
+                true -> comparison,
+                false -> 4i32
+            }
+        },
+        false -> 1i32
+    };
+    status
+}

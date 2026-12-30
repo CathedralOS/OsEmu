@@ -72,7 +72,7 @@ machine write_and_resume()
     expect(|blk|::config_write(@mutable drive, 4u8, 2u8, 5u32));
     expect(|blk|::config_write(@mutable drive, 16u8, 4u8, 0xD001u32));
     expect(|blk|::config_write(@mutable drive, 60u8, 1u8, 9u32));
-    expect(|blk|::write(@mutable drive, ram.data_bytes, 0xD004u16, 4u8, 0x6246u32));
+    expect(|blk|::write(@mutable drive, ram.data_bytes, 0xD004u16, 4u8, 0x20006246u32));
     expect(|blk|::write(@mutable drive, ram.data_bytes, 0xD008u16, 4u8, 1u32));
     expect(|blk|::write(@mutable drive, ram.data_bytes, 0xD012u16, 1u8, 7u32));
     let notify: |cpu|::Exit = |cpu|::Exit::Out { port: 0xD010u16, width: 2u8, value: 0u32 };
@@ -93,8 +93,9 @@ machine write_and_resume()
     drive.controller = |blk|::Controller { .. };
     let loaded: |snap|::Result = |snap|::restore(@mutable board, @mutable ram, @mutable drive, @first[..]);
     expect(loaded.status in |snap|::Status::Ok && loaded.step == 100u64 && board.processor.rip == 0x1234u64);
-    expect(drive.controller.selector == 0xBEEFu16 && drive.controller.line == 9u8 && drive.controller.features == 0x6246u32 && drive.controller.wide);
+    expect(drive.controller.selector == 0xBEEFu16 && drive.controller.line == 9u8 && drive.controller.features == 0x20006246u32 && drive.controller.wide);
     expect(drive.controller.ring.sequence == 1u16 && |blk|::interrupt(@drive) && (board.devices.pic.secondary.pins & 8u8) != 0u8);
+    expect(ram.data_bytes.length == 20480u64 && ram.data_bytes[0x2404] == 1u8 && ram.data_bytes[0x1904] == 0u8);
     expect(|snap|::save(@board, @ram, @drive, 100u64, @mutable second[..]) in |snap|::Status::Ok);
     expect(|slice|::bytes_equal(@first[..], @second[..]));
     let ack: |cpu|::Exit = |cpu|::Exit::In { port: 0xD013u16, width: 1u8 };
@@ -104,6 +105,7 @@ machine write_and_resume()
     prepare_read(ram.data_bytes);
     expect(|virtio|::dispatch(@mutable board, ram.data_bytes, @mutable drive, notify) in |pc|::Event::Continue);
     expect(drive.controller.ring.sequence == 2u16 && |blk|::interrupt(@drive));
+    expect(ram.data_bytes.length == 20480u64 && ram.data_bytes[0x2404] == 2u8 && ram.data_bytes[0x1904] == 1u8);
     expect(ram.data_bytes.length == 20480u64 && ram.data_bytes[0x4000] == 0xE2u8 && ram.data_bytes[0x41FF] == 0xA5u8 && ram.data_bytes[0x3100] == 0u8);
 
     machine prepare_read(
@@ -115,6 +117,8 @@ machine write_and_resume()
             true -> {
                 ram[0x101C] = 3u8;
                 ram[0x1802] = 2u8;
+                // Rearm the second completion after acknowledging the first.
+                ram[0x1904] = 1u8;
                 ram[0x3000] = 0u8;
                 ram[0x3100] = 255u8;
                 |slice|::fill_bytes(@mutable ram[0x4000..0x4200], 0u8);
@@ -151,7 +155,7 @@ machine earlier_aperture()
     record[55] = 0u8;
     reseal(@mutable record[..]);
     expect(|snap|::restore(@mutable board, @mutable ram, @mutable drive, @record[..]).status in |snap|::Status::Ok);
-    expect(!drive.controller.wide && drive.controller.bar == 0xc041u32 && |blk|::read(@mutable drive, 0xc040u16, 4u8).value == 0x246u32);
+    expect(!drive.controller.wide && drive.controller.bar == 0xc041u32 && |blk|::read(@mutable drive, 0xc040u16, 4u8).value == 0x20000246u32);
     expect(!|blk|::claims(@drive, 0xc080u16, 1u8));
 }
 

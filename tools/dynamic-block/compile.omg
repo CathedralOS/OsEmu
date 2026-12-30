@@ -1,0 +1,174 @@
+use {silicon_x86_translate}/catalog.omg;
+use {silicon_x86_translate}/admit.omg;
+use {silicon_x86_translate}/emit.omg;
+use {omega}/language/core/process/program_launch.omg as launch;
+use {system}/console_process/console_process.omg as cp;
+use {omega}/language/core/authority/filesystem_authority.omg as access;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/filesystem/filesystem_host.omg as paths;
+use {omega}/language/core/collections/slice.omg;
+
+// A fresh directory is mandatory. Never fall back to a previous image.
+public machine stage(
+    source: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |access|::FilesystemMetadataQuery
+{
+    mutable scratch: [u8; 4096];
+    let created: |fs|::UnitResult = blocks? |fs|::Filesystem::create_dir("job" as + |paths|::Path);
+    let copied: bool8 = created in |fs|::UnitResult::Ok && (blocks? |fs|::Filesystem::copy(
+        "kernel/build.omg" as + |paths|::Path,
+        "job/build.omg" as + |paths|::Path,
+        @mutable scratch[..],
+        4096u64
+    )) in |fs|::IoResult::Ok && (blocks? |fs|::Filesystem::copy(
+        "kernel/main.omg" as + |paths|::Path,
+        "job/main.omg" as + |paths|::Path,
+        @mutable scratch[..],
+        4096u64
+    )) in |fs|::IoResult::Ok;
+    copied && (blocks? |fs|::Filesystem::write_all("job/generated.omg" as + |paths|::Path, source)) in |fs|::UnitResult::Ok
+}
+
+public machine build_image(
+) -> bool8
+    blocks?
+    terminates?
+    reaches |launch|::ProgramLaunch
+{
+    let arguments: [@[u8]; 4] = ["build", "--build-dir", "job/image", "job/build.omg"];
+    let env: [@[u8]; 0] = [];
+    let streams: |cp|::StdioConfig = |cp|::StdioConfig {
+        stdin: |cp|::StreamMode::Null,
+        stdout: |cp|::StreamMode::Null,
+        stderr: |cp|::StreamMode::Inherit
+    };
+    let spawn: |cp|::SpawnOutcome = blocks? |cp|::ConsoleProcessService::spawn("./omega", @arguments[..], "", @env[..], streams);
+    let ok: bool8 = match spawn {
+        |cp|::SpawnOutcome::Ok { child } -> {
+            let result: |cp|::WaitOutcome = blocks? |cp|::ConsoleProcessService::wait(child.process);
+            result in |cp|::WaitOutcome::Ok && result.status in |cp|::ExitStatus::Exited && result.status.code == 0u32
+        },
+        _ -> false
+    };
+    ok
+}
+
+machine generate(
+    out: @mutable |emit|::Module,
+    table: @|catalog|::Table,
+    slot: u64
+) -> bool8
+    requires slot <= |catalog|::CAPACITY
+    terminates by |catalog|::CAPACITY - slot
+    reaches none
+{
+    let ok: bool8 = match slot < table.size && slot < |catalog|::CAPACITY {
+        true -> {
+            let n: u64 = table.rows[slot].length;
+            match {
+                n == 0u64 || n > 64u64 -> false,
+                table.rows[slot].store -> |emit|::append_store(out, slot, @table.rows[slot].bytes[..n]).status == |admit|::Status::Ok,
+                table.rows[slot].load_width != 0u8 && table.rows[slot].load_invariant ->
+                    |emit|::append_invariant(out, slot, @table.rows[slot].bytes[..n]).status == |admit|::Status::Ok,
+                table.rows[slot].load_width != 0u8 -> |emit|::append_load(out, slot, @table.rows[slot].bytes[..n]).status == |admit|::Status::Ok,
+                _ -> |emit|::append(out, slot, @table.rows[slot].bytes[..n]).status == |admit|::Status::Ok
+            }
+        },
+        false -> false
+    };
+    transition {
+        !ok -> false,
+        slot < |catalog|::CAPACITY && slot +% 1u64 < table.size -> generate(out, table, slot + 1u64),
+        _ -> finish(out, table)
+    }
+}
+
+machine publish(
+    out: @|emit|::Module
+) -> bool8
+    blocks?
+    terminates?
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |access|::FilesystemMetadataQuery
+{
+    let length: u64 = out.used;
+    let ok: bool8 = match length > 0u64 && length < 65536u64 {
+        true -> blocks? stage(@out.bytes[..length]),
+        false -> false
+    };
+    ok
+}
+
+// A trusted prebuilt job is read-only. Compare generated source and
+// both templates before loading. The module must independently match
+// the freshly discovered instruction bytes before its first execution.
+machine same(
+    path: @[u8] in |paths|::Path,
+    expected: @[u8]
+) -> bool8
+    blocks?
+    terminates?
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    mutable buffer: [u8; 65536];
+    let read: |fs|::IoResult = blocks? |fs|::Filesystem::read_all(path, @mutable buffer[..], 65536u64);
+    read in |fs|::IoResult::Ok && read.count == expected.length && read.count < 65536u64 && |slice|::bytes_equal(@buffer[..read.count], expected)
+}
+
+machine template(
+    source: @[u8] in |paths|::Path,
+    staged: @[u8] in |paths|::Path
+) -> bool8
+    blocks?
+    terminates?
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    mutable buffer: [u8; 16384];
+    let read: |fs|::IoResult = blocks? |fs|::Filesystem::read_all(source, @mutable buffer[..], 16384u64);
+    read in |fs|::IoResult::Ok && read.count > 0u64 && read.count < 16384u64 && blocks? same(staged, @buffer[..read.count])
+}
+
+machine existing(
+    module: @|emit|::Module
+) -> bool8
+    blocks?
+    terminates?
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation
+{
+    let n: u64 = module.used;
+    n > 0u64 && n < 65536u64 && (blocks? same("job/generated.omg" as + |paths|::Path, @module.bytes[..n])) && (blocks? template(
+        "kernel/main.omg" as + |paths|::Path,
+        "job/main.omg" as + |paths|::Path
+    )) && (blocks? template("kernel/build.omg" as + |paths|::Path, "job/build.omg" as + |paths|::Path))
+}
+
+public machine translate(
+    table: @|catalog|::Table,
+    prebuilt: bool8
+) -> i32
+    blocks?
+    terminates?
+    reaches |access|::FilesystemContentRead + |access|::FilesystemContentWrite + |access|::FilesystemMetadataMutation + |access|::FilesystemNamespaceMutation + |access|::FilesystemMetadataQuery + |launch|::ProgramLaunch
+{
+    mutable out: |emit|::Module = |emit|::Module { .. };
+    let status: i32 = match {
+        !generate(@mutable out, table, 0u64) -> 2i32,
+        prebuilt && table.size == 1u64 && (blocks? existing(@out)) -> 0i32,
+        prebuilt -> 17i32,
+        !(blocks? publish(@out)) -> 3i32,
+        !(blocks? build_image()) -> 4i32,
+        _ -> 0i32
+    };
+    status
+}
+
+machine finish(
+    out: @mutable |emit|::Module,
+    table: @|catalog|::Table
+) -> bool8
+    reaches none
+{
+    |emit|::dispatch(out, table.size) && |emit|::identity(out, table)
+}

@@ -616,3 +616,26 @@ machine capabilities_and_tray()
     packet(@mutable drive, 0u32, 0u32, 0u32, 0u32);
     done(@mutable drive)
 }
+
+machine retain_phase_irq_on_batched_pio()
+    satisfies AtapiTests::run
+{
+    mutable image: [u8; 2048];
+    mutable ram: [u8; 16];
+    image[0] = 0x11u8;
+    image[13] = 0x22u8;
+    image[14] = 0x33u8;
+    image[16] = 0x44u8;
+    mutable d: |cd|::Drive = |cd|::attach(@image[..]);
+    packet(@mutable d, 16u32, 0x28u32, 0u32, 1u32);
+    phase(@mutable d, 16u32);
+    check(!|cd|::read_words(@mutable d, @mutable ram[..], 0u64, 16u64));
+    check(d.controller.cursor == 0u64 && ram[0] == 0u8);
+    check(|cd|::read_words(@mutable d, @mutable ram[..], 0u64, 14u64));
+    check(ram[0] == 0x11u8 && ram[13] == 0x22u8 && ram[14] == 0u8);
+    check(!|cd|::interrupt(@d) && d.controller.remaining == 2u64);
+    check(!|cd|::read_words(@mutable d, @mutable ram[..], 0u64, 4u64));
+    check(word(@mutable d) == 0x33u32);
+    phase(@mutable d, 16u32);
+    check(|cd|::read_words(@mutable d, @mutable ram[..], 0u64, 8u64) && ram[0] == 0x44u8);
+}

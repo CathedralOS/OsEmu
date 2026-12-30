@@ -29,6 +29,48 @@ can cover multiple instructions or only part of one. A read-only
 TLB and reads the current page tables without setting accessed or
 dirty bits. It returns zero for a short or unavailable word.
 
+For offline x86 compilation, use `--train` in place of `--profile`.
+This mode samples only long-mode boundaries and includes up to 512
+additional `train ` lines on stderr in bank order. Each line carries
+four consecutive 16-digit hexadecimal numbers giving PC, word, CR3
+and the lower bound on the sample count. Zero words are omitted.
+These logs can disclose guest code, constants and addresses. Keep
+them and any generated modules private. Sampling and training state
+are local to the host invocation.
+
+To train on the [Alpine replay](../../docs/seabios.md#replay-kernel-decompression-from-the-live-iso),
+use the reset runner with `--train` for the first restored slice.
+Extract the fixed-width records with `sed -n 's/^train //p'` and
+pipe them to [read_profile](../../tools/read-profile/) with `--train`.
+
+When a reset run samples long mode, the extra `profile long_mode=`
+row partitions those boundaries by availability of a matching decode
+of at most eight bytes. Compare the same runner and cache setup.
+
+* `unavailable` means inspection supplied fewer than eight bytes.
+* `missing` means neither bank has a matching short decode. This
+  includes long instructions and cold or absent caches.
+* `primary` means only the CPU's inline bank matches.
+* For a matching secondary entry, `direct` counts specialized
+  dispatches, `scalar` counts other scalar instructions, `memory`
+  counts remaining instructions with a RAM selector and `general`
+  counts the rest. These categories use the same priority as the
+  clocked execution window.
+
+A single-CPU reset run using [compiled spans](../../tools/read-profile/README.md#compile-straight-line-spans)
+reports `profile compiled spans=` and `steps=` if any spans ran.
+These hexadecimal totals count successful calls and guest steps
+inside them, including the first instruction. They are independent
+of the sample interval and reset on restore.
+
+See [progress-time](../../tools/progress-time/) to measure wall time
+between reset reports from a separate process.
+
+These are snapshots before the next instruction. A match does not
+guarantee that the processor will use the entry. Interrupts, TLB
+checks or device mappings may still change the execution path. Cache
+warmth can differ across restores even when guest state agrees.
+
 In a resumed Alpine i686 boot, 143 of 158 samples over ten million
 steps were on page `0xc3457000` with CR3 `0x01916000`. This was
 after boot driver initialization. Profiling plus progress reports

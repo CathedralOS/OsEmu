@@ -1,0 +1,158 @@
+// Timestamp receipt in a separate host process. No clock or output
+// from this observer is an input to the simulated machine.
+use {omega}/language/core/authority/process_authority.omg as proc;
+use {omega}/language/core/process/process_exit.omg as exit;
+use {omega}/language/core/collections/slice.omg;
+use {system}/console/console.omg;
+use {system}/console/stderr.omg;
+use {system}/filesystem/filesystem.omg as fs;
+use {system}/time/time.omg;
+use {system}/time/time_host.omg;
+
+public data Line {
+    bytes: [u8; 85];
+    used: u64;
+}
+
+// Only keep the three fixed-width fields preceding ticks. Ignore
+// unrelated diagnostics, including extremely long serial lines.
+public machine push(
+    line: @mutable Line,
+    value: u8
+) -> bool8
+    reaches none
+{
+    let pos: u64 = line.used;
+    let end: bool8 = value == 10u8;
+    let ready: bool8 = end && pos == 85u64 && |slice|::bytes_equal(@line.bytes[..16], "progress step=0x") && |slice|::bytes_equal(
+        @line.bytes[32..39],
+        " rip=0x"
+    ) && |slice|::bytes_equal(@line.bytes[55..62], " cr3=0x") && |slice|::bytes_equal(@line.bytes[78..85], " ticks=") && hex(@line.bytes[16..32], 0u64)
+        && hex(@line.bytes[39..55], 0u64) && hex(@line.bytes[62..78], 0u64);
+    match {
+        end -> {
+            line.used = 0u64;
+        },
+        pos < 85u64 -> {
+            line.bytes[pos] = value;
+            line.used = pos + 1u64;
+        },
+        _ -> {}
+    };
+    ready
+
+    machine hex(
+        bytes: @[u8],
+        index: u64
+    ) -> bool8
+        requires bytes.length == 16u64 && index < 16u64
+        terminates by 16u64 - index
+        reaches none
+    {
+        let c: u8 = bytes[index];
+        transition {
+            !((c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)) -> false,
+            index == 15u64 -> true,
+            _ -> hex(bytes, index + 1u64)
+        }
+    }
+}
+
+machine write(
+    bytes: @[u8]
+) -> bool8
+    reaches |proc|::StandardOutput
+{
+    let result: |fs|::IoResult = |console|::Console::write_stdout_bytes(bytes);
+    result in |fs|::IoResult::Ok && result.count == bytes.length
+}
+
+machine record(
+    line: @Line,
+    elapsed: |time|::Duration
+) -> bool8
+    reaches |proc|::StandardOutput
+{
+    let us: u64 = elapsed.seconds *% 1000000u64 +% (elapsed.subsecond_nanoseconds as u64 / 1000u64);
+    mutable out: [u8; 20];
+    digits(@mutable out, us, 19u64) && write(",") && write(@line.bytes[14..32]) && write(",") && write(@line.bytes[37..55]) && write(",") && write(@line.bytes[60..78])
+        && write("\n")
+
+    machine digits(
+        out: @mutable [u8; 20],
+        value: u64,
+        pos: u64
+    ) -> bool8
+        requires pos < 20u64
+        terminates by pos
+        reaches |proc|::StandardOutput
+    {
+        out[pos] = 48u8 + ((value % 10u64) as u8);
+        transition value >= 10u64 && pos > 0u64 {
+            true -> digits(out, value / 10u64, pos - 1u64),
+            false -> write(@out[pos..20u64])
+        }
+    }
+}
+
+machine collect(
+    line: @mutable Line,
+    buf: @mutable [u8],
+    start: |time|::Instant,
+    seen: bool8
+) -> bool8
+    blocks?
+    terminates?
+    reaches |proc|::StandardInput + |proc|::StandardOutput + |time_host|::TimeHost
+{
+    let read: |fs|::IoResult = blocks? |console|::Console::read_stdin_bytes(buf);
+    transition {
+        !(read in |fs|::IoResult::Ok) -> false,
+        read in |fs|::IoResult::Ok && read.count == 0u64 -> seen,
+        read in |fs|::IoResult::Ok && read.count <= buf.length -> blocks? consume(line, buf, start, seen, read.count, 0u64),
+        _ -> false
+    }
+
+    machine consume(
+        line: @mutable Line,
+        buf: @mutable [u8],
+        start: |time|::Instant,
+        seen: bool8,
+        length: u64,
+        i: u64
+    ) -> bool8
+        requires length <= buf.length
+        blocks?
+        terminates?
+        reaches |proc|::StandardInput + |proc|::StandardOutput + |time_host|::TimeHost
+    {
+        let ready: bool8 = i < length && i < buf.length && push(line, buf[i]);
+        let ok: bool8 = !ready || record(@$line, |time|::elapsed_since(start));
+        transition {
+            i >= length -> blocks? collect(line, buf, start, seen),
+            !ok -> false,
+            _ -> blocks? consume(line, buf, start, seen || ready, length, i + 1u64)
+        }
+    }
+}
+
+public machine main()
+    blocks?
+    terminates?
+    reaches |proc|::StandardInput + |proc|::StandardOutput + |proc|::StandardError + |time_host|::TimeHost + |exit|::ProcessExit
+{
+    mutable buf: [u8; 4096];
+    mutable line: Line = Line { .. };
+    let start: |time|::Instant = |time|::instant_now();
+    let ok: bool8 = write("elapsed_us,step,rip,cr3\n") && (blocks? collect(@mutable line, @mutable buf[..], start, false));
+    match !ok {
+        true -> |stderr|::ErrorConsole::write_line("Expected reset progress lines on stdin and writable CSV output"),
+        false -> {}
+    };
+    |exit|::ProcessExit::exit_process(
+        match ok {
+            true -> 0i32,
+            false -> 1i32
+        }
+    );
+}

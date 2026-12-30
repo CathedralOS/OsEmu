@@ -1,4 +1,5 @@
 use histogram.omg as h;
+use {omega}/language/core/collections/slice.omg;
 
 public trait HistogramTests {
     machine run()
@@ -20,6 +21,22 @@ machine check(
     {
         crash Trap;
     }
+}
+
+machine training_row()
+    satisfies HistogramTests::run
+{
+    mutable output: [u8; 64];
+    mutable row: |h|::Bin = |h|::Bin {
+        address: 0xffffffffffffffffu64,
+        context: 4096u64,
+        instruction: 0xabcdefu64,
+        count: 16u64
+    };
+    check(|h|::encode(row, @mutable output));
+    check(|slice|::bytes_equal(@output[..], "ffffffffffffffff0000000000abcdef00000000000010000000000000000010"));
+    row.instruction = 0u64;
+    check(!|h|::encode(row, @mutable output));
 }
 
 machine cadence_and_boundaries()
@@ -89,4 +106,22 @@ machine reduction_and_reinsertion()
             false -> {}
         }
     }
+}
+
+machine route_totals()
+    satisfies HistogramTests::run
+{
+    mutable m: |h|::Mix = |h|::Mix { .. };
+    |h|::classify(@mutable m, |h|::Route::Unavailable);
+    |h|::classify(@mutable m, |h|::Route::Primary);
+    |h|::classify(@mutable m, |h|::Route::Direct);
+    |h|::classify(@mutable m, |h|::Route::Direct);
+    |h|::classify(@mutable m, |h|::Route::Scalar);
+    |h|::classify(@mutable m, |h|::Route::Memory);
+    |h|::classify(@mutable m, |h|::Route::General);
+    check(m.total == 7u64 && m.unavailable == 1u64 && m.primary == 1u64 && m.direct == 2u64);
+    check(m.memory == 1u64 && m.scalar == 1u64 && m.general == 1u64 && m.missing == 0u64);
+    m.total = 0xffff_ffff_ffff_ffffu64;
+    |h|::classify(@mutable m, |h|::Route::Missing);
+    check(m.total == 0xffff_ffff_ffff_ffffu64 && m.missing == 0u64);
 }

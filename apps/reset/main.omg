@@ -28,7 +28,8 @@ use {osemu_diagnostics}/stop.omg as diag;
 use {osemu_profile}/histogram.omg;
 use {osemu_inspect}/window.omg;
 use {silicon_x86}/cpu.omg;
-use {silicon_x86}/code_cache.omg;
+use {silicon_x86}/memory/code_cache.omg;
+use {silicon_x86}/decode.omg;
 use {silicon_x86_reset}/reset.omg;
 use {system}/console/console.omg;
 use {system}/filesystem/filesystem.omg as fs;
@@ -222,7 +223,11 @@ public machine main()
     };
     mutable sampler: [u8; 9];
     let sample_option: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(sampling, @mutable sampler[..]);
-    let profiling: bool8 = sample_option in |args|::ArgumentRead::Ok && sample_option.length == 9u64 && |slice|::bytes_equal(@sampler[..], "--profile");
+    let training: bool8 = sample_option in |args|::ArgumentRead::Ok && sample_option.length == 7u64 && |slice|::bytes_equal(@sampler[..7], "--train");
+    let profiling: bool8 = training || (sample_option in |args|::ArgumentRead::Ok && sample_option.length == 9u64 && |slice|::bytes_equal(
+        @sampler[..],
+        "--profile"
+    ));
     let observation: u64 = match profiling {
         true -> sampling +% 1u64,
         false -> sampling
@@ -300,6 +305,12 @@ public machine main()
             flag[9] = flag[9] | 8u8;
         },
         _ -> {}
+    };
+    match training {
+        true -> {
+            flag[9] = flag[9] | 128u8;
+        },
+        false -> {}
     };
     match profiling {
         true -> {
@@ -467,6 +478,7 @@ machine select_media(
     };
     let paths: |primary|::Outputs = |primary|::Outputs {
         vars: destination,
+        checkpoint: "",
         disk: disk_path,
         view: "",
         detached: kind.detached,
@@ -534,6 +546,7 @@ machine select_attachment(
                 true -> {
                     let outputs: |primary|::Outputs = |primary|::Outputs {
                         vars: destination.vars,
+                        checkpoint: "",
                         disk: destination.disk,
                         detached: destination.detached,
                         limit: 0u64,
@@ -584,6 +597,8 @@ machine resume_source(
         arg in |args|::ArgumentRead::Ok && arg.length > 12u64 && arg.length <= 4096u64 && |slice|::bytes_starts_with(@name[..arg.length], "--load-osad=") ->
             blocks? resume_external(first +% 1u64, @name[12..arg.length], budget, @options[..end], saving),
         budget.gib != 0u64 && budget.mib != 0u64 && !budget.output -> blocks? resume_external(first +% 1u64, "", budget, @options[..end], saving),
+        arg in |args|::ArgumentRead::Ok && arg.length <= 4096u64 && |slice|::bytes_starts_with(@name[..arg.length], "--map-osfc=") ->
+            blocks? resume_external(first, "", budget, @options[..end], saving),
         arg in |args|::ArgumentRead::Ok && arg.length == 9u64 && |slice|::bytes_equal(@name[..9], "--map-iso") ->
             blocks? resume_external(first, "", budget, @options[..end], saving),
         arg in |args|::ArgumentRead::Ok && arg.length == 7u64 && |slice|::bytes_equal(@name[..7], "--cdrom") ->
@@ -620,9 +635,22 @@ machine resume_external(
         true -> @out[kind.skip..item.length],
         false -> ""
     };
-    let at: u64 = match kind.skip > 0u64 {
+    let next: u64 = match kind.skip > 0u64 {
         true -> first +% 1u64,
         false -> first
+    };
+    mutable checkpoint: [u8; 4096];
+    let file: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(next, @mutable checkpoint[..]);
+    let source: @[u8] = match file in |args|::ArgumentRead::Ok && file.length > 11u64 && file.length <= 4096u64 && |slice|::bytes_starts_with(
+            @checkpoint[..file.length],
+            "--map-osfc="
+        ) {
+        true -> @checkpoint[11..file.length],
+        false -> ""
+    };
+    let at: u64 = match source.length > 0u64 {
+        true -> next +% 1u64,
+        false -> next
     };
     let arg: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(at, @mutable tag[..]);
     let name: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(at +% 1u64, @mutable iso_name[..]);
@@ -635,6 +663,7 @@ machine resume_external(
     };
     let outputs: |primary|::Outputs = |primary|::Outputs {
         vars: "",
+        checkpoint: source,
         disk: dest,
         view: match view {
             true -> disc,
@@ -645,8 +674,12 @@ machine resume_external(
     };
     let ready: bool8 = kind.skip == 0u64 || (|disk_target|::accepts(kind, saving, dest.length) && (path.length > 0u64 || budget.gib > 0u64) && blocks? unused_path(dest));
     let result: i32 = match {
+        source.length > 0u64 && !view && disc.length > 0u64 -> {
+            |stderr|::ErrorConsole::write_line("use --map-iso with --map-osfc");
+            2i32
+        },
         !ready || (disc.length == 0u64 && !(arg in |args|::ArgumentRead::End)) -> {
-            |stderr|::ErrorConsole::write_line("use a new --save-osad path with a checkpoint action or --disk-out without one, then optionally --cdrom IMAGE.iso or --map-iso IMAGE.iso");
+            |stderr|::ErrorConsole::write_line("use a new --save-osad path with a checkpoint action or --disk-out without one, then optional --map-osfc=IMAGE and optical media");
             2i32
         },
         _ -> blocks? |primary|::resume::<Resume,
@@ -933,6 +966,7 @@ machine boot_media(
     action.spcr = payload.length >= 10u64 && (payload[9] & 1u8) != 0u8;
     action.waet = payload.length >= 10u64 && (payload[9] & 64u8) != 0u8;
     action.profiling = payload.length >= 10u64 && (payload[9] & 16u8) != 0u8;
+    action.training = payload.length >= 10u64 && (payload[9] & 128u8) != 0u8;
     action.boot_tlb = payload.length >= 10u64 && (payload[9] & 32u8) != 0u8;
     action.dual = payload.length >= 9u64 && (payload[8] & 128u8) != 0u8;
     action.tablet = (payload.length >= 9u64 && (payload[8] & 64u8) != 0u8) || |snapshot|::header(image).tablet;
@@ -975,9 +1009,13 @@ machine boot_media(
     ));
     let capture: bool8 = !serial && !action.save && layout.flag_size != 0u64;
     mutable plan: |schedule|::Plan = |schedule|::Plan { limit: budget, .. };
+    let prefix: u64 = match action.until_poweroff {
+        true -> 13u64,
+        false -> 10u64
+    };
     let scheduled: bool8 = match {
         action.timed ->
-            layout.flag_size > 10u64 && layout.flag_size <= options.length && |schedule|::cold(@options[10u64..layout.flag_size], @mutable plan)
+            layout.flag_size > prefix && layout.flag_size <= options.length && |schedule|::cold(@options[prefix..layout.flag_size], @mutable plan)
                 && plan.frame_count == 0u64 && plan.limit == budget,
         capture -> layout.flag_size > 8u64 && layout.flag_size <= options.length && |schedule|::cold(@options[8u64..layout.flag_size], @mutable plan),
         _ -> true
@@ -998,7 +1036,7 @@ machine boot_media(
             2i32
         },
         action.timed && !valid -> {
-            |stderr|::ErrorConsole::write_line("expected --save-at=1..1000000000000 with optional comma-separated PS/2 or serial events before the stop");
+            |stderr|::ErrorConsole::write_line("expected --save-at or --save-until with =1..1000000000000 and optional comma-separated PS/2 or serial events before the stop");
             2i32
         },
         image.length != 0u64 && valid && layout.media == 0u8 && layout.valid ->
@@ -1262,6 +1300,10 @@ machine start_system<'s>(
     board.config.spcr = action.spcr;
     board.config.waet = action.waet;
     let result: i32 = match {
+        action.until_poweroff && !profile.detached -> {
+            |stderr|::ErrorConsole::write_line("--save-until requires --save-osad for the primary disk");
+            2i32
+        },
         action.boot != 0u8 && (!attached || memory.disc.length == 0u64 || !|order|::valid(board.config.boot)) -> {
             |stderr|::ErrorConsole::write_line("--boot requires an optical image and a primary disk");
             2i32
@@ -1286,8 +1328,7 @@ machine start_system<'s>(
             mutable pair: |duo|::State;
             let ready: bool8 = match {
                 saved.dual -> {
-                    state.long_mode = true;
-                    |savepoint|::resume_pair(@mutable board, @mutable memory, @mutable pair, image)
+                    |savepoint|::resume_pair(@mutable state, @mutable board, @mutable memory, @mutable pair, image)
                 },
                 image.length != 0u64 -> |savepoint|::resume_single(@mutable state, @mutable board, @mutable memory, image),
                 action.dual -> |duo|::start(@mutable pair, @mutable state, @mutable board, @mutable memory),
@@ -1304,6 +1345,7 @@ machine start_system<'s>(
                 boot_tlb: action.boot_tlb || (!state.long_mode && state.cpu.cache.enabled),
                 dual: action.dual || saved.dual,
                 saving: saving,
+                until_poweroff: action.until_poweroff,
                 on_stop: action.on_stop,
                 on_budget: action.on_budget,
                 follow: action.reboot,
@@ -1312,6 +1354,7 @@ machine start_system<'s>(
                 next: action.progress,
                 elapsed: limit,
                 profiling: action.profiling,
+                samples: |histogram|::Profile { training: action.training, .. },
                 ..
             };
             // Validate and restore using the original budget first. A larger
@@ -1533,10 +1576,16 @@ machine start_system<'s>(
                 false -> {}
             };
             match {
+                // The outer disk writer publishes OSAD on success. Never
+                // serialize a powered-off machine as a resumable checkpoint.
+                stop.powered_off && result == 0i32 && !memory.disk.drive.layout.exhausted -> {
+                    |stderr|::ErrorConsole::write_line("power off reached before checkpoint export. Saving primary disk only");
+                    0i32
+                },
                 saving && result == 3i32 && !memory.disk.drive.layout.exhausted -> {
                     mutable check: |savepoint|::Verification = |savepoint|::Verification { publish: true, detached: profile.detached, .. };
                     let rc: i32 = match stop.dual {
-                        true -> |savepoint|::finish_pair(@board, @memory, @pair, base +% stop.elapsed, session.recent, @mutable check),
+                        true -> |savepoint|::finish_pair(@state, @board, @memory, @pair, base +% stop.elapsed, session.recent, @mutable check),
                         false -> |savepoint|::finish_single(@state, @board, @memory, base +% stop.elapsed, session.recent, @mutable check)
                     };
                     match rc == 0i32 && action.on_budget {
@@ -1632,6 +1681,8 @@ data Stop {
     period: u64;
     next: u64;
     saving: bool8;
+    until_poweroff: bool8;
+    powered_off: bool8;
     on_stop: bool8;
     on_budget: bool8;
     follow: bool8;
@@ -1718,7 +1769,7 @@ machine run_cached<'m, 's>(
 ) -> i32
     reaches |process|::StandardOutput + |process|::StandardError + |vm|::OsPageMemory
 {
-    let result: i32 = match |pages|::allocate_zeroed::<|code_cache|::Entry>(|code_cache|::EXTRA) {
+    let result: i32 = match |pages|::allocate_zeroed::<|code_cache|::Entry>(|code_cache|::LARGE_BANK) {
         |pages|::ZeroedAllocation::<|code_cache|::Entry>::Failed -> {
             mutable empty: [|code_cache|::Entry; 1];
             execute(pair, state, board, memory, plan, capture, session, left, stop, @mutable empty[..0])
@@ -1742,7 +1793,19 @@ machine run_cached<'m, 's>(
         }
     };
     match stop.profiling {
-        true -> |histogram|::report(@stop.samples),
+        true -> {
+            |histogram|::report(@stop.samples);
+            match !stop.dual && board.processor.register_cache.span_calls != 0u64 {
+                true -> {
+                    |stderr|::ErrorConsole::write("profile compiled spans=");
+                    |diag|::number(board.processor.register_cache.span_calls);
+                    |stderr|::ErrorConsole::write(" steps=");
+                    |diag|::number(board.processor.register_cache.span_steps);
+                    |stderr|::ErrorConsole::write_line("");
+                },
+                false -> {}
+            };
+        },
         false -> {}
     };
     match stop.dual {
@@ -1764,7 +1827,8 @@ machine observe<'a>(
     samples: @mutable |histogram|::Profile,
     state: @|reset|::State,
     board: @|pc|::Pc,
-    map: @|physical|::Map<'a>
+    map: @|physical|::Map<'a>,
+    extra: @[|code_cache|::Entry]
 )
     reaches none
 {
@@ -1774,8 +1838,17 @@ machine observe<'a>(
         false -> 0u64
     };
     match state.long_mode {
-        true -> |histogram|::sample(samples, board.processor.rip, board.processor.cr3, word),
-        false -> |histogram|::sample(samples, |reset|::linear(state), state.cpu.cr3, word)
+        true -> {
+            let route: |histogram|::Route = residency(@board.processor, extra, word, view.count >= 8u64);
+            |histogram|::classify(@mutable samples.mix, route);
+            |histogram|::sample(samples, board.processor.rip, board.processor.cr3, word);
+        },
+        false -> {
+            match !samples.training {
+                true -> |histogram|::sample(samples, |reset|::linear(state), state.cpu.cr3, word),
+                false -> {}
+            };
+        }
     };
 }
 
@@ -1866,8 +1939,8 @@ machine execute<'m, 's>(
     match stop.profiling && |histogram|::advance(@mutable stop.samples, steps) {
         true ->
             match stop.dual && pair.dispatched == 1u8 {
-                true -> observe(@mutable stop.samples, @pair.boot, @pair.ap, @memory.memory),
-                false -> observe(@mutable stop.samples, @$state, @$board, @memory.memory)
+                true -> observe(@mutable stop.samples, @pair.boot, @pair.ap, @memory.memory, @extra[..]),
+                false -> observe(@mutable stop.samples, @$state, @$board, @memory.memory, @extra[..])
             },
         false -> {}
     };
@@ -1889,8 +1962,7 @@ machine execute<'m, 's>(
     let wake: bool8 = state.long_mode && event in |pc|::Event::Stop && event.reason in |cpu|::Exit::Halted && |cold|::wake(board, memory);
     // Preserve the machine at an instruction the core could not execute.
     // Never reinterpret a completed OUT or a pending IN as a retry.
-    let can_save: bool8 = state.long_mode || !stop.dual;
-    let retry: bool8 = stop.on_stop && can_save && event in |pc|::Event::Stop && event.reason in |cpu|::Exit::Unsupported;
+    let retry: bool8 = stop.on_stop && event in |pc|::Event::Stop && event.reason in |cpu|::Exit::Unsupported;
     let restarted: bool8 = match stop.follow && event in |pc|::Event::Reset && !memory.disk.drive.layout.exhausted {
         true -> |duo|::restart(pair, state, board, memory, stop.base +% plan.limit -% left +% steps),
         false -> false
@@ -1905,12 +1977,14 @@ machine execute<'m, 's>(
         },
         false -> {}
     };
+    stop.powered_off = stop.until_poweroff && event in |pc|::Event::PowerOff;
     transition {
         failed -> frame_failure(),
         missed -> refused(plan.limit -% left),
+        stop.powered_off -> power_off(board.processor.retired, session),
         left == 0u64 && stop.on_budget && session.active -> incomplete_send(),
-        left == 0u64 && stop.saving && stop.on_budget && can_save && session.dialog.enabled -> 3i32,
-        left == 0u64 && stop.saving && session.command.length == 0u64 && can_save -> 3i32,
+        left == 0u64 && stop.saving && stop.on_budget && session.dialog.enabled -> 3i32,
+        left == 0u64 && stop.saving && session.command.length == 0u64 -> 3i32,
         event in |pc|::Event::Reset && !restarted -> |diag|::reset(),
         event in |pc|::Event::PowerOff -> power_off(board.processor.retired, session),
         event in |pc|::Event::Stop && retry && stop.dual && pair.dispatched == 1u8 -> unsupported(@pair.boot, @pair.ap, event.reason, @memory.memory),
@@ -1918,7 +1992,7 @@ machine execute<'m, 's>(
         event in |pc|::Event::Stop && !wake && stop.dual && pair.dispatched == 1u8 && left > 0u64 ->
             |firmware|::stopped(@pair.boot, @pair.ap, event.reason, @memory.memory),
         event in |pc|::Event::Stop && !wake -> |firmware|::stopped(state, board, event.reason, @memory.memory),
-        session.done && stop.saving && can_save -> 3i32,
+        session.done && stop.saving -> 3i32,
         session.done -> 0i32,
         steps > 0u64 && steps <= left -> execute(pair, state, board, memory, plan, capture, session, left - steps, stop, extra),
         _ -> 1i32
@@ -1977,4 +2051,33 @@ machine execute<'m, 's>(
         |stderr|::ErrorConsole::write_line("");
         1i32
     }
+}
+
+// Observe only. Do not probe a bus, walk a new page, publish a decode
+// or change the processor's replacement state.
+machine residency(
+    cpu: @|cpu|::Cpu,
+    extra: @[|code_cache|::Entry],
+    word: u64,
+    available: bool8
+) -> |histogram|::Route
+    reaches none
+{
+    let slot: u64 = |code_cache|::bank_slot(cpu.rip, extra.length);
+    let primary: u64 = |code_cache|::slot(cpu.rip);
+    let route: |histogram|::Route = match {
+        !available -> |histogram|::Route::Unavailable,
+        slot < extra.length && |code_cache|::complete(@extra[slot], word) -> {
+            let d: @|decode|::Instruction = @extra[slot].instruction;
+            match {
+                d.dispatch != |decode|::Dispatch::General -> |histogram|::Route::Direct,
+                d.scalar -> |histogram|::Route::Scalar,
+                d.ram != 0u8 -> |histogram|::Route::Memory,
+                _ -> |histogram|::Route::General
+            }
+        },
+        |code_cache|::complete(@cpu.code_cache.entries[primary], word) -> |histogram|::Route::Primary,
+        _ -> |histogram|::Route::Missing
+    };
+    route
 }

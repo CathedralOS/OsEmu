@@ -1,0 +1,85 @@
+use disk.omg;
+use {omega}/language/core/collections/byte_observation.omg as bytes;
+use {omega}/language/core/collections/slice.omg;
+public trait SeedTests {
+    machine run()
+        crashes? Trap;
+}
+
+machine check(
+    ok: bool8
+)
+    crashes? Trap
+{
+    transition ok {
+        true -> {},
+        false -> fail()
+    }
+
+    machine fail()
+        crashes Trap
+    {
+        crash Trap;
+    }
+}
+
+machine test_partition()
+    satisfies SeedTests::run
+{
+    mutable block: [u8; 512];
+    |slice|::fill_bytes(@mutable block[..], 0u8);
+    |disk|::mbr(@mutable block[..]);
+    check(block[446] == 0u8 && block[450] == 14u8);
+    check(|bytes|::load_u32_le(@block[..], 454u64) == 2048u32);
+    check(|bytes|::load_u32_le(@block[..], 458u64) == 16384u32);
+    check(block[510] == 85u8 && block[511] == 170u8);
+    |slice|::fill_bytes(@mutable block[..], 0u8);
+    |disk|::boot(@mutable block[..]);
+    check(block[11] == 0u8 && block[12] == 2u8 && block[13] == 1u8);
+    check(block[16] == 2u8 && block[18] == 2u8 && block[20] == 64u8 && block[22] == 64u8);
+    check(|bytes|::load_u32_le(@block[..], 28u64) == 2048u32);
+    check(|slice|::bytes_equal(@block[43..54], "CIDATA     "));
+    check(|slice|::bytes_equal(@block[54..62], "FAT16   "));
+    check(block[510] == 85u8 && block[511] == 170u8);
+}
+
+machine test_layout()
+    satisfies SeedTests::run
+{
+    let files: |disk|::Plan = |disk|::plan(513u64, 1024u64);
+    check(files.valid && files.meta == 4u64 && files.end == 6u64);
+    mutable table: [u8; 16];
+    |slice|::fill_bytes(@mutable table[..], 0u8);
+    |disk|::table(@mutable table[..], files, 0u64);
+    check(|bytes|::load_u32_le(@table[..], 0u64) == 0xFFFFFFF8u32);
+    check(|bytes|::load_u32_le(@table[..], 4u64) == 0xFFFF0003u32);
+    check(|bytes|::load_u32_le(@table[..], 8u64) == 0xFFFF0005u32);
+    check(|bytes|::load_u32_le(@table[..], 12u64) == 0u32);
+    check(|disk|::CLUSTERS == 16223u64);
+    let last: u64 = 16222u64 * 512u64;
+    check(|disk|::plan(last, 1u64).valid);
+    check(!|disk|::plan(last + 1u64, 1u64).valid);
+    check(!|disk|::plan(0u64, 512u64).valid);
+    check(!|disk|::plan(512u64, 0u64).valid);
+    check(!|disk|::plan(0xFFFFFFFFFFFFFFFFu64, 1u64).valid);
+    check(!|disk|::format("x", "", @mutable table[..]));
+    check(table[0] == 0xF8u8);
+}
+
+machine test_names()
+    satisfies SeedTests::run
+{
+    mutable dir: [u8; 192];
+    |slice|::fill_bytes(@mutable dir[..], 0u8);
+    |disk|::root(@mutable dir[..], |disk|::plan(513u64, 23u64));
+    check(|slice|::bytes_equal(@dir[..11], "CIDATA     ") && dir[11] == 8u8);
+    check(dir[32] == 65u8 && dir[43] == 15u8 && dir[45] == 176u8);
+    check(dir[33] == 117u8 && dir[41] == 45u8 && dir[46] == 100u8 && dir[52] == 97u8);
+    check(|bytes|::load_u32_le(@dir[..], 54u64) == 0xFFFF0000u32);
+    check(|slice|::bytes_equal(@dir[64..75], "USER-D~1   ") && dir[90] == 2u8);
+    check(|bytes|::load_u32_le(@dir[..], 92u64) == 513u32);
+    check(dir[96] == 65u8 && dir[107] == 15u8 && dir[109] == 212u8);
+    check(dir[97] == 109u8 && dir[99] == 101u8 && dir[101] == 116u8 && dir[103] == 97u8);
+    check(|slice|::bytes_equal(@dir[128..139], "META-D~1   ") && dir[154] == 4u8);
+    check(|bytes|::load_u32_le(@dir[..], 156u64) == 23u32 && dir[160] == 0u8);
+}

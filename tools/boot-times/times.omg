@@ -1,0 +1,198 @@
+// Consume complete boot_bench CSVs in reference/candidate order.
+// Timestamps in microseconds are bounded to 12 digits for ratio arithmetic.
+use {omega}/language/core/collections/slice.omg;
+
+public data Samples {
+    count: u64;
+    boot: [u64; 5];
+    workload: [u64; 5];
+}
+
+public data Comparison {
+    reference: Samples;
+    candidate: Samples;
+}
+
+public machine median(
+    data: @[u64; 5],
+    count: u64
+) -> u64
+    reaches none
+{
+    mutable values: [u64; 5] = $data;
+    transition {
+        count == 1u64 -> values[0],
+        count == 3u64 || count == 5u64 -> select(@mutable values, count, 0u64, 1u64),
+        _ -> 0u64
+    }
+
+    machine select(
+        values: @mutable [u64; 5],
+        count: u64,
+        i: u64,
+        j: u64
+    ) -> u64
+        requires i < j && j < 5u64 && j < count && count <= 5u64
+        terminates by 25u64 - (i * 5u64 + j)
+        reaches none
+    {
+        let first: u64 = values[i];
+        match values[j] < first {
+            true -> {
+                values[i] = values[j];
+                values[j] = first;
+            },
+            false -> {}
+        };
+        transition {
+            j < 4u64 && j + 1u64 < count -> select(values, count, i, j + 1u64),
+            i < 3u64 && i + 2u64 < count -> select(values, count, i + 1u64, i + 2u64),
+            _ -> values[count / 2u64]
+        }
+    }
+}
+
+machine number(
+    text: @[u8],
+    pos: u64,
+    value: u64
+) -> u64
+    requires pos <= text.length
+    terminates by text.length - pos
+    reaches none
+{
+    transition {
+        pos == text.length -> value,
+        pos >= 12u64 || text[pos] < 48u8 || text[pos] > 57u8 -> 0u64,
+        _ -> number(text, pos + 1u64, value *% 10u64 +% ((text[pos] - 48u8) as u64))
+    }
+}
+
+machine row(
+    line: @[u8],
+    stage: u64
+) -> u64
+    requires stage < 15u64
+    reaches none
+{
+    let comma: u64 = match stage >= 10u64 {
+        true -> 2u64,
+        false -> 1u64
+    };
+    let ok: bool8 = comma < line.length && line[comma] == 44u8 && (comma == 1u64 || line[0] == 49u8) && line[comma - 1u64] == 48u8 + ((stage % 10u64) as u8);
+    transition ok && comma < line.length {
+        true -> number(@line[comma + 1u64..], 0u64, 0u64),
+        false -> 0u64
+    }
+}
+
+machine run(
+    data: @[u8],
+    stages: u64,
+    out: @mutable Samples
+) -> u64
+    reaches none
+{
+    let header: @[u8] = "stage,elapsed_us\n";
+    let valid: bool8 = |slice|::bytes_starts_with(data, header);
+    mutable times: [u64; 15];
+    let end: u64 = match valid && header.length <= data.length && stages <= 15u64 && stages >= 9u64 {
+        true -> rows(data, stages, @mutable times, header.length, 0u64, 0u64),
+        false -> 0u64
+    };
+    let workload: u64 = match {
+        end == 0u64 -> 0u64,
+        stages == 9u64 -> times[8] -% times[6],
+        stages == 10u64 -> times[8] -% times[7],
+        stages == 15u64 -> {
+            let warm: [u64; 5] = [
+                times[9] -% times[8],
+                times[10] -% times[9],
+                times[11] -% times[10],
+                times[12] -% times[11],
+                times[13] -% times[12]
+            ];
+            median(@warm, 5u64)
+        },
+        _ -> 0u64
+    };
+    let i: u64 = out.count;
+    let used: u64 = match workload != 0u64 && i < 5u64 {
+        true -> {
+            out.boot[i] = times[2];
+            out.workload[i] = workload;
+            out.count = i + 1u64;
+            end
+        },
+        false -> 0u64
+    };
+    used
+
+    machine rows(
+        data: @[u8],
+        stages: u64,
+        times: @mutable [u64; 15],
+        pos: u64,
+        stage: u64,
+        previous: u64
+    ) -> u64
+        requires pos <= data.length && stage < stages && stages <= 15u64
+        terminates by stages - stage
+        reaches none
+    {
+        let end: u64 = |slice|::find_byte(data, 10u8, pos);
+        let value: u64 = row(@data[pos..end], stage);
+        times[stage] = value;
+        transition {
+            end >= data.length || value <= previous -> 0u64,
+            stage + 1u64 == stages -> end + 1u64,
+            _ -> rows(data, stages, times, end + 1u64, stage + 1u64, value)
+        }
+    }
+}
+
+public machine parse(
+    data: @[u8],
+    stages: u64
+) -> Comparison
+    reaches none
+{
+    mutable result: Comparison = Comparison { .. };
+    let valid: bool8 = pairs(data, stages, @mutable result, 5u64);
+    transition valid && (result.reference.count & 1u64) == 1u64 {
+        true -> result,
+        false -> Comparison { .. }
+    }
+
+    machine pairs(
+        data: @[u8],
+        stages: u64,
+        result: @mutable Comparison,
+        left: u64
+    ) -> bool8
+        terminates by left
+        reaches none
+    {
+        let reference: u64 = run(data, stages, @mutable result.reference);
+        let candidate: u64 = match reference > 0u64 && reference < data.length {
+            true -> run(@data[reference..], stages, @mutable result.candidate),
+            false -> 0u64
+        };
+        transition {
+            candidate == 0u64 || reference > data.length || candidate > data.length - reference -> false,
+            candidate == data.length - reference -> true,
+            left <= 1u64 -> false,
+            _ -> pairs(@data[reference + candidate..], stages, result, left - 1u64)
+        }
+    }
+}
+
+// Compare the unrounded times, including exact ties at twice the reference.
+public machine within(
+    baseline: u64,
+    candidate: u64
+) -> bool8
+    reaches none
+{
+    baseline > 0u64 && candidate > 0u64 && (candidate <= baseline || candidate - baseline <= baseline)
+}

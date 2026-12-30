@@ -1,0 +1,196 @@
+// Read each serial byte separately. Stop timing before waiting for
+// process teardown, and require EOF after the verdict byte.
+use {omega}/language/core/process/program_launch.omg as launch;
+use {system}/console_process/console_process.omg as cp;
+use {system}/time/time.omg;
+use {system}/time/time_host.omg;
+
+public data Sample [copy] {
+    valid: bool8;
+    startup_ns: u64;
+    store_ns: u64;
+    loop_ns: u64;
+}
+
+machine nanos(
+    duration: |time|::Duration
+) -> u64
+    reaches none
+{
+    duration.seconds *% 1000000000u64 +% (duration.subsecond_nanoseconds as u64)
+}
+
+machine send(
+    pipe: @|cp|::PipeWriter,
+    bytes: @[u8]
+) -> bool8
+    blocks?
+    terminates by bytes.length
+    reaches none
+{
+    let result: |cp|::PipeTransferOutcome = blocks? |cp|::ConsoleProcessService::write_pipe(pipe, bytes);
+    transition {
+        result in |cp|::PipeTransferOutcome::Ok && result.count == bytes.length -> true,
+        result in |cp|::PipeTransferOutcome::Ok && result.count > 0u64 && result.count < bytes.length -> blocks? send(pipe, @bytes[result.count..bytes.length]),
+        _ -> false
+    }
+}
+
+machine read_byte(
+    pipe: @|cp|::PipeReader
+) -> u32
+    blocks?
+    reaches none
+{
+    mutable byte: [u8; 1];
+    let result: |cp|::PipeTransferOutcome = blocks? |cp|::ConsoleProcessService::read_pipe(pipe, @mutable byte[..], 1u64);
+    transition {
+        result in |cp|::PipeTransferOutcome::Ok && result.count == 1u64 -> byte[0] as u32,
+        result in |cp|::PipeTransferOutcome::Ok && result.count == 0u64 -> 256u32,
+        _ -> 257u32
+    }
+}
+
+public machine run(
+    baseline: bool8,
+    qemu: bool8,
+    path: @[u8],
+    image: @[u8],
+    memory: bool8,
+    phases: bool8,
+    reject: bool8,
+    sustained: bool8,
+    translated: bool8,
+    prebuilt: bool8,
+    jit: bool8,
+    stream: bool8,
+    trial: u64
+) -> Sample
+    blocks?
+    terminates?
+    reaches |launch|::ProgramLaunch + |time_host|::TimeHost
+{
+    let qargs: [@[u8]; 20] = [
+        "-machine",
+        "pc",
+        "-accel",
+        "tcg",
+        "-cpu",
+        "max",
+        "-m",
+        "128M",
+        "-nodefaults",
+        "-monitor",
+        "none",
+        "-display",
+        "none",
+        "-serial",
+        "stdio",
+        "-no-reboot",
+        "-bios",
+        path,
+        "-device",
+        "isa-debug-exit,iobase=0xf4,iosize=4"
+    ];
+    // The reset runner owns stdin until EOF. Use its serial event facility
+    // to enqueue G at readiness. An unmatched final wait leaves exit
+    // handling with the guest's debug port.
+    let dialog: @[u8] = match {
+        reject && memory -> "--dialog-raw=M\nG\n#",
+        reject -> "--dialog-raw=C\nG\n#",
+        memory -> "--dialog-raw=M\nG\n+",
+        _ -> "--dialog-raw=C\nG\n+"
+    };
+    let limit: @[u8] = match sustained {
+        true -> "--steps=80000000",
+        false -> "--steps=5000000"
+    };
+    let args: [@[u8]; 3] = ["--ram=128", limit, dialog];
+    let streams: |cp|::StdioConfig = |cp|::StdioConfig {
+        stdin: |cp|::StreamMode::Pipe,
+        stdout: |cp|::StreamMode::Pipe,
+        stderr: |cp|::StreamMode::Null
+    };
+    let env: [@[u8]; 0] = [];
+    let start: |time|::Instant = |time|::instant_now();
+    let binary: @[u8] = match baseline {
+        true -> "build/cpu-bench/baseline",
+        false -> "build/cpu-bench/osemu"
+    };
+    // Every compilation owns a separate, pre-provisioned private directory.
+    let native_args: [@[u8]; 1] = [match { stream -> "--read-dialog", jit -> "--paired-jit", prebuilt -> "--paired-prebuilt", _ -> "--paired" }];
+    mutable folder: [u8; 6] = "trial0";
+    folder[5] = match {
+        reject -> 114u8,
+        trial <= 5u64 && sustained -> 65u8 + (trial as u8),
+        trial <= 5u64 -> 48u8 + (trial as u8),
+        _ -> 120u8
+    };
+    let spawned: |cp|::SpawnOutcome = match {
+        translated && !qemu -> blocks? |cp|::ConsoleProcessService::spawn("./x86_dynamic", @native_args[..], @folder[..], @env[..], streams),
+        qemu -> blocks? |cp|::ConsoleProcessService::spawn("build/cpu-bench/qemu", @qargs[..], "", @env[..], streams),
+        _ -> blocks? |cp|::ConsoleProcessService::spawn(binary, @args[..], "", @env[..], streams)
+    };
+    let outcome: Sample = match spawned {
+        |cp|::SpawnOutcome::Ok { child } -> {
+            _ = |cp|::ConsoleProcessService::close_reader(child.stderr);
+            mutable first: u32 = 257u32;
+            mutable marker: |time|::Instant = |time|::instant_now();
+            let framed: bool8 = qemu || !translated || (blocks? send(@child.stdin, image));
+            let started: bool8 = match qemu || translated {
+                true -> {
+                    first = blocks? read_byte(@child.stdout);
+                    marker = |time|::instant_now();
+                    let ok: bool8 = framed && first < 256u32 && (blocks? send(@child.stdin, "G"));
+                    _ = |cp|::ConsoleProcessService::close_writer(child.stdin);
+                    ok
+                },
+                false -> {
+                    let ok: bool8 = blocks? send(@child.stdin, image);
+                    _ = |cp|::ConsoleProcessService::close_writer(child.stdin);
+                    first = blocks? read_byte(@child.stdout);
+                    marker = |time|::instant_now();
+                    ok
+                }
+            };
+            let second: u32 = blocks? read_byte(@child.stdout);
+            let boundary: |time|::Instant = |time|::instant_now();
+            let final: u32 = match phases {
+                true -> blocks? read_byte(@child.stdout),
+                false -> second
+            };
+            let interval: u64 = nanos(|time|::instant_duration_since(@boundary, marker));
+            let loop_ns: u64 = match phases {
+                true -> nanos(|time|::elapsed_since(boundary)),
+                false -> interval
+            };
+            let end: u32 = blocks? read_byte(@child.stdout);
+            _ = |cp|::ConsoleProcessService::close_reader(child.stdout);
+            let result: |cp|::WaitOutcome = blocks? |cp|::ConsoleProcessService::wait(child.process);
+            let exit_code: u32 = match {
+                (qemu || translated) && reject -> 35u32,
+                qemu || translated -> 33u32,
+                reject -> 1u32,
+                _ -> 0u32
+            };
+            let expected: u32 = match memory {
+                true -> 77u32,
+                false -> 67u32
+            };
+            let verdict: u32 = match reject {
+                true -> 33u32,
+                false -> 43u32
+            };
+            let valid: bool8 = started && first == expected && (!phases || second == 83u32) && final == verdict && end == 256u32 && result in |cp|::WaitOutcome::Ok
+                && result.status in |cp|::ExitStatus::Exited && result.status.code == exit_code;
+            Sample {
+                valid: valid,
+                startup_ns: nanos(|time|::instant_duration_since(@marker, start)),
+                store_ns: interval,
+                loop_ns: loop_ns
+            }
+        },
+        _ -> Sample { .. }
+    };
+    outcome
+}

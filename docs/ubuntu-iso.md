@@ -891,6 +891,36 @@ stage. The disk still matched the seed byte for byte. PIIX reported
 3,410,292,862 bytes read with zero writes and zero errors. PPM SHA-256
 was `7dff382f8265d729a970aad6b6063f6d585e245017dcef727069b80933db2191`.
 
+### Partitioning and the start of extraction
+
+Continue for another 30,000,000,000 steps on the same disposable
+disk. The 10,000,000-step progress samples first showed more
+allocated pages at 265,680,000,000, when the count rose from
+3 to 26. At 291,120,000,000 the console showed partitioning
+complete and Curtin in the extract step. PPM SHA-256 was
+`6fbcf7c23493106ab159c42f26fa6c1863d2b51f5495171b411bfb06fd3d75ca`.
+The 16 GiB primary held 5,479 allocated pages. PIIX reported
+3,452,761,214 bytes read, 365,637,632 written and zero errors.
+
+Check a separate sparse raw export without mounting the guest
+filesystem. Use a new destination in the private directory.
+
+```sh
+build/osad/osad_raw --to-raw "$D/fast291.osad" "$D/fast291.raw"
+blkid -p -s PTTYPE "$D/fast291.raw"
+od -An -tu8 -j584 -N8 "$D/fast291.raw"
+od -An -tu4 -j592 -N8 "$D/fast291.raw"
+od -An -tu8 -j1056 -N16 "$D/fast291.raw"
+od -An -tu8 -j1184 -N16 "$D/fast291.raw"
+blkid -p -O 2097152 -s TYPE "$D/fast291.raw"
+```
+
+The GPT entries started at LBA 2 with 128 slots of 128 bytes.
+The BIOS boot partition occupied LBAs 2,048–4,095 and the second
+partition occupied 4,096–33,552,383. The latter contained ext4.
+These checks establish the on-disk layout. Extraction and bootloader
+installation still need separate verification.
+
 ### QEMU seed control
 
 On QEMU, use `sendkey ret` at the menu and `sendkey alt-f2` after

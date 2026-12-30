@@ -115,7 +115,9 @@ public machine main()
     let ok: bool8 = match {
         arg in |args|::ArgumentRead::Ok && arg.length == 7u64 && |slice|::bytes_equal(@input[..7], "--spans") -> spans(@mutable out, 0u64),
         arg in |args|::ArgumentRead::Ok && arg.length == 7u64 && |slice|::bytes_equal(@input[..7], "--train") && end in |args|::ArgumentRead::End ->
-            blocks? training(@mutable out),
+            blocks? training(@mutable out, false),
+        arg in |args|::ArgumentRead::Ok && arg.length == 12u64 && |slice|::bytes_equal(@input[..12], "--train-loop") && end in |args|::ArgumentRead::End ->
+            blocks? training(@mutable out, true),
         arg in |args|::ArgumentRead::Ok && arg.length <= input.length && end in |args|::ArgumentRead::End -> generate(@mutable out, @input[..arg.length]),
         _ -> false
     };
@@ -135,19 +137,21 @@ public machine main()
 
 // Read one extra byte to detect a 513th row, even on a pipe.
 machine training(
-    out: @mutable |emit|::Module
+    out: @mutable |emit|::Module,
+    loops: bool8
 ) -> bool8
     blocks?
     terminates?
     reaches |process|::StandardInput
 {
     mutable input: [u8; 33281];
-    blocks? collect(out, @mutable input[..], 0u64)
+    blocks? collect(out, @mutable input[..], 0u64, loops)
 
     machine collect(
         out: @mutable |emit|::Module,
         input: @mutable [u8],
-        used: u64
+        used: u64,
+        loops: bool8
     ) -> bool8
         requires used < input.length
         blocks?
@@ -156,8 +160,8 @@ machine training(
     {
         let read: |fs|::IoResult = blocks? |console|::Console::read_stdin_bytes(@mutable input[used..]);
         transition {
-            read in |fs|::IoResult::Ok && read.count == 0u64 -> |train|::generate(out, @input[..used]),
-            read in |fs|::IoResult::Ok && read.count < input.length - used -> blocks? collect(out, input, used + read.count),
+            read in |fs|::IoResult::Ok && read.count == 0u64 -> |train|::generate(out, @input[..used], loops),
+            read in |fs|::IoResult::Ok && read.count < input.length - used -> blocks? collect(out, input, used + read.count, loops),
             _ -> false
         }
     }

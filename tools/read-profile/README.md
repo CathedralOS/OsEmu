@@ -119,3 +119,29 @@ miss other entry points. Samples may combine different versions of the
 same code. The compiled runner still checks live bytes, mappings,
 memory accesses and execution budgets. Compare full checkpoints with
 the default build and time runs with sampling off before adopting a profile.
+
+## Learn a read loop from samples
+
+Use Silicon ab235db or later. For the [Alpine file interval](../../docs/roadmap.md#host-instruction-counts-for-three-alpine-intervals),
+start at the file preparation marker and collect 50,000,007 steps with
+`--train --progress=1000000 --save-at=50000007`. Use the command
+below in the isolated source tree, then build and test as in the
+checksum experiment above.
+
+```sh
+sed -n 's/^train //p' "$LOG" | build/tool/read_profile --train-loop >../profile.omg
+mv ../profile.omg ../Silicon/processors/x86/read_profile.omg
+```
+
+This mode selects one loop using the same 96-byte reconstruction
+limit and ranking as span training. Admission requires a complete
+guard, supported body and exact back edge. Bytes after the jump
+are ignored during discovery. Hand-entered hex still requires an
+exact fit. This module can coexist with a separately trained
+`span_profile.omg`.
+
+The 159 retained records from the file interval produced exactly
+the module used in the manual checksum experiment. Its SHA-256 was
+`277447fdb2a63e27a6049829f933ed15c8653cc82f2405228efd98d309885868`.
+The training checkpoint matched the default run. The 144 records
+from early decompression produced status 2 with no module in loop mode.

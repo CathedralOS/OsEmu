@@ -2341,3 +2341,31 @@ ROM in the user test failed at step 14379 on the CPU state check.
 Two emitter and four replay tests passed in Psi and native modes.
 Both supervisor and user ROMs passed on the single-step and default
 builds. The six original replay workloads still passed.
+
+### Second runtime cache experiment
+
+Revisit the [straight-line cache](#page-relative-fetch-and-runtime-straight-line-caching).
+Reuse one byte for static and runtime hints. Learn on branches and
+publish only completed rows to a 16-slot FIFO. Fold the page terms
+into fetch and accept immediate MOV operations. Keep the same PC,
+Silicon base and compiler. The first variants passed 410 x86 and
+26 translator tests for page-relative fetch and 411 x86 tests for
+the runtime cache. The second runtime build's x86 test job was
+interrupted by a host disconnect. Its full unit suite is unverified.
+
+All three 50,000,007-step OSFC pairs and the 1,000,003-step restores
+matched the baseline byte for byte. The new cache covered 17,688,695
+steps early, 1,224,709 in mixed startup and 677,644 in the file test.
+Both supervisor and ring 3 ROMs matched the reference serial streams.
+
+Repeat the 150,000,007-step intervals on CPU 4 with alternating pairs,
+discarding the first of six pairs. Values are median seconds.
+
+| Input | Default elapsed | Cache elapsed | Default user | Cache user | Throttled periods |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Decompression | 3.396 | 3.646 | 2.995 | 3.205 | 161 |
+| Mixed | 10.378 | 11.809 | 9.841 | 10.912 | 792 |
+
+The revision lost all five measured pairs on both inputs. More coverage
+alone did not justify plan assembly, byte validation, local register
+copies and the second dispatch loop. Keep it out of the default CPU.

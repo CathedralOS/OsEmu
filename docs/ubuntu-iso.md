@@ -664,6 +664,15 @@ records matched the remaining samples of the interrupted run,
 covering all 1,938 samples across the restore. The PPM SHA-256 was
 `96e36e7161e5c5f8e5796c0d71f73dbc2d310bd973e7be57cca692afc3823b5f`.
 
+After 20,000,000,000 more steps without input the guest reached
+the login target and finished cloud-init's configuration stage.
+The console also showed snapd and snapd.seeded starting. At step
+85,120,000,000 the disk matched the seed and PIIX reported 121,590,782
+bytes read, zero writes and zero errors. Restore this image and disk
+with OsEmu f3f413c and Silicon a78b59b for subsequent runs. The PPM
+SHA-256 was
+`79de61ebbc840bcb82cd0b581f6fedcd4002f4cb3f3edf49e56e36534eebfc3e`.
+
 ### QEMU seed control
 
 On QEMU, use `sendkey ret` at the menu and `sendkey alt-f2` after

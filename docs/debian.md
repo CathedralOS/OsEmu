@@ -729,3 +729,27 @@ from f3f413c with Silicon a78b59b replayed the first 150,000,000
 steps from the preceding checkpoint at 397,360,000,000. All 15
 progress records matched. It also restored the 98% checkpoint
 and produced the frame above. Use this runner below.
+
+### Continue package configuration without a mirror
+
+Restore both machine and drive at every cut. Keep the ISO attached,
+use the runner above, and use `--progress=10000000`. Key times are
+relative to each restore. The blank blue screen at 427,360,000,000
+was transient. Wait for the next prompt before sending input.
+
+| Cumulative steps | Argument | Observed screen |
+| ---: | --- | --- |
+| 427,360,000,000 | `--save-at=10000000000` | Blue installer background |
+| 431,360,000,000 | `--save-at=4000000000` | Configure the package manager, scan extra installation media, No selected |
+| 433,860,000,000 | `--save-at=2500000000,0:key:90:0:1,4000000:key:90:0:0` | Debian archive mirror country |
+| 434,160,000,000 | `--save-at=300000000,0:key:13:0:1,4000000:key:13:0:0,20000000:key:90:0:1,24000000:key:90:0:0` | Continue without a network mirror, No selected |
+| 439,660,000,000 | `--save-at=5500000000,0:key:107:1:1,4000000:key:107:1:0,20000000:key:90:0:1,24000000:key:90:0:0` | Select and install software, 10%, retrieving file 1 of 1 |
+
+The mirror country prompt appeared despite the preseed. Tab and Enter
+activated Go Back. The two disk images on either side of that action
+were identical. Left and Enter confirmed Yes to a minimal installation
+without a mirror. At the last cut PIIX reported 234,436,774 bytes read,
+1,320,902,656 written, 12,971 allocated pages and zero errors.
+The confirmation and subsequent progress PPMs had SHA-256
+`9d3cffd932663e554393bcbd361b72068e9528fb3b1e2926005f887862d2e9f4`
+and `89e46baf40145de9dbf34a48f3eb28614f662c55b2d4843d3851d4f611c076e7`.

@@ -127,6 +127,20 @@ same code. The compiled runner still checks live bytes, mappings,
 memory accesses and execution budgets. Compare full checkpoints with
 the default build and time runs with sampling off before adopting a profile.
 
+## Link trained spans
+
+Use `read_profile --train-chain` in place of `--train` in the isolated
+build above. Both modes rank the same sampled spans. Chain mode also
+retains each selected PC and CR3, so generated code can disclose guest
+addresses. Keep it private. Silicon promotes same-page edges between
+distinct rows with a score of at least two at both ends. The scores
+describe sampled work, not observed branch frequencies.
+
+Compare the ordinary runner, `--train` and `--train-chain` with the same
+checkpoint, sample set and step bound. The compiled span counter counts
+entries from the CPU driver. Multiple linked blocks can now share one
+entry. Check machine snapshots and elapsed time as well as the counter.
+
 ## Learn a read loop from samples
 
 Use Silicon ab235db or later. For the [Alpine file interval](../../docs/roadmap.md#host-instruction-counts-for-three-alpine-intervals),

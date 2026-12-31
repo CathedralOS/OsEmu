@@ -18,8 +18,15 @@ data Candidate {
     score: u64;
 }
 
+public data Mode [copy] {
+    case Spans;
+    case Loop;
+    case Chain;
+}
+
 data Table {
-    loops: bool8;
+    mode: Mode;
+    profile: |span_emit|::Profile;
     rows: [Sample; 512];
     candidates: [Candidate; 512];
     size: u64;
@@ -197,7 +204,7 @@ machine prepare(
             gather(@t.rows[..size], start, @mutable t.candidates[i].code, @mutable marks, 0u64);
             let n: u64 = available(@marks, 4096u64 - (start.pc & 4095u64), 0u64);
             let length: u64 = match {
-                t.loops && n <= 96u64 -> |read_decode|::prefix(@t.candidates[i].code[..n]),
+                t.mode == Mode::Loop && n <= 96u64 -> |read_decode|::prefix(@t.candidates[i].code[..n]),
                 n >= 8u64 && n <= 96u64 -> |span_emit|::prefix(@t.candidates[i].code[..n]),
                 _ -> 0u64
             };
@@ -267,13 +274,26 @@ machine emit_best(
     let ok: bool8 = match index < 8u64 && winner < 512u64 {
         true -> {
             let size: u64 = t.candidates[winner].length;
-            let accepted: bool8 = size <= 96u64 && |span_emit|::append(out, @t.candidates[winner].code[..size], index);
+            let accepted: bool8 = match {
+                size > 96u64 -> false,
+                t.mode == Mode::Chain ->
+                    |span_emit|::promote(
+                        out,
+                        @mutable t.profile,
+                        @t.candidates[winner].code[..size],
+                        t.rows[winner].pc,
+                        t.rows[winner].context,
+                        t.candidates[winner].score
+                    ),
+                _ -> |span_emit|::append(out, @t.candidates[winner].code[..size], index)
+            };
             suppress(t, winner, 0u64);
             accepted
         },
         false -> false
     };
     transition {
+        t.mode == Mode::Chain && (index == 8u64 || winner == 512u64) -> |span_emit|::finish_profile(out, @t.profile, 2u64),
         index == 8u64 || winner == 512u64 -> |span_emit|::finish(out, index),
         ok -> emit_best(out, t, index + 1u64),
         _ -> false
@@ -300,12 +320,12 @@ machine emit_loop(
 public machine generate(
     out: @mutable |emit|::Module,
     input: @[u8],
-    loops: bool8
+    mode: Mode
 ) -> bool8
     reaches none
 {
     mutable t: Table;
-    t.loops = loops;
+    t.mode = mode;
     let valid: bool8 = input.length > 0u64 && input.length <= 33280u64 && parse(@mutable t, input, 0u64);
     match valid {
         true -> prepare(@mutable t, 0u64),
@@ -313,7 +333,7 @@ public machine generate(
     };
     transition {
         !valid -> false,
-        loops -> emit_loop(out, @t),
+        mode == Mode::Loop -> emit_loop(out, @t),
         _ -> emit_best(out, @mutable t, 0u64)
     }
 }

@@ -1,3 +1,4 @@
+use {silicon_execution}/region_rank.omg as rank;
 // Training words are hints. Reconstruct bounded windows from mutually
 // consistent observations and leave all admission decisions to Silicon.
 use {silicon_x86_translate}/emit.omg;
@@ -22,11 +23,15 @@ public data Mode [copy] {
     case Spans;
     case Loop;
     case Chain;
+    case Trial(source: u64, observe: bool8);
+    case Ranked(capacity: u64);
 }
 
 data Table {
     mode: Mode;
     profile: |span_emit|::Profile;
+    trials: [|rank|::Trial; 8];
+    measured: u64;
     rows: [Sample; 512];
     candidates: [Candidate; 512];
     size: u64;
@@ -42,7 +47,7 @@ machine parse(
     reaches none
 {
     mutable fields: [u64; 4];
-    let ok: bool8 = input.length >= 65u64 && input[64] == 10u8 && decode(input, @mutable fields, 0u64) && fields[1] != 0u64 && fields[3] != 0u64;
+    let ok: bool8 = input.length >= 65u64 && input[64] == 10u8 && decode(@input[..64], @mutable fields[..], 0u64) && fields[1] != 0u64 && fields[3] != 0u64;
     t.rows[line] = Sample {
         pc: fields[0],
         word: fields[1],
@@ -56,29 +61,34 @@ machine parse(
         input.length > 65u64 && line < 511u64 -> parse(t, @input[65u64..], line + 1u64),
         _ -> false
     }
+}
 
-    machine decode(
-        input: @[u8],
-        fields: @mutable [u64; 4],
-        pos: u64
-    ) -> bool8
-        requires input.length >= 65u64 && pos < 64u64
-        terminates by 64u64 - pos
-        reaches none
-    {
-        let c: u8 = input[pos];
-        let n: u8 = match {
-            c >= 48u8 && c <= 57u8 -> c - 48u8,
-            c >= 97u8 && c <= 102u8 -> c - 87u8,
-            _ -> 255u8
-        };
-        let i: u64 = pos >> 4u64;
-        fields[i] = (fields[i] <<% 4u64) | (n as u64);
-        transition {
-            n > 15u8 -> false,
-            pos == 63u64 -> true,
-            _ -> decode(input, fields, pos + 1u64)
-        }
+machine decode(
+    input: @[u8],
+    fields: @mutable [u64],
+    pos: u64
+) -> bool8
+    requires pos < input.length && input.length <= 144u64
+    terminates by input.length - pos
+    reaches none
+{
+    let c: u8 = input[pos];
+    let n: u8 = match {
+        c >= 48u8 && c <= 57u8 -> c - 48u8,
+        c >= 97u8 && c <= 102u8 -> c - 87u8,
+        _ -> 255u8
+    };
+    let i: u64 = pos >> 4u64;
+    match i < fields.length {
+        true -> {
+            fields[i] = (fields[i] <<% 4u64) | (n as u64);
+        },
+        false -> {}
+    };
+    transition {
+        i >= fields.length || n > 15u8 -> false,
+        pos + 1u64 == input.length -> true,
+        _ -> decode(input, fields, pos + 1u64)
     }
 }
 
@@ -204,7 +214,7 @@ machine prepare(
             gather(@t.rows[..size], start, @mutable t.candidates[i].code, @mutable marks, 0u64);
             let n: u64 = available(@marks, 4096u64 - (start.pc & 4095u64), 0u64);
             let length: u64 = match {
-                t.mode == Mode::Loop && n <= 96u64 -> |read_decode|::prefix(@t.candidates[i].code[..n]),
+                t.mode in Mode::Loop && n <= 96u64 -> |read_decode|::prefix(@t.candidates[i].code[..n]),
                 n >= 8u64 && n <= 96u64 -> |span_emit|::prefix(@t.candidates[i].code[..n]),
                 _ -> 0u64
             };
@@ -276,7 +286,7 @@ machine emit_best(
             let size: u64 = t.candidates[winner].length;
             let accepted: bool8 = match {
                 size > 96u64 -> false,
-                t.mode == Mode::Chain ->
+                !(t.mode in Mode::Spans) ->
                     |span_emit|::promote(
                         out,
                         @mutable t.profile,
@@ -293,8 +303,7 @@ machine emit_best(
         false -> false
     };
     transition {
-        t.mode == Mode::Chain && (index == 8u64 || winner == 512u64) -> |span_emit|::finish_profile(out, @t.profile, 2u64),
-        index == 8u64 || winner == 512u64 -> |span_emit|::finish(out, index),
+        index == 8u64 || winner == 512u64 -> finish(out, @$t, index),
         ok -> emit_best(out, t, index + 1u64),
         _ -> false
     }
@@ -326,14 +335,72 @@ public machine generate(
 {
     mutable t: Table;
     t.mode = mode;
-    let valid: bool8 = input.length > 0u64 && input.length <= 33280u64 && parse(@mutable t, input, 0u64);
+    let valid: bool8 = match mode in Mode::Ranked {
+        true -> read_trials(@mutable t, input, 0u64),
+        false -> input.length > 0u64 && input.length <= 33280u64 && parse(@mutable t, input, 0u64)
+    };
     match valid {
         true -> prepare(@mutable t, 0u64),
         false -> {}
     };
     transition {
         !valid -> false,
-        mode == Mode::Loop -> emit_loop(out, @t),
+        mode in Mode::Loop -> emit_loop(out, @t),
         _ -> emit_best(out, @mutable t, 0u64)
+    }
+}
+
+machine finish(
+    out: @mutable |emit|::Module,
+    t: @Table,
+    count: u64
+) -> bool8
+    reaches none
+{
+    let mode: Mode = t.mode;
+    transition {
+        mode in Mode::Trial -> |span_emit|::finish_trial(out, @t.profile, 2u64, mode.source, mode.observe),
+        mode in Mode::Ranked && t.measured <= 8u64 -> |span_emit|::finish_measured(out, @t.profile, 2u64, @t.trials[..t.measured], mode.capacity),
+        mode in Mode::Chain -> |span_emit|::finish_profile(out, @t.profile, 2u64),
+        _ -> |span_emit|::finish(out, count)
+    }
+}
+
+// '@' followed by nine fixed-width hexadecimal fields and LF.
+machine read_trials(
+    t: @mutable Table,
+    input: @[u8],
+    row: u64
+) -> bool8
+    requires row <= 8u64
+    terminates by 8u64 - row
+    reaches none
+{
+    let header: bool8 = input.length > 0u64 && input[0] == 64u8;
+    mutable values: [u64; 9];
+    let valid: bool8 = header && input.length >= 146u64 && input[145] == 10u8 && decode(@input[1..145], @mutable values[..], 0u64);
+    match valid && row < 8u64 {
+        true -> {
+            t.trials[row] = |rank|::Trial {
+                pc: values[0],
+                space: values[1],
+                signature: values[2],
+                counts: |rank|::Counters {
+                    attempts: values[3],
+                    steps: values[4],
+                    continuations: values[5],
+                    guards: values[6]
+                },
+                baseline: values[7],
+                elapsed: values[8]
+            };
+            t.measured = row + 1u64;
+        },
+        false -> {}
+    };
+    transition {
+        !header && row > 0u64 && input.length > 0u64 && input.length <= 33280u64 -> parse(t, input, 0u64),
+        valid && row < 8u64 && input.length > 146u64 -> read_trials(t, @input[146u64..], row + 1u64),
+        _ -> false
     }
 }

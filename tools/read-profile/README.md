@@ -141,6 +141,50 @@ checkpoint, sample set and step bound. The compiled span counter counts
 entries from the CPU driver. Multiple linked blocks can now share one
 entry. Check machine snapshots and elapsed time as well as the counter.
 
+## Rank adjacent regions
+
+Use Silicon `83dee6f` or later. Use the same sample file and freeze the row order throughout. The new
+modes select adjacent pairs from the eight rows discovered by chain
+training. Keep generated files and diagnostic logs private as above.
+
+1. Generate a linked baseline with `read_profile --train-trial=8`.
+   It checks and reserves each span independently. In a separate tree
+   run `--train-chain` and look for `machine regionN` declarations to
+   discover candidate indices (0 through 7).
+2. For each candidate use `--train-observe=N` with the same input.
+   Rebuild the reset runner and replay with `--profile` in single-CPU
+   mode. The `profile region` line contains PC, CR3, ordered byte
+   signature, attempts, retired steps, completed continuations and
+   guard exits. A candidate with no attempts has no line.
+3. Use `--train-trial=N` to generate the same fusion without counters.
+   Check the end snapshot against the baseline. Measure both builds
+   over the same interval with profiling and checkpoint output off.
+   Interleave launches and use the median elapsed time in microseconds.
+4. Prefix the original sample file with one line per measured pair.
+   Use `@` followed by the seven fields above and two elapsed times
+   (baseline then candidate). Each field is 16 lowercase hex digits,
+   without a prefix or spaces. End each record with LF. The reader
+   accepts one to eight records. Supply each identity once.
+   For example, with `BASE_US` and `PAIR_US` set to the two medians,
+   append one observation to a fresh trials file in Bash.
+
+```sh
+while read -r prefix kind pc cr3 tag attempts steps links guards; do
+    if [[ $prefix == profile && $kind == region ]]; then
+        printf '@%016x%016x%016x%016x%016x%016x%016x%016x%016x\n' \
+            "$pc" "$cr3" "$tag" "$attempts" "$steps" "$links" "$guards" \
+            "$BASE_US" "$PAIR_US"
+    fi
+done <"$LOG" >>trials
+cat trials samples | build/tool/read_profile --train-ranked=1 >../profile.omg
+```
+
+The final digit caps the number of fused pairs (0 through 8).
+Silicon discounts measured savings for guard exits and infrequent
+continuations. Slower or mismatched samples leave the spans linked
+with independent checks. Validate the final build on another interval.
+The default runner and the ranked build do not collect trial counters.
+
 ## Learn a read loop from samples
 
 Use Silicon ab235db or later. For the [Alpine file interval](../../docs/roadmap.md#host-instruction-counts-for-three-alpine-intervals),

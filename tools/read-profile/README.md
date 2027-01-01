@@ -143,6 +143,44 @@ other guards fail, execution returns to the CPU. The ordinary
 lose on workloads with few matches. Both modes fail if the source
 would exceed the module buffer.
 
+### Keep branch targets inside a longer span
+
+Use `read_profile --train-entries` on the same input to compare a
+second selection policy. This requires Silicon `ecb6417` or later.
+Both policies choose at most sixteen rows with distinct first
+words. The new policy keeps a shorter suffix eligible if a sampled
+direct jump in the same address space can reach its first byte.
+Silicon resolves unprefixed short and near Jcc and relative JMP.
+A possible edge does not establish its frequency or whether the
+branch was taken. Ranking, exact decode, live guards and the clock
+budget still apply.
+
+For example, if a jump enters at ADD in MOV, ADD, CMP, TEST, an
+entry at MOV cannot serve that jump. The trainer can now select
+both rows. An extra row can displace another candidate. Use separate
+training and replay intervals and compare each profile with the
+ordinary build.
+
+The [Silicon replay procedure](https://github.com/CathedralOS/Silicon/blob/ecb6417/execution/ranking.md#direct-selection-by-first-word)
+uses 144 training records from an Alpine boot. The trainer emitted
+15 wide rows or 16 with branch targets. The profiles matched those
+tested privately with Silicon `e25b5ae`, Omega `67a11e155d7` and the
+reset runner from OsEmu `24a9eca`. On CPU 4 run 12 balanced trials
+per build, including restore, with profiling off. A fourth build
+screened the complete code on cache insertion. The table gives
+median wall / user CPU milliseconds for the first three builds.
+The timing set saw two throttled periods.
+
+| Alpine replay | Default | Wide | Entries | Wide / entries compiled steps |
+| --- | ---: | ---: | ---: | ---: |
+| Decompression, 50,000,007 steps | 706.5 / 640 | 570.5 / 509.5 | 545.5 / 478 | 35,950,192 / 40,651,442 |
+| Before modules, 20,000,003 steps | 928.5 / 767.5 | 948.5 / 823.5 | 984 / 834.5 | 3,181,578 / 3,136,144 |
+
+Collect compiled steps in separate runs with `--profile`. All six
+checkpoint cuts and continuations matched. The four remaining cuts
+had no span hits. These are ahead-of-time spans in a private runner.
+The 81.3% result applies to decompression alone.
+
 ## Link trained spans
 
 Use `read_profile --train-chain` in place of `--train` in the isolated

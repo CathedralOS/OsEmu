@@ -941,11 +941,26 @@ BankedRam<'m> satisfies |cpu|::CodeMemory<System<'m>> {
         reaches none
     {
         transition {
-            address <= 0xA0000u64 - 8u64 || (address >= 0x100000u64 && address <= |physical|::LOW_END - 8u64) ->
-                |pc|::fetch_word(@board.memory.ram.data_bytes[..], address, value),
+            address >= 0x100000u64 && address <= |physical|::LOW_END - 8u64 && address + 8u64 <= board.memory.ram.data_bytes.length ->
+                read_low_word(board, address, value),
+            address <= 0xA0000u64 - 8u64 -> |pc|::fetch_word(@board.memory.ram.data_bytes[..], address, value),
             address >= TOP -> |pc|::fetch_word(@board.memory.ram.data_bytes[..], address -% (TOP - |physical|::LOW_END), value),
             _ -> false
         }
+    }
+
+    // The bank check above also proves that the end offset cannot
+    // wrap. Keep that proof through the load on the common RAM path.
+    machine read_low_word(
+        board: @System<'m>,
+        address: u64,
+        value: @mutable u64
+    ) -> bool8
+        requires address <= |physical|::LOW_END - 8u64 && address + 8u64 <= board.memory.ram.data_bytes.length
+        reaches none
+    {
+        $value = |bytes|::load_u64_le(@board.memory.ram.data_bytes[..], address);
+        true
     }
 
     machine poke(

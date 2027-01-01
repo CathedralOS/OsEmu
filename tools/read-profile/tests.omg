@@ -116,6 +116,53 @@ machine assembled_samples()
     check(n == expected.used && n < out.bytes.length && n < expected.bytes.length && |slice|::bytes_equal(@out.bytes[..n], @expected.bytes[..n]));
 }
 
+machine branch_into_suffix()
+    satisfies ProfileTests::run
+{
+    // MOV, ADD, CMP, TEST. JNZ at 0x20 enters at ADD. The longer
+    // candidate subsumes those bytes but cannot run at PC 3.
+    mutable samples: [u8; 260];
+    let input: @[u8] = "00000000000000003948d80148c8894800000000000000000000000000000001\n00000000000000038548c83948d8014800000000000000000000000000000001\n0000000000000006ccccc98548c8394800000000000000000000000000000001\n0000000000000020cccccccccccce17500000000000000000000000000000001\n";
+    check(input.length == samples.length);
+    check(|slice|::copy_bytes_range(input, @mutable samples[..], 0u64, 0u64, input.length));
+    compare(@samples[..], |train|::Mode::Entries, true);
+    compare(@samples[..], |train|::Mode::Wide, false);
+    // A different address space or a one-byte target error cannot
+    // justify a second entry.
+    samples[242] = 49u8;
+    compare(@samples[..], |train|::Mode::Entries, false);
+    samples[242] = 48u8;
+    samples[224] = 50u8;
+    compare(@samples[..], |train|::Mode::Entries, false);
+    compare(@samples[..195], |train|::Mode::Entries, false);
+
+    machine compare(
+        input: @[u8],
+        mode: |train|::Mode,
+        suffix: bool8
+    )
+        crashes? Trap
+    {
+        mutable out: |emit|::Module;
+        mutable expected: |emit|::Module;
+        check(|train|::generate(@mutable out, input, mode));
+        let code: [u8; 12] = [
+            0x48, 0x89, 0xc8, 0x48, 0x01, 0xd8, 0x48, 0x39, 0xc8, 0x48, 0x85, 0xc9
+        ];
+        check(|span_emit|::append_keyed(@mutable expected, @code[..], 0u64));
+        match suffix {
+            true -> check(|span_emit|::append_keyed(@mutable expected, @code[3..], 1u64)),
+            false -> {}
+        };
+        check(|span_emit|::finish_keyed(@mutable expected, 1u64 +% (suffix as u64)));
+        let size: u64 = out.used;
+        check(size == expected.used && size < out.bytes.length && size < expected.bytes.length && |slice|::bytes_equal(
+            @out.bytes[..size],
+            @expected.bytes[..size]
+        ));
+    }
+}
+
 machine wide_selection()
     satisfies ProfileTests::run
 {

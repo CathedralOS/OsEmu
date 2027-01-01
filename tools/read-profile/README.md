@@ -69,7 +69,11 @@ no carry input. With Silicon da2e86d this includes register IMUL,
 INC, DEC, NOT and NEG before the final flag write. Silicon 4d89812
 adds 32- and 64-bit register ROL and ROR with an immediate, CL or
 implicit count. RCL and RCR still require the interpreter.
-Interior branches, unconditional jumps, stores and incomplete instructions fail the
+With Silicon e45ea61 the row can include indexed RAM reads and one
+MOV store of 2, 4 or 8 bytes after the last read. The store needs an
+existing writable RAM translation. On a failed guard the CPU executes
+the original instructions. Interior branches, unconditional jumps,
+multiple stores and incomplete instructions fail the
 whole invocation with status 2. A write failure exits 1.
 
 To replay the Alpine decompression experiment, follow the private

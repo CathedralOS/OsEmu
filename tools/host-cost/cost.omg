@@ -1,6 +1,5 @@
-// Static Linux x86-64 Omega executable with main at text offset zero.
+// Linux x86-64 Omega executable with main at text offset zero.
 use {omega}/language/core/collections/slice.omg;
-const BASE: u64 = 0x401000u64;
 const MAX: u64 = 0xffffffffffffffffu64;
 public data Row {
     start: u64;
@@ -10,6 +9,10 @@ public data Row {
     last: u64;
 }
 public data Table {
+    dynamic: bool8;
+    object_seen: bool8;
+    external: bool8;
+    main_seen: bool8;
     rows: [Row; 4096];
     names: [u8; 1048576];
     used: u64;
@@ -17,6 +20,7 @@ public data Table {
     last: u64;
     total: u64;
     unknown: u64;
+    external_ir: u64;
     summary: u64;
     stage: u8;
     inclusive: bool8;
@@ -87,10 +91,14 @@ machine symbol(
         true -> |slice|::find_byte(line, 9u8, size.next),
         false -> line.length
     };
-    let start: u64 = BASE +% offset.value;
+    let base: u64 = match table.dynamic {
+        true -> 0x410000u64,
+        false -> 0x401000u64
+    };
+    let start: u64 = base +% offset.value;
     let slot: u64 = table.count;
     let valid: bool8 = tab > 0u64 && tab < line.length && first < line.length && id.ok && offset.ok && size.ok && size.next < label && label +% 1u64 < line.length
-        && start >= BASE && start >= table.last && size.value > 0u64 && size.value <= MAX - start;
+        && start >= base && start >= table.last && size.value > 0u64 && size.value <= MAX - start;
     let copied: bool8 = match valid && first < line.length && slot < 4096u64 {
         true -> |slice|::copy_bytes_range(line, @mutable table.names[..], first, table.used, line.length - first),
         false -> false
@@ -146,13 +154,20 @@ machine cost(
     let ok: bool8 = ip.ok && source.ok && ir.ok && table.count <= 4096u64 && (table.inclusive || ir.value <= MAX - table.total);
     match ok && !table.inclusive && table.count <= 4096u64 {
         true -> {
-            let slot: u64 = lookup(@$table, ip.value, 0u64, table.count, 13u64);
+            // A shared object's relative offset can overlap a main-image PC.
+            let slot: u64 = match table.external {
+                true -> 4096u64,
+                false -> lookup(@$table, ip.value, 0u64, table.count, 13u64)
+            };
             table.total = table.total +% ir.value;
-            match slot < 4096u64 {
-                true -> {
+            match {
+                table.external -> {
+                    table.external_ir = table.external_ir +% ir.value;
+                },
+                slot < 4096u64 -> {
                     table.rows[slot].self_ir = table.rows[slot].self_ir +% ir.value;
                 },
-                false -> {
+                _ -> {
                     table.unknown = table.unknown +% ir.value;
                 }
             };
@@ -184,7 +199,13 @@ public machine line(
             table.summary = n.value;
             n.ok
         },
-        stage == 6u8 && address -> cost(table, text),
+        stage == 6u8 && address -> (!table.dynamic || table.object_seen) && cost(table, text),
+        stage == 6u8 && table.dynamic && |slice|::bytes_starts_with(text, "ob=") -> {
+            table.object_seen = true;
+            table.external = !|slice|::bytes_equal(text, "ob=???");
+            table.main_seen = table.main_seen || !table.external;
+            text.length > 3u64
+        },
         stage == 6u8 && |slice|::bytes_starts_with(text, "calls=") -> {
             table.inclusive = true;
             number(text, 6u64, 10u64, 32u8).ok
@@ -196,7 +217,8 @@ public machine line(
         stage == 3u8 -> !address,
         stage == 6u8 ->
             text.length == 0u64 || |slice|::bytes_starts_with(text, "fn=") || |slice|::bytes_starts_with(text, "fl=") || |slice|::bytes_starts_with(text, "ob=")
-                || |slice|::bytes_starts_with(text, "cfn=") || |slice|::bytes_starts_with(text, "cfl=") || |slice|::bytes_starts_with(text, "cob="),
+                || |slice|::bytes_starts_with(text, "cfn=") || |slice|::bytes_starts_with(text, "cfl=") || |slice|::bytes_starts_with(text, "cob=")
+                || |slice|::bytes_starts_with(text, "cfi=") || |slice|::bytes_starts_with(text, "fi="),
         _ -> false
     };
     let advance: bool8 = stage < 2u8 || (stage == 2u8 && |slice|::bytes_equal(text, "# callgrind format")) || (stage == 3u8 && |slice|::bytes_starts_with(
@@ -217,5 +239,5 @@ public machine complete(
 ) -> bool8
     reaches none
 {
-    table.stage == 7u8 && !table.inclusive && table.total == table.summary
+    table.stage == 7u8 && !table.inclusive && table.total == table.summary && (!table.dynamic || table.main_seen)
 }

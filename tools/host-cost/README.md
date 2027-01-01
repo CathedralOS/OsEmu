@@ -5,7 +5,7 @@ Callgrind dump on standard input. It counts exclusive host instructions
 (`Ir`) per machine. This measures work performed by the host, independent
 of guest instruction counts and elapsed time.
 
-Use a static Linux x86-64 Omega executable with **text base 0x401000**.
+By default use a static Linux x86-64 Omega executable with **text base 0x401000**.
 This base is explicit in `cost.omg`. A row covers addresses starting at
 that base plus the decimal text offset, up to but excluding the start plus
 the byte count. Check the base for a new compiler or linker. Keep the
@@ -43,3 +43,25 @@ symbol ranges and absolute hexadecimal addresses. Limits are 4,096
 symbols, 1 MiB of retained metadata, 4,096 bytes per line and unsigned
 64-bit counts. The dump streams through a fixed buffer. Failure exits
 nonzero. The tool validates input before writing the report.
+
+## Dynamically linked runners
+
+Use `--dynamic` for a non-PIE Linux x86-64 Omega executable with
+**text base 0x410000**. Check the executable LOAD segment with
+`readelf -l` first. This mode assumes the stripped main image appears
+as `ob=???` in the uncompressed dump and shared libraries have names.
+It requires an object before the first address and at least one
+`ob=???` record. Confirm that no other image uses that marker.
+
+```sh
+cat "$bin/omega-symbols.tsv" build/host-cost/dynamic.cg |
+  build/host-cost/tool/host_cost --dynamic >build/host-cost/dynamic.tsv
+```
+
+An address in a named library can be a relative offset that coincides
+with an absolute address in the executable. The extra `shared` row
+counts all named objects together, including compiled Chi providers,
+the loader and libc. Only main-image addresses can match Omega symbols
+or contribute to `unknown`. Callee metadata (`cob`, `cfi`, `cfn`) does
+not switch the current object. Sum all rows, including both remainders,
+to recover the dump's exclusive instruction count.

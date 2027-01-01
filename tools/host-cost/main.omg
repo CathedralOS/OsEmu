@@ -1,4 +1,6 @@
 use cost.omg;
+use {omega}/language/core/collections/slice.omg;
+use {system}/arguments/arguments.omg as args;
 use {omega}/language/core/authority/process_authority.omg as proc;
 use {omega}/language/core/process/process_exit.omg as exit;
 use {system}/console/console.omg;
@@ -60,17 +62,17 @@ machine report(
         false -> false
     };
     transition {
-        pos == table.count -> unknown(table.unknown),
+        pos == table.count -> remainder(table),
         ok && pos < 4096u64 -> report(table, pos + 1u64),
         _ -> false
     }
 
-    machine unknown(
-        n: u64
+    machine remainder(
+        source: @|cost|::Table
     ) -> bool8
         reaches |proc|::StandardOutput
     {
-        number(n) && write("\t-\t-\t-\tunknown\t-\n")
+        (!source.dynamic || (number(source.external_ir) && write("\t-\t-\t-\tshared\t-\n"))) && number(source.unknown) && write("\t-\t-\t-\tunknown\t-\n")
     }
 }
 
@@ -130,17 +132,25 @@ machine collect(
 public machine main()
     blocks?
     terminates?
-    reaches |proc|::StandardInput + |proc|::StandardOutput + |proc|::StandardError + |exit|::ProcessExit
+    reaches |proc|::ProcessArguments + |proc|::StandardInput + |proc|::StandardOutput + |proc|::StandardError + |exit|::ProcessExit
 {
     mutable buf: [u8; 16384];
     mutable line: [u8; 4096];
     mutable table: |cost|::Table;
-    let ready: bool8 = blocks? collect(@mutable table, @mutable buf[..], @mutable line[..], 0u64);
+    let option: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(1u64, @mutable buf[..]);
+    table.dynamic = option in |args|::ArgumentRead::Ok && option.length == 9u64 && |slice|::bytes_equal(@buf[..9], "--dynamic");
+    let last: |args|::ArgumentRead = |args|::ProcessArgumentReader::read_argument(2u64, @mutable buf[..]);
+    let valid: bool8 = (option in |args|::ArgumentRead::End || table.dynamic) && last in |args|::ArgumentRead::End;
+    let ready: bool8 = match valid {
+        true -> blocks? collect(@mutable table, @mutable buf[..], @mutable line[..], 0u64),
+        false -> false
+    };
     let ok: bool8 = ready && write("self_ir\tmachine_id\ttext_offset\tbyte_count\tlabel\tdeclaration\n") && report(@table, 0u64);
-    match !ok {
-        true ->
+    match {
+        !valid -> |stderr|::ErrorConsole::write_line("Usage: host_cost [--dynamic]"),
+        !ok ->
             |stderr|::ErrorConsole::write_line("Expected sorted Omega symbols and one uncompressed Callgrind Ir dump with matching totals, within host_cost limits, and writable stdout"),
-        false -> {}
+        _ -> {}
     };
     |exit|::ProcessExit::exit_process(
         match ok {

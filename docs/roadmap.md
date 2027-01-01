@@ -3974,3 +3974,24 @@ CPU 1 run of the four checksums in ABBA and BAAB order twice had 69
 throttled periods. Median wall time fell from 9,882.5 to 8,699.5 ms.
 All 64 sums matched. The absolute times varied widely on this host.
 Treat the small changes outside the checksum workload as inconclusive.
+
+For a separate [cold Alpine run](../tools/boot-bench/#repeated-file-checksum),
+use the same CPU 4 and binaries in the order below. Each boot reached
+stage 14 and returned success. All 24 checksum lines matched the expected
+value. Times are microseconds, with stage 2 for the first shell prompt
+and stage 6 for the second. Warm intervals are successive differences
+for stages 9 through 13.
+
+| Runner | First prompt | Second prompt | Five warm intervals | Warm median |
+| --- | ---: | ---: | --- | ---: |
+| QEMU TCG | 19,423,494 | 19,533,592 | 102993, 72673, 67697, 79992, 67128 | 72,673 |
+| Shorter | 278,171,770 | 279,434,511 | 1090187, 1088908, 1079161, 1014623, 1120617 | 1,088,908 |
+| Earlier | 272,114,865 | 273,382,924 | 1226032, 1132528, 1207921, 1267303 | 1,207,921 |
+| QEMU TCG | 19,564,465 | 19,640,303 | 77539, 66107, 78509, 68681, 79506 | 77,539 |
+
+Warm median time fell 9.9%. Time to the first prompt rose 2.2% in
+this pair. Other builds and experiments shared the machine, with
+528 throttled periods on the shorter-grant run and 400 on the earlier
+runner. This pair leaves the effect on boot time uncertain. The new
+runner took 14.2–14.3 times as long as TCG to the first prompt and
+14.0–15.0 times as long for the median warm checksum.

@@ -2043,6 +2043,45 @@ machine test_repeat_copy_page_and_clock_grant()
     expect(|cold|::read(@mutable system, transaction(0x1012f0u64, |bus|::BusWidth::Word32)).value == 0x88776655u64);
 }
 
+machine test_qword_copy_and_fill()
+    satisfies BusTests::run
+{
+    mutable low: LowPages = LowPages { .. };
+    mutable storage: ColdStorage = ColdStorage { .. };
+    mutable system: |cold|::System = fixture(@mutable storage);
+    system.memory.ram = |mem|::Ram { base: 0u64, data_bytes: @mutable low.ram[..] };
+    mutable board: |pc|::Pc = |pc|::power_on();
+    mutable bank: [|code_cache|::Entry; 32];
+    write_mmio(@mutable system, 0u64, 0x1003u64);
+    write_mmio(@mutable system, 0x1000u64, 0x83u64);
+    // REP MOVSQ then REP STOSQ. Start each instruction on the bus.
+    write_mmio(@mutable system, 0x100000u64, 0xf3a548f3u64);
+    write_mmio(@mutable system, 0x100004u64, 0xf4ab48u64);
+    write_mmio(@mutable system, 0x101500u64, 0x44332211u64);
+    write_mmio(@mutable system, 0x101504u64, 0x88776655u64);
+    board.processor.rip = 0x100000u64;
+    board.processor.gpr[1] = 161u64;
+    board.processor.gpr[6] = 0x101000u64;
+    board.processor.gpr[7] = 0x101601u64;
+    board.processor.paged = true;
+    board.processor.code_cache.enabled = true;
+    |cpu|::set_tlb(@mutable board.processor, true);
+    _ = |cold|::active_slice(@mutable board, @mutable system, 1u64);
+    let copied: |pc|::Advance = |cold|::active_cached(@mutable board, @mutable system, 512u64, @mutable bank[..]);
+    expect(copied.steps == 160u64 && board.processor.rip == 0x100003u64 && board.processor.retired == 1u64);
+    expect(board.processor.gpr[7] == 0x101b09u64 && board.processor.gpr[6] == 0x101508u64 && board.processor.gpr[1] == 0u64);
+    expect(|cold|::read(@mutable system, transaction(0x101b01u64, |bus|::BusWidth::Doubleword64)).value == 0x8877665544332211u64);
+    board.processor.gpr[0] = 0x12345678abcdef01u64;
+    board.processor.gpr[1] = 129u64;
+    _ = |cold|::active_slice(@mutable board, @mutable system, 1u64);
+    let filled: |pc|::Advance = |cold|::active_cached(@mutable board, @mutable system, 512u64, @mutable bank[..]);
+    expect(filled.steps == 128u64 && board.processor.rip == 0x100006u64 && board.processor.retired == 2u64);
+    expect(board.processor.gpr[7] == 0x101f11u64 && board.processor.gpr[6] == 0x101508u64 && board.processor.gpr[1] == 0u64);
+    expect(|cold|::read(@mutable system, transaction(0x101f09u64, |bus|::BusWidth::Doubleword64)).value == board.processor.gpr[0]);
+    expect(|cold|::read(@mutable system, transaction(0x101f11u64, |bus|::BusWidth::Doubleword64)).value == 0u64);
+    expect(board.phase == 34u8 && |cpu|::timestamp(@board.processor) == 290u64 && system.deferred == 0u64);
+}
+
 machine test_repeat_copy_forward_overlap()
     satisfies BusTests::run
 {

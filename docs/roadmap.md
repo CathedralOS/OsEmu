@@ -3918,3 +3918,59 @@ Callgrind counted 2,023,174,148 to 1,834,667,345 host instructions in
 its first 5,000,000 steps including restore. On the file replay the
 count fell from 8,270,647,792 to 8,236,149,876 but elapsed time rose
 0.9%. Treat the small differences as inconclusive.
+
+### Shorter reservations near a timer edge
+
+A known register, string, read or indexed loop can run when a long
+quiet interval would reach a timer edge. Keep the existing full and
+1,024-step probes. If both fail for a specialized loop, try 512, 256
+and 128 steps in order, always below the caller's limit. Recheck all
+the ordinary quiet-clock conditions for each size. The first tick has
+already been charged. Settle only the extra ticks the CPU actually used.
+An ordinary RAM window keeps its previous two probes.
+
+Use the [four-checksum dialog](#multiple-loads-in-a-short-x86-loop)
+with the command below. Restore the marker just before the first
+checksum of eight concatenated BusyBox binaries on Alpine. The
+checkpoint used here starts at step 7,388,809,914.
+
+```bash
+"$runner" --ram=512 --load --steps=1500000000 \
+  $'--dialog=RUN-72\nfor i in 1 2 3;do cksum /tmp/bench;done;echo END-$((8*9))\nEND-72' \
+  --map-iso build/bench/alpine.iso < "$checkpoint"
+```
+
+Compare the PC before and after the change with Omega `67a11e155d7`
+and the x86 CPU from Silicon `3b699bb`. A third runner adds a 2,048-step
+probe before 1,024 for specialized loops. All three use the same
+low-RAM word reader, no generated profile and no sampling. On CPU 4
+run all six permutations twice, including process startup and restore.
+Times are medians in milliseconds. The file interval is the first
+50,000,007 steps of the same restored workload without the dialog.
+
+| Interval | Earlier wall | Shorter wall | With 2,048 wall | Earlier user | Shorter user | With 2,048 user |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Four checksums | 5,653.5 | 4,998.5 | 5,222 | 5,268.5 | 4,586 | 4,683 |
+| File interval | 1,097 | 978.5 | 1,045.5 | 918 | 826 | 853 |
+| ISO decompression | 718.5 | 696.5 | 667.5 | 628.5 | 607.5 | 606 |
+| Module startup | 1,303.5 | 1,342.5 | 1,311 | 1,153 | 1,163 | 1,168.5 |
+| Services | 1,271 | 1,256 | 1,307 | 1,124 | 1,102 | 1,157.5 |
+
+All 144 checksums were `2739676990 6469696 /tmp/bench`. Timed
+serial output and final diagnostics matched. For each variant, compare
+full checkpoints with the earlier runner at the four fixed-step cuts,
+before and after module startup and after another 1,000,003 steps at
+each cut. All twelve comparisons per variant agreed. Use 50,000,007
+steps for decompression and 20,000,003 for each kernel interval.
+
+Callgrind on the file interval counted 7,856,428,717, 6,934,382,471
+and 6,873,392,296 host instructions respectively. All include
+1,239,207,055 instructions restoring the checkpoint. The 2,048-step
+probe reduced this count slightly further but lost time on both file
+measurements. Keep the three shorter probes.
+
+There were 1,157 throttled periods during this comparison. A separate
+CPU 1 run of the four checksums in ABBA and BAAB order twice had 69
+throttled periods. Median wall time fell from 9,882.5 to 8,699.5 ms.
+All 64 sums matched. The absolute times varied widely on this host.
+Treat the small changes outside the checksum workload as inconclusive.

@@ -750,6 +750,60 @@ Clock<'m> satisfies |cpu|::WindowClock<System<'m>> {
         }
     }
 
+    machine repeat_qwords(
+        board: @mutable System<'m>,
+        priority: u8,
+        source: u64,
+        destination: u64,
+        count: u64
+    ) -> bool8
+        reaches none
+    {
+        let copied: bool8 = count <= 512u64 && copy_ordinary(board, priority, source, destination, count, count <<% 3u64);
+        copied
+    }
+
+    machine fill_qwords(
+        board: @mutable System<'m>,
+        priority: u8,
+        address: u64,
+        count: u64,
+        value: u64
+    ) -> bool8
+        reaches none
+    {
+        let end: u64 = address +% (count <<% 3u64);
+        let allowed: bool8 = count >= 8u64 && count <= 512u64 && clock_room(@$board, priority, count -% 1u64) && board.memory.ram.base == 0u64
+            && address < end && end <= board.memory.ram.data_bytes.length && ordinary(@$board, address) && ordinary(@$board, end -% 8u64);
+        match allowed && address < end && end <= board.memory.ram.data_bytes.length {
+            true -> {
+                fill(@mutable board.memory.ram.data_bytes[address..end], value, 0u64);
+                board.deferred = board.deferred +% (count -% 1u64);
+            },
+            false -> {}
+        };
+        allowed
+
+        machine fill(
+            data: @mutable [u8],
+            value: u64,
+            offset: u64
+        )
+            requires offset <= data.length
+            terminates by data.length - offset
+            reaches none
+        {
+            match data.length - offset >= 8u64 {
+                true -> |bytes|::store_u64_le(data, offset, value),
+                false -> {}
+            };
+            transition data.length - offset > 8u64 {
+                true -> fill(data, value, offset + 8u64),
+                false -> {}
+            }
+        }
+    }
+
     // issue() has bounded the full clock window and prepared deferred
     // only when both timers and interrupts can wait. Restrict the
     // whole store span to the contiguous low bank below live BARs.

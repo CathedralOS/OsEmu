@@ -21,6 +21,7 @@ data Candidate {
 
 public data Mode [copy] {
     case Spans;
+    case Wide;
     case Loop;
     case Chain;
     case Trial(source: u64, observe: bool8);
@@ -259,7 +260,8 @@ machine suppress(
 {
     let n: u64 = t.candidates[winner].length;
     let m: u64 = t.candidates[i].length;
-    match m > 0u64 && m <= n && n <= 96u64 && |slice|::bytes_equal(@t.candidates[winner].code[n - m..n], @t.candidates[i].code[..m]) {
+    let duplicate: bool8 = t.mode in Mode::Wide && n >= 8u64 && m >= 8u64 && t.rows[winner].word == t.rows[i].word;
+    match duplicate || (m > 0u64 && m <= n && n <= 96u64 && |slice|::bytes_equal(@t.candidates[winner].code[n - m..n], @t.candidates[i].code[..m])) {
         true -> {
             t.candidates[i].score = 0u64;
         },
@@ -276,16 +278,18 @@ machine emit_best(
     t: @mutable Table,
     index: u64
 ) -> bool8
-    requires index <= 8u64
-    terminates by 8u64 - index
+    requires index <= 16u64
+    terminates by 16u64 - index
     reaches none
 {
     let winner: u64 = best(@$t, 0u64, 512u64);
-    let ok: bool8 = match index < 8u64 && winner < 512u64 {
+    let full: bool8 = index >= 16u64 || (index >= 8u64 && !(t.mode in Mode::Wide));
+    let ok: bool8 = match !full && winner < 512u64 {
         true -> {
             let size: u64 = t.candidates[winner].length;
             let accepted: bool8 = match {
                 size > 96u64 -> false,
+                t.mode in Mode::Wide -> |span_emit|::append_keyed(out, @t.candidates[winner].code[..size], index),
                 !(t.mode in Mode::Spans) ->
                     |span_emit|::promote(
                         out,
@@ -303,8 +307,8 @@ machine emit_best(
         false -> false
     };
     transition {
-        index == 8u64 || winner == 512u64 -> finish(out, @$t, index),
-        ok -> emit_best(out, t, index + 1u64),
+        full || winner == 512u64 -> finish(out, @$t, index),
+        ok && index < 16u64 -> emit_best(out, t, index + 1u64),
         _ -> false
     }
 }
@@ -362,6 +366,7 @@ machine finish(
         mode in Mode::Trial -> |span_emit|::finish_trial(out, @t.profile, 2u64, mode.source, mode.observe),
         mode in Mode::Ranked && t.measured <= 8u64 -> |span_emit|::finish_measured(out, @t.profile, 2u64, @t.trials[..t.measured], mode.capacity),
         mode in Mode::Chain -> |span_emit|::finish_profile(out, @t.profile, 2u64),
+        mode in Mode::Wide -> |span_emit|::finish_keyed(out, count),
         _ -> |span_emit|::finish(out, count)
     }
 }

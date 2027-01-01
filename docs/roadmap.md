@@ -3884,3 +3884,37 @@ below one, counting repeated controls. CPU placement and host load
 differed from the earlier run, so the change in the number of wins
 cannot be attributed to the refactor. This run did not retime the
 full Alpine boot or warm file workload.
+
+### Cached kernel RAM across PIT periods
+
+Build the candidate against Silicon 951967d0. Use OsEmu 288e4c6 as the control.
+At the start of a PIT period, a single active CPU can try a longer
+interval if the board can exclude interrupts, device work and timer
+deadlines. Preserve priority for the existing specialized loops. The
+new path follows decoded branches on one page and rechecks bytes before
+each step. A short prefix can resume normal dispatch within the same
+period. Settle its controller ticks first. The ordinary return path
+then accounts for the combined phase exactly once.
+
+Use Omega 67a11e155d7 on Linux x86-64, 512 MiB RAM and the mapped Alpine
+ISO. Repeat the [Alpine intervals](#host-instruction-counts-for-three-alpine-intervals)
+with a separate build of each reset runner. Use the decompression
+checkpoint at 171,000,010, module startup at 2,170,000,007 and file
+replay at 7,388,809,914. Run on CPU 4. Rotate the control, a version
+returning every short prefix directly to the scheduler, and the version
+resuming normal issue. Reverse order within each round. These are medians
+of six launches each, including restore, with other jobs sharing the host.
+
+| Interval | Guest steps | Control | Return prefix | Resume |
+| --- | ---: | ---: | ---: | ---: |
+| Decompression | 50,000,007 | 1.047 s | 0.929 s | 0.922 s |
+| Module startup | 20,000,003 | 1.307 s | 1.292 s | 1.298 s |
+| File replay | 50,000,007 | 1.0495 s | 1.081 s | 1.059 s |
+
+The control uses Silicon faf0f77. All snapshots and profile logs
+matched, including another kernel startup interval and two 1,000,003
+step continuations. The elapsed improvement was clearest on decompression.
+Callgrind counted 2,023,174,148 to 1,834,667,345 host instructions in
+its first 5,000,000 steps including restore. On the file replay the
+count fell from 8,270,647,792 to 8,236,149,876 but elapsed time rose
+0.9%. Treat the small differences as inconclusive.

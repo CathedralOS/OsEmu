@@ -60,9 +60,12 @@ or restoring on the default runner requires no checkpoint conversion.
 
 Use `read_profile --spans HEX [HEX ...]` for one to eight complete
 instruction sequences. Each argument covers 8–96 bytes and 2–24
-instructions. Use a final ALU operation that sets all arithmetic flags.
-An optional short or near conditional jump can follow that operation
-if the row has at least two instructions before the jump. The jump
+instructions. Include an ALU operation that sets all arithmetic flags.
+With Silicon 06ebc62, copies, immediate moves, LEA and supported RAM
+transfers may follow that operation. For example, `--spans 4839c84889d07502`
+compares RAX with RCX, copies RDX to RAX and branches on the original
+comparison. An optional short or near conditional jump can end a row
+with at least two instructions before the jump. The jump
 counts toward the 24-instruction limit.
 The generator accepts simple RAM reads and register operations with
 no carry input. With Silicon da2e86d this includes register IMUL,

@@ -237,6 +237,30 @@ machine test_pic_special_mask()
     check(|pic|::write(@mutable pair, 0x20u16, 0x11u8) && !pair.primary.special_mask && !pair.primary.read_service);
 }
 
+machine test_pic_rotated_priority()
+    satisfies DeviceTests::run
+{
+    mutable pair: |pic|::Pair = |pic|::reset();
+    // Make IRQ5 lowest. IRQ7 now precedes IRQ0 across the wrap.
+    check(|pic|::write(@mutable pair, 0x20u16, 0xC5u8));
+    check(|pic|::write(@mutable pair, 0x21u16, 0x3Eu8));
+    check(|pic|::set_irq(@mutable pair, 0u8, true));
+    check(|pic|::set_irq(@mutable pair, 7u8, true));
+    check(|pic|::acknowledge(@mutable pair) == 15u8);
+    check(pair.primary.service == 0x80u8 && !|pic|::interrupt(@pair));
+    // IRQ6 preempts IRQ7. Each non-specific EOI clears the highest priority in service.
+    check(|pic|::set_irq(@mutable pair, 6u8, true));
+    check(|pic|::acknowledge(@mutable pair) == 14u8);
+    check(|pic|::write(@mutable pair, 0x20u16, 0x20u8));
+    check(pair.primary.service == 0x80u8 && !|pic|::interrupt(@pair));
+    check(|pic|::write(@mutable pair, 0x20u16, 0xA0u8));
+    check(pair.primary.first == 0u8 && |pic|::interrupt(@pair));
+    check(|pic|::acknowledge(@mutable pair) == 8u8);
+    check(|pic|::write(@mutable pair, 0x20u16, 0x20u8));
+    check(!|pic|::interrupt(@pair) && |pic|::acknowledge(@mutable pair) == 15u8);
+    check(pair.primary.service == 0u8);
+}
+
 machine test_pic_mask_and_nested_priority()
     satisfies DeviceTests::run
 {

@@ -131,6 +131,18 @@ same code. The compiled runner still checks live bytes, mappings,
 memory accesses and execution budgets. Compare full checkpoints with
 the default build and time runs with sampling off before adopting a profile.
 
+### Train with distinct first words
+
+Use `read_profile --train-wide` in place of `--train` to emit up to
+sixteen rows. This uses Silicon's `append_keyed` and `finish_keyed`.
+The same ranking and suffix suppression apply. Each selection also
+removes all candidates with the same first eight bytes, even at other
+addresses. Only one row can run for that key. If its full code or
+other guards fail, execution returns to the CPU. The ordinary
+`--train` mode can try multiple rows for one key. The wider mode can
+lose on workloads with few matches. Both modes fail if the source
+would exceed the module buffer.
+
 ## Link trained spans
 
 Use `read_profile --train-chain` in place of `--train` in the isolated

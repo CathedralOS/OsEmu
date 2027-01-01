@@ -3995,3 +3995,103 @@ this pair. Other builds and experiments shared the machine, with
 runner. This pair leaves the effect on boot time uncertain. The new
 runner took 14.2–14.3 times as long as TCG to the first prompt and
 14.0–15.0 times as long for the median warm checksum.
+
+### Qword strings in low RAM
+
+Silicon [#218](https://github.com/CathedralOS/Silicon/pull/218) can
+resume forward REP MOVSQ and STOSQ after an ordinary first attempt.
+The PC accepts a complete run within the remaining deadline, with both
+ends in ordinary low RAM and no physical overlap on copies. The CPU
+clips to whole qwords on the current data pages, excludes stores to the
+executing page and checks the live instruction bytes. A refusal returns
+to ordinary dispatch. Neither the CPU nor the board rounds the grant
+up to a page.
+
+Use the checkpoint in the previous section and the same 512 MiB PC.
+Prepare the second checkpoint once with the earlier runner. Include
+startup and restore in each timed invocation.
+
+```bash
+"$earlier" --ram=512 --load --steps=1500000000 \
+  $'--save-dialog=RUN-72\necho READY-$((7*6))\nREADY-42' \
+  --map-iso build/bench/alpine.iso < "$checkpoint" > "$ready"
+
+"$runner" --ram=512 --load --steps=1500000000 \
+  $'--dialog=:~# \nfor i in 1 2 3 4;do cp /tmp/bench /tmp/dup || exit 1;done;cksum /tmp/dup;echo COPY-$((6*7))\nCOPY-42' \
+  --map-iso build/bench/alpine.iso < "$ready"
+
+"$runner" --ram=512 --load --steps=1500000000 \
+  $'--dialog=:~# \ndd if=/dev/zero of=/tmp/z bs=65536 count=512 2>/dev/null && echo FILL-$((6*7))\nFILL-42' \
+  --map-iso build/bench/alpine.iso < "$ready"
+```
+
+The second checkpoint starts at step `0x1bdf46268`. Use Omega
+`67a11e155d7` with no generated profile or sampling. The main
+comparison used the following builds.
+
+| Build | OsEmu | Silicon |
+| --- | --- | --- |
+| Earlier | `5a9e205` | `f11ece4` |
+| Qwords | `8600818` | `f11ece4` |
+| Combined | `8600818` | `32a86d0` ([quiet retirement](https://github.com/CathedralOS/Silicon/pull/225)) |
+
+On CPU 4, run all six orders twice. The table shows medians in
+milliseconds across twelve launches of each build. Use the same
+fixed-step intervals as in the preceding section. The fill runs to
+the success marker. All timed serial output and final diagnostics
+matched. The cgroup recorded 670 throttled periods.
+
+| Interval | Earlier wall | Qwords wall | Combined wall | Earlier user | Qwords user | Combined user |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Fill 32 MiB | 3,066 | 2,815 | 2,750 | 2,824.5 | 2,602.5 | 2,553.5 |
+| File interval | 1,074.5 | 1,063.5 | 1,052.5 | 850.5 | 864.5 | 841 |
+| ISO decompression | 708.5 | 696 | 682 | 644.5 | 637 | 620.5 |
+| Module startup | 1,318.5 | 1,317.5 | 1,292 | 1,164.5 | 1,167.5 | 1,164 |
+| Services | 1,293.5 | 1,288.5 | 1,303 | 1,127 | 1,123.5 | 1,127 |
+
+For each candidate, full checkpoints matched the earlier runner
+at all six fixed cuts and after 1,000,003 additional steps from
+each cut. The cuts cover the last four rows plus the intervals
+before and after module startup.
+
+On CPU 2 compare the earlier and combined builds in ABBA and BAAB
+order twice. The median of eight copy runs fell from 7,017.5 to
+6,605 ms wall and 6,569.5 to 6,158.5 ms user. Every copy dialog
+returned `2739676990 6469696 /tmp/dup`. With `--save-dialog`, full
+checkpoint bytes matched at `0x1c6977063` and after another 1,000,003
+steps. The four-checksum dialog changed from 8,870.5 to 9,117.5 ms
+wall and 8,327.5 to 8,227 ms user. All 64 checksums matched. The
+cgroup recorded 759 throttled periods during the copy comparison
+and 968 during the checksum comparison.
+
+An earlier build pair also improved copying on CPU 4. Callgrind
+counted 23,388,609,820 and 20,675,913,404 host instructions in
+the first 50,000,007 copy steps, including restore. The same
+pair showed a 5.4% slowdown in decompression wall time despite
+identical host instruction counts for its first five million steps.
+A separate 8 MiB fill with `count=128` and `cksum /tmp/z` returned
+`2532515601 8388608 /tmp/z` on both. The fill and copy results
+are the clearest improvements. Differences on other workloads
+vary with the build and the shared host.
+
+Repeat the [cold Alpine DMA boot](../tools/boot-bench/#repeated-file-checksum)
+on CPU 4. All runs reached stage 14. Times below are in microseconds.
+Measure the first prompt at stage 2, the second at stage 6 and the
+five warm intervals from stage 8 through stage 13.
+
+| Runner | First prompt | Second prompt | Five warm intervals | Warm median |
+| --- | ---: | ---: | --- | ---: |
+| QEMU TCG | 20,147,007 | 20,256,058 | 80188, 76480, 71694, 72350, 69120 | 72,350 |
+| Combined | 280,665,597 | 281,962,780 | 1165463, 1140398, 1108229, 1044945, 1117344 | 1,117,344 |
+| Earlier | 289,810,947 | 291,327,446 | 1159719, 1133222, 1239960, 1099655, 1217896 | 1,159,719 |
+| QEMU TCG | 20,349,699 | 20,449,104 | 71794, 70121, 71117, 80377, 74498 | 71,794 |
+
+Time to the first prompt fell 3.2% and the median warm interval
+fell 3.7% in this pair. The combined build took 13.8–13.9 times
+as long as TCG to the first prompt and 15.4–15.6 times as long
+per warm checksum. The host recorded 1,701 throttled periods on
+the combined run and 1,964 on the earlier run. The previous build
+pair went the other way, from 288.4 to 295.1 seconds to the first
+prompt and 1,138 to 1,262 ms per warm checksum. With one cold
+boot per build and substantial contention, a repeatable change
+in overall boot time remains unproven.

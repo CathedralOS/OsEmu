@@ -1710,10 +1710,26 @@ public machine active_cached<'m>(
         false -> 1u64
     };
     let pic: bool8 = system.cores.active == 0u8 && |ports|::interrupt(@board.devices);
-    let grant: |cpu|::IndexedWindow = match limit >= 128u64 && limit > window && extra.length != 0u64 && !pic && (|cpu|::register_candidate(@board.processor)
-            || board.processor.rep_progress || |cpu|::read_candidate(@board.processor) || |cpu|::indexed_candidate(@board.processor, @extra[..])) {
-        true -> quiet_slice(board, system, limit, extra),
+    // Try ordinary kernel RAM only at the start of a PIT period. A
+    // short chain then leaves the rest of that period to normal issue.
+    // Keep specialized loops first, including their refill hints.
+    let probe: bool8 = limit >= 128u64 && limit > window && extra.length != 0u64 && !pic;
+    let specialized: bool8 = probe && (|cpu|::register_candidate(@board.processor) || board.processor.rep_progress || |cpu|::read_candidate(@board.processor)
+        || |cpu|::indexed_candidate(@board.processor, @extra[..]));
+    let grant: |cpu|::IndexedWindow = match specialized || (probe && board.processor.cpl == 0u8 && board.processor.paged && phase == 0u64) {
+        true -> quiet_slice(board, system, limit, extra, specialized),
         false -> |cpu|::IndexedWindow { .. }
+    };
+    // A short RAM chain still fits inside this period. Settle the
+    // controllers now and let issue charge the entire phase once.
+    let resume: bool8 = !specialized && grant.steps > 0u64 && grant.steps < window;
+    match {
+        resume -> {
+            system.deferred = grant.steps;
+            settle(system);
+        },
+        grant.steps > 0u64 -> settle_clocks(board, system, grant.steps - 1u64),
+        _ -> {}
     };
     // A normal short window fills the TLB on the new page. Try to
     // leave RIP at the loop head for the next grant. The hint can
@@ -1723,6 +1739,7 @@ public machine active_cached<'m>(
         false -> window
     };
     transition {
+        resume && grant.steps < window -> issue(board, system, pic, window, grant.steps, extra),
         grant.steps != 0u64 -> |pc|::Advance { event: |pc|::Event::Continue, steps: grant.steps },
         aligned > 0u64 && aligned < limit -> issue(board, system, pic, aligned, 0u64, extra),
         _ -> issue(board, system, pic, limit, 0u64, extra)
@@ -1794,7 +1811,8 @@ machine quiet_slice<'m>(
     board: @mutable |pc|::Pc,
     system: @mutable System<'m>,
     limit: u64,
-    extra: @mutable [|code_cache|::Entry]
+    extra: @mutable [|code_cache|::Entry],
+    specialized: bool8
 ) -> |cpu|::IndexedWindow
     reaches none
 {
@@ -1813,6 +1831,16 @@ machine quiet_slice<'m>(
             board.processor.cr8 = system.local.tpr >> 4u8;
             system.deferred = 1u64;
             let success: |cpu|::IndexedWindow = match {
+                !specialized && clocks > 0u64 ->
+                    |cpu|::IndexedWindow {
+                        steps: |cpu|::try_quiet_window::<System<'m>, SystemBus::<'m>, BankedRam::<'m>, Clock::<'m>>(
+                            @mutable board.processor,
+                            system,
+                            clocks,
+                            extra
+                        ),
+                        ..
+                    },
                 board.processor.rep_progress ->
                     |cpu|::IndexedWindow {
                         steps: |cpu|::try_repeat_window::<System<'m>, BankedRam::<'m>, Clock::<'m>>(@mutable board.processor, system, clocks),
@@ -1837,11 +1865,6 @@ machine quiet_slice<'m>(
             success
         },
         false -> |cpu|::IndexedWindow { .. }
-    };
-    let issued: u64 = grant.steps;
-    match issued > 0u64 {
-        true -> settle_clocks(board, system, issued - 1u64),
-        false -> {}
     };
     grant
 }

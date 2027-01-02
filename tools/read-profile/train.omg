@@ -425,10 +425,15 @@ machine read_trials(
 {
     let header: bool8 = input.length > 0u64 && input[0] == 64u8;
     mutable values: [u64; 9];
-    let valid: bool8 = header && input.length >= 146u64 && input[145] == 10u8 && decode(@input[1..145], @mutable values[..], 0u64);
+    // The optional two fields belong to this row only. Legacy records
+    // end after the two elapsed times.
+    let short: bool8 = input.length >= 146u64 && input[145] == 10u8;
+    mutable costs: [u64; 2];
+    let valid: bool8 = header && input.length >= 146u64 && decode(@input[1..145], @mutable values[..], 0u64)
+        && (short || (input.length >= 178u64 && input[177] == 10u8 && decode(@input[145..177], @mutable costs[..], 0u64) && costs[1] != 0u64));
     match valid && row < 8u64 {
         true -> {
-            t.trials[row] = |rank|::Trial {
+            let trial: |rank|::Trial = |rank|::Trial {
                 pc: values[0],
                 space: values[1],
                 signature: values[2],
@@ -441,13 +446,18 @@ machine read_trials(
                 baseline: values[7],
                 elapsed: values[8]
             };
+            t.trials[row] = match short {
+                true -> trial,
+                false -> |rank|::including_setup(@trial, costs[0], costs[1])
+            };
             t.measured = row + 1u64;
         },
         false -> {}
     };
     transition {
         !header && row > 0u64 && input.length > 0u64 && input.length <= 33280u64 -> parse(t, input, 0u64),
-        valid && row < 8u64 && input.length > 146u64 -> read_trials(t, @input[146u64..], row + 1u64),
+        valid && row < 8u64 && short && input.length > 146u64 -> read_trials(t, @input[146u64..], row + 1u64),
+        valid && row < 8u64 && input.length > 178u64 -> read_trials(t, @input[178u64..], row + 1u64),
         _ -> false
     }
 }

@@ -146,11 +146,70 @@ other guards fail, execution returns to the CPU. The ordinary
 lose on workloads with few matches. Both modes fail if the source
 would exceed the module buffer.
 
+### Select spans by address and page
+
+Use Silicon [a9b80d6](https://github.com/CathedralOS/Silicon/commit/a9b80d6)
+or later. Use `--train-pages` with the same training records. This mode selects
+at most sixteen entries by RIP and CR3. Distinct addresses may contain
+identical instruction bytes. The trainer drops repeated locations and
+redundant suffixes at the same end address in the same address space.
+A sampled branch into a suffix keeps that entry eligible.
+
+In the private build tree, keep the ordinary `span_profile.omg` stub
+and install the output in `page_spans.omg`. Run this from the OsEmu
+checkout with the matching Silicon checkout next to it.
+
+```sh
+sed -n 's/^train //p' "$LOG" >samples.txt
+build/tool/read_profile --train-pages < samples.txt > ../pages.omg &&
+  mv ../pages.omg ../Silicon/processors/x86/page_spans.omg
+omega build --offline --build-dir build/pages apps/reset/build.omg
+```
+
+A matching page allows the board to offer a quiet RAM window inside
+an existing timer reservation with at least twelve attempts left.
+Silicon checks the execute translation, exact entry address and live
+instruction bytes. A page match alone cannot retire a guest step.
+The first attempt is already charged. Settle just the additional
+steps actually consumed. A declined window resumes ordinary dispatch
+with the original budget.
+
+For a synthetic example, this input selects CMP, MOV and JNE starting
+at PC 1 in address space zero.
+
+```text
+00000000000000010275d08948c8394800000000000000000000000000000007
+```
+
+Check the compiled step count in a separate run with `--profile`.
+Time the ordinary and trained builds without profiling. Compare
+checkpoints and a continuation on a different interval as well.
+The generated module embeds guest data, so keep it out of Git.
+
+A Linux x86-64 probe with Omega `b1ab54eb47a` collected 50,000,007
+attempts with `--train` from each of three Alpine checkpoints. Use
+only the `train ` lines. The fourth field is a sample count. A trace
+timestamp at this position will give misleading ranks.
+
+| Interval | Records | Spans | Compiled steps | Replay attempts |
+| --- | ---: | ---: | ---: | ---: |
+| Early decompression | 151 | 16 | 39,094,818 | 50,000,007 |
+| Later decompression | 333 | 16 | 20,612,852 | 50,000,007 |
+| File preparation | 159 | 15 | 25,809,564 | 90,000,007 |
+
+The probe kept the three generated modules in one private build.
+Its wrapper tested each module's `contains` in table order and sent
+`run` to the first matching module. For a single interval the command
+above needs no wrapper. The replay starts overlap training, so these
+figures measure coverage on the sampled paths. Sixteen entries from
+one page can miss nearly all the work on a different page. Check
+coverage on new inputs before using a profile more widely.
+
 ### Keep branch targets inside a longer span
 
 Use `read_profile --train-entries` on the same input to compare a
 second selection policy. This requires Silicon `ecb6417` or later.
-Both policies choose at most sixteen rows with distinct first
+`--train-entries` and `--train-wide` each choose at most sixteen rows with distinct first
 words. The new policy keeps a shorter suffix eligible if a sampled
 direct jump in the same address space can reach its first byte.
 Silicon resolves unprefixed short and near Jcc and relative JMP.

@@ -388,6 +388,16 @@ public machine valid(
         || local.phase == 0u64)
 }
 
+// CPU clocks until the counter reaches zero, including a partially
+// consumed divider interval. Count even masked and queued expiries.
+public machine until_expiry(
+    local: @Local
+) -> u64
+    reaches none
+{
+    ((local.current as u64) <<% shift(local)) -| local.phase
+}
+
 // Zero means the timer cannot currently cause a new, deliverable request.
 // A masked timer still counts, and a low-priority event still sets IRR.
 public machine until_timer(
@@ -399,10 +409,9 @@ public machine until_timer(
     let blocked: bool8 = !enabled(local) || (local.lvt[0] & MASKED) != 0u32 || (vector >> 4u8) <= (ppr(local) >> 4u8);
     let bit: u32 = 1u32 <<% ((vector as u32) & 31u32);
     let queued: bool8 = (local.irr[(vector >> 5u8) as u64] & bit) != 0u32;
-    let n: u64 = shift(local);
     transition local.current == 0u32 || blocked || queued {
         true -> 0u64,
-        false -> ((local.current as u64) <<% n) -% local.phase
+        false -> until_expiry(local)
     }
 }
 

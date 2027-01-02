@@ -230,6 +230,50 @@ The host was busy. The comparison shows the cost of displacing the
 read loop, with no clear advantage over the untrained build after
 reserving its page.
 
+### Check page profiles on a cold firmware boot
+
+Use the [live IDE workload](../boot-bench/README.md#compare-ide-transports-on-the-live-iso)
+with Alpine virt 3.22.2 x86-64, SeaBIOS and 512 MiB. Pin the driver to
+one host CPU. Use `--file-dma` for each reset build and `--file-tcg`
+for QEMU 10.0.13. Build with release Omega `b1ab54eb47a`. Use OsEmu
+`a303a60` and Silicon `a9b80d6` for the runner and the trainer from
+OsEmu `a5cf744`. Leave the other profiles empty.
+
+Compare an empty page module, the early decompression module alone
+and the three modules described above with the read loop reserved.
+The previous runner used OsEmu `5314192` and Silicon `16797a2` before
+page training. The modules are compiled into the host before launch.
+These measurements include firmware boot and exclude host build time.
+
+All ten runs exited zero after stages 0 through 14, including six
+correct file checksums. Rows are in launch order on Linux CPU 4.
+Login and shell give cumulative seconds at stages 1 and 2. Warm
+gives the five successive intervals ending at stages 9 through 13
+in microseconds. The last column counts throttled periods for the
+whole cgroup during that run.
+
+| Run | Login | Shell | Warm | Median µs | Throttled |
+| --- | ---: | ---: | --- | ---: | ---: |
+| TCG | 22.581 | 22.890 | 78466, 79811, 92497, 78303, 77687 | 78466 | 156 |
+| Previous | 296.764 | 300.959 | 1436799, 1318442, 1528816, 1373390, 1601209 | 1436799 | 1891 |
+| Three modules | 349.219 | 352.278 | 1077698, 960900, 1158344, 971669, 1167796 | 1077698 | 2057 |
+| TCG | 21.744 | 21.972 | 69789, 75053, 74513, 69319, 75844 | 74513 | 173 |
+| TCG | 20.814 | 21.514 | 223657, 192168, 143759, 185340, 226448 | 192168 | 167 |
+| Three modules | 309.049 | 312.187 | 1123245, 972277, 1079633, 1026560, 1160402 | 1079633 | 2143 |
+| Empty | 293.329 | 296.163 | 1021603, 960931, 989566, 963817, 988781 | 988781 | 2805 |
+| Early only | 283.987 | 286.704 | 1107551, 942283, 1180038, 937957, 1127905 | 1107551 | 2695 |
+| Empty | 298.746 | 301.775 | 983285, 923808, 980177, 1038503, 1007867 | 983285 | 2616 |
+| TCG | 23.621 | 23.839 | 69430, 68095, 66025, 66201, 67626 | 67626 | 211 |
+
+Use the two empty runs surrounding the early profile as controls.
+That profile reached the shell 9–15 seconds sooner, then took about
+12% longer per warm checksum. Both three-module runs reached the
+shell later than either empty run. The earlier runner had a different
+dispatch path, so its slower warm interval cannot establish a gain
+from training. Concurrent builds and variable TCG times limit the
+precision of this comparison. Keep page training opt-in and check
+both phases before selecting a module.
+
 ### Keep branch targets inside a longer span
 
 Use `read_profile --train-entries` on the same input to compare a

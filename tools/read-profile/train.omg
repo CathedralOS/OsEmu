@@ -25,6 +25,7 @@ public data Mode [copy] {
     case Spans;
     case Wide;
     case Entries;
+    case Pages;
     case Loop;
     case Chain;
     case Trial(source: u64, observe: bool8);
@@ -42,6 +43,7 @@ machine keyed(
 data Table {
     mode: Mode;
     profile: |span_emit|::Profile;
+    locations: |span_emit|::Locations;
     trials: [|rank|::Trial; 8];
     measured: u64;
     rows: [Sample; 512];
@@ -65,7 +67,7 @@ machine parse(
         word: fields[1],
         context: fields[2],
         count: fields[3],
-        jump: match t.mode in Mode::Entries {
+        jump: match t.mode in Mode::Entries || t.mode in Mode::Pages {
             true -> |span_decode|::sampled_jump(fields[0], fields[1]),
             false -> |span_decode|::Edge { .. }
         }
@@ -294,13 +296,17 @@ machine suppress(
 {
     let n: u64 = t.candidates[winner].length;
     let m: u64 = t.candidates[i].length;
-    let duplicate: bool8 = keyed(t.mode) && n >= 8u64 && m >= 8u64 && t.rows[winner].word == t.rows[i].word;
-    let suffix: bool8 = m > 0u64 && m <= n && n <= 96u64 && |slice|::bytes_equal(@t.candidates[winner].code[n - m..n], @t.candidates[i].code[..m]);
-    let keep: bool8 = suffix && !duplicate && m < n && t.candidates[i].score != 0u64 && t.mode in Mode::Entries && t.size <= 512u64 && alternate_entry(
-        @t.rows[..t.size],
-        t.rows[i],
-        0u64
-    );
+    let pages: bool8 = t.mode in Mode::Pages;
+    let same_space: bool8 = t.rows[winner].context == t.rows[i].context;
+    let duplicate: bool8 = match pages {
+        true -> same_space && t.rows[winner].pc == t.rows[i].pc,
+        false -> keyed(t.mode) && n >= 8u64 && m >= 8u64 && t.rows[winner].word == t.rows[i].word
+    };
+    // Equal bytes at a different location can be a separate page entry.
+    let related: bool8 = !pages || (same_space && t.rows[winner].pc +% n == t.rows[i].pc +% m);
+    let suffix: bool8 = related && m > 0u64 && m <= n && n <= 96u64 && |slice|::bytes_equal(@t.candidates[winner].code[n - m..n], @t.candidates[i].code[..m]);
+    let keep: bool8 = suffix && !duplicate && m < n && t.candidates[i].score != 0u64 && (t.mode in Mode::Entries || pages) && t.size <= 512u64
+        && alternate_entry(@t.rows[..t.size], t.rows[i], 0u64);
     match duplicate || (suffix && !keep) {
         true -> {
             t.candidates[i].score = 0u64;
@@ -323,13 +329,15 @@ machine emit_best(
     reaches none
 {
     let winner: u64 = best(@$t, 0u64, 512u64);
-    let direct: bool8 = keyed(t.mode);
+    let direct: bool8 = keyed(t.mode) || t.mode in Mode::Pages;
     let full: bool8 = index >= 16u64 || (index >= 8u64 && !direct);
     let ok: bool8 = match !full && winner < 512u64 {
         true -> {
             let size: u64 = t.candidates[winner].length;
             let accepted: bool8 = match {
                 size > 96u64 -> false,
+                t.mode in Mode::Pages ->
+                    |span_emit|::locate(out, @mutable t.locations, @t.candidates[winner].code[..size], t.rows[winner].pc, t.rows[winner].context),
                 direct -> |span_emit|::append_keyed(out, @t.candidates[winner].code[..size], index),
                 !(t.mode in Mode::Spans) ->
                     |span_emit|::promote(
@@ -408,6 +416,7 @@ machine finish(
         mode in Mode::Trial -> |span_emit|::finish_trial(out, @t.profile, 2u64, mode.source, mode.observe),
         mode in Mode::Ranked && t.measured <= 8u64 -> |span_emit|::finish_measured(out, @t.profile, 2u64, @t.trials[..t.measured], mode.capacity),
         mode in Mode::Chain -> |span_emit|::finish_profile(out, @t.profile, 2u64),
+        mode in Mode::Pages -> |span_emit|::finish_locations(out, @t.locations),
         direct -> |span_emit|::finish_keyed(out, count),
         _ -> |span_emit|::finish(out, count)
     }
@@ -429,8 +438,8 @@ machine read_trials(
     // end after the two elapsed times.
     let short: bool8 = input.length >= 146u64 && input[145] == 10u8;
     mutable costs: [u64; 2];
-    let valid: bool8 = header && input.length >= 146u64 && decode(@input[1..145], @mutable values[..], 0u64)
-        && (short || (input.length >= 178u64 && input[177] == 10u8 && decode(@input[145..177], @mutable costs[..], 0u64) && costs[1] != 0u64));
+    let valid: bool8 = header && input.length >= 146u64 && decode(@input[1..145], @mutable values[..], 0u64) && (short || (input.length >= 178u64
+        && input[177] == 10u8 && decode(@input[145..177], @mutable costs[..], 0u64) && costs[1] != 0u64));
     match valid && row < 8u64 {
         true -> {
             let trial: |rank|::Trial = |rank|::Trial {

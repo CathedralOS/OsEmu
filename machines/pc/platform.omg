@@ -2036,13 +2036,26 @@ machine ram_windows<'m>(
     reaches none
 {
     let before: u64 = board.processor.cr8_writes;
-    let window: |cpu|::Window = |cpu|::run_clocked_cached::<System<'m>, SystemBus::<'m>, BankedRam::<'m>, Clock::<'m>>(
-        @mutable board.processor,
-        system,
-        limit - used,
-        true,
-        extra
-    );
+    // Offer part of a timer-safe RAM interval to a trained page.
+    // The first attempt is already charged. A declined probe does
+    // not change CPU, RAM or clocks and falls through to normal issue.
+    let remaining: u64 = limit - used;
+    let ran: u64 = match |cpu|::profiled_page(@board.processor) && remaining >= 12u64 && system.deferred == used +% 1u64 && clock_room(
+            @$system,
+            board.processor.cr8,
+            remaining - 1u64
+        ) {
+        true -> |cpu|::try_quiet_window::<System<'m>,
+        SystemBus::<'m>, BankedRam::<'m>, Clock::<'m>>(@mutable board.processor, system, remaining, extra), false -> 0u64
+    };
+    let window: |cpu|::Window = match ran > 0u64 && ran <= remaining {
+        true -> {
+            system.deferred = used + ran;
+            |cpu|::Window { reason: |cpu|::Exit::Budget, steps: ran }
+        },
+        false -> |cpu|::run_clocked_cached::<System<'m>,
+        SystemBus::<'m>, BankedRam::<'m>, Clock::<'m>>(@mutable board.processor, system, remaining, true, extra)
+    };
     let total: u64 = used + window.steps;
     let more: bool8 = limit - total > 1u64 && window.reason in |cpu|::Exit::Budget && system.deferred == total && system.local.requested == 0u8
         && !system.local.nmi_pending && system.io.ready == 0u32 && system.cores.signal in |cluster|::Signal::None && !system.sata_dirty && !system.audio_dirty

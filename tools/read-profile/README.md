@@ -236,6 +236,20 @@ done <"$LOG" >>trials
 cat trials samples | build/tool/read_profile --train-ranked=1 >../profile.omg
 ```
 
+For warm measurements you can append two more 16-digit fields
+before the LF on a trial line. Give the incremental setup time
+in the same unit as the measurements, then a positive number of
+equivalent replays expected during one installation. Both fields
+must be present together. A nine-field row retains its original
+times. Both formats can appear in one file.
+
+For example, append `00000000000000280000000000000004` to charge
+40 microseconds over four replays measured in microseconds. Silicon
+compares four baseline replays against four warm candidate replays
+plus 40 microseconds. A tie leaves the spans independent. Keep each
+projected total at or below 10¹². Omit the extra fields if the
+candidate measurement already includes setup.
+
 The final digit caps the number of fused pairs (0 through 8).
 Silicon discounts measured savings for guard exits and infrequent
 continuations. Slower or mismatched samples leave the spans linked

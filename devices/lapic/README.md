@@ -26,6 +26,13 @@ NMI during the handler stays latched through IRETQ. INIT clears the
 target's latch. Byte 3 bit 7 of the saved LAPIC holds this latch
 alongside the seven-bit timer phase.
 
+Use `until_expiry` to bound active CPU execution. It returns processor
+clocks to the next counter expiry, including any elapsed fraction of a
+divider period. Zero means the counter is stopped. A masked timer or
+one with a queued vector still counts down. The board can defer clocks
+strictly before the expiry and must settle them on a controller access.
+Use `until_timer` for idle wakeups where delivery matters.
+
 Fixed interrupts can reach one or both controllers. Lowest-priority
 delivery selects an enabled target by PPR class, with physical ID
 as the tie breaker. The [I/O APIC](../ioapic/ioapic.omg) uses the same

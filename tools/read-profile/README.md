@@ -155,6 +155,15 @@ identical instruction bytes. The trainer drops repeated locations and
 redundant suffixes at the same end address in the same address space.
 A sampled branch into a suffix keeps that entry eligible.
 
+If the trainer reconstructs a complete read loop, it leaves that
+4 KiB page out of the table for that address space. A page match can
+start a quiet window even before the first selected instruction. On
+that path the ordinary backward branch detector can miss the loop.
+Reserving the page lets the faster read loop handler take over. The
+policy applies only to `--train-pages`. If no eligible spans remain,
+the tool exits with status 2 and emits no module. Samples can still
+hide a loop, so time the result against an untrained build.
+
 In the private build tree, keep the ordinary `span_profile.omg` stub
 and install the output in `page_spans.omg`. Run this from the OsEmu
 checkout with the matching Silicon checkout next to it.
@@ -195,7 +204,7 @@ timestamp at this position will give misleading ranks.
 | --- | ---: | ---: | ---: | ---: |
 | Early decompression | 151 | 16 | 39,094,818 | 50,000,007 |
 | Later decompression | 333 | 16 | 20,612,852 | 50,000,007 |
-| File preparation | 159 | 15 | 25,809,564 | 90,000,007 |
+| File preparation | 159 | 14 | 2,594,856 | 90,000,007 |
 
 The probe kept the three generated modules in one private build.
 Its wrapper tested each module's `contains` in table order and sent
@@ -204,6 +213,22 @@ above needs no wrapper. The replay starts overlap training, so these
 figures measure coverage on the sampled paths. Sixteen entries from
 one page can miss nearly all the work on a different page. Check
 coverage on new inputs before using a profile more widely.
+
+On the file replay, the earlier trainer selected 15 spans and
+covered 25,809,564 steps. That displaced a specialized read loop.
+In a rotating comparison with eight runs per build on one CPU,
+median wall and user CPU times in seconds were as follows.
+
+| File replay | Wall | User CPU |
+| --- | ---: | ---: |
+| Untrained | 1.614 | 1.378 |
+| All sampled pages eligible | 3.928 | 3.661 |
+| Read loop page reserved | 1.656 | 1.305 |
+
+These timings include checkpoint restore and omit profiling.
+The host was busy. The comparison shows the cost of displacing the
+read loop, with no clear advantage over the untrained build after
+reserving its page.
 
 ### Keep branch targets inside a longer span
 

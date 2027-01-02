@@ -19,6 +19,7 @@ data Candidate {
     code: [u8; 96];
     length: u64;
     score: u64;
+    reserved: bool8;
 }
 
 public data Mode [copy] {
@@ -216,6 +217,31 @@ machine weight(
     }
 }
 
+// Page dispatch can enter a quiet window at any PC on the page, even
+// outside the selected span. Keep the normal back-edge detector live
+// for a complete read loop. Clear earlier rows and mark later ones.
+machine reserve_page(
+    t: @mutable Table,
+    start: Sample,
+    i: u64
+)
+    requires i < 512u64
+    terminates by 512u64 - i
+    reaches none
+{
+    match t.rows[i].context == start.context && (t.rows[i].pc ^ start.pc) < 4096u64 {
+        true -> {
+            t.candidates[i].reserved = true;
+            t.candidates[i].score = 0u64;
+        },
+        false -> {}
+    };
+    transition i < 511u64 && i + 1u64 < t.size {
+        true -> reserve_page(t, start, i + 1u64),
+        false -> {}
+    }
+}
+
 machine prepare(
     t: @mutable Table,
     i: u64
@@ -227,7 +253,7 @@ machine prepare(
     let start: Sample = t.rows[i];
     mutable marks: [u8; 96];
     let size: u64 = t.size;
-    match size <= 512u64 {
+    match size <= 512u64 && !t.candidates[i].reserved {
         true -> {
             gather(@t.rows[..size], start, @mutable t.candidates[i].code, @mutable marks, 0u64);
             let n: u64 = available(@marks, 4096u64 - (start.pc & 4095u64), 0u64);
@@ -237,7 +263,12 @@ machine prepare(
                 _ -> 0u64
             };
             t.candidates[i].length = length;
-            t.candidates[i].score = weight(@t.rows[..size], start, length, 0u64, 0u64);
+            match t.mode in Mode::Pages && n <= 96u64 && |read_decode|::prefix(@t.candidates[i].code[..n]) > 0u64 {
+                true -> reserve_page(t, start, 0u64),
+                false -> {
+                    t.candidates[i].score = weight(@t.rows[..size], start, length, 0u64, 0u64);
+                }
+            };
         },
         false -> {}
     };
